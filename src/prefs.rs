@@ -1,0 +1,407 @@
+//! 1.0.13: 用户偏好持久化（%LOCALAPPDATA%\douyin-rs\prefs.json）。
+//! 1.0.61: 新增缓存管理相关字段 auto_clean / cache_cap_mb / settings_last_tab / cache_last_clean。
+//! 旧版 prefs.json 缺字段时由 `#[serde(default)]` 自动补默认值（前向兼容）。
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// 缓存上限可选档位（MB）：200 MB / 500 MB / 1 GB。
+pub const CACHE_CAP_CHOICES_MB: [u32; 3] = [200, 500, 1024];
+pub const DEFAULT_CACHE_CAP_MB: u32 = 500;
+
+/// 下载画质模式：0=跟随当前播放（默认） 1=最高画质 2=最低画质。
+pub const DOWNLOAD_QUALITY_LABELS: [&str; 3] = ["跟随当前播放", "最高画质", "最低画质"];
+pub const DEFAULT_DOWNLOAD_QUALITY: u8 = 0;
+
+/// 把任意缓存上限值规整到三个合法档位之一（未知值回退默认 500 MB）。
+pub fn normalize_cache_cap_mb(mb: u32) -> u32 {
+    CACHE_CAP_CHOICES_MB
+        .iter()
+        .copied()
+        .find(|c| *c == mb)
+        .unwrap_or(DEFAULT_CACHE_CAP_MB)
+}
+
+pub fn cache_cap_choice(mb: u32) -> u8 {
+    let mb = normalize_cache_cap_mb(mb);
+    CACHE_CAP_CHOICES_MB.iter().position(|c| *c == mb).unwrap_or(1) as u8
+}
+
+/// AMD CAS 强度档位：0=关 1=低（默认） 2=中 3=高。
+pub const CAS_LEVEL_NAMES: [&str; 4] = ["关", "低", "中", "高"];
+pub const DEFAULT_CAS_LEVEL: u8 = 1;
+
+/// Map UI level to AMD FidelityFX CAS sharpness parameter (0..1).
+/// Low stays deliberately mild; no automatic escalation.
+pub fn cas_sharpness(level: u8) -> f32 {
+    match level.min(3) {
+        0 => 0.0,
+        1 => 0.25,
+        2 => 0.55,
+        _ => 0.85,
+    }
+}
+
+pub fn cas_level_label(level: u8) -> &'static str {
+    CAS_LEVEL_NAMES[level.min(3) as usize]
+}
+
+/// 1.0.79 deband 参数：(blend strength, luma range threshold, grain, radius)。
+/// 0=关返回 strength 0；低/中保守，避免高细节区发糊/加噪。
+pub fn deband_params(level: u8) -> (f32, f32, f32, f32) {
+    match level.min(2) {
+        0 => (0.0, 0.10, 0.0, 2.0),
+        1 => (0.5, 0.10, 0.006, 2.0),
+        _ => (0.8, 0.16, 0.010, 2.0),
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Prefs {
+    pub tray_close: bool,
+    pub remember_window: bool,
+    pub autostart: bool,
+    pub perf_hud: bool,
+    /// 1.0.16 实时插帧开关（默认关闭：开启会增加约 1 个源帧延迟）
+    pub interp_on: bool,
+    /// 0=性能 1=均衡 2=画质
+    pub interp_quality: u8,
+    /// 1.0.20 插帧目标：0=自动（按面板刷新率推导）1=60 2=90 3=120
+    pub interp_target: u8,
+    /// 1.0.61 启动时自动清理过期缓存 + 超上限自动清理（默认开启）
+    pub auto_clean: bool,
+    /// 1.0.61 可清理缓存总上限（MB）：200 / 500 / 1024，默认 500
+    pub cache_cap_mb: u32,
+    /// 1.0.61 设置中心上次停留的 Tab（0 基本 1 播放 2 存储 3 快捷键 4 关于）
+    pub settings_last_tab: u8,
+    /// 1.0.61 上次手动清理缓存的时间（Unix 秒，0=从未）
+    pub cache_last_clean: u64,
+    /// AMD CAS 锐化强度：0=关 1=低（默认） 2=中 3=高；不自动升档
+    pub cas_level: u8,
+    /// 1.0.79 deband 去色带：0=关 1=低（默认） 2=中；暗场/低码率色带改善，GPU 开销小
+    pub deband: u8,
+    /// 1.0.62 双向流显式遮挡 mask 平滑混合（默认开启；关闭回退 v1.0.60 硬回退路径）
+    pub interp_occlusion: bool,
+    /// 1.0.64「记住这些设置」：记住播放/音量/清晰度/连播/清屏/弹幕与性能监测小窗位置
+    pub remember_settings: bool,
+    pub play_speed: f32,
+    pub volume: f32,
+    pub muted: bool,
+    /// 固定画质档位分类："hevc1080" / "h264_1080" / "720" / "576"；None=智能
+    pub quality_pref: Option<String>,
+    /// 下载视频画质：0=跟随当前播放（默认） 1=最高画质 2=最低画质
+    pub download_quality: u8,
+    pub auto_next: bool,
+    pub auto_replay: bool,
+    pub clear_screen: bool,
+    pub danmaku_on: bool,
+    pub danmaku_opacity: f32,
+    pub danmaku_area: u8,
+    pub danmaku_scale: u8,
+    /// 性能监测小窗左上角逻辑坐标（窗口内位置；None=默认左上角）
+    pub perf_hud_pos: Option<[f32; 2]>,
+    /// 1.0.70 评论区面板宽度（逻辑像素，默认 360；运行时按窗口宽度自适应并限位 300..=640）
+    pub comment_w: f32,
+    /// v1.0.89 字体大小档位（0=小 1=大（默认） 2=更大），独立调节
+    pub font_ui: u8,
+    pub font_comment: u8,
+    pub font_nav: u8,
+    pub font_danmaku: u8,
+    /// v1.0.92 视频播放页左下角作者/详情/声明文字档位（0=小 1=大 2=更大）
+    pub font_detail: u8,
+    /// 设置面板「字体大小」分组折叠状态（默认展开）
+    pub font_group_collapsed: bool,
+    /// 评论区头像大小档位：0=小(80%) 1=标准(100%，默认) 2=大(125%)
+    pub comment_avatar_level: u8,
+    /// 视频右侧操作栏（作者头像/点赞/评论/收藏/分享等）大小档位：0=小(85%) 1=标准(100%，默认) 2=大(120%)
+    pub rail_item_level: u8,
+    /// v1.0.89 首次展开评论回复的淡提示是否已经展示过（只弹一次）
+    pub reply_hint_seen: bool,
+    /// P0：个人主页“保存登录信息”开关（默认开启）
+    pub save_login_info: bool,
+}
+
+impl Default for Prefs {
+    fn default() -> Self {
+        Prefs {
+            tray_close: false,
+            remember_window: true,
+            autostart: false,
+            perf_hud: false,
+            interp_on: false,
+            interp_quality: 0,
+            interp_target: 0,
+            auto_clean: true,
+            cache_cap_mb: DEFAULT_CACHE_CAP_MB,
+            settings_last_tab: 0,
+            cache_last_clean: 0,
+            cas_level: DEFAULT_CAS_LEVEL,
+            deband: 1,
+            interp_occlusion: true,
+            remember_settings: true,
+            play_speed: 1.0,
+            volume: 1.0,
+            muted: false,
+            quality_pref: None,
+            download_quality: DEFAULT_DOWNLOAD_QUALITY,
+            auto_next: true,
+            auto_replay: false,
+            clear_screen: false,
+            danmaku_on: true,
+            danmaku_opacity: 1.0,
+            danmaku_area: 0,
+            danmaku_scale: 1,
+            perf_hud_pos: None,
+            comment_w: crate::ui::COMMENT_W,
+            font_ui: 1,
+            font_comment: 1,
+            font_nav: 1,
+            font_danmaku: 1,
+            font_detail: 1,
+            font_group_collapsed: false,
+            comment_avatar_level: 1,
+            rail_item_level: 1,
+            reply_hint_seen: false,
+            save_login_info: true,
+        }
+    }
+}
+
+
+pub fn path_in(dir: &Path) -> PathBuf {
+    dir.join("prefs.json")
+}
+
+pub fn load() -> Prefs {
+    load_from(&crate::feed::default_state_dir())
+}
+
+pub fn load_from(dir: &Path) -> Prefs {
+    let mut p = fs::read_to_string(path_in(dir))
+        .ok()
+        .and_then(|s| serde_json::from_str::<Prefs>(&s).ok())
+        .unwrap_or_default();
+    p.cache_cap_mb = normalize_cache_cap_mb(p.cache_cap_mb);
+    p.settings_last_tab = p.settings_last_tab.min(4);
+    p.cas_level = p.cas_level.min(3);
+    if !p.play_speed.is_finite() {
+        p.play_speed = 1.0;
+    }
+    p.play_speed = p.play_speed.clamp(0.5, 4.0);
+    if !p.volume.is_finite() {
+        p.volume = 1.0;
+    }
+    p.volume = p.volume.clamp(0.0, 1.0);
+    p.quality_pref = p.quality_pref.as_deref().and_then(|q| {
+        matches!(q, "hevc1080" | "h264_1080" | "720" | "576").then(|| q.to_string())
+    });
+    p.download_quality = p.download_quality.min(2);
+    if !p.danmaku_opacity.is_finite() {
+        p.danmaku_opacity = 1.0;
+    }
+    p.danmaku_opacity = p.danmaku_opacity.clamp(0.2, 1.0);
+    p.danmaku_area = p.danmaku_area.min(2);
+    p.danmaku_scale = p.danmaku_scale.min(2);
+    if let Some([x, y]) = p.perf_hud_pos {
+        if !x.is_finite() || !y.is_finite() {
+            p.perf_hud_pos = None;
+        }
+    }
+    if !p.comment_w.is_finite() {
+        p.comment_w = crate::ui::COMMENT_W;
+    }
+    p.comment_w = p.comment_w.clamp(crate::ui::COMMENT_W_MIN, crate::ui::COMMENT_W_MAX);
+    p.font_ui = p.font_ui.min(2);
+    p.font_comment = p.font_comment.min(2);
+    p.font_nav = p.font_nav.min(2);
+    p.font_danmaku = p.font_danmaku.min(2);
+    p.font_detail = p.font_detail.min(2);
+    p.comment_avatar_level = p.comment_avatar_level.min(2);
+    p.rail_item_level = p.rail_item_level.min(2);
+    p
+}
+
+
+pub fn save_to(dir: &Path, p: &Prefs) {
+    let path = path_in(dir);
+    if let Some(d) = path.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    if let Ok(s) = serde_json::to_string_pretty(p) {
+        let _ = fs::write(path, s);
+    }
+}
+
+pub fn autostart_command() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let s = exe.to_string_lossy().to_string();
+    Some(format!("\"{}\" shell", s))
+}
+
+/// 1.0.29: 以无控制台窗口方式启动 reg.exe，避免冷启动/切自启开关时闪出 cmd 黑框。
+fn reg_command(args: &[&str]) -> std::process::Command {
+    let mut c = std::process::Command::new("reg");
+    c.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    c
+}
+
+/// 查询注册表 HKCU Run 是否已写入自启项。
+/// 红线：注册表值名保持 "Rust-DY" 不变（属于本机状态，改名会让既有自启勾选丢失）。
+pub fn autostart_registered() -> bool {
+    let out = reg_command(&["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Rust-DY"])
+        .output();
+    matches!(out, Ok(o) if o.status.success())
+}
+
+pub fn set_autostart(on: bool) -> Result<(), String> {
+    if on {
+        let cmd = autostart_command().ok_or("无法定位 Rustreel.exe 路径")?;
+        let st = reg_command(&[
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "Rust-DY",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &cmd,
+            "/f",
+        ])
+        .status()
+        .map_err(|e| format!("reg add 失败: {}", e))?;
+        if !st.success() {
+            return Err("写入开机自启注册表失败".into());
+        }
+    } else {
+        let st = reg_command(&["delete", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "Rust-DY", "/f"])
+            .status()
+            .map_err(|e| format!("reg delete 失败: {}", e))?;
+        let _ = st;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_prefs_json_gets_cache_defaults() {
+        let p: Prefs = serde_json::from_str(
+            r#"{"tray_close":true,"remember_window":false,"auto_clean":false}"#,
+        )
+        .expect("partial prefs");
+        assert!(p.tray_close);
+        assert!(!p.remember_window);
+        assert!(!p.auto_clean, "explicit false must survive");
+        assert_eq!(p.cache_cap_mb, DEFAULT_CACHE_CAP_MB);
+        assert_eq!(p.interp_target, 0);
+        assert_eq!(p.settings_last_tab, 0);
+        assert_eq!(p.cache_last_clean, 0);
+        assert!(p.remember_settings);
+        assert_eq!(p.play_speed, 1.0);
+        assert!(p.auto_next);
+        assert!(p.danmaku_on);
+        assert_eq!(p.perf_hud_pos, None);
+        assert_eq!((p.font_ui, p.font_comment, p.font_nav, p.font_danmaku, p.font_detail), (1, 1, 1, 1, 1));
+        assert_eq!((p.font_group_collapsed, p.comment_avatar_level, p.rail_item_level), (false, 1, 1));
+        assert!(!p.reply_hint_seen);
+        assert_eq!(p.download_quality, DEFAULT_DOWNLOAD_QUALITY);
+    }
+
+    #[test]
+    fn download_quality_roundtrip_and_clamp() {
+        for raw in [0u8, 1, 2, 9] {
+            let p: Prefs = serde_json::from_str(&format!(r#"{{"download_quality":{}}}"#, raw)).unwrap();
+            let dir = std::env::temp_dir().join(format!("rust-dy-prefs-dlq-{}-{}", std::process::id(), raw));
+            let _ = fs::create_dir_all(&dir);
+            save_to(&dir, &p);
+            let back = load_from(&dir);
+            assert_eq!(back.download_quality, raw.min(2));
+            let _ = fs::remove_dir_all(&dir);
+        }
+        assert_eq!(Prefs::default().download_quality, 0, "默认跟随当前播放");
+    }
+
+    #[test]
+    fn font_prefs_roundtrip_and_clamp() {
+        let p: Prefs = serde_json::from_str(
+            r#"{"font_ui":9,"font_comment":0,"font_nav":255,"font_danmaku":2,"font_detail":7,"reply_hint_seen":true,"comment_avatar_level":5,"rail_item_level":9}"#,
+        )
+        .unwrap();
+        let dir = std::env::temp_dir().join("rust-dy-prefs-font-test");
+        let _ = fs::create_dir_all(&dir);
+        save_to(&dir, &p);
+        let back = load_from(&dir);
+        assert_eq!((back.font_ui, back.font_comment), (2, 0));
+        assert_eq!((back.font_nav, back.font_danmaku, back.font_detail), (2, 2, 2));
+        assert_eq!((back.comment_avatar_level, back.rail_item_level), (2, 2));
+        assert!(back.reply_hint_seen);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn remembered_settings_roundtrip_and_normalize() {
+        let mut p = Prefs::default();
+        p.remember_settings = false;
+        p.play_speed = 1.5;
+        p.volume = 0.42;
+        p.muted = true;
+        p.quality_pref = Some("720".into());
+        p.auto_next = false;
+        p.auto_replay = true;
+        p.clear_screen = true;
+        p.danmaku_on = false;
+        p.danmaku_opacity = 0.7;
+        p.danmaku_area = 2;
+        p.danmaku_scale = 0;
+        p.perf_hud_pos = Some([321.0, 123.0]);
+        let s = serde_json::to_string(&p).unwrap();
+        let back = load_from(std::env::temp_dir().join("rust-dy-prefs-nonexistent").as_path());
+        assert!(back.remember_settings);
+        let parsed: Prefs = serde_json::from_str(&s).unwrap();
+        assert!(!parsed.remember_settings);
+        assert_eq!(parsed.play_speed, 1.5);
+        assert_eq!(parsed.quality_pref.as_deref(), Some("720"));
+        assert_eq!(parsed.perf_hud_pos, Some([321.0, 123.0]));
+    }
+
+    #[test]
+    fn empty_json_uses_defaults() {
+        let p: Prefs = serde_json::from_str("{}").expect("empty prefs");
+        assert!(p.auto_clean);
+        assert_eq!(p.cache_cap_mb, 500);
+        assert_eq!(cache_cap_choice(p.cache_cap_mb), 1);
+    }
+
+    #[test]
+    fn cache_cap_normalized_to_three_tiers() {
+        assert_eq!(normalize_cache_cap_mb(200), 200);
+        assert_eq!(normalize_cache_cap_mb(500), 500);
+        assert_eq!(normalize_cache_cap_mb(1024), 1024);
+        assert_eq!(normalize_cache_cap_mb(123), 500);
+        assert_eq!(cache_cap_choice(200), 0);
+        assert_eq!(cache_cap_choice(1024), 2);
+    }
+
+    #[test]
+    fn comment_width_default_and_clamped_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rust-dy-prefs-commentw-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let base: Prefs = serde_json::from_str("{}").expect("empty prefs");
+        assert_eq!(base.comment_w, crate::ui::COMMENT_W);
+        for (raw, expect) in [(999.0f32, 640.0f32), (10.0, 300.0), (512.0, 512.0)] {
+            fs::write(path_in(&dir), format!(r#"{{"comment_w":{}}}"#, raw)).unwrap();
+            let p = load_from(&dir);
+            assert_eq!(p.comment_w, expect);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

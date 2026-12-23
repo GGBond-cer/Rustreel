@@ -1,0 +1,2992 @@
+//! D3D11 renderer sharing the decoder's ID3D11Device + Win32 window plumbing.
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Mutex;
+use windows::core::{w, Interface, PCWSTR};
+use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D11::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_ALPHA_MODE_UNSPECIFIED, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_P010,
+    DXGI_FORMAT_R8G8_UNORM, DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R16G16_UNORM,
+    DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_UNKNOWN, DXGI_SAMPLE_DESC,
+};
+use windows::Win32::Graphics::Dxgi::{
+    IDXGIDevice, IDXGIDevice3, IDXGIFactory2, IDXGISwapChain1, IDXGISwapChain2,
+    DXGI_ERROR_FRAME_STATISTICS_DISJOINT, DXGI_FRAME_STATISTICS, DXGI_PRESENT, DXGI_SCALING_STRETCH,
+    DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT,
+    DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
+};
+use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::Graphics::Dwm::{
+    DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
+    DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
+    DWM_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND, DWMWCP_ROUND,
+};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL};
+use windows::Win32::UI::HiDpi::{
+    GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+pub static REQ_W: AtomicU32 = AtomicU32::new(0);
+const BLUR_PS_CSO: &[u8] = include_bytes!("../shaders/blur_ps.cso");
+const BLIT_PS_CSO: &[u8] = include_bytes!("../shaders/blit_ps.cso");
+// v1.0.87 缩放清晰度：合成插帧前景 RGBA bicubic 16-tap（与真实帧统一，消除静态呼吸）。
+const BLIT_BICUBIC_PS_CSO: &[u8] = include_bytes!("../shaders/blit_bicubic_ps.cso");
+const OVERLAY_PS_CSO: &[u8] = include_bytes!("../shaders/overlay_ps.cso");
+// AMD FidelityFX CAS (standalone MIT header) final output pass.
+const CAS_AMD_PS_CSO: &[u8] = include_bytes!("../shaders/cas_amd_ps.cso");
+// v1.0.79 deband（f3kdb 系）去色带 pass，置于 CAS 之前。
+const DEBAND_PS_CSO: &[u8] = include_bytes!("../shaders/deband_ps.cso");
+// Stage 1: P010 (10-bit) + HDR metadata -> BT.709 SDR.
+const P010_PS_CSO: &[u8] = include_bytes!("../shaders/p010_ps.cso");
+// v1.0.87 缩放清晰度：NV12 luma Catmull-Rom bicubic（16-tap）放大/缩小，门控切换。
+const NV12_BICUBIC_PS_CSO: &[u8] = include_bytes!("../shaders/nv12_bicubic_ps.cso");
+pub static REQ_H: AtomicU32 = AtomicU32::new(0);
+pub static RESIZED: AtomicBool = AtomicBool::new(false);
+static MINIMIZED: AtomicBool = AtomicBool::new(false);
+static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+static MINI_MODE: AtomicBool = AtomicBool::new(false);
+// 1.0.9: hover cursor kind. true = hand (clickable control / progress bar), false = arrow.
+static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
+// 1.0.70: 评论区左缘可左右拉伸时的水平调整光标（优先级高于 hand）。
+static CURSOR_RESIZE_WE: AtomicBool = AtomicBool::new(false);
+
+fn apply_cursor() {
+    unsafe {
+        let id = if CURSOR_RESIZE_WE.load(Ordering::Acquire) {
+            IDC_SIZEWE
+        } else if CURSOR_HAND.load(Ordering::Acquire) {
+            IDC_HAND
+        } else {
+            IDC_ARROW
+        };
+        if let Ok(hc) = LoadCursorW(None, id) {
+            let _ = SetCursor(hc);
+        }
+    }
+}
+
+/// Switch the window cursor between the hand (clickable) and the default arrow.
+/// Called by the UI layer whenever the hovered hit region changes; applies immediately.
+pub fn set_hand_cursor(hand: bool) {
+    if CURSOR_HAND.swap(hand, Ordering::AcqRel) != hand {
+        crate::logln!("[ui] cursor hand={}", hand);
+        apply_cursor();
+    }
+}
+
+/// Switch to the horizontal resize cursor (comment panel left edge).
+pub fn set_resize_cursor(on: bool) {
+    if CURSOR_RESIZE_WE.swap(on, Ordering::AcqRel) != on {
+        crate::logln!("[ui] cursor resize_we={}", on);
+        apply_cursor();
+    }
+}
+
+pub fn is_minimized() -> bool {
+    MINIMIZED.load(Ordering::Acquire)
+}
+
+/// Frameless but still resizable / snap-capable: WS_THICKFRAME keeps Aero Snap and DWM shadow,
+/// WS_CAPTION is removed and WM_NCCALCSIZE drops the non-client frame so the client fills the window.
+fn frameless_style(visible: bool) -> WINDOW_STYLE {
+    WINDOW_STYLE(
+        WS_POPUP.0
+            | WS_THICKFRAME.0
+            | WS_MINIMIZEBOX.0
+            | WS_MAXIMIZEBOX.0
+            | WS_SYSMENU.0
+            | if visible { WS_VISIBLE.0 } else { 0 },
+    )
+}
+
+unsafe fn set_window_rounding(hwnd: HWND, round: bool) {
+    let pref: DWM_WINDOW_CORNER_PREFERENCE = if round { DWMWCP_ROUND } else { DWMWCP_DONOTROUND };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const DWM_WINDOW_CORNER_PREFERENCE as *const c_void,
+        4,
+    );
+}
+
+pub fn is_maximized(hwnd: HWND) -> bool {
+    unsafe { IsZoomed(hwnd).as_bool() }
+}
+
+pub unsafe fn window_minimize(hwnd: HWND) {
+    let _ = ShowWindow(hwnd, SW_MINIMIZE);
+}
+
+pub unsafe fn window_toggle_maximize(hwnd: HWND) {
+    if IsZoomed(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+    }
+}
+
+pub unsafe fn window_close(hwnd: HWND) {
+    let _ = PostMessageW(hwnd, WM_CLOSE, WPARAM(0), LPARAM(0));
+}
+
+/// 1.0.13: Shift+Q 直接退出（跳过托盘最小化开关）。
+pub unsafe fn quit_window(hwnd: HWND) {
+    tray_remove(hwnd);
+    let _ = DestroyWindow(hwnd);
+}
+
+// ---------------------------------------------------------------- 1.0.13 tray + window geometry
+const WM_TRAY: u32 = 0x8001;
+#[repr(C)]
+#[allow(non_snake_case)] // FFI：字段名与 Win32 NOTIFYICONDATAW 布局一一对应，保留原名便于对照文档
+struct TrayNid {
+    cbSize: u32,
+    hWnd: *mut c_void,
+    uID: u32,
+    uFlags: u32,
+    uCallbackMessage: u32,
+    hIcon: *mut c_void,
+    szTip: [u16; 128],
+    dwState: u32,
+    dwStateMask: u32,
+    szInfo: [u16; 256],
+    uTimeoutOrVersion: u32,
+    szInfoTitle: [u16; 64],
+    dwInfoFlags: u32,
+    guidItem: [u8; 16],
+    hBalloonIcon: *mut c_void,
+}
+#[link(name = "user32")]
+extern "system" {
+    fn Shell_NotifyIconW(dwMessage: u32, lpData: *const TrayNid) -> i32;
+    fn CreatePopupMenu() -> *mut c_void;
+    fn AppendMenuW(hmenu: *mut c_void, uFlags: u32, uIDNewItem: usize, lpNewItem: *const u16) -> i32;
+    fn DestroyMenu(hmenu: *mut c_void) -> i32;
+    #[link_name = "TrackPopupMenu"]
+    fn track_popup_menu(hmenu: *mut c_void, uFlags: u32, x: i32, y: i32, nReserved: i32, hwnd: *mut c_void, prc: *const c_void) -> i32;
+}
+
+fn tray_nid(hwnd: HWND) -> TrayNid {
+    let mut tip = [0u16; 128];
+    for (i, c) in "Rustreel".encode_utf16().enumerate() {
+        if i < 127 {
+            tip[i] = c;
+        }
+    }
+    let hicon = unsafe {
+        GetModuleHandleW(None)
+            .ok()
+            .and_then(|hm| LoadIconW(HINSTANCE(hm.0), PCWSTR(1 as *const u16)).ok())
+            .map(|h| h.0)
+            .unwrap_or(std::ptr::null_mut())
+    };
+    TrayNid {
+        cbSize: std::mem::size_of::<TrayNid>() as u32,
+        hWnd: hwnd.0,
+        uID: 1,
+        uFlags: 0x1 | 0x2 | 0x4, // NIF_MESSAGE | NIF_ICON | NIF_TIP
+        uCallbackMessage: WM_TRAY,
+        hIcon: hicon,
+        szTip: tip,
+        dwState: 0,
+        dwStateMask: 0,
+        szInfo: [0; 256],
+        uTimeoutOrVersion: 0,
+        szInfoTitle: [0; 64],
+        dwInfoFlags: 0,
+        guidItem: [0; 16],
+        hBalloonIcon: std::ptr::null_mut(),
+    }
+}
+
+unsafe fn tray_add(hwnd: HWND) {
+    let nid = tray_nid(hwnd);
+    let _ = Shell_NotifyIconW(0, &nid); // NIM_ADD
+}
+
+unsafe fn tray_remove(hwnd: HWND) {
+    let nid = tray_nid(hwnd);
+    let _ = Shell_NotifyIconW(2, &nid); // NIM_DELETE
+}
+
+unsafe fn tray_menu(hwnd: HWND) {
+    let menu = CreatePopupMenu();
+    if menu.is_null() {
+        return;
+    }
+    let show: Vec<u16> = "显示主窗口".encode_utf16().chain(std::iter::once(0)).collect();
+    let quit: Vec<u16> = "退出 Rustreel".encode_utf16().chain(std::iter::once(0)).collect();
+    let _ = AppendMenuW(menu, 0, 1, show.as_ptr());
+    let _ = AppendMenuW(menu, 0, 2, quit.as_ptr());
+    let mut pt = POINT::default();
+    let _ = GetCursorPos(&mut pt);
+    let _ = SetForegroundWindow(hwnd);
+    let cmd = track_popup_menu(menu, 0x0100 | 0x0002, pt.x, pt.y, 0, hwnd.0, std::ptr::null()); // TPM_RETURNCMD | TPM_RIGHTBUTTON
+    let _ = DestroyMenu(menu);
+    if cmd == 1 {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(hwnd);
+    } else if cmd == 2 {
+        tray_remove(hwnd);
+        let _ = DestroyWindow(hwnd);
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WinGeom {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+fn geom_path() -> std::path::PathBuf {
+    crate::feed::default_state_dir().join("window.json")
+}
+
+unsafe fn save_window_geom(hwnd: HWND) {
+    if !crate::prefs::load().remember_window {
+        return;
+    }
+    if IsIconic(hwnd).as_bool() || IsZoomed(hwnd).as_bool() {
+        return;
+    }
+    let mut rc = RECT::default();
+    if GetWindowRect(hwnd, &mut rc).is_ok() {
+        let w = rc.right - rc.left;
+        let h = rc.bottom - rc.top;
+        if w >= 640 && h >= 400 {
+            let g = WinGeom { x: rc.left, y: rc.top, w, h };
+            if let Ok(s) = serde_json::to_string(&g) {
+                let p = geom_path();
+                if let Some(d) = p.parent() { let _ = std::fs::create_dir_all(d); }
+                let _ = std::fs::write(p, s);
+            }
+        }
+    }
+}
+
+unsafe fn restore_window_geom(hwnd: HWND) {
+    if !crate::prefs::load().remember_window {
+        return;
+    }
+    let Ok(s) = std::fs::read_to_string(geom_path()) else { return };
+    let Ok(g) = serde_json::from_str::<WinGeom>(&s) else { return };
+    if g.w < 640 || g.h < 400 {
+        return;
+    }
+    let probe = POINT { x: g.x + 60, y: g.y + 40 };
+    if MonitorFromPoint(probe, MONITOR_DEFAULTTONULL).0.is_null() {
+        return;
+    }
+    let _ = SetWindowPos(
+        hwnd,
+        HWND(std::ptr::null_mut()),
+        g.x,
+        g.y,
+        g.w,
+        g.h,
+        SWP_NOZORDER | SWP_NOACTIVATE,
+    );
+}
+
+/// Mouse events pushed by wndproc (client coordinates in physical pixels for button/move).
+pub enum MouseEv {
+    Wheel(i32),
+    LDown(i32, i32),
+    RDown(i32, i32),
+    Move(i32, i32),
+    LUp(i32, i32),
+    DblClick(i32, i32),
+}
+static MOUSEQ: Mutex<Vec<MouseEv>> = Mutex::new(Vec::new());
+
+pub fn drain_mouse() -> Vec<MouseEv> {
+    let mut q = MOUSEQ.lock().unwrap();
+    std::mem::take(&mut *q)
+}
+
+/// v1.0.91：跨屏 / 显示配置变更信号（由 wndproc 置位，主循环消费）。
+///
+/// 只在「窗口所在 HMONITOR 变化」或「显示配置整体变化」时置位，
+/// 同屏内拖动（WM_MOVE 高频）不置位，避免每帧重算插帧档位。
+pub static MONITOR_DIRTY: AtomicBool = AtomicBool::new(false);
+/// 最近一次已知的窗口 HMONITOR 原始值；0 = 尚未初始化。
+static LAST_HMON: AtomicIsize = AtomicIsize::new(0);
+
+/// 取窗口当前 HMONITOR 并回写缓存；返回是否发生变化（跨屏）。
+unsafe fn note_monitor(hwnd: HWND) -> bool {
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let cur = mon.0 as isize;
+    if cur == 0 {
+        return false;
+    }
+    let prev = LAST_HMON.swap(cur, Ordering::AcqRel);
+    prev != 0 && prev != cur
+}
+
+/// 主循环调用：消费一次跨屏标记（读后清零）。
+pub fn take_monitor_dirty() -> bool {
+    MONITOR_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct KeyEv {
+    pub vk: u32,
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+}
+
+/// Key-down events (virtual-key code + modifier state) pushed by wndproc, drained by the playback loop.
+/// Auto-repeat key downs (lparam bit 30 set) are filtered out.
+static KEYQ: Mutex<Vec<KeyEv>> = Mutex::new(Vec::new());
+
+pub fn drain_keys() -> Vec<KeyEv> {
+    let mut q = KEYQ.lock().unwrap();
+    std::mem::take(&mut *q)
+}
+
+/// WM_CHAR text input queue (for search box / comment input; IME-composed text arrives here too).
+static CHARQ: Mutex<Vec<char>> = Mutex::new(Vec::new());
+
+pub fn drain_chars() -> Vec<char> {
+    let mut q = CHARQ.lock().unwrap();
+    std::mem::take(&mut *q)
+}
+
+/// Key-up events (physical release, for long-press handling).
+static KEYUPQ: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn drain_keys_up() -> Vec<u32> {
+    let mut q = KEYUPQ.lock().unwrap();
+    std::mem::take(&mut *q)
+}
+
+pub const VK_SPACE: u32 = 0x20;
+pub const VK_LEFT: u32 = 0x25;
+pub const VK_UP: u32 = 0x26;
+pub const VK_RIGHT: u32 = 0x27;
+pub const VK_DOWN: u32 = 0x28;
+pub const VK_ESCAPE: u32 = 0x1B;
+pub const VK_F: u32 = 0x46;
+pub const VK_F11: u32 = 0x7A;
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_NCCALCSIZE => {
+            // Keep the full window rect as client area: no native caption, no thick-frame inset.
+            if wparam.0 != 0 {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xffff) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xffff) as i16 as i32;
+            let mut pt = POINT { x: sx, y: sy };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let (cw_phys, ch_phys) = client_size(hwnd);
+            let sc = crate::ui::ui_scale();
+            let in_fs = FULLSCREEN.load(Ordering::Acquire);
+            if !in_fs {
+                let maximized = IsZoomed(hwnd).as_bool();
+                if !maximized {
+                    let b = ((5.0 * sc).round() as i32).max(4);
+                    let left = pt.x < b;
+                    let right = pt.x >= cw_phys as i32 - b;
+                    let top = pt.y < b;
+                    let bottom = pt.y >= ch_phys as i32 - b;
+                    match (left, right, top, bottom) {
+                        (true, _, true, _) => return LRESULT(HTTOPLEFT as isize),
+                        (true, _, _, true) => return LRESULT(HTBOTTOMLEFT as isize),
+                        (_, true, true, _) => return LRESULT(HTTOPRIGHT as isize),
+                        (_, true, _, true) => return LRESULT(HTBOTTOMRIGHT as isize),
+                        (true, _, _, _) => return LRESULT(HTLEFT as isize),
+                        (_, true, _, _) => return LRESULT(HTRIGHT as isize),
+                        (_, _, true, _) => return LRESULT(HTTOP as isize),
+                        (_, _, _, true) => return LRESULT(HTBOTTOM as isize),
+                        _ => {}
+                    }
+                }
+                // Custom title bar: draggable except over the search box and the right-side controls.
+                let cwl = cw_phys as f32 / sc;
+                let lx = pt.x as f32 / sc;
+                let ly = pt.y as f32 / sc;
+                if ly < crate::ui::TOP_H {
+                    let (qx, qy, qw, qh) = crate::ui::search_rect(cwl, true);
+                    let on_search = lx >= qx && lx <= qx + qw && ly >= qy && ly <= qy + qh;
+                    // 搜索完成页左上角返回按钮：必须留在客户区，否则真实鼠标点击会被
+                    // WM_NCHITTEST 的 HTCAPTION 吞掉（表现为点击无响应）。
+                    let (bx, by, bw, bh) = crate::ui::browse_search_back_rect();
+                    let on_back = lx >= bx - 6.0 && lx <= bx + bw + 6.0 && ly >= by - 6.0 && ly <= by + bh + 6.0;
+                    if !on_search && !on_back && lx < cwl - 350.0 {
+                        return LRESULT(HTCAPTION as isize);
+                    }
+                    return LRESULT(HTCLIENT as isize);
+                }
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_KEYDOWN => {
+            let repeat = (lparam.0 & (1 << 30)) != 0;
+            if !repeat {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
+                let down = |vk: u32| -> bool { GetKeyState(vk as i32) < 0 };
+                let ev = KeyEv {
+                    vk: wparam.0 as u32,
+                    shift: down(VK_SHIFT.0 as u32),
+                    ctrl: down(VK_CONTROL.0 as u32),
+                    alt: down(VK_MENU.0 as u32),
+                };
+                if let Ok(mut q) = KEYQ.lock() {
+                    q.push(ev);
+                }
+            }
+            LRESULT(0)
+        }
+        WM_CHAR => {
+            if let Some(ch) = char::from_u32(wparam.0 as u32) {
+                if !ch.is_control() {
+                    if let Ok(mut q) = CHARQ.lock() {
+                        q.push(ch);
+                    }
+                }
+            }
+            LRESULT(0)
+        }
+        WM_KEYUP => {
+            if let Ok(mut q) = KEYUPQ.lock() {
+                q.push(wparam.0 as u32);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDBLCLK => {
+            let sc = crate::ui::ui_scale();
+            let x = ((lparam.0 & 0xffff) as i16 as f32 / sc).round() as i32;
+            let y = (((lparam.0 >> 16) & 0xffff) as i16 as f32 / sc).round() as i32;
+            if let Ok(mut q) = MOUSEQ.lock() {
+                q.push(MouseEv::DblClick(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_GETMINMAXINFO => {
+            let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
+            let sc = crate::ui::ui_scale();
+            if MINI_MODE.load(Ordering::Acquire) {
+                mmi.ptMinTrackSize.x = (300.0 * sc) as i32;
+                mmi.ptMinTrackSize.y = (480.0 * sc) as i32;
+            } else {
+                mmi.ptMinTrackSize.x = (960.0 * sc) as i32;
+                mmi.ptMinTrackSize.y = (600.0 * sc) as i32;
+            }
+            // Frameless maximize must stay inside the monitor work area (taskbar visible).
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let w = &mi.rcWork;
+                let m = &mi.rcMonitor;
+                mmi.ptMaxPosition.x = w.left - m.left;
+                mmi.ptMaxPosition.y = w.top - m.top;
+                mmi.ptMaxSize.x = w.right - w.left;
+                mmi.ptMaxSize.y = w.bottom - w.top;
+            }
+            LRESULT(0)
+        }
+        WM_SIZE => {
+            let wp = wparam.0 as u32;
+            if wp == 1 {
+                // SIZE_MINIMIZED
+                MINIMIZED.store(true, Ordering::Release);
+                return LRESULT(0);
+            }
+            let w = (lparam.0 & 0xffff) as u32;
+            let h = ((lparam.0 >> 16) & 0xffff) as u32;
+            if w > 0 && h > 0 {
+                MINIMIZED.store(false, Ordering::Release);
+                REQ_W.store(w, Ordering::Relaxed);
+                REQ_H.store(h, Ordering::Relaxed);
+                RESIZED.store(true, Ordering::Release);
+            }
+            LRESULT(0)
+        }
+        // v1.0.91 跨屏监听：窗口拖动到另一台显示器时重算刷新率基准。
+        // frameless 自定义拖拽走 HTCAPTION，仍会产生 WM_MOVE；WM_WINDOWPOSCHANGED 覆盖
+        // SetWindowPos / 最大化 / 还原 / 程序化移动等不经过 WM_MOVE 的路径。
+        // 两者都只比对 HMONITOR：同屏内移动不置位，避免高频重算插帧档位。
+        WM_MOVE | WM_WINDOWPOSCHANGED => {
+            if note_monitor(hwnd) {
+                MONITOR_DIRTY.store(true, Ordering::Release);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // 显示配置变化（分辨率/刷新率/显示器插拔）：即使窗口没动，所在屏刷新率也可能变。
+        WM_DISPLAYCHANGE => {
+            MONITOR_DIRTY.store(true, Ordering::Release);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        // per-monitor DPI 变化（跨屏且两屏 DPI 不同时触发）：只用于重算刷新率与提示，
+        // 不在此处改窗口位置/尺寸，避免与 DPI 自适应逻辑互相打架。
+        WM_DPICHANGED => {
+            MONITOR_DIRTY.store(true, Ordering::Release);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_MOUSEWHEEL => {
+            let delta = ((wparam.0 >> 16) & 0xffff) as i16 as i32;
+            if let Ok(mut q) = MOUSEQ.lock() {
+                q.push(MouseEv::Wheel(delta));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONDOWN => {
+            let sc = crate::ui::ui_scale();
+            let x = ((lparam.0 & 0xffff) as i16 as f32 / sc).round() as i32;
+            let y = (((lparam.0 >> 16) & 0xffff) as i16 as f32 / sc).round() as i32;
+            if let Ok(mut q) = MOUSEQ.lock() {
+                q.push(MouseEv::LDown(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let sc = crate::ui::ui_scale();
+            let x = ((lparam.0 & 0xffff) as i16 as f32 / sc).round() as i32;
+            let y = (((lparam.0 >> 16) & 0xffff) as i16 as f32 / sc).round() as i32;
+            if let Ok(mut q) = MOUSEQ.lock() {
+                q.push(MouseEv::Move(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let sc = crate::ui::ui_scale();
+            let x = ((lparam.0 & 0xffff) as i16 as f32 / sc).round() as i32;
+            let y = (((lparam.0 >> 16) & 0xffff) as i16 as f32 / sc).round() as i32;
+            if let Ok(mut q) = MOUSEQ.lock() {
+                q.push(MouseEv::LUp(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_RBUTTONDOWN => {
+            let sc = crate::ui::ui_scale();
+            let x = ((lparam.0 & 0xffff) as i16 as f32 / sc).round() as i32;
+            let y = (((lparam.0 >> 16) & 0xffff) as i16 as f32 / sc).round() as i32;
+            if let Ok(mut q) = MOUSEQ.lock() {
+                q.push(MouseEv::RDown(x, y));
+            }
+            LRESULT(0)
+        }
+        WM_SETCURSOR => {
+            // Keep the cursor in sync with the hovered UI control (hand vs arrow); Windows asks
+            // every time the pointer enters/moves over the client area.
+            let hit_test = (lparam.0 & 0xffff) as u32;
+            if hit_test == HTCLIENT as u32 {
+                apply_cursor();
+                return LRESULT(1);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        msg if msg == WM_TRAY => {
+            let ev = (lparam.0 & 0xffff) as u32;
+            if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+                let _ = SetForegroundWindow(hwnd);
+            } else if ev == WM_RBUTTONUP {
+                tray_menu(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_EXITSIZEMOVE => {
+            save_window_geom(hwnd);
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            crate::logln!("[win] WM_CLOSE received (fg={:?})", GetForegroundWindow());
+            save_window_geom(hwnd);
+            if crate::prefs::load().tray_close {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                crate::logln!("[win] closed to tray");
+            } else {
+                tray_remove(hwnd);
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            tray_remove(hwnd);
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn enable_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+pub unsafe fn create_window(title: &str, cw: i32, ch: i32, visible: bool) -> Result<HWND, String> {
+    let hm = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {}", e))?;
+    let hinst = HINSTANCE(hm.0);
+    let cls = w!("TTSpikeWnd");
+    let hicon = LoadIconW(hinst, PCWSTR(1 as *const u16)).unwrap_or_default();
+    let wc = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+        lpfnWndProc: Some(wndproc),
+        hInstance: hinst,
+        hIcon: hicon,
+        lpszClassName: cls,
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+    let wt: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let hwnd = CreateWindowExW(
+        WINDOW_EX_STYLE(0),
+        cls,
+        PCWSTR(wt.as_ptr()),
+        frameless_style(visible),
+        60,
+        60,
+        cw,
+        ch,
+        HWND(std::ptr::null_mut()),
+        HMENU(std::ptr::null_mut()),
+        hinst,
+        None,
+    )
+    .map_err(|e| format!("CreateWindowExW: {}", e))?;
+    if !hicon.0.is_null() {
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(0), LPARAM(hicon.0 as isize));
+        let _ = SendMessageW(hwnd, WM_SETICON, WPARAM(1), LPARAM(hicon.0 as isize));
+    }
+    // Dark Win11 caption bar to match the player chrome (ignored harmlessly on older builds).
+    let dark: BOOL = BOOL(1);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const BOOL as *const c_void, 4);
+    let caption: u32 = 0x000c0909; // COLORREF 0x00BBGGRR -> #09090c
+    let text_col: u32 = 0x00f8f4f4; // #f4f4f8
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &caption as *const u32 as *const c_void, 4);
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_TEXT_COLOR, &text_col as *const u32 as *const c_void, 4);
+    // Official client has softly rounded outer window corners; DWM clips the frameless surface.
+    set_window_rounding(hwnd, true);
+    // Hide the default light DWM frame line against our dark chrome.
+    let border: u32 = 0x00231816; // #161823 (COLORREF 0x00BBGGRR)
+    let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR, &border as *const u32 as *const c_void, 4);
+    restore_window_geom(hwnd);
+    tray_add(hwnd);
+    // A process started with STARTUPINFO(wShowWindow=SW_HIDE) has its first ShowWindow call
+    // overridden to SW_HIDE (this also affects WS_VISIBLE at creation), so call it twice.
+    if visible {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    Ok(hwnd)
+}
+
+/// Returns false when WM_QUIT was seen.
+pub unsafe fn pump() -> bool {
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() {
+        if msg.message == WM_QUIT {
+            return false;
+        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    true
+}
+
+pub fn client_size(hwnd: HWND) -> (u32, u32) {
+    unsafe {
+        let mut r = RECT::default();
+        let _ = GetClientRect(hwnd, &mut r);
+        ((r.right - r.left) as u32, (r.bottom - r.top) as u32)
+    }
+}
+
+/// Toggle borderless fullscreen on the window's current monitor. `saved` keeps the windowed rect.
+pub fn toggle_fullscreen(hwnd: HWND, fs: &mut bool, saved: &mut RECT) {
+    unsafe {
+        if !*fs {
+            let _ = GetWindowRect(hwnd, saved);
+            let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
+                hwnd,
+                windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
+            );
+            let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
+                cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let r = mi.rcMonitor;
+                let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                SetWindowLongPtrW(
+                    hwnd,
+                    GWL_STYLE,
+                    ((style as usize) & !(frameless_style(false).0 as usize)) as isize | (WS_POPUP.0 as usize | WS_VISIBLE.0 as usize) as isize,
+                );
+                FULLSCREEN.store(true, Ordering::Release);
+                set_window_rounding(hwnd, false);
+                let _ = SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                );
+                *fs = true;
+            }
+        } else {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            SetWindowLongPtrW(
+                hwnd,
+                GWL_STYLE,
+                ((style as usize) & !(WS_POPUP.0 as usize | WS_VISIBLE.0 as usize)) as isize
+                    | frameless_style(true).0 as isize,
+            );
+            FULLSCREEN.store(false, Ordering::Release);
+            set_window_rounding(hwnd, true);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                saved.left,
+                saved.top,
+                saved.right - saved.left,
+                saved.bottom - saved.top,
+                SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+            *fs = false;
+        }
+    }
+}
+
+/// Toggle the compact always-on-top mini-player window (Douyin desktop 小窗模式).
+/// Saves the windowed rect on entry and restores it on exit.
+pub fn toggle_mini(hwnd: HWND, mini: &mut bool, saved: &mut RECT) {
+    unsafe {
+        if !*mini {
+            MINI_MODE.store(true, Ordering::Release);
+            let _ = GetWindowRect(hwnd, saved);
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let scale = dpi as f32 / 96.0;
+            let w = (380.0 * scale) as i32;
+            let h = (660.0 * scale) as i32;
+            let (mut left, mut top) = (100i32, 100i32);
+            let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if GetMonitorInfoW(mon, &mut mi).as_bool() {
+                let wa = mi.rcWork;
+                left = (wa.right - w - 16).max(wa.left);
+                top = (wa.bottom - h - 16).max(wa.top);
+            }
+            let _ = SetWindowPos(hwnd, HWND_TOPMOST, left, top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            *mini = true;
+        } else {
+            MINI_MODE.store(false, Ordering::Release);
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                saved.left,
+                saved.top,
+                saved.right - saved.left,
+                saved.bottom - saved.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            *mini = false;
+        }
+    }
+}
+
+/// CAS is applied at final display resolution as the last video pass before UI compositing.
+/// The level only gates work; whether downscale/upscale both use CAS is decided by measurements.
+pub fn cas_effective_for_scale(fw: i32, fh: i32, scale: f32, level: u8) -> bool {
+    fw > 0 && fh > 0 && level > 0 && scale.is_finite() && scale > 0.0
+}
+
+/// P2-1: best-effort driver version lookup for the display-adapter class key.
+/// DXGI_ADAPTER_DESC has no driver version, so read the matching display class
+/// subkey (`DriverVersion`); returns empty on any failure — the cache key still
+/// contains GPU name / vendor / device ids.
+fn reg_query_sz(
+    hkey: windows::Win32::System::Registry::HKEY,
+    name: &str,
+) -> Option<String> {
+    use windows::Win32::System::Registry::{RegQueryValueExW, REG_VALUE_TYPE};
+    let wname: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe {
+        let mut ty = REG_VALUE_TYPE(0);
+        let mut len = 0u32;
+        let r = RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut len),
+        );
+        if r.0 != 0 || len == 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; (len as usize + 1) / 2 + 1];
+        let mut len2 = len;
+        let r2 = RegQueryValueExW(
+            hkey,
+            PCWSTR(wname.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut len2),
+        );
+        if r2.0 != 0 {
+            return None;
+        }
+        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Some(String::from_utf16_lossy(&buf[..end]))
+    }
+}
+
+fn query_adapter_driver_version(vendor_id: u32, device_id: u32, gpu_name: &str) -> String {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    };
+    let class_path: Vec<u16> = r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    unsafe {
+        let mut hclass = HKEY::default();
+        let rc = RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            PCWSTR(class_path.as_ptr()),
+            0,
+            KEY_READ,
+            &mut hclass,
+        );
+        if rc.0 != 0 {
+            return String::new();
+        }
+        let ven = format!("ven_{:04x}", vendor_id);
+        let dev = format!("dev_{:04x}", device_id);
+        let mut fallback = String::new();
+        let mut index = 0u32;
+        loop {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            let r = RegEnumKeyExW(
+                hclass,
+                index,
+                windows::core::PWSTR(name.as_mut_ptr()),
+                &mut len,
+                None,
+                windows::core::PWSTR::null(),
+                None,
+                None,
+            );
+            if r.0 != 0 {
+                break;
+            }
+            index += 1;
+            if len == 0 {
+                continue;
+            }
+            let subname: Vec<u16> = name[..len as usize].to_vec();
+            let subname_s = String::from_utf16_lossy(&subname);
+            if !subname_s.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let mut hsub = HKEY::default();
+            let mut subz = subname.clone();
+            subz.push(0);
+            if RegOpenKeyExW(hclass, PCWSTR(subz.as_ptr()), 0, KEY_READ, &mut hsub).0 != 0 {
+                continue;
+            }
+            let matching = reg_query_sz(hsub, "MatchingDeviceId")
+                .unwrap_or_default()
+                .to_lowercase();
+            let driver_desc = reg_query_sz(hsub, "DriverDesc").unwrap_or_default();
+            let drv = reg_query_sz(hsub, "DriverVersion").unwrap_or_default();
+            let _ = RegCloseKey(hsub);
+            if drv.is_empty() {
+                continue;
+            }
+            if (matching.contains(&ven) && matching.contains(&dev))
+                || (!gpu_name.is_empty() && driver_desc.eq_ignore_ascii_case(gpu_name))
+            {
+                let _ = RegCloseKey(hclass);
+                return drv;
+            }
+            if fallback.is_empty() && !driver_desc.is_empty() {
+                fallback = format!("{}|{}", driver_desc, drv);
+            }
+        }
+        let _ = RegCloseKey(hclass);
+        fallback
+    }
+}
+
+impl Renderer {
+    fn note_cas(&mut self, active: bool, fw: i32, fh: i32, scale: f32) {
+        let key = (self.cas_level.min(3), fw, fh);
+        if self.cas_log_key != Some(key) {
+            self.cas_log_key = Some(key);
+            crate::logln!(
+                "[video] amd cas level={} active={} src={}x{} display_scale={:.2} sharpness={:.2}",
+                self.cas_level.min(3),
+                if active { "on" } else { "off" },
+                fw,
+                fh,
+                scale,
+                crate::prefs::cas_sharpness(self.cas_level.min(3))
+            );
+        }
+    }
+}
+
+/// v1.0.39：vblank 送显间隔验收统计（来自 DXGI `GetFrameStatistics`）。
+///
+/// 每次 Present 后采样 `PresentCount / PresentRefreshCount`：相邻两次采样 PresentCount 前进 1 时，
+/// `ΔPresentRefreshCount` 即该帧占用的 vblank 数（144Hz 下 72fps 应恒为 2，60fps 会 2/3 交替）。
+#[derive(Clone, Copy, Debug)]
+pub struct VblankReport {
+    /// 调用 waitable 等待对象的次数 / 超时次数
+    pub waits: u64,
+    pub timeouts: u64,
+    /// 有效样本数（PresentCount 前进 1 的相邻采样）
+    pub samples: u64,
+    /// GetFrameStatistics 返回 DISJOINT（模式切换/首调）次数与其他错误次数
+    pub disjoint: u64,
+    pub errors: u64,
+    /// 直方图：[0..7] = ΔPresentRefreshCount 1..=7，[7] = ≥8 或异常
+    pub hist: [u64; 8],
+    /// v1.0.91：swapchain 所见合成时钟实测值（Hz）。
+    /// 由 `ΔPresentRefreshCount / Δt` 的滚动窗口得到，即 DWM 对该窗口所在输出真正使用的合成节拍；
+    /// `EnumDisplaySettings` 只给标称值，无法区分「按窗口屏」与「按最高屏」两种合成策略。
+    pub clock_hz: f32,
+    /// 实测时钟累计窗口时长（秒）；0 = 尚无有效窗口
+    pub clock_secs: f64,
+}
+
+impl Default for VblankReport {
+    fn default() -> Self {
+        Self {
+            waits: 0,
+            timeouts: 0,
+            samples: 0,
+            disjoint: 0,
+            errors: 0,
+            hist: [0; 8],
+            clock_hz: 0.0,
+            clock_secs: 0.0,
+        }
+    }
+}
+
+impl VblankReport {
+    /// 众数（占用 vblank 数，1..=7）；无样本返回 0。
+    pub fn modal(&self) -> u32 {
+        let mut best = 0u64;
+        let mut best_k = 0u32;
+        for k in 1..=7u32 {
+            let c = self.hist[(k - 1) as usize];
+            if c > best {
+                best = c;
+                best_k = k;
+            }
+        }
+        best_k
+    }
+
+    /// 非众数样本占比（%）：整除节奏应接近 0；N/N+1 交替会明显 > 0。
+    pub fn non_modal_pct(&self) -> f64 {
+        let total: u64 = self.hist.iter().sum();
+        if total == 0 {
+            return 0.0;
+        }
+        let m = self.modal();
+        let modal_count = if m == 0 { 0 } else { self.hist[(m - 1) as usize] };
+        ((total - modal_count) as f64) * 100.0 / total as f64
+    }
+
+    pub fn to_log(&self) -> String {
+        format!(
+            "waits={} timeouts={} samples={} disjoint={} errors={} hist[1..7]={:?} other={} modal={} non_modal={:.2}% clock={:.1}Hz clock_secs={:.1}",
+            self.waits,
+            self.timeouts,
+            self.samples,
+            self.disjoint,
+            self.errors,
+            &self.hist[..7],
+            self.hist[7],
+            self.modal(),
+            self.non_modal_pct(),
+            self.clock_hz,
+            self.clock_secs
+        )
+    }
+
+    pub fn to_json(&self) -> String {
+        format!(
+            "{{\"waits\":{},\"timeouts\":{},\"samples\":{},\"disjoint\":{},\"errors\":{},\"hist\":[{},{},{},{},{},{},{},{}],\"modal\":{},\"non_modal_pct\":{:.2},\"clock_hz\":{:.1},\"clock_secs\":{:.1}}}",
+            self.waits,
+            self.timeouts,
+            self.samples,
+            self.disjoint,
+            self.errors,
+            self.hist[0], self.hist[1], self.hist[2], self.hist[3],
+            self.hist[4], self.hist[5], self.hist[6], self.hist[7],
+            self.modal(),
+            self.non_modal_pct(),
+            self.clock_hz,
+            self.clock_secs
+        )
+    }
+}
+
+pub struct Renderer {
+    pub device: ID3D11Device,
+    pub ctx: ID3D11DeviceContext,
+    pub swap: IDXGISwapChain1,
+    /// v1.0.39：waitable swapchain 帧延迟对象（None = 创建失败，回退普通 Present）
+    latency_wait: Option<HANDLE>,
+    /// v1.0.41：当前帧是否已经取得 waitable 帧延迟对象（幂等等待，Present 后清零）
+    latency_acquired: bool,
+    /// v1.0.41：Present 非设备丢失错误计数/限频日志
+    present_err_total: u64,
+    present_err_logged: u64,
+    /// v1.0.39：vblank 送显间隔验收统计
+    pub vblank: VblankReport,
+    last_present_count: Option<u32>,
+    last_present_refresh: u32,
+    /// v1.0.91：合成时钟实测窗口起点（PresentRefreshCount, 时刻）
+    clock_base: Option<(u32, std::time::Instant)>,
+    /// v1.0.91：合成时钟累计分子/分母（ΣΔPresentRefreshCount / ΣΔt），换屏 DISJOINT 时清零
+    clock_acc_rc: u64,
+    clock_acc_s: f64,
+    rtv: Option<ID3D11RenderTargetView>,
+    vs: ID3D11VertexShader,
+    ps: ID3D11PixelShader,
+    ps_cas_amd: ID3D11PixelShader,
+    ps_deband: ID3D11PixelShader,
+    ps_p010: ID3D11PixelShader,
+    /// v1.0.87 缩放清晰度：NV12 luma bicubic 缩放 shader（门控 scale_bicubic 启用）。
+    ps_nv12_bicubic: ID3D11PixelShader,
+    scale_bicubic: bool,
+    // Stage 1: per-frame HDR metadata for the P010 shader path: [mode(0 SDR/1 PQ/2 HLG), wide, full_range, 0].
+    hdr_meta: [f32; 4],
+    ps_blur: ID3D11PixelShader,
+    ps_blit: ID3D11PixelShader,
+    ps_blit_bicubic: ID3D11PixelShader,
+    ps_overlay: ID3D11PixelShader,
+    /// P1-2：关注流直播预览中心 9:16 裁切用（开启 Scissor 的 RasterizerState）。
+    raster_scissor: ID3D11RasterizerState,
+    /// AMD CAS post-pass scratch copy of the video foreground region (same format/size as back buffer).
+    cas_copy: Option<ID3D11Texture2D>,
+    cas_copy_srv: Option<ID3D11ShaderResourceView>,
+    /// 0=off 1=low(default) 2=medium 3=high
+    cas_level: u8,
+    deband_level: u8,
+    cas_log_key: Option<(u8, i32, i32)>,
+    blend_overlay: ID3D11BlendState,
+    sampler: ID3D11SamplerState,
+    cbuf: ID3D11Buffer,
+    bg_w: u32,
+    bg_h: u32,
+    /// Presents skipped because DWM still held the queue (DO_NOT_WAIT). High values mean the
+    /// compositor cannot keep up and the picture will look like dropped frames.
+    pub nowait_skipped: u64,
+    bg_a_tex: Option<ID3D11Texture2D>,
+    bg_a_srv: Option<ID3D11ShaderResourceView>,
+    bg_a_rtv: Option<ID3D11RenderTargetView>,
+    bg_b_tex: Option<ID3D11Texture2D>,
+    bg_b_srv: Option<ID3D11ShaderResourceView>,
+    bg_b_rtv: Option<ID3D11RenderTargetView>,
+    fb_copy: Option<ID3D11Texture2D>,
+    pub cw: u32,
+    pub ch: u32,
+    /// 插帧管线：仅在用户开启插帧时创建（关闭 = 零资源零开销）。
+    /// 1.0.19：插帧合成帧的背景缓存键（(sx,sy,sw,sh) + 源分辨率）。
+    /// 同一对帧的多张合成帧共享同一块模糊背景，只需算一次，省掉 3 个 draw call。
+    interp_bg_key: Option<(u32, u32, u32, u32, i32, i32)>,
+    /// 1.0.19：插帧 GPU 实际耗时测量（延迟一帧读，不阻塞）
+    pub gpu_timer: Option<GpuTimer>,
+    pub interp: Option<crate::interp::Interp>,
+    /// 1.0.35 P0-B：D3D11 设备丢失检测（Present 返回 REMOVED/RESET/HUNG/DRIVER_INTERNAL 或
+    /// GetDeviceRemovedReason 报错）。一旦置位由 Shell 主循环走恢复流程。
+    device_lost: bool,
+    device_lost_detail: Option<String>,
+    /// P2-1: adapter identity used as part of the persisted interp flow-cost cache key.
+    gpu_name: String,
+    gpu_driver: String,
+}
+
+impl Renderer {
+    pub unsafe fn new(
+        device_raw: *mut c_void,
+        hwnd: HWND,
+        w: u32,
+        h: u32,
+        vs_bytes: &[u8],
+        ps_bytes: &[u8],
+    ) -> Result<Renderer, String> {
+        // Borrowed device pointer from FFmpeg's AVHWDeviceContext: wrap, AddRef via clone, forget the borrow.
+        let borrowed: ID3D11Device = Interface::from_raw(device_raw);
+        let device: ID3D11Device = borrowed.clone();
+        std::mem::forget(borrowed);
+        let ctx = device
+            .GetImmediateContext()
+            .map_err(|e| format!("GetImmediateContext: {}", e))?;
+
+        let dxgi: IDXGIDevice = device.cast().map_err(|e| format!("cast IDXGIDevice: {}", e))?;
+        let adapter = dxgi.GetAdapter().map_err(|e| format!("GetAdapter: {}", e))?;
+        let ad = adapter.GetDesc().unwrap_or_default();
+        let ad_end = ad
+            .Description
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(ad.Description.len());
+        let gpu_name = String::from_utf16_lossy(&ad.Description[..ad_end])
+            .trim()
+            .to_string();
+        let gpu_driver = query_adapter_driver_version(ad.VendorId, ad.DeviceId, &gpu_name);
+        crate::logln!(
+            "[render] adapter=\"{}\" vendor={:04x} device={:04x} driver={}",
+            gpu_name,
+            ad.VendorId,
+            ad.DeviceId,
+            if gpu_driver.is_empty() { "-" } else { gpu_driver.as_str() }
+        );
+        let factory: IDXGIFactory2 = adapter.GetParent().map_err(|e| format!("GetParent: {}", e))?;
+
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Width: w,
+            Height: h,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            Stereo: BOOL(0),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 2,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_UNSPECIFIED,
+            // v1.0.39：Waitable SwapChain（允许 Present 前用帧延迟对象做 vblank 节拍同步）
+            Flags: DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0 as u32,
+        };
+        let swap: IDXGISwapChain1 = factory
+            .CreateSwapChainForHwnd(&device, hwnd, &desc, None, None)
+            .map_err(|e| format!("CreateSwapChainForHwnd: {}", e))?;
+        // 最大帧延迟 1：配合帧延迟等待对象，一帧完成后立刻释放下一次绘制权，避免 DWM 排队堆积。
+        let mut latency_wait: Option<HANDLE> = None;
+        match swap.cast::<IDXGISwapChain2>() {
+            Ok(swap2) => {
+                if let Err(e) = swap2.SetMaximumFrameLatency(1) {
+                    crate::logln!("[render] SetMaximumFrameLatency(1) failed: {}", e);
+                }
+                let h = swap2.GetFrameLatencyWaitableObject();
+                if !h.0.is_null() {
+                    latency_wait = Some(h);
+                    crate::logln!("[render] waitable swapchain enabled (max frame latency=1)");
+                } else {
+                    crate::logln!("[render] GetFrameLatencyWaitableObject returned null; fallback present");
+                }
+            }
+            Err(e) => {
+                crate::logln!("[render] Cast IDXGISwapChain2 failed: {}; fallback present", e);
+            }
+        }
+
+        let bb: ID3D11Texture2D = swap.GetBuffer(0).map_err(|e| format!("GetBuffer: {}", e))?;
+        let bb_res: ID3D11Resource = bb.cast().map_err(|e| e.to_string())?;
+        let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+        device
+            .CreateRenderTargetView(&bb_res, None, Some(&mut rtv_opt))
+            .map_err(|e| format!("CreateRenderTargetView: {}", e))?;
+        let rtv = rtv_opt.ok_or("CreateRenderTargetView returned null")?;
+
+        let mut vs_opt: Option<ID3D11VertexShader> = None;
+        device
+            .CreateVertexShader(vs_bytes, None, Some(&mut vs_opt))
+            .map_err(|e| format!("CreateVertexShader: {}", e))?;
+        let vs = vs_opt.ok_or("CreateVertexShader returned null")?;
+
+        let mut ps_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(ps_bytes, None, Some(&mut ps_opt))
+            .map_err(|e| format!("CreatePixelShader: {}", e))?;
+        let ps = ps_opt.ok_or("CreatePixelShader returned null")?;
+
+        let mut pcas_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(CAS_AMD_PS_CSO, None, Some(&mut pcas_opt))
+            .map_err(|e| format!("CreatePixelShader(cas amd): {}", e))?;
+        let ps_cas_amd = pcas_opt.ok_or("CreatePixelShader(cas amd) returned null")?;
+
+        let mut pdb_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(DEBAND_PS_CSO, None, Some(&mut pdb_opt))
+            .map_err(|e| format!("CreatePixelShader(deband): {}", e))?;
+        let ps_deband = pdb_opt.ok_or("CreatePixelShader(deband) returned null")?;
+
+        let mut psp10_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(P010_PS_CSO, None, Some(&mut psp10_opt))
+            .map_err(|e| format!("CreatePixelShader(p010): {}", e))?;
+        let ps_p010 = psp10_opt.ok_or("CreatePixelShader(p010) returned null")?;
+
+        let mut psbic_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(NV12_BICUBIC_PS_CSO, None, Some(&mut psbic_opt))
+            .map_err(|e| format!("CreatePixelShader(nv12 bicubic): {}", e))?;
+        let ps_nv12_bicubic = psbic_opt.ok_or("CreatePixelShader(nv12 bicubic) returned null")?;
+        // v1.0.87 缩放清晰度：NV12 真实帧前景默认 Catmull-Rom bicubic（16-tap）缩放，
+        // 实测 Tenengrad downscale +24% / upscale +39% 且 present_rate 不回归（87.6=87.6）。
+        // DOUYIN_SCALE_BICUBIC=0 回退双线性（弱 GPU 兜底）。
+        let scale_bicubic = std::env::var("DOUYIN_SCALE_BICUBIC").map(|v| v != "0").unwrap_or(true);
+        if scale_bicubic {
+            crate::logln!("[render] scaling=bicubic (Catmull-Rom 16-tap luma)");
+        }
+
+        let mut psb_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(BLUR_PS_CSO, None, Some(&mut psb_opt))
+            .map_err(|e| format!("CreatePixelShader(blur): {}", e))?;
+        let ps_blur = psb_opt.ok_or("CreatePixelShader(blur) returned null")?;
+
+        let mut psbl_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(BLIT_PS_CSO, None, Some(&mut psbl_opt))
+            .map_err(|e| format!("CreatePixelShader(blit): {}", e))?;
+        let ps_blit = psbl_opt.ok_or("CreatePixelShader(blit) returned null")?;
+
+        let mut psblbic_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(BLIT_BICUBIC_PS_CSO, None, Some(&mut psblbic_opt))
+            .map_err(|e| format!("CreatePixelShader(blit bicubic): {}", e))?;
+        let ps_blit_bicubic = psblbic_opt.ok_or("CreatePixelShader(blit bicubic) returned null")?;
+
+        let mut pso_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(OVERLAY_PS_CSO, None, Some(&mut pso_opt))
+            .map_err(|e| format!("CreatePixelShader(overlay): {}", e))?;
+        let ps_overlay = pso_opt.ok_or("CreatePixelShader(overlay) returned null")?;
+        // Premultiplied-alpha UI overlay: ONE + INV_SRC_ALPHA, no color write on the alpha channel needed.
+        let mut bd0 = D3D11_BLEND_DESC::default();
+        bd0.RenderTarget[0].BlendEnable = BOOL(1);
+        bd0.RenderTarget[0].SrcBlend = D3D11_BLEND_ONE;
+        bd0.RenderTarget[0].DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+        bd0.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bd0.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_ONE;
+        bd0.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_SRC_ALPHA;
+        bd0.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bd0.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut bs_opt: Option<ID3D11BlendState> = None;
+        device
+            .CreateBlendState(&bd0, Some(&mut bs_opt))
+            .map_err(|e| format!("CreateBlendState(overlay): {}", e))?;
+        let blend_overlay = bs_opt.ok_or("CreateBlendState(overlay) returned null")?;
+
+        let sd = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            ComparisonFunc: D3D11_COMPARISON_NEVER,
+            MinLOD: 0.0,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler_opt: Option<ID3D11SamplerState> = None;
+        device
+            .CreateSamplerState(&sd, Some(&mut sampler_opt))
+            .map_err(|e| format!("CreateSamplerState: {}", e))?;
+        let sampler = sampler_opt.ok_or("CreateSamplerState returned null")?;
+
+        let mut rs_opt: Option<ID3D11RasterizerState> = None;
+        let rd = D3D11_RASTERIZER_DESC {
+            FillMode: windows::Win32::Graphics::Direct3D11::D3D11_FILL_SOLID,
+            CullMode: windows::Win32::Graphics::Direct3D11::D3D11_CULL_NONE,
+            ScissorEnable: BOOL(1),
+            ..Default::default()
+        };
+        device
+            .CreateRasterizerState(&rd, Some(&mut rs_opt))
+            .map_err(|e| format!("CreateRasterizerState(scissor): {}", e))?;
+        let raster_scissor = rs_opt.ok_or("CreateRasterizerState(scissor) returned null")?;
+
+        let mut bd = D3D11_BUFFER_DESC {
+            ByteWidth: 64,
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+            StructureByteStride: 0,
+        };
+        let mut buf_opt: Option<ID3D11Buffer> = None;
+        device
+            .CreateBuffer(&bd, None, Some(&mut buf_opt))
+            .map_err(|e| format!("CreateBuffer: {}", e))?;
+        let cbuf = buf_opt.ok_or("CreateBuffer returned null")?;
+
+        Ok(Renderer {
+            nowait_skipped: 0,
+            device,
+            ctx,
+            swap,
+            latency_wait,
+            latency_acquired: false,
+            present_err_total: 0,
+            present_err_logged: 0,
+            vblank: VblankReport::default(),
+            last_present_count: None,
+            last_present_refresh: 0,
+            clock_base: None,
+            clock_acc_rc: 0,
+            clock_acc_s: 0.0,
+            rtv: Some(rtv),
+            vs,
+            ps,
+            ps_cas_amd,
+            ps_deband,
+            ps_p010,
+            ps_nv12_bicubic,
+            scale_bicubic,
+            hdr_meta: [0.0; 4],
+            ps_blur,
+            ps_blit,
+            ps_blit_bicubic,
+            ps_overlay,
+            raster_scissor,
+            cas_copy: None,
+            cas_copy_srv: None,
+            cas_level: 1,
+            deband_level: crate::prefs::load().deband.min(2),
+            cas_log_key: None,
+            blend_overlay,
+            sampler,
+            cbuf,
+            bg_w: 0,
+            bg_h: 0,
+            bg_a_tex: None,
+            bg_a_srv: None,
+            bg_a_rtv: None,
+            bg_b_tex: None,
+            bg_b_srv: None,
+            bg_b_rtv: None,
+            fb_copy: None,
+            cw: w,
+            ch: h,
+            interp_bg_key: None,
+            gpu_timer: None,
+            interp: None,
+            device_lost: false,
+            device_lost_detail: None,
+            gpu_name,
+            gpu_driver,
+        })
+    }
+
+    pub fn gpu_name(&self) -> &str {
+        &self.gpu_name
+    }
+
+    pub fn gpu_driver(&self) -> &str {
+        &self.gpu_driver
+    }
+
+    /// 0=off 1=low(default) 2=medium 3=high. Out-of-range values clamp to the valid range.
+    pub fn set_cas_level(&mut self, level: u8) {
+        let level = level.min(3);
+        if self.cas_level != level {
+            self.cas_level = level;
+            self.cas_log_key = None;
+            crate::logln!("[video] cas_level={}", level);
+        }
+    }
+
+    /// 1.0.79 deband 0=off 1=low 2=medium。
+    pub fn set_deband_level(&mut self, level: u8) {
+        let level = level.min(2);
+        if self.deband_level != level {
+            self.deband_level = level;
+            crate::logln!("[video] deband={}", level);
+        }
+    }
+
+    /// v1.0.87 缩放清晰度：切换 NV12 真实帧前景 bicubic 缩放（自测/门控用）。
+    pub fn set_scale_bicubic(&mut self, on: bool) {
+        self.scale_bicubic = on;
+    }
+
+
+    pub unsafe fn resize(&mut self, w: u32, h: u32) {
+        if w == 0 || h == 0 || (w == self.cw && h == self.ch) {
+            return;
+        }
+        self.rtv = None;
+        self.fb_copy = None;
+        self.cas_copy = None;
+        self.cas_copy_srv = None;
+        let r = self.swap.ResizeBuffers(
+            0,
+            w,
+            h,
+            DXGI_FORMAT_UNKNOWN,
+            // 必须与创建时使用相同的 waitable flag，否则 ResizeBuffers 返回 INVALID_CALL。
+            DXGI_SWAP_CHAIN_FLAG(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT.0),
+        );
+        if r.is_err() {
+            crate::logln!("[render] ResizeBuffers failed: {:?}", r);
+            return;
+        }
+        // 尺寸变化后 PresentCount 基线可能跳变，重新建基线；waitable 状态重新获取。
+        self.last_present_count = None;
+        self.latency_acquired = false;
+        match self.swap.GetBuffer::<ID3D11Texture2D>(0) {
+            Ok(bb) => {
+                let res: std::result::Result<ID3D11Resource, _> = bb.cast();
+                if let Ok(res) = res {
+                    let mut o: Option<ID3D11RenderTargetView> = None;
+                    if self.device.CreateRenderTargetView(&res, None, Some(&mut o)).is_ok() {
+                        self.rtv = o;
+                    }
+                }
+            }
+            Err(e) => crate::logln!("[render] GetBuffer after resize failed: {}", e),
+        }
+        self.cw = w;
+        self.ch = h;
+    }
+
+    /// Draw one decoded NV12 D3D11 frame (texture-array slice) to the swap chain and present.
+    pub unsafe fn clear_black(&mut self) {
+        if let Some(rtv_ref) = self.rtv.as_ref() {
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv_ref.clone())]), None);
+            self.ctx.ClearRenderTargetView(rtv_ref, &[0.0, 0.0, 0.0, 1.0]);
+        }
+    }
+
+
+    /// Lazily allocate the scratch texture used to copy the rendered video region before CAS.
+    unsafe fn ensure_cas_copy(&mut self) -> bool {
+        if self.cas_copy.is_some() && self.cas_copy_srv.is_some() {
+            return true;
+        }
+        let bb = match self.swap.GetBuffer::<ID3D11Texture2D>(0) {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let mut bd = D3D11_TEXTURE2D_DESC::default();
+        bb.GetDesc(&mut bd);
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: bd.Width,
+            Height: bd.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: bd.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let mut tex_opt: Option<ID3D11Texture2D> = None;
+        if self.device.CreateTexture2D(&desc, None, Some(&mut tex_opt)).is_err() {
+            return false;
+        }
+        let Some(tex) = tex_opt else { return false };
+        let res: std::result::Result<ID3D11Resource, _> = tex.cast();
+        let Ok(res) = res else { return false };
+        let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+        if self.device.CreateShaderResourceView(&res, None, Some(&mut srv_opt)).is_err() {
+            return false;
+        }
+        let Some(srv) = srv_opt else { return false };
+        self.cas_copy = Some(tex);
+        self.cas_copy_srv = Some(srv);
+        true
+    }
+
+    /// Final video pass before UI compositing: AMD FidelityFX CAS on the aspect-fit foreground
+    /// rectangle only (background blur/darken stays untouched). Works identically for downscaled
+    /// and upscaled display rects because it operates on the already-scaled back-buffer pixels.
+    unsafe fn apply_cas(&mut self, fx: f32, fy: f32, dw: f32, dh: f32) -> Result<(), String> {
+        let level = self.cas_level.min(3);
+        if level == 0 || dw < 1.0 || dh < 1.0 || !fx.is_finite() || !fy.is_finite() {
+            return Ok(());
+        }
+        let cw = self.cw as f32;
+        let ch = self.ch as f32;
+        let x0 = fx.floor().clamp(0.0, cw) as i32;
+        let y0 = fy.floor().clamp(0.0, ch) as i32;
+        let x1 = (fx + dw).ceil().clamp(0.0, cw) as i32;
+        let y1 = (fy + dh).ceil().clamp(0.0, ch) as i32;
+        if x1 - x0 < 3 || y1 - y0 < 3 {
+            return Ok(());
+        }
+        if !self.ensure_cas_copy() {
+            return Ok(());
+        }
+        let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| format!("GetBuffer(cas): {}", e))?;
+        let copy = self.cas_copy.as_ref().unwrap().clone();
+        let srv = self.cas_copy_srv.as_ref().unwrap().clone();
+        let src_res: ID3D11Resource = back.cast().map_err(|e| e.to_string())?;
+        let dst_res: ID3D11Resource = copy.cast().map_err(|e| e.to_string())?;
+
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        self.ctx.OMSetRenderTargets(Some(&[None]), None);
+        let bx = D3D11_BOX {
+            left: x0 as u32,
+            top: y0 as u32,
+            front: 0,
+            right: x1 as u32,
+            bottom: y1 as u32,
+            back: 1,
+        };
+        self.ctx.CopySubresourceRegion(&dst_res, 0, x0 as u32, y0 as u32, 0, &src_res, 0, Some(&bx));
+
+        let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: x0 as f32,
+            TopLeftY: y0 as f32,
+            Width: (x1 - x0) as f32,
+            Height: (y1 - y0) as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.ctx.RSSetViewports(Some(&[vp]));
+        self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.ctx.VSSetShader(&self.vs, None);
+        self.ctx.PSSetShader(&self.ps_cas_amd, None);
+        self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+        let mut cb = [0.0f32; 16];
+        cb[0] = crate::prefs::cas_sharpness(level);
+        cb[1] = self.cw as f32;
+        cb[2] = self.ch as f32;
+        cb[4] = x0 as f32;
+        cb[5] = y0 as f32;
+        cb[6] = x1 as f32;
+        cb[7] = y1 as f32;
+        self.update_cb16(cb)?;
+        self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        Ok(())
+    }
+
+    /// v1.0.79 deband：在 CAS 之前对视频前景去色带。复用 cas_copy scratch：
+    /// 拷贝前景→scratch，deband 读 scratch 写回 back buffer；随后 CAS 再拷贝+锐化。
+    unsafe fn apply_deband(&mut self, fx: f32, fy: f32, dw: f32, dh: f32) -> Result<(), String> {
+        let level = self.deband_level.min(2);
+        if level == 0 || dw < 1.0 || dh < 1.0 || !fx.is_finite() || !fy.is_finite() {
+            return Ok(());
+        }
+        let cw = self.cw as f32;
+        let ch = self.ch as f32;
+        let x0 = fx.floor().clamp(0.0, cw) as i32;
+        let y0 = fy.floor().clamp(0.0, ch) as i32;
+        let x1 = (fx + dw).ceil().clamp(0.0, cw) as i32;
+        let y1 = (fy + dh).ceil().clamp(0.0, ch) as i32;
+        if x1 - x0 < 3 || y1 - y0 < 3 {
+            return Ok(());
+        }
+        if !self.ensure_cas_copy() {
+            return Ok(());
+        }
+        let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| format!("GetBuffer(deband): {}", e))?;
+        let copy = self.cas_copy.as_ref().unwrap().clone();
+        let srv = self.cas_copy_srv.as_ref().unwrap().clone();
+        let src_res: ID3D11Resource = back.cast().map_err(|e| e.to_string())?;
+        let dst_res: ID3D11Resource = copy.cast().map_err(|e| e.to_string())?;
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        self.ctx.OMSetRenderTargets(Some(&[None]), None);
+        let bx = D3D11_BOX { left: x0 as u32, top: y0 as u32, front: 0, right: x1 as u32, bottom: y1 as u32, back: 1 };
+        self.ctx.CopySubresourceRegion(&dst_res, 0, x0 as u32, y0 as u32, 0, &src_res, 0, Some(&bx));
+        let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
+        let vp = D3D11_VIEWPORT { TopLeftX: x0 as f32, TopLeftY: y0 as f32, Width: (x1 - x0) as f32, Height: (y1 - y0) as f32, MinDepth: 0.0, MaxDepth: 1.0 };
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.ctx.RSSetViewports(Some(&[vp]));
+        self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.ctx.VSSetShader(&self.vs, None);
+        self.ctx.PSSetShader(&self.ps_deband, None);
+        self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+        let (strength, thr, grain, rad) = crate::prefs::deband_params(level);
+        let mut cb = [0.0f32; 16];
+        cb[0] = strength;
+        cb[1] = self.cw as f32;
+        cb[2] = self.ch as f32;
+        cb[4] = x0 as f32;
+        cb[5] = y0 as f32;
+        cb[6] = x1 as f32;
+        cb[7] = y1 as f32;
+        cb[8] = thr;
+        cb[9] = grain;
+        cb[10] = rad;
+        self.update_cb16(cb)?;
+        self.ctx.PSSetShaderResources(0, Some(&[Some(srv)]));
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        Ok(())
+    }
+
+    /// v1.0.39：等待 swapchain 可以接受下一帧（waitable 对象 signaled = 可绘制）。
+    /// 在**绘制/合成之前**调用：把 Present 节拍对齐到帧延迟释放的时刻，避免连续绘制覆盖在途帧。
+    /// 返回 true=获得绘制权或未启用 waitable（回退旧行为）；false=超时（仍继续，不阻塞播放）。
+    pub fn wait_frame_latency(&mut self, timeout_ms: u32) -> bool {
+        let Some(h) = self.latency_wait else {
+            return true;
+        };
+        // v1.0.41：每帧最多正式等待一次；调用方在绘制前已 wait 时，Present 不再等待第二次。
+        if self.latency_acquired {
+            return true;
+        }
+        self.latency_acquired = true;
+        self.vblank.waits += 1;
+        let r = unsafe { WaitForSingleObject(h, timeout_ms) };
+        if r.0 == 0 {
+            true
+        } else {
+            self.vblank.timeouts += 1;
+            false
+        }
+    }
+
+    /// v1.0.39：读取 DXGI 帧统计，累计相邻 Present 的 ΔPresentRefreshCount 直方图。
+    /// 每次 Present 后调用；首调或模式切换返回 `DXGI_ERROR_FRAME_STATISTICS_DISJOINT`，重建基线。
+    pub unsafe fn poll_frame_statistics(&mut self) {
+        let mut st = DXGI_FRAME_STATISTICS::default();
+        let mut rc_ok: Option<u32> = None;
+        match self.swap.GetFrameStatistics(&mut st) {
+            Ok(()) => {
+                rc_ok = Some(st.PresentRefreshCount);
+                match self.last_present_count {
+                    None => {
+                        self.last_present_count = Some(st.PresentCount);
+                        self.last_present_refresh = st.PresentRefreshCount;
+                    }
+                    Some(prev_pc) => {
+                        let dp = st.PresentCount.wrapping_sub(prev_pc);
+                        let dr = st.PresentRefreshCount.wrapping_sub(self.last_present_refresh);
+                        if dp == 1 {
+                            let bucket = if (1..=7).contains(&dr) {
+                                (dr - 1) as usize
+                            } else {
+                                7
+                            };
+                            self.vblank.hist[bucket] += 1;
+                            self.vblank.samples += 1;
+                        }
+                        if dp > 0 && dp <= 4 {
+                            self.last_present_count = Some(st.PresentCount);
+                            self.last_present_refresh = st.PresentRefreshCount;
+                        } else {
+                            // Present 计数回退/长时间未更新：重新建基线，避免污染样本。
+                            self.last_present_count = Some(st.PresentCount);
+                            self.last_present_refresh = st.PresentRefreshCount;
+                        }
+                    }
+                }
+            }
+            Err(e) if e.code() == DXGI_ERROR_FRAME_STATISTICS_DISJOINT => {
+                self.vblank.disjoint += 1;
+                self.last_present_count = None;
+            }
+            Err(_) => {
+                self.vblank.errors += 1;
+            }
+        }
+        // v1.0.91：实测合成时钟 = ΔPresentRefreshCount / Δt。
+        // v1.0.91：实测合成时钟 = ΣΔPresentRefreshCount / ΣΔt（**累计平均**，不是瞬时窗口）。
+        // PresentRefreshCount 由 DWM 按该 swapchain 实际参与的合成节拍递增，
+        // 因此这个比值直接回答「合成时钟是 180 还是 144」，无需依赖 EnumDisplaySettings 标称值。
+        // 用累计而非 0.5s 滚动窗口：PresentRefreshCount 只在 flip 时递增，瞬时窗口会被
+        // 单帧抖动放大到 ±30%（实测 178~347 乱跳）；累计平均在 30s 内收敛到 ±1Hz。
+        // 换屏（模式切换）时 DXGI 返回 DISJOINT，累计自动清零重来。
+        match self.clock_base {
+            _ if rc_ok.is_none() => {
+                // 本次统计无效（DISJOINT/错误）：丢弃累计，避免把无效 Δ 当成时钟样本。
+                self.clock_base = None;
+                self.clock_acc_rc = 0;
+                self.clock_acc_s = 0.0;
+            }
+            None => self.clock_base = Some((rc_ok.unwrap_or(0), std::time::Instant::now())),
+            Some((base_rc, base_t)) => {
+                let st_refresh = rc_ok.unwrap_or(0);
+                let dt = base_t.elapsed().as_secs_f64();
+                if dt >= 0.25 {
+                    let dr = st_refresh.wrapping_sub(base_rc);
+                    // 单窗口合理性过滤：超过 1000Hz 或低于 20Hz 的窗口视为抖动，不累计。
+                    let win_hz = dr as f64 / dt;
+                    if win_hz.is_finite() && win_hz >= 20.0 && win_hz <= 1000.0 {
+                        self.clock_acc_rc += dr as u64;
+                        self.clock_acc_s += dt;
+                        let total_hz = self.clock_acc_rc as f64 / self.clock_acc_s;
+                        if total_hz.is_finite() && total_hz >= 20.0 && total_hz <= 1000.0 {
+                            self.vblank.clock_hz = total_hz as f32;
+                            self.vblank.clock_secs = self.clock_acc_s;
+                        }
+                    }
+                    self.clock_base = Some((st_refresh, std::time::Instant::now()));
+                }
+            }
+        }
+    }
+
+    /// Present the freshly drawn frame.
+    pub unsafe fn present(&mut self) -> Result<(), String> {
+        // v1.0.41：保证每次 Present 前只 acquire 一次 waitable 帧延迟对象；
+        // 调用方（pump/正常播放）已 wait 时这里是幂等空操作，repaint/slide 路径也能补齐协议。
+        self.wait_frame_latency(2);
+        let hr = self.swap.Present(1, DXGI_PRESENT(0));
+        self.latency_acquired = false;
+        if hr.is_err() {
+            self.note_present_err("Present", hr.0);
+            return Err(format!("Present: {}", hr));
+        }
+        self.poll_frame_statistics();
+        Ok(())
+    }
+
+    /// Present without waiting for the vertical blank (`SyncInterval = 0`).
+    ///
+    /// NOTE (1.0.8): do NOT pass `DXGI_PRESENT_DO_NOT_WAIT` here. On a flip-model swap chain
+    /// `Present(0, DO_NOT_WAIT)` returns S_OK on this driver stack but never flips the
+    /// swap chain — the picture froze on the first frame while the audio clock kept running and
+    /// every counter (`presented`, `pts`) kept advancing (1.0.7 regression). SyncInterval 0
+    /// without the flag is the non-blocking form that actually displays.
+    pub unsafe fn present_nowait(&mut self) -> Result<(), String> {
+        self.wait_frame_latency(2);
+        let hr = self.swap.Present(0, DXGI_PRESENT(0));
+        self.latency_acquired = false;
+        if hr.is_err() {
+            self.note_present_err("Present(nowait)", hr.0);
+            return Err(format!("Present(nowait): {}", hr));
+        }
+        self.poll_frame_statistics();
+        Ok(())
+    }
+
+    /// Present a real decoded video frame (`SyncInterval = 0`, same call that has always
+    /// displayed correctly since 1.0.4). Every real frame goes through a flip that DWM actually
+    /// composites; the caller keeps the frame on screen until the next one is presented.
+    pub unsafe fn present_video_frame(&mut self) -> Result<(), String> {
+        self.wait_frame_latency(2);
+        let hr = self.swap.Present(0, DXGI_PRESENT(0));
+        self.latency_acquired = false;
+        if hr.is_err() {
+            self.note_present_err("Present(video)", hr.0);
+            return Err(format!("Present(video): {}", hr));
+        }
+        self.poll_frame_statistics();
+        Ok(())
+    }
+
+    /// v1.0.77（排序2·空闲功耗）：最小化/长时间空闲时调用 DXGI Trim，
+    /// 释放驱动侧暂存的显存分配，降低最小化/待机时的 GPU 显存占用与功耗。
+    /// 幂等、无副作用；恢复播放时驱动会按需重新分配。
+    pub unsafe fn trim(&mut self) {
+        if let Ok(d3) = self.device.cast::<IDXGIDevice3>() {
+            d3.Trim();
+        }
+    }
+
+    /// P0-B：D3D11/DXGI 设备丢失类 HRESULT 判定。
+    fn is_device_lost_code(code: i32) -> bool {
+        matches!(
+            code as u32,
+            0x887A0005 // DXGI_ERROR_DEVICE_REMOVED
+                | 0x887A0006 // DXGI_ERROR_DEVICE_HUNG
+                | 0x887A0007 // DXGI_ERROR_DEVICE_RESET
+                | 0x887A0020 // DXGI_ERROR_DRIVER_INTERNAL_ERROR
+                | 0x887A0001 // DXGI_ERROR_INVALID_CALL（部分驱动丢失后首帧会报这个）
+        )
+    }
+
+    fn note_present_err(&mut self, tag: &str, c: i32) {
+        if Self::is_device_lost_code(c) {
+            self.device_lost = true;
+            let detail = format!("{} HRESULT 0x{:08X}", tag, c as u32);
+            crate::logln!("[device] lost detected: {}", detail);
+            if self.device_lost_detail.is_none() {
+                self.device_lost_detail = Some(detail);
+            }
+        } else {
+            // v1.0.41：非设备丢失 Present 错误此前完全静默（吞错）；限频落盘保留黑屏排查证据。
+            self.present_err_total = self.present_err_total.saturating_add(1);
+            let n = self.present_err_total;
+            if self.present_err_logged < 5 || n % 1000 == 0 {
+                self.present_err_logged += 1;
+                crate::logln!(
+                    "[present] error n={} {} HRESULT 0x{:08X}",
+                    n,
+                    tag,
+                    c as u32
+                );
+            }
+        }
+    }
+
+    /// P0-B：轮询设备是否丢失。正常设备返回 None；丢失时返回可读的 HRESULT 原因（只记录一次）。
+    pub unsafe fn check_device_lost(&mut self) -> Option<String> {
+        if self.device_lost {
+            return self
+                .device_lost_detail
+                .clone()
+                .or_else(|| Some("device lost".to_string()));
+        }
+        match self.device.GetDeviceRemovedReason() {
+            Ok(()) => None,
+            Err(e) => {
+                let c = e.code().0;
+                self.device_lost = true;
+                let detail = format!("GetDeviceRemovedReason HRESULT 0x{:08X} ({})", c as u32, e.message());
+                crate::logln!("[device] lost detected: {}", detail);
+                self.device_lost_detail = Some(detail.clone());
+                Some(detail)
+            }
+        }
+    }
+
+    /// P0-B 验收用：隐藏环境变量触发同一恢复分支，不依赖真实拔卡/驱动崩溃。
+    pub fn simulate_device_lost(&mut self, why: &str) {
+        self.device_lost = true;
+        let detail = format!("simulated: {}", why);
+        crate::logln!("[device] lost detected: {}", detail);
+        if self.device_lost_detail.is_none() {
+            self.device_lost_detail = Some(detail);
+        }
+    }
+
+    /// Blend the static UI layer + dynamic UI layer (both premultiplied-alpha full-window D2D
+    /// offscreen textures) over the back buffer, one full-screen triangle draw per layer.
+    /// v1.0.33: previously the static layer was re-blitted into the dynamic D2D bitmap on every
+    /// compose; now D3D blends them directly, cutting per-compose D2D work.
+    pub unsafe fn composite_overlay(
+        &mut self,
+        static_srv: &ID3D11ShaderResourceView,
+        dynamic_srv: &ID3D11ShaderResourceView,
+    ) -> Result<(), String> {
+        let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.cw as f32,
+            Height: self.ch as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.ctx.RSSetViewports(Some(&[vp]));
+        self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.ctx.VSSetShader(&self.vs, None);
+        self.ctx.PSSetShader(&self.ps_overlay, None);
+        self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.ctx.OMSetBlendState(&self.blend_overlay, Some(&[0.0f32; 4]), 0xffffffff);
+        self.ctx.PSSetShaderResources(0, Some(&[Some(static_srv.clone())]));
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[Some(dynamic_srv.clone())]));
+        self.ctx.Draw(3, 0);
+        self.ctx.OMSetBlendState(None, None, 0xffffffff);
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        Ok(())
+    }
+
+
+    pub unsafe fn draw_nv12(
+        &mut self,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+    ) -> Result<(), String> {
+        self.draw_video(tex_raw, slice, fw, fh, tex_w, tex_h, params)?;
+        self.present()
+    }
+
+    /// Draw one decoded NV12 D3D11 frame into the swap chain back buffer (no Present).
+    pub unsafe fn draw_video(
+        &mut self,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+    ) -> Result<(), String> {
+        let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
+        let res: ID3D11Resource = tex.cast().map_err(|e| format!("cast texture: {}", e))?;
+
+        let srv_dim = windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION(5); // D3D11_SRV_DIMENSION_TEXTURE2DARRAY
+        let mut dy: D3D11_SHADER_RESOURCE_VIEW_DESC = std::mem::zeroed();
+        dy.Format = DXGI_FORMAT_R8_UNORM;
+        dy.ViewDimension = srv_dim;
+        dy.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV {
+            MostDetailedMip: 0,
+            MipLevels: 1,
+            FirstArraySlice: slice,
+            ArraySize: 1,
+        };
+        let mut srv_y_opt: Option<ID3D11ShaderResourceView> = None;
+        if let Err(e) = self.device.CreateShaderResourceView(&res, Some(&dy), Some(&mut srv_y_opt)) {
+            let mut d: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            tex.GetDesc(&mut d);
+            crate::logln!("[play] SRV Y fail slice={} fw={} fh={} tw={} th={} texfmt={} arr={} w={} h={} bind=0x{:x} misc=0x{:x} usage={} mip={} err={}", slice, fw, fh, tex_w, tex_h, d.Format.0, d.ArraySize, d.Width, d.Height, d.BindFlags, d.MiscFlags, d.Usage.0, d.MipLevels, e);
+            return Err(format!("SRV Y: {}", e));
+        }
+        let srv_y = srv_y_opt.ok_or("SRV Y null")?;
+
+        let mut duv: D3D11_SHADER_RESOURCE_VIEW_DESC = std::mem::zeroed();
+        duv.Format = DXGI_FORMAT_R8G8_UNORM;
+        duv.ViewDimension = srv_dim;
+        duv.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV {
+            MostDetailedMip: 0,
+            MipLevels: 1,
+            FirstArraySlice: slice,
+            ArraySize: 1,
+        };
+        let mut srv_uv_opt: Option<ID3D11ShaderResourceView> = None;
+        self.device
+            .CreateShaderResourceView(&res, Some(&duv), Some(&mut srv_uv_opt))
+            .map_err(|e| format!("SRV UV: {}", e))?;
+        let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
+        std::mem::forget(tex);
+
+        let mut cb: [f32; 12] = [0.0; 12];
+        cb[..8].copy_from_slice(params);
+        cb[8] = if tex_w > 0 { fw as f32 / tex_w as f32 } else { 1.0 };
+        cb[9] = if tex_h > 0 { fh as f32 / tex_h as f32 } else { 1.0 };
+        let cb_res: ID3D11Resource = self.cbuf.cast().map_err(|e| e.to_string())?;
+        self.ctx
+            .UpdateSubresource(&cb_res, 0, None, cb.as_ptr() as *const c_void, 0, 0);
+
+        let cw = self.cw as f32;
+        let ch = self.ch as f32;
+        let vw = fw as f32;
+        let vh = fh as f32;
+        let scale = (cw / vw).min(ch / vh);
+        let dw = vw * scale;
+        let dh = vh * scale;
+        let vp = D3D11_VIEWPORT {
+            TopLeftX: (cw - dw) * 0.5,
+            TopLeftY: (ch - dh) * 0.5,
+            Width: dw,
+            Height: dh,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+
+        let rtv_ref = self.rtv.as_ref().ok_or("no rtv")?;
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv_ref.clone())]), None);
+        self.ctx.ClearRenderTargetView(rtv_ref, &[0.0, 0.0, 0.0, 1.0]);
+        self.ctx.RSSetViewports(Some(&[vp]));
+        self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.ctx.VSSetShader(&self.vs, None);
+        self.ctx.PSSetShader(&self.ps, None);
+        self.ctx.PSSetShaderResources(0, Some(&[Some(srv_y), Some(srv_uv)]));
+        self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+        self.ctx.Draw(3, 0);
+        // unbind SRVs before Present
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        Ok(())
+    }
+
+    /// Stage 1: per-frame HDR metadata consumed by the P010 shader.
+    /// mode: 0 SDR, 1 PQ (ST.2084), 2 HLG; wide: BT.2020 gamut; full: full-range 10-bit.
+    /// Acceptance helper: copy the current swap-chain backbuffer (BGRA) to a staging texture and
+/// write it as an 8-bit RGB PNG. Call after draw_stage()/overlay and before Present().
+pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), String> {
+        let back: ID3D11Texture2D = self.swap.GetBuffer(0).map_err(|e| format!("GetBuffer: {}", e))?;
+        let mut d: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+        back.GetDesc(&mut d);
+        let sd = D3D11_TEXTURE2D_DESC {
+            Width: d.Width,
+            Height: d.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: d.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut st_opt: Option<ID3D11Texture2D> = None;
+        self.device
+            .CreateTexture2D(&sd, None, Some(&mut st_opt))
+            .map_err(|e| format!("staging tex: {}", e))?;
+        let st = st_opt.ok_or("staging tex null")?;
+        let src_res: ID3D11Resource = back.cast().map_err(|e| e.to_string())?;
+        let dst_res: ID3D11Resource = st.cast().map_err(|e| e.to_string())?;
+        self.ctx.CopyResource(&dst_res, &src_res);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        self.ctx
+            .Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            .map_err(|e| format!("Map staging: {}", e))?;
+        let w = d.Width as usize;
+        let h = d.Height as usize;
+        let row_bytes = mapped.RowPitch as usize;
+        let base = mapped.pData as *const u8;
+        let mut rgb = vec![0u8; w * h * 3];
+        let bgra = d.Format == DXGI_FORMAT_B8G8R8A8_UNORM;
+        for y in 0..h {
+            let row = std::slice::from_raw_parts(base.add(y * row_bytes), w * 4);
+            for x in 0..w {
+                let (r, g, b) = if bgra {
+                    (row[x * 4 + 2], row[x * 4 + 1], row[x * 4])
+                } else {
+                    (row[x * 4], row[x * 4 + 1], row[x * 4 + 2])
+                };
+                let o = (y * w + x) * 3;
+                rgb[o] = r;
+                rgb[o + 1] = g;
+                rgb[o + 2] = b;
+            }
+        }
+        self.ctx.Unmap(&dst_res, 0);
+        Ok((d.Width, d.Height, rgb))
+    }
+
+
+    pub fn set_hdr_meta(&mut self, mode: f32, wide: f32, full: f32) {
+        self.hdr_meta = [mode, wide, full, 0.0];
+    }
+
+    unsafe fn update_cb(&self, cb: [f32; 12]) -> Result<(), String> {
+        let cb_res: ID3D11Resource = self.cbuf.cast().map_err(|e| e.to_string())?;
+        self.ctx
+            .UpdateSubresource(&cb_res, 0, None, cb.as_ptr() as *const c_void, 0, 0);
+        Ok(())
+    }
+
+    unsafe fn update_cb16(&self, cb: [f32; 16]) -> Result<(), String> {
+        let cb_res: ID3D11Resource = self.cbuf.cast().map_err(|e| e.to_string())?;
+        self.ctx
+            .UpdateSubresource(&cb_res, 0, None, cb.as_ptr() as *const c_void, 0, 0);
+        Ok(())
+    }
+
+    unsafe fn bind_nv12(
+        &mut self,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+    ) -> Result<(), String> {
+        let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
+        let res: ID3D11Resource = tex.cast().map_err(|e| format!("cast texture: {}", e))?;
+        let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+        tex.GetDesc(&mut td);
+        let is_p010 = td.Format == DXGI_FORMAT_P010;
+        // slice == u32::MAX means a standalone 2D snapshot texture (not a pool array slice).
+        let mut dy: D3D11_SHADER_RESOURCE_VIEW_DESC = std::mem::zeroed();
+        dy.Format = if is_p010 { DXGI_FORMAT_R16_UNORM } else { DXGI_FORMAT_R8_UNORM };
+        if slice == u32::MAX {
+            dy.ViewDimension = windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION(4);
+            dy.Anonymous.Texture2D = D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 };
+        } else {
+            dy.ViewDimension = windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION(5);
+            dy.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                FirstArraySlice: slice,
+                ArraySize: 1,
+            };
+        }
+        let mut srv_y_opt: Option<ID3D11ShaderResourceView> = None;
+        if let Err(e) = self.device.CreateShaderResourceView(&res, Some(&dy), Some(&mut srv_y_opt)) {
+            let mut d: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+            tex.GetDesc(&mut d);
+            crate::logln!("[play] SRV Y fail slice={} fw={} fh={} tw={} th={} texfmt={} arr={} w={} h={} bind=0x{:x} misc=0x{:x} usage={} mip={} err={}", slice, fw, fh, tex_w, tex_h, d.Format.0, d.ArraySize, d.Width, d.Height, d.BindFlags, d.MiscFlags, d.Usage.0, d.MipLevels, e);
+            return Err(format!("SRV Y: {}", e));
+        }
+        let srv_y = srv_y_opt.ok_or("SRV Y null")?;
+
+        let mut duv: D3D11_SHADER_RESOURCE_VIEW_DESC = std::mem::zeroed();
+        duv.Format = if is_p010 { DXGI_FORMAT_R16G16_UNORM } else { DXGI_FORMAT_R8G8_UNORM };
+        if slice == u32::MAX {
+            duv.ViewDimension = windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION(4);
+            duv.Anonymous.Texture2D = D3D11_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1 };
+        } else {
+            duv.ViewDimension = windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION(5);
+            duv.Anonymous.Texture2DArray = D3D11_TEX2D_ARRAY_SRV {
+                MostDetailedMip: 0,
+                MipLevels: 1,
+                FirstArraySlice: slice,
+                ArraySize: 1,
+            };
+        }
+        let mut srv_uv_opt: Option<ID3D11ShaderResourceView> = None;
+        self.device
+            .CreateShaderResourceView(&res, Some(&duv), Some(&mut srv_uv_opt))
+            .map_err(|e| format!("SRV UV: {}", e))?;
+        let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
+        std::mem::forget(tex);
+
+        let mut cb: [f32; 16] = [0.0; 16];
+        cb[..8].copy_from_slice(params);
+        cb[8] = if tex_w > 0 { fw as f32 / tex_w as f32 } else { 1.0 };
+        cb[9] = if tex_h > 0 { fh as f32 / tex_h as f32 } else { 1.0 };
+        // P1-1: one source texel step for the CAS shader's 5-tap luma kernel (uvscale.zw).
+        cb[10] = if tex_w > 0 { 1.0 / tex_w as f32 } else { 0.0 };
+        cb[11] = if tex_h > 0 { 1.0 / tex_h as f32 } else { 0.0 };
+        // Stage 1: P010 path reads hdr.xyz (mode, wide gamut, full range).
+        cb[12..16].copy_from_slice(&self.hdr_meta);
+        self.update_cb16(cb)?;
+        self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        self.ctx.VSSetShader(&self.vs, None);
+        let ps = if is_p010 {
+            &self.ps_p010
+        } else if self.scale_bicubic {
+            &self.ps_nv12_bicubic
+        } else {
+            &self.ps
+        };
+        self.ctx.PSSetShader(ps, None);
+        self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+        self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+        self.ctx.PSSetShaderResources(0, Some(&[Some(srv_y), Some(srv_uv)]));
+        Ok(())
+    }
+
+    unsafe fn ensure_bg(&mut self, stage_w: f32, stage_h: f32) -> Result<(), String> {
+        let nw = 256u32;
+        let nh = if stage_w > 1.0 && stage_h > 1.0 {
+            ((256.0 * stage_h / stage_w).round() as u32).clamp(64, 256)
+        } else {
+            144
+        };
+        if self.bg_w == nw && self.bg_h == nh && self.bg_a_tex.is_some() && self.bg_b_tex.is_some() {
+            return Ok(());
+        }
+        // unbind before releasing the old views
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        self.ctx.OMSetRenderTargets(Some(&[None]), None);
+        self.bg_a_srv = None;
+        self.bg_a_rtv = None;
+        self.bg_a_tex = None;
+        self.bg_b_srv = None;
+        self.bg_b_rtv = None;
+        self.bg_b_tex = None;
+        self.bg_w = 0;
+        self.bg_h = 0;
+
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: nw,
+            Height: nh,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: (D3D11_BIND_RENDER_TARGET.0 | D3D11_BIND_SHADER_RESOURCE.0) as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let make = |device: &ID3D11Device| -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView, ID3D11RenderTargetView), String> {
+            let mut t_opt: Option<ID3D11Texture2D> = None;
+            device
+                .CreateTexture2D(&desc, None, Some(&mut t_opt))
+                .map_err(|e| format!("CreateTexture2D(bg): {}", e))?;
+            let t = t_opt.ok_or("CreateTexture2D(bg) null")?;
+            let res: ID3D11Resource = t.cast().map_err(|e| format!("cast bg res: {}", e))?;
+            let mut srv_opt: Option<ID3D11ShaderResourceView> = None;
+            device
+                .CreateShaderResourceView(&res, None, Some(&mut srv_opt))
+                .map_err(|e| format!("CreateShaderResourceView(bg): {}", e))?;
+            let srv = srv_opt.ok_or("bg srv null")?;
+            let mut rtv_opt: Option<ID3D11RenderTargetView> = None;
+            device
+                .CreateRenderTargetView(&res, None, Some(&mut rtv_opt))
+                .map_err(|e| format!("CreateRenderTargetView(bg): {}", e))?;
+            let rtv = rtv_opt.ok_or("bg rtv null")?;
+            Ok((t, srv, rtv))
+        };
+        let (ta, sa, ra) = make(&self.device)?;
+        let (tb, sb, rb) = make(&self.device)?;
+        self.bg_a_tex = Some(ta);
+        self.bg_a_srv = Some(sa);
+        self.bg_a_rtv = Some(ra);
+        self.bg_b_tex = Some(tb);
+        self.bg_b_srv = Some(sb);
+        self.bg_b_rtv = Some(rb);
+        self.bg_w = nw;
+        self.bg_h = nh;
+        Ok(())
+    }
+
+    /// Draw one decoded NV12 frame into the video stage with Douyin-style blurred fill:
+    /// low-res (256px wide) cover pass -> separable blur -> darken x0.6 over the stage, then
+    /// the sharp frame aspect-fit on top. Does not Present (UI overlay draws next).
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_stage(
+        &mut self,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        rail_safe: f32,
+        blur: bool,
+        crop_9_16: bool,
+    ) -> Result<(), String> {
+        self.draw_stage_ex(tex_raw, slice, fw, fh, tex_w, tex_h, params, sx, sy, sw, sh, rail_safe, blur, true, crop_9_16)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_stage_ex(
+        &mut self,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        rail_safe: f32,
+        blur: bool,
+        clear: bool,
+        crop_9_16: bool,
+    ) -> Result<(), String> {
+        if sw <= 2.0 || sh <= 2.0 || fw <= 0 || fh <= 0 {
+            return Ok(());
+        }
+        let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+
+        let vw = fw as f32;
+        let vh = fh as f32;
+        let (fg_x, fg_y, fg_w, fg_h, fg_vp, use_scissor, scale);
+        if crop_9_16 {
+            // P1-2：直播预览——舞台内居中 9:16 竖屏裁切（cover 取源画面中心），两侧保留模糊背景。
+            let mut tw = sh * 9.0 / 16.0;
+            let mut th = sh;
+            if tw > sw {
+                tw = sw;
+                th = sw * 16.0 / 9.0;
+            }
+            let tx = sx + (sw - tw) * 0.5;
+            let ty = sy + (sh - th) * 0.5;
+            let cov = (tw / vw).max(th / vh);
+            let ovw = vw * cov;
+            let ovh = vh * cov;
+            let vx = tx + (tw - ovw) * 0.5;
+            let vy = ty + (th - ovh) * 0.5;
+            fg_x = tx;
+            fg_y = ty;
+            fg_w = tw;
+            fg_h = th;
+            fg_vp = D3D11_VIEWPORT { TopLeftX: vx, TopLeftY: vy, Width: ovw, Height: ovh, MinDepth: 0.0, MaxDepth: 1.0 };
+            use_scissor = true;
+            scale = cov;
+        } else {
+            let land = fh <= fw;
+            let avail_w = if land { (sw - rail_safe).max(64.0) } else { sw };
+            let sc = (avail_w / vw).min(sh / vh);
+            let dw = vw * sc;
+            let dh = vh * sc;
+            fg_x = sx + (avail_w - dw) * 0.5;
+            fg_y = sy + (sh - dh) * 0.5;
+            fg_w = dw;
+            fg_h = dh;
+            fg_vp = D3D11_VIEWPORT { TopLeftX: fg_x, TopLeftY: fg_y, Width: dw, Height: dh, MinDepth: 0.0, MaxDepth: 1.0 };
+            use_scissor = false;
+            scale = sc;
+        }
+        let cas_active = cas_effective_for_scale(fw, fh, scale, self.cas_level);
+        self.note_cas(cas_active, fw, fh, scale);
+
+        if blur {
+            self.ensure_bg(sw, sh)?;
+            let bw = self.bg_w;
+            let bh = self.bg_h;
+            let a_rtv = self.bg_a_rtv.as_ref().unwrap().clone();
+            let a_srv = self.bg_a_srv.as_ref().unwrap().clone();
+            let b_rtv = self.bg_b_rtv.as_ref().unwrap().clone();
+            let b_srv = self.bg_b_srv.as_ref().unwrap().clone();
+
+            // 1) low-res cover pass: source -> bg A
+            self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
+            self.ctx.ClearRenderTargetView(&a_rtv, &[0.0, 0.0, 0.0, 1.0]);
+            let cs = (bw as f32 / vw).max(bh as f32 / vh);
+            let cw_ = vw * cs;
+            let ch_ = vh * cs;
+            let cvp = D3D11_VIEWPORT {
+                TopLeftX: (bw as f32 - cw_) * 0.5,
+                TopLeftY: (bh as f32 - ch_) * 0.5,
+                Width: cw_,
+                Height: ch_,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.ctx.RSSetViewports(Some(&[cvp]));
+            // Background is blurred/darkened: never sharpen it.
+            self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params)?;
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+
+            // 2) separable blur: A -> B (horizontal), B -> A (vertical)
+            let post_vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: bw as f32,
+                Height: bh as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs, None);
+            self.ctx.PSSetShader(&self.ps_blur, None);
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+
+            // horizontal A->B
+            self.ctx.OMSetRenderTargets(Some(&[Some(b_rtv.clone())]), None);
+            self.ctx.RSSetViewports(Some(&[post_vp]));
+            let mut cb = [0.0f32; 12];
+            cb[0] = 1.0 / bw as f32;
+            self.update_cb(cb)?;
+            self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+
+            // vertical B->A
+            self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
+            self.ctx.RSSetViewports(Some(&[post_vp]));
+            let mut cb2 = [0.0f32; 12];
+            cb2[1] = 1.0 / bh as f32;
+            self.update_cb(cb2)?;
+            self.ctx.PSSetShaderResources(0, Some(&[Some(b_srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+
+            // 3) stage background: blurred low-res cover, darkened 40%
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            if clear {
+                self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+            let bg_vp = D3D11_VIEWPORT { TopLeftX: sx, TopLeftY: sy, Width: sw, Height: sh, MinDepth: 0.0, MaxDepth: 1.0 };
+            self.ctx.RSSetViewports(Some(&[bg_vp]));
+            self.ctx.PSSetShader(&self.ps_blit, None);
+            let mut cb3 = [0.0f32; 12];
+            cb3[0] = 0.60;
+            self.update_cb(cb3)?;
+            self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv)]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+        } else {
+            self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+            if clear {
+                self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
+            }
+        }
+
+        // 4) sharp foreground frame (aspect fit); AMD CAS runs afterwards on the final output rect.
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.ctx.RSSetViewports(Some(&[fg_vp]));
+        if use_scissor {
+            let sc_rect = RECT {
+                left: fg_x.floor() as i32,
+                top: fg_y.floor() as i32,
+                right: (fg_x + fg_w).ceil() as i32,
+                bottom: (fg_y + fg_h).ceil() as i32,
+            };
+            self.ctx.RSSetScissorRects(Some(&[sc_rect]));
+            self.ctx.RSSetState(Some(&self.raster_scissor));
+        }
+        self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params)?;
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        if use_scissor {
+            self.ctx.RSSetState(None);
+        }
+        // v1.0.79：deband 先于 CAS（独立于 cas_active）。
+        self.apply_deband(fg_x, fg_y, fg_w, fg_h)?;
+        if cas_active {
+            self.apply_cas(fg_x, fg_y, fg_w, fg_h)?;
+        }
+        Ok(())
+    }
+}
+
+// ---------------------------------------------------------------- 插帧（interp）集成
+impl Renderer {
+    /// 懒创建插帧管线。`enabled == false` 时完全不分配任何资源（关闭状态零开销）。
+    pub unsafe fn interp_ensure(
+        &mut self,
+        full_w: u32,
+        full_h: u32,
+        flow_scale: f32,
+    ) -> Result<(), String> {
+        if self.interp.is_none() {
+            let s = crate::interp::Interp::new(&self.device, full_w, full_h, flow_scale)?;
+            crate::logln!(
+                "[interp] created {}x{} flow={}x{} scale={:.2}",
+                full_w, full_h, s.flow_w, s.flow_h, flow_scale
+            );
+            self.interp = Some(s);
+            if self.gpu_timer.is_none() {
+                match GpuTimer::new(&self.device) {
+                    Ok(g) => {
+                        crate::logln!("[gputimer] created");
+                        self.gpu_timer = Some(g);
+                    }
+                    Err(e) => crate::logln!("[gputimer] create failed: {}", e),
+                }
+            }
+            if let Some(g) = self.gpu_timer.as_mut() {
+                g.reset_recent();
+            }
+            return Ok(());
+        }
+        let s = self.interp.as_mut().unwrap();
+        s.alloc(&self.device, full_w, full_h, flow_scale)?;
+        Ok(())
+    }
+
+    /// 丢弃插帧状态（seek / 切视频 / 分辨率变化 / 关闭插帧）。
+    pub fn interp_reset(&mut self) {
+        if let Some(s) = self.interp.as_mut() {
+            s.ready = false;
+            s.reset_jitter(&self.ctx);
+        }
+        if let Some(g) = self.gpu_timer.as_mut() {
+            g.reset_recent();
+        }
+    }
+
+
+    /// 1.0.62：双向流遮挡平滑开关（关闭回退 v1.0.60 硬回退路径）。
+    pub fn set_interp_occlusion(&mut self, on: bool) {
+        if let Some(s) = self.interp.as_mut() {
+            s.set_occlusion_enabled(on);
+        }
+    }
+
+    /// 真实帧推进后交换 A/B：B 变成新的 A，省掉一次 NV12->RGBA 转换。
+    pub fn interp_swap_pair(&mut self) {
+        if let Some(s) = self.interp.as_mut() {
+            s.swap();
+        }
+    }
+
+    /// 上传一帧 NV12 到插帧管线的 slot（0=A 1=B）。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn interp_upload(
+        &mut self,
+        slot: usize,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+    ) -> Result<(), String> {
+        let device = self.device.clone();
+        let ctx = self.ctx.clone();
+        let s = self.interp.as_mut().ok_or("interp not created")?;
+        s.upload(&device, &ctx, slot, tex_raw, slice, fw, fh, tex_w, tex_h, params)
+    }
+
+    /// 场景切换检测：返回全图平均 |A-B|（0..255 亮度域）。
+    pub unsafe fn interp_cut_score(&mut self) -> Result<f32, String> {
+        let device = self.device.clone();
+        let ctx = self.ctx.clone();
+        let s = self.interp.as_mut().ok_or("interp not created")?;
+        s.cut_score(&device, &ctx)
+    }
+
+    /// v1.1.1：切镜分数 + 光流可靠性分母（同一次 GPU 扫描读回）。
+    pub unsafe fn interp_cut_stats(&mut self) -> Result<crate::interp::CutStat, String> {
+        let device = self.device.clone();
+        let ctx = self.ctx.clone();
+        let s = self.interp.as_mut().ok_or("interp not created")?;
+        s.cut_stats(&device, &ctx)
+    }
+
+    /// 重算双向光流（每对真实帧一次）。
+    pub unsafe fn interp_solve(&mut self, radius: i32, first_pair: bool) -> Result<(), String> {
+        let t0 = std::time::Instant::now();
+        let ctx = self.ctx.clone();
+        if let Some(g) = self.gpu_timer.as_mut() {
+            g.begin(&ctx);
+        }
+        let s = self.interp.as_mut().ok_or("interp not created")?;
+        s.solve_flow(&ctx, radius, first_pair)?;
+        s.last_ms = t0.elapsed().as_secs_f32() * 1000.0;
+        if let Some(g) = self.gpu_timer.as_mut() {
+            g.end(&ctx);
+        }
+        Ok(())
+    }
+
+
+    /// P0-A：预算判定专用的 GPU 耗时——最近 8 个样本的中位数；样本不足 5 个
+    /// （刚创建/切档/seek 后的驱动编译与时钟爬升暖机期）返回 None，不参与降档判定。
+    pub fn interp_gpu_budget_ms(&self) -> Option<f32> {
+        self.gpu_timer.as_ref().and_then(|g| {
+            if g.recent_n >= 5 {
+                Some(g.recent_ms())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// 插帧 GPU 耗时平均值（自会话开始）。
+    pub fn interp_gpu_avg_ms(&self) -> f32 {
+        self.gpu_timer
+            .as_ref()
+            .map(|g| if g.n > 0 { (g.sum_ms / g.n as f64) as f32 } else { 0.0 })
+            .unwrap_or(0.0)
+    }
+
+    /// v1.0.39：端点时隙直接取 A/B 纹理（省一次光流合成）。
+    pub fn interp_anchor_srv(&self, t: f32) -> Option<ID3D11ShaderResourceView> {
+        self.interp.as_ref().and_then(|s| s.anchor_srv(t))
+    }
+
+    /// 合成 t 时刻的中间帧；返回该帧的 SRV。
+    pub unsafe fn interp_synthesize(
+        &mut self,
+        t: f32,
+        flow_scale: f32,
+        max_flow_px: f32,
+    ) -> Result<ID3D11ShaderResourceView, String> {
+        let ctx = self.ctx.clone();
+        let s = self.interp.as_mut().ok_or("interp not created")?;
+        let scale_px = if flow_scale > 0.0 { 1.0 / flow_scale } else { 1.0 };
+        s.synthesize(&ctx, t, scale_px, max_flow_px)
+    }
+
+
+    /// P0-A：上一对真实帧的缩略平均帧差（0..255 亮度域）；尚未读回时为 None。
+    pub fn interp_last_diff(&self) -> Option<f32> {
+        self.interp.as_ref().and_then(|s| s.last_diff())
+    }
+
+    /// v1.1.3：非阻塞读取当前对刚计算的缩略帧差（无 1 对滞后）。
+    pub unsafe fn interp_poll_current_diff(&mut self) -> Option<f32> {
+        let ctx = self.ctx.clone();
+        self.interp.as_mut().and_then(|s| s.poll_current_diff(&ctx))
+    }
+
+    /// 播放路径：每满 1 秒读回一次抖动窗口统计。
+    pub unsafe fn interp_poll_jitter(
+        &mut self,
+    ) -> Result<Option<crate::interp::JitterSample>, String> {
+        let s = self.interp.as_mut().ok_or("interp not created")?;
+        s.poll_jitter(&self.ctx)
+    }
+
+
+    /// 把一张全分辨率 RGBA 纹理当作视频帧画进舞台（与 draw_stage 相同的几何/背景处理）。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_stage_rgba(
+        &mut self,
+        srv: &ID3D11ShaderResourceView,
+        sx: f32,
+        sy: f32,
+        sw: f32,
+        sh: f32,
+        fw: i32,
+        fh: i32,
+        rail_safe: f32,
+        crop_9_16: bool,
+    ) -> Result<(), String> {
+        if sw <= 2.0 || sh <= 2.0 || fw <= 0 || fh <= 0 {
+            return Ok(());
+        }
+        let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        let vw = fw as f32;
+        let vh = fh as f32;
+        let (fg_x, fg_y, fg_w, fg_h, fg_vp, use_scissor, scale);
+        if crop_9_16 {
+            let mut tw = sh * 9.0 / 16.0;
+            let mut th = sh;
+            if tw > sw {
+                tw = sw;
+                th = sw * 16.0 / 9.0;
+            }
+            let tx = sx + (sw - tw) * 0.5;
+            let ty = sy + (sh - th) * 0.5;
+            let cov = (tw / vw).max(th / vh);
+            let ovw = vw * cov;
+            let ovh = vh * cov;
+            let vx = tx + (tw - ovw) * 0.5;
+            let vy = ty + (th - ovh) * 0.5;
+            fg_x = tx;
+            fg_y = ty;
+            fg_w = tw;
+            fg_h = th;
+            fg_vp = D3D11_VIEWPORT { TopLeftX: vx, TopLeftY: vy, Width: ovw, Height: ovh, MinDepth: 0.0, MaxDepth: 1.0 };
+            use_scissor = true;
+            scale = cov;
+        } else {
+            let land = fh <= fw;
+            let avail_w = if land { (sw - rail_safe).max(64.0) } else { sw };
+            let sc = (avail_w / vw).min(sh / vh);
+            let dw = vw * sc;
+            let dh = vh * sc;
+            fg_x = sx + (avail_w - dw) * 0.5;
+            fg_y = sy + (sh - dh) * 0.5;
+            fg_w = dw;
+            fg_h = dh;
+            fg_vp = D3D11_VIEWPORT { TopLeftX: fg_x, TopLeftY: fg_y, Width: dw, Height: dh, MinDepth: 0.0, MaxDepth: 1.0 };
+            use_scissor = false;
+            scale = sc;
+        }
+        let cas_active = cas_effective_for_scale(fw, fh, scale, self.cas_level);
+        self.note_cas(cas_active, fw, fh, scale);
+
+        self.ensure_bg(sw, sh)?;
+        let bw = self.bg_w;
+        let bh = self.bg_h;
+        let a_rtv = self.bg_a_rtv.as_ref().unwrap().clone();
+        let a_srv = self.bg_a_srv.as_ref().unwrap().clone();
+        let b_rtv = self.bg_b_rtv.as_ref().unwrap().clone();
+        let b_srv = self.bg_b_srv.as_ref().unwrap().clone();
+
+        // 1.0.19 性能优化：模糊背景在同一对帧的多张合成帧之间几乎不变，
+        // 缓存起来每对帧只算一次（省 3 个 draw call + 2 次 clear + 2 次 cb 更新）。
+        // 命中条件：舞台矩形与源分辨率都没变。
+        let bg_key = (
+            sx.to_bits(),
+            sy.to_bits(),
+            sw.to_bits(),
+            sh.to_bits(),
+            fw,
+            fh,
+        );
+        let bg_cached = self.interp_bg_key == Some(bg_key);
+        if !bg_cached {
+            // 1) 低分辨率 cover 填充（直接用插帧输出纹理，色彩与前景完全一致）
+            self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
+            self.ctx.ClearRenderTargetView(&a_rtv, &[0.0, 0.0, 0.0, 1.0]);
+            let cs = (bw as f32 / vw).max(bh as f32 / vh);
+            let cw_ = vw * cs;
+            let ch_ = vh * cs;
+            let cvp = D3D11_VIEWPORT {
+                TopLeftX: (bw as f32 - cw_) * 0.5,
+                TopLeftY: (bh as f32 - ch_) * 0.5,
+                Width: cw_,
+                Height: ch_,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.ctx.RSSetViewports(Some(&[cvp]));
+            self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            self.ctx.VSSetShader(&self.vs, None);
+            self.ctx.PSSetShader(&self.ps_blit, None);
+            self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
+            self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
+            let mut cb = [0.0f32; 12];
+            cb[0] = 1.0;
+            self.update_cb(cb)?;
+            self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+
+            // 2) 可分离模糊 A -> B（横向）-> A（纵向）
+            let post_vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: bw as f32,
+                Height: bh as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            };
+            self.ctx.PSSetShader(&self.ps_blur, None);
+            self.ctx.OMSetRenderTargets(Some(&[Some(b_rtv.clone())]), None);
+            self.ctx.RSSetViewports(Some(&[post_vp]));
+            let mut cb = [0.0f32; 12];
+            cb[0] = 1.0 / bw as f32;
+            self.update_cb(cb)?;
+            self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+
+            self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
+            self.ctx.RSSetViewports(Some(&[post_vp]));
+            let mut cb2 = [0.0f32; 12];
+            cb2[1] = 1.0 / bh as f32;
+            self.update_cb(cb2)?;
+            self.ctx.PSSetShaderResources(0, Some(&[Some(b_srv)]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            self.interp_bg_key = Some(bg_key);
+        }
+
+        // 3) 舞台背景：模糊 cover，压暗 40%（不 clear：下面整块铺满，省一次全屏写）
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+        let bg_vp = D3D11_VIEWPORT { TopLeftX: sx, TopLeftY: sy, Width: sw, Height: sh, MinDepth: 0.0, MaxDepth: 1.0 };
+        self.ctx.RSSetViewports(Some(&[bg_vp]));
+        self.ctx.PSSetShader(&self.ps_blit, None);
+        let mut cb3 = [0.0f32; 12];
+        cb3[0] = 0.60;
+        self.update_cb(cb3)?;
+        self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv)]));
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+
+        // 4) 前景：插帧结果，等比适配；锐化统一由之后的 AMD CAS 输出通道处理（真假帧一致）
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.ctx.RSSetViewports(Some(&[fg_vp]));
+        if use_scissor {
+            let sc_rect = RECT {
+                left: fg_x.floor() as i32,
+                top: fg_y.floor() as i32,
+                right: (fg_x + fg_w).ceil() as i32,
+                bottom: (fg_y + fg_h).ceil() as i32,
+            };
+            self.ctx.RSSetScissorRects(Some(&[sc_rect]));
+            self.ctx.RSSetState(Some(&self.raster_scissor));
+        }
+        // v1.0.87：合成帧前景与真实帧统一 bicubic 缩放，消除静态呼吸（双线性合成帧 delta 37.9%）。
+        let fg_ps = if self.scale_bicubic { &self.ps_blit_bicubic } else { &self.ps_blit };
+        self.ctx.PSSetShader(fg_ps, None);
+        let mut cb4 = [0.0f32; 12];
+        cb4[0] = 1.0;
+        cb4[1] = if fw > 0 { 1.0 / fw as f32 } else { 0.0 };
+        cb4[2] = if fh > 0 { 1.0 / fh as f32 } else { 0.0 };
+        self.update_cb(cb4)?;
+        self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None]));
+        if use_scissor {
+            self.ctx.RSSetState(None);
+        }
+        // v1.0.79：deband 先于 CAS（独立于 cas_active）。
+        self.apply_deband(fg_x, fg_y, fg_w, fg_h)?;
+        if cas_active {
+            self.apply_cas(fg_x, fg_y, fg_w, fg_h)?;
+        }
+        Ok(())
+    }
+}
+
+/// 1.0.19：GPU 时间测量（延迟读取，绝不阻塞送显）。
+///
+/// 为什么需要它：`光流 0.0 ms` 是 CPU 提交耗时，GPU 异步执行，CPU 侧测不到真实开销。
+/// 之前所有"性能提升 140 倍"的推算都缺少实测支撑。这里用 D3D11 timestamp query
+/// 测量「一帧插帧工作」的 GPU 实际耗时。
+///
+/// 1.0.33：四槽环形缓冲。双槽实测 GetData 100/100 次 not-ready（只隔 1 次真实帧约 33ms，
+/// 且下一帧就覆盖无法再等）；四槽可读 2 次真实帧之前（约 66ms）的查询且不会被覆盖。
+pub struct GpuTimer {
+    disjoint: [Option<ID3D11Query>; 4],
+    begin: [Option<ID3D11Query>; 4],
+    end: [Option<ID3D11Query>; 4],
+    /// 当前写入的槽位
+    cur: usize,
+    /// 最近一次成功读取的 GPU 耗时（毫秒）
+    pub last_ms: f32,
+    /// 累计样本数与总和（用于 HUD 平均值）
+    pub sum_ms: f64,
+    pub n: u64,
+    pub skip_notready: u64,
+    pub skip_disjoint: u64,
+    pub begin_calls: u64,
+    pub end_calls: u64,
+    written: u64,
+    /// P0-A：最近 8 个 GPU 样本（取中位数做预算判定，滤掉单次尖峰/预热抖动）
+    recent: [f32; 8],
+    recent_n: u32,
+    recent_i: usize,
+}
+
+impl GpuTimer {
+    pub unsafe fn new(device: &ID3D11Device) -> Result<GpuTimer, String> {
+        let mk = |q: D3D11_QUERY| -> Result<ID3D11Query, String> {
+            let desc = D3D11_QUERY_DESC { Query: q, MiscFlags: 0 };
+            let mut o: Option<ID3D11Query> = None;
+            device
+                .CreateQuery(&desc, Some(&mut o))
+                .map_err(|e| format!("CreateQuery: {}", e))?;
+            o.ok_or_else(|| "CreateQuery null".to_string())
+        };
+        Ok(GpuTimer {
+            disjoint: [
+                Some(mk(D3D11_QUERY_TIMESTAMP_DISJOINT)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP_DISJOINT)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP_DISJOINT)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP_DISJOINT)?),
+            ],
+            begin: [
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+            ],
+            end: [
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+                Some(mk(D3D11_QUERY_TIMESTAMP)?),
+            ],
+            cur: 0,
+            last_ms: 0.0,
+            sum_ms: 0.0,
+            n: 0,
+            skip_notready: 0,
+            skip_disjoint: 0,
+            begin_calls: 0,
+            end_calls: 0,
+            written: 0,
+            recent: [0.0; 8],
+            recent_n: 0,
+            recent_i: 0,
+        })
+    }
+
+    /// 开始测量（在插帧 GPU 工作之前调用）。
+    pub unsafe fn begin(&mut self, ctx: &ID3D11DeviceContext) {
+        self.begin_calls += 1;
+        if let Some(d) = self.disjoint[self.cur].as_ref() {
+            ctx.Begin(d);
+        }
+        if let Some(b) = self.begin[self.cur].as_ref() {
+            ctx.End(b);
+        }
+    }
+
+    /// 结束测量（在插帧 GPU 工作之后调用），并尝试读取 2 次写入之前的结果。
+    pub unsafe fn end(&mut self, ctx: &ID3D11DeviceContext) {
+        self.end_calls += 1;
+        if let Some(e) = self.end[self.cur].as_ref() {
+            ctx.End(e);
+        }
+        if let Some(d) = self.disjoint[self.cur].as_ref() {
+            ctx.End(d);
+        }
+        self.written += 1;
+        let read_slot = (self.cur + 2) % 4;
+        self.cur = (self.cur + 1) % 4;
+        if self.written > 2 {
+            self.try_read(ctx, read_slot);
+        }
+    }
+
+    /// 丢弃最近 GPU 样本（切档/重建管线/seek 后重新暖机，避免旧档耗时影响新档预算判定）。
+    pub fn reset_recent(&mut self) {
+        self.recent = [0.0; 8];
+        self.recent_n = 0;
+        self.recent_i = 0;
+    }
+
+    /// 最近最多 8 个样本的中位数；暂无样本时退回 last_ms。
+    pub fn recent_ms(&self) -> f32 {
+        let n = self.recent_n.min(8) as usize;
+        if n == 0 {
+            return self.last_ms;
+        }
+        let mut v: Vec<f32> = self.recent[..n].to_vec();
+        v.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        if n % 2 == 1 {
+            v[n / 2]
+        } else {
+            (v[n / 2 - 1] + v[n / 2]) * 0.5
+        }
+    }
+
+    unsafe fn try_read(&mut self, ctx: &ID3D11DeviceContext, slot: usize) {
+        let (Some(dj), Some(b), Some(e)) = (
+            self.disjoint[slot].as_ref(),
+            self.begin[slot].as_ref(),
+            self.end[slot].as_ref(),
+        ) else {
+            return;
+        };
+        let mut dj_data = D3D11_QUERY_DATA_TIMESTAMP_DISJOINT::default();
+        let dj_size = std::mem::size_of::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>() as u32;
+        if ctx.GetData(dj, Some(&mut dj_data as *mut _ as *mut c_void), dj_size, 0).is_err() {
+            self.skip_notready += 1;
+            return; // 查询未完成（GPU 还在跑）或参数无效
+        }
+        if dj_data.Disjoint.as_bool() {
+            self.skip_disjoint += 1;
+            return; // 被抢占（频率切换），本帧数据不可信
+        }
+        let mut t0: u64 = 0;
+        let ts_size = std::mem::size_of::<u64>() as u32;
+        if ctx.GetData(b, Some(&mut t0 as *mut _ as *mut c_void), ts_size, 0).is_err() {
+            self.skip_notready += 1;
+            return;
+        }
+        let mut t1: u64 = 0;
+        if ctx.GetData(e, Some(&mut t1 as *mut _ as *mut c_void), ts_size, 0).is_err() {
+            self.skip_notready += 1;
+            return;
+        }
+        // windows crate 把 S_FALSE（未就绪）也映射成 Ok(())，所以不能只看 is_err()。
+        // 必须自己校验数据有效性：frequency 非 0 且 t1 >= t0 且跨度合理。
+        if dj_data.Frequency == 0 || t1 <= t0 {
+            self.skip_notready += 1;
+            return;
+        }
+        let ms = (t1 - t0) as f64 * 1000.0 / dj_data.Frequency as f64;
+        self.last_ms = ms as f32;
+        self.sum_ms += ms;
+        self.n += 1;
+        self.recent[self.recent_i % 8] = self.last_ms;
+        self.recent_i = (self.recent_i + 1) % 8;
+        if self.recent_n < 8 {
+            self.recent_n += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod cas_policy_tests {
+    use super::cas_effective_for_scale;
+
+    #[test]
+    fn cas_level_gates_both_display_directions() {
+        // level 0 = off regardless of scale
+        assert!(!cas_effective_for_scale(1920, 1080, 2.0, 0));
+        assert!(!cas_effective_for_scale(1920, 1080, 0.5, 0));
+        // level >= 1 applies for upscale, 1:1 and downscale (decided by measured comparison)
+        assert!(cas_effective_for_scale(1920, 1080, 1.6, 1));
+        assert!(cas_effective_for_scale(1920, 1080, 0.5, 1));
+        assert!(cas_effective_for_scale(1920, 1080, 1.0, 2));
+        assert!(cas_effective_for_scale(1920, 1080, 2.0, 3));
+        // invalid geometry never enables CAS
+        assert!(!cas_effective_for_scale(0, 1080, 2.0, 1));
+        assert!(!cas_effective_for_scale(1920, 1080, f32::NAN, 1));
+        assert!(!cas_effective_for_scale(1920, 1080, 0.0, 1));
+    }
+}

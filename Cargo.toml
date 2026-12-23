@@ -1,0 +1,73 @@
+[package]
+name = "Rustreel"
+version = "1.1.5"
+edition = "2021"
+license = "GPL-3.0-only"
+build = "build.rs"
+
+# Windows 版本资源（winresource 读取）：显示名统一 Rustreel；
+# FileVersion / ProductVersion / FILEVERSION / PRODUCTVERSION 默认取 package.version。
+[package.metadata.winresource]
+ProductName = "Rustreel"
+FileDescription = "Rustreel"
+OriginalFilename = "Rustreel.exe"
+
+[[bin]]
+name = "Rustreel"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+ring = "0.17"
+num-bigint = "0.4"
+ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
+# D19 直播弹幕 WebSocket（wss://）客户端：rustls 做 TLS，webpki-roots 做证书根，flate2 解弹幕 gzip PushFrame。
+# 三者已在 Cargo.lock（ureq 的 tls/gzip feature 间接引入），这里显式声明为直接依赖，不引入新 crate。
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
+flate2 = "1"
+wry = "0.50.5"
+webview2-com = "0.36"
+windows-core = "0.60"
+raw-window-handle = "0.6"
+windows = { version = "0.58", features = [
+  "Win32_Foundation",
+  "Win32_Security_Cryptography",
+  "Foundation_Numerics",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Gdi",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+  "Win32_Graphics_Direct2D",
+  "Win32_Graphics_Direct2D_Common",
+  "Win32_Graphics_DirectWrite",
+  "Win32_Graphics_Imaging",
+  "Win32_Graphics_Dwm",
+  "Win32_UI_WindowsAndMessaging",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_HiDpi",
+  "Win32_UI_Shell_PropertiesSystem",
+  "Win32_System_LibraryLoader",
+  "Win32_System_SystemServices",
+  "Win32_Media_Audio",
+  "Win32_System_Com",
+  "Win32_System_Com_StructuredStorage",
+  "Win32_System_Threading",
+  "Win32_System_DataExchange",
+  "Win32_System_Memory",
+  "Win32_System_Ole",
+  "Win32_System_Registry",
+] }
+
+[build-dependencies]
+winresource = { version = "0.1.34", default-features = false, features = ["toml"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+debug = false
+panic = "unwind"

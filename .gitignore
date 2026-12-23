@@ -1,0 +1,9 @@
+# 构建产物、二进制与本地状态不入库
+/target/
+/dist/
+*.dll
+*.exe
+*.pdb
+*.zip
+*.log
+.env
