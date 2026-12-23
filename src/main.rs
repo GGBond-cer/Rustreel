@@ -8,6 +8,7 @@
 //! pinned-version check, pause/seek/volume/fullscreen/resize.
 mod audio;
 mod cache;
+mod diagnostic;
 mod cas_selftest;
 mod scaling_selftest;
 mod feed;
@@ -36,6 +37,7 @@ mod render;
 mod session;
 mod shell;
 mod ui;
+mod updater;
 mod weblogin;
 mod websign;
 mod write_queue;
@@ -182,6 +184,34 @@ enum LogMsg {
     Flush(Sender<()>),
 }
 static LOG_TX: OnceLock<Sender<LogMsg>> = OnceLock::new();
+/// 最近日志的内存环形缓冲（诊断日志使用）：即使安装目录不可写导致日志文件缺失，
+/// 也能拿到本次运行的最近日志；每行截断以控制内存。
+static LOG_RING: OnceLock<std::sync::Mutex<VecDeque<String>>> = OnceLock::new();
+const LOG_RING_CAP: usize = 800;
+const LOG_RING_LINE_MAX: usize = 1000;
+
+fn log_ring_push(s: &str) {
+    let ring = LOG_RING.get_or_init(|| std::sync::Mutex::new(VecDeque::with_capacity(LOG_RING_CAP)));
+    if let Ok(mut q) = ring.lock() {
+        let line = if s.chars().count() > LOG_RING_LINE_MAX {
+            s.chars().take(LOG_RING_LINE_MAX).collect::<String>()
+        } else {
+            s.to_string()
+        };
+        if q.len() >= LOG_RING_CAP {
+            q.pop_front();
+        }
+        q.push_back(line);
+    }
+}
+
+/// 取内存缓冲里的最近日志行（按时间顺序，最多 LOG_RING_CAP 行）。
+pub fn recent_log_lines() -> Vec<String> {
+    LOG_RING
+        .get()
+        .and_then(|m| m.lock().ok().map(|q| q.iter().cloned().collect()))
+        .unwrap_or_default()
+}
 
 pub fn init_log_file() {
     let path = std::env::var_os("DOUYIN_LOG_FILE")
@@ -263,6 +293,7 @@ pub fn init_log_file() {
 }
 
 pub fn log_line(s: &str) {
+    log_ring_push(s);
     if let Some(tx) = LOG_TX.get() {
         if tx.send(LogMsg::Line(s.to_string())).is_ok() {
             return;

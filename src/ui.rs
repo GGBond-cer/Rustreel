@@ -505,6 +505,7 @@ pub struct UiModel<'a> {
     pub login_follow_verify: bool,
     pub login_has_web: bool,
     pub login_qr_scanned: bool,
+    pub login_qr_expired: bool,
     pub login_qr: Option<(&'a str, u32, u32, &'a [u8])>,
     pub login_status: &'a str,
     pub login_status_bad: bool,
@@ -877,6 +878,7 @@ pub enum UiHit {
     LogoutBtn,
     LoginSwallow,
     LoginMask,
+    LoginRefresh,
     PickTab(usize),
     HelpOverlay,
     HelpReset,
@@ -931,6 +933,10 @@ pub enum UiHit {
     SettingsConfirmOk,
     SettingsConfirmCancel,
     SettingsConfirmSwallow,
+    /// 设置 → 更新：「查看本版更新」/ 通知点击弹出的更新内容面板
+    SettingsNotesClose,
+    SettingsNotesSwallow,
+    SettingsNotesMask,
     HelpIcon,
     FollowLiveRow(usize),
     FollowLiveSwallow,
@@ -1339,13 +1345,16 @@ pub const SETTINGS_W: f32 = 960.0;
 pub const SETTINGS_H: f32 = 700.0;
 pub const SETTINGS_SIDE_W: f32 = 212.0;
 
-pub const SETTINGS_TAB_NAMES: [&str; 5] = ["基本设置", "播放与画质", "存储与缓存", "快捷键", "关于 Rustreel"];
-pub const SETTINGS_TAB_SUBS: [&str; 5] = [
+pub const SETTINGS_TAB_COUNT: usize = 6;
+pub const SETTINGS_TAB_MAX: u8 = 5;
+pub const SETTINGS_TAB_NAMES: [&str; 6] = ["基本设置", "播放与画质", "存储与缓存", "快捷键", "关于 Rustreel", "更新"];
+pub const SETTINGS_TAB_SUBS: [&str; 6] = [
     "窗口行为与本地记录",
     "补帧与性能显示 · 改动即时生效并写入 prefs.json",
     "管理 Rustreel 在本机产生的缓存、使用记录与下载文件",
     "F1 可从任意界面直达本页；快捷键一览与默认方案",
     "版本信息",
+    "更新通道、下载线路与版本更新",
 ];
 
 /// 设置中心下拉框 id（独立于旧版 2/3 编号）。
@@ -1355,6 +1364,9 @@ pub const ST_DD_CAP: u8 = 3;
 pub const ST_DD_CAS: u8 = 4;
 pub const ST_DD_DEBAND: u8 = 5;
 pub const ST_DD_DOWNLOAD: u8 = 6;
+pub const ST_DD_CHANNEL: u8 = 7;
+pub const ST_DD_ROUTE: u8 = 8;
+pub const ST_DD_PROXY: u8 = 9;
 
 /// 开关 id。
 pub const ST_TOGGLE_TRAY: u8 = 0;
@@ -1365,6 +1377,9 @@ pub const ST_TOGGLE_PERF: u8 = 4;
 pub const ST_TOGGLE_AUTOCLEAN: u8 = 5;
 pub const ST_TOGGLE_OCCLUSION: u8 = 6;
 pub const ST_TOGGLE_REMEMBER_SETTINGS: u8 = 7;
+pub const ST_TOGGLE_AUTOCHECK: u8 = 8;
+pub const ST_TOGGLE_UPDATE_NOTIFY: u8 = 9;
+pub const ST_TOGGLE_WHATS_NEW: u8 = 10;
 
 /// 按钮 id。
 pub const ST_BTN_CLEAR_ALL: u8 = 1;
@@ -1385,6 +1400,12 @@ pub const ST_BTN_FONT_TOGGLE: u8 = 63;
 pub const ST_BTN_CAVATAR_BASE: u8 = 64;
 /// 右侧操作栏大小三档分段按钮基址（67..=69）
 pub const ST_BTN_RAIL_SIZE_BASE: u8 = 67;
+/// 设置 → 更新：状态卡主按钮（检查更新 / 下载更新 / 安装更新）
+pub const ST_BTN_UPDATE_CHECK: u8 = 70;
+/// 设置 → 更新：「查看本版更新」按钮
+pub const ST_BTN_WHATS_NEW: u8 = 71;
+/// 设置 → 关于：「诊断日志」按钮（在桌面生成脱敏诊断日志并复制到剪贴板）
+pub const ST_BTN_DIAGNOSTIC: u8 = 72;
 /// 字体大小五类设置行（标题 / 副标题）
 pub const ST_FONT_ROWS: [(&str, &str); 5] = [
     ("界面文字", "设置、面板与通用界面文字"),
@@ -1478,6 +1499,60 @@ pub struct SettingsConfirmUi<'a> {
     pub ok_label: &'a str,
 }
 
+/// 设置 → 更新页数据（全部为展示用快照；实际状态由 Shell 的更新状态机维护）。
+#[derive(Clone, Copy, Default)]
+pub struct SettingsUpdateUi<'a> {
+    /// 0=未检查 1=检查中 2=已是最新 3=发现新版本(待下载/下载失败) 4=下载中 5=已下载可安装 6=检查失败
+    pub status: u8,
+    pub auto_check: bool,
+    pub notify: bool,
+    pub show_whats_new: bool,
+    /// 0=稳定版 1=测试版
+    pub channel: u8,
+    /// 0=自动 1=GitHub 2=官方镜像 3=加速代理
+    pub route: u8,
+    /// 加速代理下标（ACCEL_PROXIES）
+    pub proxy: u8,
+    /// 上次检查时刻（Unix 秒，0=从未检查；绘制时转本地 MM-DD HH:MM）
+    pub last_check_ts: u64,
+    pub source_text: &'a str,
+    /// 发现的新版本号（status 3/4/5 时显示）
+    pub new_version: &'a str,
+    pub progress: u8,
+    pub speed_text: &'a str,
+    pub error_text: &'a str,
+    /// 「查看本版更新」/ 通知点击弹出的更新内容面板
+    pub notes_open: bool,
+    pub notes_title: &'a str,
+    pub notes_body: &'a str,
+    pub notes_loading: bool,
+    /// 更新内容面板内部滚动偏移（px）
+    pub notes_scroll: f32,
+}
+
+/// 更新内容面板正文区域（用于滚轮最大滚动量计算）。
+pub fn settings_update_notes_text_h(content: &str, w: f32) -> f32 {
+    // 粗略估算：每行约 (w / 12.8) 个半宽字符 ≈ 每字符 0.55 行宽（中文）；足够做滚动上限。
+    let mut lines = 0.0f32;
+    for raw in content.lines() {
+        let per_line = (w / 12.8).max(8.0);
+        // 中文按 1 个宽度、ASCII 按 0.55 个宽度估算
+        let width_units: f32 = raw
+            .chars()
+            .map(|c| if c.is_ascii() { 0.55 } else { 1.0 })
+            .sum();
+        lines += (width_units / per_line).ceil().max(1.0);
+    }
+    lines * 19.2
+}
+
+/// 更新内容面板几何（「查看本版更新」与更新后自动展示共用）。
+pub fn settings_update_notes_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let w = 560.0f32.min((cw - 40.0).max(320.0));
+    let h = 500.0f32.min((ch - 40.0).max(260.0));
+    ((cw - w) * 0.5, (ch - h) * 0.5, w, h)
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct SettingsCacheRowUi {
     pub name: &'static str,
@@ -1562,6 +1637,7 @@ pub struct SettingsUi<'a> {
     pub font_group_collapsed: bool,
     pub comment_avatar: u8,
     pub rail_item: u8,
+    pub update: SettingsUpdateUi<'a>,
 }
 
 pub fn settings_modal_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
@@ -1592,6 +1668,9 @@ pub fn settings_dd_options(s: &SettingsUi, id: u8) -> Vec<String> {
         ST_DD_CAS => vec!["关".to_string(), "低".to_string(), "中".to_string(), "高".to_string()],
         ST_DD_DEBAND => vec!["关".to_string(), "低".to_string(), "中".to_string()],
         ST_DD_DOWNLOAD => crate::prefs::DOWNLOAD_QUALITY_LABELS.iter().map(|s| s.to_string()).collect(),
+        ST_DD_CHANNEL => crate::updater::CHANNEL_LABELS.iter().map(|s| s.to_string()).collect(),
+        ST_DD_ROUTE => crate::updater::ROUTE_LABELS.iter().map(|s| s.to_string()).collect(),
+        ST_DD_PROXY => crate::updater::ACCEL_PROXY_LABELS.iter().map(|s| s.to_string()).collect(),
         _ => Vec::new(),
     }
 }
@@ -1604,6 +1683,9 @@ pub fn settings_dd_selected(s: &SettingsUi, id: u8) -> usize {
         ST_DD_CAS => (s.cas_level as usize).min(3),
         ST_DD_DEBAND => (s.deband as usize).min(2),
         ST_DD_DOWNLOAD => (s.download_quality as usize).min(2),
+        ST_DD_CHANNEL => (s.update.channel as usize).min(crate::updater::CHANNEL_LABELS.len() - 1),
+        ST_DD_ROUTE => (s.update.route as usize).min(crate::updater::ROUTE_LABELS.len() - 1),
+        ST_DD_PROXY => (s.update.proxy as usize).min(crate::updater::ACCEL_PROXY_LABELS.len() - 1),
         _ => 0,
     }
 }
@@ -1666,6 +1748,11 @@ pub const ST_ACTION_H: f32 = 28.0;
 /// 快捷键页键帽统一尺寸。
 const ST_KEYCAP_W: f32 = 54.0;
 const ST_KEYCAP_H: f32 = 24.0;
+/// 设置 → 更新页：每项独立卡片（布局与绘制共用；总高 108+62+84+62+84+84+62+6×8=594 ≤ 内容区 598）。
+pub const UPDATE_CARD_GAP: f32 = 8.0;
+pub const UPDATE_CARD_STATUS_H: f32 = 108.0;
+pub const UPDATE_CARD_ONE_LINE_H: f32 = 62.0;
+pub const UPDATE_CARD_TWO_LINE_H: f32 = 84.0;
 
 /// 设置中心交互布局：绘制与命中测试共用同一份几何（保证 1:1 对齐）。
 pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
@@ -1684,8 +1771,8 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
     let right = bx + bw;
     let scroll = s.scroll.max(0.0);
 
-    // 左侧 5 个 Tab + 右上关闭按钮（不随内容滚动）
-    for i in 0..5u8 {
+    // 左侧 6 个 Tab + 右上关闭按钮（不随内容滚动）
+    for i in 0..SETTINGS_TAB_COUNT as u8 {
         lay.elems.push(SettingsLayoutElem {
             hit: SettingsHit::Tab(i),
             rect: (mx + 12.0, my + 68.0 + i as f32 * 48.0, side_w - 24.0, 44.0),
@@ -1733,7 +1820,7 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
     }
 
     let content_h;
-    match s.tab.min(4) {
+    match s.tab.min(SETTINGS_TAB_MAX) {
         0 => {
             // 基本设置：窗口与启动 / 偏好记忆 / 使用记录 / 存储 / 字体大小（折叠入口）/ 界面布局
             let mut y = 0.0f32;
@@ -1883,14 +1970,66 @@ content_h = y;
             y += 36.0;
             content_h = y;
         }
-        _ => {
-            // 关于 Rustreel：只保留字标、版本号、免责声明与「版本信息」卡片
+        4 => {
+            // 关于 Rustreel：字标、版本号、免责声明、「版本信息」卡片与「问题反馈（诊断日志）」卡片
             // （去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口三项）
             let wm_w = 300.0f32;
             let wm_h = wm_w / WORDMARK_ASPECT;
             let group_y = 16.0 + wm_h + 56.0 + 24.0;
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_COPY_VERSION), group_y, ST_ROW_H);
-            content_h = group_y + ST_ROW_H + 14.0 + 24.0;
+            let diag_y = group_y + ST_ROW_H + 12.0;
+            st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_DIAGNOSTIC), diag_y, 72.0);
+            content_h = diag_y + 72.0 + 14.0 + 24.0;
+        }
+        _ => {
+            // 更新：每项独立圆角卡片（图标 + 标题/说明 + 右侧按钮 / 开关 / 下拉）。
+            // 卡片高度与 draw_settings_menu 的「更新」分支共用同一组常量（见 UPDATE_CARD_*）。
+            let mut y = 0.0f32;
+            // 1) 状态卡：检查更新 / 下载 / 安装按钮
+            let bh0 = UPDATE_CARD_STATUS_H;
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Button(ST_BTN_UPDATE_CHECK),
+                (
+                    right - 16.0 - 96.0,
+                    body_top + y - scroll + (bh0 - 32.0) * 0.5,
+                    96.0,
+                    32.0,
+                )
+            );
+            y += bh0 + UPDATE_CARD_GAP;
+            // 2) 自动检查更新
+            st_push_toggle!(lay.elems, ST_TOGGLE_AUTOCHECK, y, UPDATE_CARD_ONE_LINE_H);
+            y += UPDATE_CARD_ONE_LINE_H + UPDATE_CARD_GAP;
+            // 3) 有新版本时发送通知
+            st_push_toggle!(lay.elems, ST_TOGGLE_UPDATE_NOTIFY, y, UPDATE_CARD_TWO_LINE_H);
+            y += UPDATE_CARD_TWO_LINE_H + UPDATE_CARD_GAP;
+            // 4) 更新后显示更新内容（开关 + 查看本版更新按钮）
+            st_push_toggle!(lay.elems, ST_TOGGLE_WHATS_NEW, y, UPDATE_CARD_ONE_LINE_H);
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Button(ST_BTN_WHATS_NEW),
+                (
+                    right - 16.0 - ST_TOG_HIT_W - 10.0 - 96.0,
+                    body_top + y - scroll + (UPDATE_CARD_ONE_LINE_H - 28.0) * 0.5,
+                    96.0,
+                    28.0,
+                )
+            );
+            y += UPDATE_CARD_ONE_LINE_H + UPDATE_CARD_GAP;
+            // 5) 更新通道
+            let dd_ch = (right - 16.0 - 116.0, body_top + y - scroll + (UPDATE_CARD_TWO_LINE_H - ST_DD_H) * 0.5, 116.0, ST_DD_H);
+            st_push_body!(lay.elems, SettingsHit::Dropdown(ST_DD_CHANNEL), dd_ch);
+            y += UPDATE_CARD_TWO_LINE_H + UPDATE_CARD_GAP;
+            // 6) 下载线路
+            let dd_rt = (right - 16.0 - 250.0, body_top + y - scroll + (UPDATE_CARD_TWO_LINE_H - ST_DD_H) * 0.5, 250.0, ST_DD_H);
+            st_push_body!(lay.elems, SettingsHit::Dropdown(ST_DD_ROUTE), dd_rt);
+            y += UPDATE_CARD_TWO_LINE_H + UPDATE_CARD_GAP;
+            // 7) 加速代理
+            let dd_px = (right - 16.0 - 150.0, body_top + y - scroll + (UPDATE_CARD_ONE_LINE_H - ST_DD_H) * 0.5, 150.0, ST_DD_H);
+            st_push_body!(lay.elems, SettingsHit::Dropdown(ST_DD_PROXY), dd_px);
+            y += UPDATE_CARD_ONE_LINE_H;
+            content_h = y;
         }
     }
 
@@ -1921,6 +2060,12 @@ content_h = y;
                     148.0
                 } else if s.dropdown == ST_DD_CAS {
                     104.0
+                } else if s.dropdown == ST_DD_ROUTE {
+                    304.0
+                } else if s.dropdown == ST_DD_PROXY {
+                    172.0
+                } else if s.dropdown == ST_DD_CHANNEL {
+                    124.0
                 } else {
                     120.0
                 };
@@ -2244,6 +2389,25 @@ pub fn login_web_rect(cw: f32, ch: f32, verify: bool) -> (f32, f32, f32, f32) {
 pub fn login_close_rect(cw: f32, ch: f32, verify: bool) -> (f32, f32, f32, f32) {
     let (mx, my, mw, _) = login_modal_rect(cw, ch, verify);
     (mx + mw - 42.0, my + 6.0, 36.0, 36.0)
+}
+
+/// Compact QR card 中二维码白色方砖的位置（绘制与命中测试共用同一几何来源，避免偏差）。
+pub fn login_qr_tile_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, mh) = login_modal_rect(cw, ch, false);
+    let tile = ((mw - 96.0).min(mh - LOGIN_HEADER_H - 196.0)).clamp(140.0, 264.0);
+    let tx = mx + (mw - tile) * 0.5;
+    let ty = my + LOGIN_HEADER_H + 14.0;
+    (tx, ty, tile, tile)
+}
+
+/// 登录二维码卡片底部「刷新二维码」胶囊按钮位置。
+pub fn login_refresh_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, mh) = login_modal_rect(cw, ch, false);
+    let (_, ty, _, tile) = login_qr_tile_rect(cw, ch);
+    let bw = 168.0;
+    let bh = 34.0;
+    let by = (ty + tile + 58.0).min(my + mh - 80.0).max(ty + tile + 8.0);
+    (mx + (mw - bw) * 0.5, by, bw, bh)
 }
 
 /// Account popup anchored under the top-right avatar (only when logged in).
@@ -4985,20 +5149,41 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         if in_r(win_btn_rect(cw, 2)) {
             return UiHit::WinClose;
         }
-        if model.login_modal {
-            if in_r(login_close_rect(cw, ch, model.login_verify)) {
-                return UiHit::LoginClose;
-            }
-            let (qx, qy, qw, qh) = login_modal_rect(cw, ch, model.login_verify);
-            if mx >= qx && mx <= qx + qw && my >= qy && my <= qy + qh {
-                return UiHit::LoginSwallow;
-            }
-            return UiHit::LoginMask;
+    }
+    // 登录弹窗也绘制在全屏内容之上：全屏打开登录时关闭/刷新同样要可点，且不穿透到底层视频控件。
+    if model.login_modal {
+        if in_r(login_close_rect(cw, ch, model.login_verify)) {
+            return UiHit::LoginClose;
         }
+        if !model.login_verify {
+            if in_r(login_refresh_rect(cw, ch)) {
+                return UiHit::LoginRefresh;
+            }
+            // 直接点击二维码方砖也可刷新（显式点击，2.5s 防连点防抖）。
+            if in_r(login_qr_tile_rect(cw, ch)) {
+                return UiHit::LoginRefresh;
+            }
+        }
+        let (qx, qy, qw, qh) = login_modal_rect(cw, ch, model.login_verify);
+        if mx >= qx && mx <= qx + qw && my >= qy && my <= qy + qh {
+            return UiHit::LoginSwallow;
+        }
+        return UiHit::LoginMask;
     }
     // 1.0.61：设置中心模态弹窗（960×700）优先于一切业务层与浮层；遮罩吞掉其余点击。
     if !model.fullscreen && model.settings_open && !model.login_modal && !model.help_open {
         let lay = settings_layout(cw, ch, &model.settings);
+        // 「查看本版更新」/ 通知点击的更新内容面板：最顶层，点面板外或关闭按钮都关闭。
+        if model.settings.update.notes_open {
+            let (nx, ny, nw, nh) = settings_update_notes_rect(cw, ch);
+            if in_r((nx + nw - 48.0, ny + 15.0, 30.0, 30.0)) {
+                return UiHit::SettingsNotesClose;
+            }
+            if in_r((nx, ny, nw, nh)) {
+                return UiHit::SettingsNotesSwallow;
+            }
+            return UiHit::SettingsNotesMask;
+        }
         if let Some(cf) = model.settings.confirm {
             let _ = cf;
             let (ok, cancel) = settings_confirm_buttons(cw, ch);
@@ -5889,6 +6074,12 @@ struct Icons {
     key: d2d::ID2D1PathGeometry,
     info: d2d::ID2D1PathGeometry,
     chev_right: d2d::ID2D1PathGeometry,
+    // 设置 → 更新页图标（下载 / 时钟 / 文档 / 地球 / 上下箭头）
+    download: d2d::ID2D1PathGeometry,
+    clock: d2d::ID2D1PathGeometry,
+    doc: d2d::ID2D1PathGeometry,
+    globe: d2d::ID2D1PathGeometry,
+    swap: d2d::ID2D1PathGeometry,
     stroke: d2d::ID2D1StrokeStyle,
 }
 
@@ -6268,6 +6459,74 @@ const SPARKLE: &[Seg] = &[
     Seg::C(7.6, 11.2, 11.2, 7.6, 12.0, 2.2),
     Seg::Z,
 ];
+/// 设置 → 更新页图标（24×24 线性图标，与现有图标同笔画）。
+const S_DOWNLOAD: &[Seg] = &[
+    Seg::M(12.0, 3.6),
+    Seg::L(12.0, 14.6),
+    Seg::M(7.6, 10.4),
+    Seg::L(12.0, 14.8),
+    Seg::L(16.4, 10.4),
+    Seg::M(4.6, 16.8),
+    Seg::L(4.6, 19.6),
+    Seg::L(19.4, 19.6),
+    Seg::L(19.4, 16.8),
+];
+const S_CLOCK: &[Seg] = &[
+    Seg::M(12.0, 3.4),
+    Seg::C(16.7, 3.4, 20.6, 7.3, 20.6, 12.0),
+    Seg::C(20.6, 16.7, 16.7, 20.6, 12.0, 20.6),
+    Seg::C(7.3, 20.6, 3.4, 16.7, 3.4, 12.0),
+    Seg::C(3.4, 7.3, 7.3, 3.4, 12.0, 3.4),
+    Seg::Z,
+    Seg::M(12.0, 7.2),
+    Seg::L(12.0, 12.2),
+    Seg::L(15.7, 14.3),
+];
+const S_DOC: &[Seg] = &[
+    Seg::M(6.2, 3.6),
+    Seg::L(14.4, 3.6),
+    Seg::L(18.4, 7.6),
+    Seg::L(18.4, 20.4),
+    Seg::L(6.2, 20.4),
+    Seg::Z,
+    Seg::M(14.4, 3.6),
+    Seg::L(14.4, 7.6),
+    Seg::L(18.4, 7.6),
+    Seg::M(9.0, 12.0),
+    Seg::L(15.6, 12.0),
+    Seg::M(9.0, 15.5),
+    Seg::L(15.6, 15.5),
+    Seg::M(9.0, 8.8),
+    Seg::L(11.3, 8.8),
+];
+const S_GLOBE: &[Seg] = &[
+    Seg::M(12.0, 3.4),
+    Seg::C(16.7, 3.4, 20.6, 7.3, 20.6, 12.0),
+    Seg::C(20.6, 16.7, 16.7, 20.6, 12.0, 20.6),
+    Seg::C(7.3, 20.6, 3.4, 16.7, 3.4, 12.0),
+    Seg::C(3.4, 7.3, 7.3, 3.4, 12.0, 3.4),
+    Seg::Z,
+    Seg::M(3.7, 12.0),
+    Seg::L(20.3, 12.0),
+    Seg::M(12.0, 3.4),
+    Seg::C(14.8, 6.0, 15.6, 9.0, 15.6, 12.0),
+    Seg::C(15.6, 15.0, 14.8, 18.0, 12.0, 20.6),
+    Seg::M(12.0, 3.4),
+    Seg::C(9.2, 6.0, 8.4, 9.0, 8.4, 12.0),
+    Seg::C(8.4, 15.0, 9.2, 18.0, 12.0, 20.6),
+];
+const S_SWAP: &[Seg] = &[
+    Seg::M(8.0, 4.0),
+    Seg::L(8.0, 19.6),
+    Seg::M(4.4, 7.6),
+    Seg::L(8.0, 4.0),
+    Seg::L(11.6, 7.6),
+    Seg::M(16.0, 20.0),
+    Seg::L(16.0, 4.4),
+    Seg::M(12.4, 16.4),
+    Seg::L(16.0, 20.0),
+    Seg::L(19.6, 16.4),
+];
 
 impl Icons {
     unsafe fn new(ctx: &d2d::ID2D1DeviceContext) -> Icons {
@@ -6333,6 +6592,11 @@ impl Icons {
             key: build_geom(&factory, S_KEY, false),
             info: build_geom(&factory, S_INFO, false),
             chev_right: build_geom(&factory, S_CHEV_RIGHT, false),
+            download: build_geom(&factory, S_DOWNLOAD, false),
+            clock: build_geom(&factory, S_CLOCK, false),
+            doc: build_geom(&factory, S_DOC, false),
+            globe: build_geom(&factory, S_GLOBE, false),
+            swap: build_geom(&factory, S_SWAP, false),
             stroke,
         }
     }
@@ -9090,6 +9354,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             | UiHit::ShareSwallow
             | UiHit::CtxSwallow
             | UiHit::SettingsSwallow
+            | UiHit::SettingsNotesSwallow
             | UiHit::DmMenuSwallow
             | UiHit::SearchSwallow
             | UiHit::FollowLiveSwallow
@@ -10871,14 +11136,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let side_w = SETTINGS_SIDE_W.min((mw * 0.32).max(150.0));
         self.fill_r(mx + side_w, my + 1.0, 1.0, mh - 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
         self.text("设置", 21.0, 700, 0, 1, false, mx + 24.0, my + 22.0, side_w - 40.0, 30.0, &t0);
-        let tab_icons: [&d2d::ID2D1PathGeometry; 5] = [
+        let tab_icons: [&d2d::ID2D1PathGeometry; SETTINGS_TAB_COUNT] = [
             &self.icons.gear,
             &self.icons.playc,
             &self.icons.db,
             &self.icons.key,
             &self.icons.info,
+            &self.icons.download,
         ];
-        for i in 0..5usize {
+        for i in 0..SETTINGS_TAB_COUNT {
             let r = match find(SettingsHit::Tab(i as u8)) {
                 Some(r) => r,
                 None => continue,
@@ -10919,7 +11185,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
 
         // 4) Tab 头部（固定，不随内容滚动）
-        let tab = s.tab.min(4) as usize;
+        let tab = s.tab.min(SETTINGS_TAB_MAX) as usize;
         self.text(SETTINGS_TAB_NAMES[tab], 20.0, 600, 0, 1, false, bx, my + 22.0, bw - 56.0, 30.0, &t0);
         self.text(SETTINGS_TAB_SUBS[tab], 12.5, 400, 0, 1, false, bx, my + 52.0, bw - 56.0, 18.0, &t2);
 
@@ -11566,7 +11832,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.text("保存修改", 13.0, 600, 1, 1, false, save_r.0, save_r.1, save_r.2, save_r.3, &white);
                 let _ = fy;
             }
-            _ => {
+            4 => {
                 // ---- 关于 Rustreel ----
                 // 只保留：rustreel 字标、版本号、免责声明、版本信息卡片
                 // （去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口三项）
@@ -11598,6 +11864,182 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let cp = find(SettingsHit::Button(ST_BTN_COPY_VERSION)).unwrap_or((right - 16.0 - ST_ACTION_W, sy(g0) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                 draw_pill(cp, "复制", true);
                 self.text(s.version, 12.5, 500, 2, 1, false, cp.0 - 8.0 - 64.0, sy(g0), 64.0, ST_ROW_H, &t1);
+
+                // 「问题反馈」卡片：诊断日志（不与「更新」放在一起；点击后在桌面生成日志并复制）
+                const DIAG_H: f32 = 72.0;
+                let g1 = g0 + ST_ROW_H + 12.0;
+                group(g1, DIAG_H, &[DIAG_H]);
+                row_text(
+                    g1,
+                    DIAG_H,
+                    "问题反馈",
+                    "遇到闪退、黑屏、卡顿或更新失败等问题时，点击右侧「诊断日志」：会在桌面生成一份已自动脱敏的诊断文本并复制到剪贴板，可直接粘贴到 GitHub Issue 反馈。",
+                    104.0,
+                    false,
+                    true,
+                );
+                let dp = find(SettingsHit::Button(ST_BTN_DIAGNOSTIC)).unwrap_or((
+                    right - 16.0 - ST_ACTION_W,
+                    sy(g1) + (DIAG_H - ST_ACTION_H) * 0.5,
+                    ST_ACTION_W,
+                    ST_ACTION_H,
+                ));
+                draw_pill(dp, "诊断日志", true);
+            }
+            _ => {
+                // ---- 更新 ----
+                // 每项独立圆角卡片：左侧图标 + 标题/说明，右侧按钮 / 开关 / 下拉。
+                let u = &s.update;
+                let upd_card = |y: f32,
+                                h: f32,
+                                icon: &d2d::ID2D1PathGeometry,
+                                title: &str,
+                                desc: &str,
+                                desc_h: f32,
+                                reserve: f32| {
+                    self.fill_rr(bx, y, bw, h, 12.0, &card);
+                    stroke_rr(bx + 0.5, y + 0.5, bw - 1.0, h - 1.0, 12.0, &card_edge, 1.0);
+                    let ic = 22.0f32;
+                    self.icon(icon, bx + 18.0, y + (h - ic) * 0.5, ic, &t1, 1.55);
+                    let tx = bx + 56.0;
+                    let tw = (bw - 56.0 - reserve - 12.0).max(120.0);
+                    self.text(title, 14.5, 600, 0, 0, false, tx, y + 11.0, tw, 21.0, &t0);
+                    self.text(desc, 11.8, 400, 0, 0, true, tx, y + 33.0, tw, desc_h, &t2);
+                };
+
+                // 1) 状态卡
+                let sy0 = sy(0.0);
+                let status_h = UPDATE_CARD_STATUS_H;
+                self.fill_rr(bx, sy0, bw, status_h, 12.0, &card);
+                stroke_rr(bx + 0.5, sy0 + 0.5, bw - 1.0, status_h - 1.0, 12.0, &card_edge, 1.0);
+                self.icon(&self.icons.download, bx + 18.0, sy0 + 20.0, 22.0, &t1, 1.55);
+                let tx = bx + 56.0;
+                let tw = (bw - 56.0 - 96.0 - 16.0 - 12.0).max(180.0);
+                let title = match u.status {
+                    1 => String::from("正在检查更新…"),
+                    2 => String::from("已是最新版本"),
+                    3 => format!("发现新版本 {}", u.new_version),
+                    4 => format!("正在下载新版本 {}", u.new_version),
+                    5 => format!("新版本 {} 已就绪", u.new_version),
+                    6 => String::from("检查更新失败"),
+                    _ => String::from("检查更新"),
+                };
+                let cur_line = format!(
+                    "当前版本 {} · {}",
+                    s.version,
+                    crate::updater::CHANNEL_LABELS[(u.channel as usize).min(1)]
+                );
+                let last_time = crate::updater::fmt_local_mmdd_hhmm(u.last_check_ts);
+                let last_line = if last_time.is_empty() {
+                    String::from("尚未检查更新。")
+                } else {
+                    format!("上次检查：{}，来自 {}。", last_time, u.source_text)
+                };
+                let detail = match u.status {
+                    0 => String::from("点击右侧按钮检查新版本。"),
+                    1 => String::from("正在连接 GitHub 获取最新发布信息…"),
+                    3 => {
+                        if !u.error_text.is_empty() {
+                            format!("下载未完成：{}", u.error_text.chars().take(40).collect::<String>())
+                        } else {
+                            String::from("新版本将在后台下载，安装前需手动确认。")
+                        }
+                    }
+                    4 => {
+                        if u.speed_text.is_empty() {
+                            format!("正在下载… {}%", u.progress)
+                        } else {
+                            format!("{} · {}%", u.speed_text, u.progress)
+                        }
+                    }
+                    5 => String::from("下载完成并通过 SHA-256 校验，点击右侧按钮安装。"),
+                    6 => {
+                        let e: String = u.error_text.chars().take(40).collect();
+                        if e.is_empty() {
+                            String::from("请检查网络后重试。")
+                        } else {
+                            e
+                        }
+                    }
+                    _ => String::new(),
+                };
+                self.text(&title, 16.0, 600, 0, 0, false, tx, sy0 + 12.0, tw, 22.0, &t0);
+                self.text(&cur_line, 12.0, 400, 0, 0, false, tx, sy0 + 36.0, tw, 16.0, &t1);
+                self.text(&last_line, 11.5, 400, 0, 0, false, tx, sy0 + 54.0, tw, 16.0, &t2);
+                let dcol = if u.status == 6 { &red } else { &t2 };
+                self.text(&detail, 11.5, 400, 0, 0, false, tx, sy0 + 72.0, tw, 16.0, dcol);
+                if u.status == 4 || u.status == 5 {
+                    let bar_y = sy0 + status_h - 12.0;
+                    let bar_w = (bw - 56.0 - 16.0).max(40.0);
+                    self.fill_rr(tx, bar_y, bar_w, 4.0, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.08));
+                    let pct = if u.status == 5 { 1.0 } else { (u.progress.min(100) as f32) / 100.0 };
+                    if pct > 0.0 {
+                        self.fill_rr(tx, bar_y, (bar_w * pct).max(4.0), 4.0, 2.0, &red);
+                    }
+                }
+                if let Some(r) = find(SettingsHit::Button(ST_BTN_UPDATE_CHECK)) {
+                    let enabled = matches!(u.status, 0 | 2 | 3 | 5 | 6);
+                    let label = match u.status {
+                        1 => "检查中…",
+                        3 => "下载更新",
+                        4 => "下载中…",
+                        5 => "安装更新",
+                        _ => "检查更新",
+                    };
+                    if u.status == 5 {
+                        draw_primary(r, label, true);
+                    } else {
+                        draw_pill(r, label, enabled);
+                    }
+                }
+
+                // 2) 自动检查更新
+                let mut y = UPDATE_CARD_STATUS_H + UPDATE_CARD_GAP;
+                upd_card(sy(y), UPDATE_CARD_ONE_LINE_H, &self.icons.clock, "自动检查更新", "每天检查一次，新版本在后台下载，安装前需手动确认。", 18.0, ST_TOG_HIT_W + 18.0);
+                if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_AUTOCHECK)) {
+                    draw_toggle(r, u.auto_check, true);
+                }
+                y += UPDATE_CARD_ONE_LINE_H + UPDATE_CARD_GAP;
+
+                // 3) 有新版本时发送通知
+                upd_card(sy(y), UPDATE_CARD_TWO_LINE_H, &self.icons.bell, "有新版本时发送通知", "窗口隐藏在托盘或未处于前台时，通过 Windows 通知提示新版本，单击通知可查看更新内容。关闭后仅在窗口中提示。", 38.0, ST_TOG_HIT_W + 18.0);
+                if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_UPDATE_NOTIFY)) {
+                    draw_toggle(r, u.notify, true);
+                }
+                y += UPDATE_CARD_TWO_LINE_H + UPDATE_CARD_GAP;
+
+                // 4) 更新后显示更新内容
+                upd_card(sy(y), UPDATE_CARD_ONE_LINE_H, &self.icons.doc, "更新后显示更新内容", "关闭后仅在右下角提示已更新。", 18.0, ST_TOG_HIT_W + 10.0 + 96.0 + 18.0);
+                if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_WHATS_NEW)) {
+                    draw_toggle(r, u.show_whats_new, true);
+                }
+                if let Some(r) = find(SettingsHit::Button(ST_BTN_WHATS_NEW)) {
+                    draw_pill(r, "查看本版更新", true);
+                }
+                y += UPDATE_CARD_ONE_LINE_H + UPDATE_CARD_GAP;
+
+                // 5) 更新通道
+                upd_card(sy(y), UPDATE_CARD_TWO_LINE_H, &self.icons.sparkle, "更新通道", "测试版提前提供新功能，稳定性可能不及稳定版。由测试版切换到稳定版后，需等到稳定版的版本号高于当前版本时才会更新。", 38.0, 116.0 + 20.0);
+                if let Some(r) = find(SettingsHit::Dropdown(ST_DD_CHANNEL)) {
+                    let ch = crate::updater::CHANNEL_LABELS[(u.channel as usize).min(1)];
+                    draw_dd(r, ch, s.dropdown == ST_DD_CHANNEL, true);
+                }
+                y += UPDATE_CARD_TWO_LINE_H + UPDATE_CARD_GAP;
+
+                // 6) 下载线路
+                upd_card(sy(y), UPDATE_CARD_TWO_LINE_H, &self.icons.globe, "下载线路", "加速代理由第三方提供，可获知本机的 IP 地址及所下载的文件；安装包须通过 SHA-256 与版本号校验。", 38.0, 250.0 + 20.0);
+                if let Some(r) = find(SettingsHit::Dropdown(ST_DD_ROUTE)) {
+                    let rt = crate::updater::ROUTE_LABELS[(u.route as usize).min(3)];
+                    draw_dd(r, rt, s.dropdown == ST_DD_ROUTE, true);
+                }
+                y += UPDATE_CARD_TWO_LINE_H + UPDATE_CARD_GAP;
+
+                // 7) 加速代理
+                upd_card(sy(y), UPDATE_CARD_ONE_LINE_H, &self.icons.swap, "加速代理", "GitHub 和官方镜像均连接失败时，依次尝试此代理和其他内置代理。", 18.0, 150.0 + 20.0);
+                if let Some(r) = find(SettingsHit::Dropdown(ST_DD_PROXY)) {
+                    let px = crate::updater::ACCEL_PROXY_LABELS[(u.proxy as usize).min(1)];
+                    draw_dd(r, px, s.dropdown == ST_DD_PROXY, true);
+                }
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
@@ -11645,6 +12087,50 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.fill_rr(cr.0, cr.1, cr.2, cr.3, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if chot { 0.14 } else { 0.08 }));
             self.text("取消", 13.0, 500, 1, 1, false, cr.0, cr.1, cr.2, cr.3, &t0);
             draw_primary(okr, cf.ok_label, true);
+        }
+
+        // 9) 更新内容面板（最顶层）：查看本版更新 / 更新后自动展示 / 单击更新通知
+        if s.update.notes_open {
+            self.fill_r(0.0, 0.0, cw, ch, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.55));
+            let (nx, ny, nw, nh) = settings_update_notes_rect(cw, ch);
+            self.fill_rr(nx, ny + 8.0, nw, nh, 16.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.60));
+            self.fill_rr(nx, ny, nw, nh, 16.0, &solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 51.0 / 255.0, 1.0));
+            stroke_rr(nx + 0.5, ny + 0.5, nw - 1.0, nh - 1.0, 16.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.09), 1.0);
+            self.text(s.update.notes_title, 17.0, 600, 0, 1, false, nx + 24.0, ny + 16.0, nw - 84.0, 30.0, &t0);
+            let close_r = (nx + nw - 48.0, ny + 15.0, 30.0, 30.0);
+            if hover(model.mouse, close_r) {
+                self.fill_circle(close_r.0 + 15.0, close_r.1 + 15.0, 15.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.09));
+            }
+            self.icon(&self.icons.close, close_r.0 + 7.0, close_r.1 + 7.0, 16.0, &t1, 1.6);
+            self.fill_r(nx + 24.0, ny + 58.0, nw - 48.0, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.07));
+            let nclip = d2dc::D2D_RECT_F { left: nx + 4.0, top: ny + 66.0, right: nx + nw - 4.0, bottom: ny + nh - 12.0 };
+            let _ = self.ctx.PushAxisAlignedClip(&nclip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+            if s.update.notes_loading {
+                self.text("正在加载更新内容…", 13.0, 400, 0, 0, false, nx + 26.0, ny + 78.0, nw - 52.0, 24.0, &t1);
+            } else {
+                let body_raw = if s.update.notes_body.trim().is_empty() {
+                    "暂无更新说明。"
+                } else {
+                    s.update.notes_body
+                };
+                let body_clean = crate::updater::plain_notes(body_raw);
+                let body_y = ny + 76.0 - s.update.notes_scroll.max(0.0);
+                self.text(&body_clean, 12.8, 400, 0, 0, true, nx + 26.0, body_y, nw - 52.0, (nh - 96.0 + s.update.notes_scroll.max(0.0)).max(60.0), &t1);
+                // 内容超出时右侧显示细滚动条 + 底部提示
+                let avail = (nh - 96.0).max(60.0);
+                let total_h = settings_update_notes_text_h(&body_clean, nw - 52.0);
+                if total_h > avail + 2.0 {
+                    let track_x = nx + nw - 14.0;
+                    let track_y = ny + 68.0;
+                    let track_h = nh - 80.0;
+                    self.fill_rr(track_x, track_y, 4.0, track_h, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                    let thumb_h = (track_h * avail / total_h).clamp(24.0, track_h);
+                    let max_scroll = (total_h - avail).max(1.0);
+                    let t = (s.update.notes_scroll / max_scroll).clamp(0.0, 1.0);
+                    self.fill_rr(track_x, track_y + (track_h - thumb_h) * t, 4.0, thumb_h, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.22));
+                }
+            }
+            let _ = self.ctx.PopAxisAlignedClip();
         }
     }
 
@@ -12273,19 +12759,17 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
 
         // Compact native QR panel. Only the official QR code is drawn here; the hidden WebView2
         // supplies the code/status from Douyin's real login page.
-        let tile = ((mw - 96.0).min(mh - LOGIN_HEADER_H - 196.0)).clamp(140.0, 264.0);
-        let tx = mx + (mw - tile) * 0.5;
-        let ty = my + LOGIN_HEADER_H + 16.0;
+        let (tx, ty, tile, _) = login_qr_tile_rect(cw, ch);
         self.fill_rr(tx - 1.0, ty - 1.0, tile + 2.0, tile + 2.0, 17.0, &line);
         self.fill_rr(tx, ty, tile, tile, 16.0, &white);
         if let Some((key, w, h, px)) = model.login_qr {
             let qs = (tile - 26.0).max(120.0);
             let qx = tx + (tile - qs) * 0.5;
             let qy = ty + (tile - qs) * 0.5;
-            let op = if model.login_qr_scanned { 0.20 } else { 1.0 };
+            let op = if model.login_qr_scanned { 0.20 } else if model.login_qr_expired { 0.14 } else { 1.0 };
             self.draw_qr_bitmap(key, w, h, px, qx, qy, qs, op);
         } else {
-            let msg = if model.login_status_bad { "二维码不可用" } else { "正在加载二维码…" };
+            let msg = if model.login_status_bad { "二维码不可用" } else if model.login_qr_expired { "二维码已过期" } else { "正在加载二维码…" };
             self.text(
                 msg,
                 14.0,
@@ -12300,13 +12784,27 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if model.login_status_bad { &self.pal.red } else { &ink_weak },
             );
         }
+
+        // 过期遮罩：复刻官方「二维码失效 / 点击刷新」双层提示，点击二维码本体或下方按钮均可刷新。
+        if model.login_qr_expired && !model.login_qr_scanned {
+            let bw0 = tile - 28.0;
+            let bx0 = tx + (tile - bw0) * 0.5;
+            let by0 = ty + (tile - 82.0) * 0.5;
+            self.fill_rr(bx0 - 1.0, by0 - 1.0, bw0 + 2.0, 84.0, 11.0, &line);
+            self.fill_rr(bx0, by0, bw0, 82.0, 10.0, &white);
+            self.text("二维码已过期", 15.5, 600, 1, 1, false, bx0, by0 + 10.0, bw0, 30.0, &ink);
+            self.text("点击刷新", 13.0, 600, 1, 1, false, bx0, by0 + 44.0, bw0, 24.0, &self.pal.red);
+        }
+
+        let btn_r = login_refresh_rect(cw, ch);
         let hint_h = 30.0;
-        let sy = ty + tile + 12.0;
-        let sh = (my + mh - hint_h - 10.0 - sy).max(36.0);
-        let sx = mx + 28.0;
-        let sw = (mw - 56.0).max(120.0);
-        let mut ss = 14.5f32;
-        while ss > 10.5 && wrap_lines(status, ss, sw) > 4 {
+        let _ = hint_h;
+        let sy = ty + tile + 10.0;
+        let sh = (btn_r.1 - 8.0 - sy).max(24.0);
+        let sx = mx + 24.0;
+        let sw = (mw - 48.0).max(120.0);
+        let mut ss = 14.0f32;
+        while ss > 10.5 && wrap_lines(status, ss, sw) > 2 {
             ss -= 0.5;
         }
         self.text(
@@ -12328,6 +12826,20 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             sh,
             scol,
         );
+
+        // 「刷新二维码」主按钮：品牌红胶囊 + hover 亮层 + 手型光标（hit_clickable 默认 true）。
+        let (bx, by, bw, bh) = btn_r;
+        let hov = self.hov_hit == UiHit::LoginRefresh;
+        if !model.login_qr_expired {
+            self.fill_rr(bx - 1.0, by - 1.0, bw + 2.0, bh + 2.0, 18.0, &self.pal.red);
+        }
+        self.fill_rr(bx, by, bw, bh, 17.0, &self.pal.red);
+        if hov {
+            // pal.hover 为半透明白色，叠在品牌红上形成自然提亮反馈。
+            self.fill_rr(bx, by, bw, bh, 17.0, &self.pal.hover);
+        }
+        self.text("刷新二维码", 13.5, 600, 1, 1, false, bx, by, bw, bh, &white);
+
         self.text(
             "登录后可使用点赞、评论、关注和收藏",
             12.0,
@@ -12336,13 +12848,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             1,
             false,
             mx + 20.0,
-            my + mh - hint_h - 4.0,
+            my + mh - 30.0 - 4.0,
             mw - 40.0,
             20.0,
             &ink_weak,
         );
     }
-
     unsafe fn draw_body(&self, model: &UiModel, cw: f32, ch: f32, skip_dynamic: bool) {
 if model.splash {
             // Rustreel 启动页：黑底居中艺术字 + 版本号小字，接管整帧（不画常规 UI 骨架）。
@@ -15728,6 +16239,7 @@ mod comment_layout_tests {
             cas_level: 0, deband: 0, download_quality: 0, target_opts: &opts, interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
+            update: SettingsUpdateUi::default(),
         };
         assert_eq!(settings_dd_selected(&s, ST_DD_TARGET), 3);
         assert_eq!(settings_dd_options(&s, ST_DD_TARGET).len(), 4);
@@ -15758,7 +16270,7 @@ mod comment_layout_tests {
             cas_level: 0, deband: 0, download_quality: 0, target_opts: &[], interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
-            comment_avatar: 1, rail_item: 1,
+            comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
         };
         let s_open = SettingsUi { font_group_collapsed: false, ..base_s };
         let s_fold = SettingsUi { font_group_collapsed: true, scroll: 9999.0, ..base_s };
@@ -15799,6 +16311,7 @@ mod comment_layout_tests {
             target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
             font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
             font_group_collapsed: true, comment_avatar: 1, rail_item: 1,
+            update: SettingsUpdateUi::default(),
         };
         // 播放页：所有下拉框统一 ST_DD_W×ST_DD_H，所有开关命中区统一 40×24
         let l = settings_layout(1440.0, 900.0, &base_s);
@@ -15854,9 +16367,81 @@ mod comment_layout_tests {
         let l4 = settings_layout(1440.0, 900.0, &s4);
         let has_btn = |lay: &SettingsLayout, id: u8| lay.elems.iter().any(|e| e.hit == SettingsHit::Button(id));
         assert!(has_btn(&l4, ST_BTN_COPY_VERSION));
+        assert!(has_btn(&l4, ST_BTN_DIAGNOSTIC));
         assert!(!has_btn(&l4, ST_BTN_OPEN_STATE_DIR));
+        // 诊断日志只在关于页（tab 4），不在更新页（tab 5）
+        let s5 = SettingsUi { tab: 5, ..base_s };
+        let l5 = settings_layout(1440.0, 900.0, &s5);
+        assert!(!has_btn(&l5, ST_BTN_DIAGNOSTIC));
+        // 关于页两个按钮热区互不重叠
+        let hits: Vec<_> = l4.elems.iter().filter(|e| matches!(e.hit, SettingsHit::Button(ST_BTN_COPY_VERSION) | SettingsHit::Button(ST_BTN_DIAGNOSTIC))).collect();
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].rect.1 + hits[0].rect.3 <= hits[1].rect.1 + 0.01);
         assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_KEYS)));
         assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_STORAGE)));
+    }
+
+    #[test]
+    fn settings_update_tab_layout_fits_and_wires_controls() {
+        let cache = SettingsCacheUi {
+            rows: Vec::new(), total_clearable: 0, session_bytes: 0, search_history_count: 0,
+            reports_count: 0, downloads_count: 0, downloads_bytes: 0,
+            cache_dir: String::new(), downloads_dir: String::new(),
+        };
+        let base_s = SettingsUi {
+            tab: 5, scroll: 0.0, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
+            cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
+            remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
+            interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
+            cas_level: 0, deband: 0, download_quality: 0, target_opts: &[], interp_out_text: "",
+            version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
+            font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
+            comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
+        };
+        let l = settings_layout(1440.0, 900.0, &base_s);
+        assert!(l.content_h <= 598.0 + 0.01, "更新页总高 {} 超出内容区 598（首次打开不应出现滚动条）", l.content_h);
+        let has = |hit: SettingsHit| l.elems.iter().any(|e| e.hit == hit);
+        assert!(has(SettingsHit::Button(ST_BTN_UPDATE_CHECK)));
+        assert!(has(SettingsHit::Button(ST_BTN_WHATS_NEW)));
+        assert!(has(SettingsHit::Toggle(ST_TOGGLE_AUTOCHECK)));
+        assert!(has(SettingsHit::Toggle(ST_TOGGLE_UPDATE_NOTIFY)));
+        assert!(has(SettingsHit::Toggle(ST_TOGGLE_WHATS_NEW)));
+        assert!(has(SettingsHit::Dropdown(ST_DD_CHANNEL)));
+        assert!(has(SettingsHit::Dropdown(ST_DD_ROUTE)));
+        assert!(has(SettingsHit::Dropdown(ST_DD_PROXY)));
+        for i in 0..SETTINGS_TAB_COUNT as u8 {
+            assert!(has(SettingsHit::Tab(i)), "缺少第 {} 个侧栏 Tab 热区", i);
+        }
+        let upd = SettingsUpdateUi { channel: 1, route: 2, proxy: 1, ..SettingsUpdateUi::default() };
+        let s2 = SettingsUi { update: upd, ..base_s };
+        assert_eq!(settings_dd_selected(&s2, ST_DD_CHANNEL), 1);
+        assert_eq!(settings_dd_selected(&s2, ST_DD_ROUTE), 2);
+        assert_eq!(settings_dd_selected(&s2, ST_DD_PROXY), 1);
+        assert_eq!(settings_dd_options(&s2, ST_DD_CHANNEL).len(), 2);
+        assert_eq!(settings_dd_options(&s2, ST_DD_ROUTE).len(), 4);
+        assert_eq!(settings_dd_options(&s2, ST_DD_PROXY).len(), crate::updater::ACCEL_PROXIES.len());
+        // 各卡片命中矩形互不重叠（状态按钮 / 开关 / 下拉）
+        let mut rects: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for e in &l.elems {
+            if matches!(
+                e.hit,
+                SettingsHit::Button(ST_BTN_UPDATE_CHECK)
+                    | SettingsHit::Button(ST_BTN_WHATS_NEW)
+                    | SettingsHit::Toggle(ST_TOGGLE_AUTOCHECK)
+                    | SettingsHit::Toggle(ST_TOGGLE_UPDATE_NOTIFY)
+                    | SettingsHit::Toggle(ST_TOGGLE_WHATS_NEW)
+                    | SettingsHit::Dropdown(ST_DD_CHANNEL)
+                    | SettingsHit::Dropdown(ST_DD_ROUTE)
+                    | SettingsHit::Dropdown(ST_DD_PROXY)
+            ) {
+                for r in &rects {
+                    let overlap = e.rect.0 < r.0 + r.2 && e.rect.0 + e.rect.2 > r.0 && e.rect.1 < r.1 + r.3 && e.rect.1 + e.rect.3 > r.1;
+                    assert!(!overlap, "更新页控件热区重叠: {:?} vs {:?}", e.rect, r);
+                }
+                rects.push(e.rect);
+            }
+        }
+        assert_eq!(rects.len(), 8);
     }
 }
 
@@ -15911,6 +16496,28 @@ mod works_top_icon_tests {
             assert_eq!(immersive_top_account_msg_hit(cw, bx, by, comments_open, logged_in, false), None);
             let (qx, qy) = center(search_rect_ex(cw, logged_in, false));
             assert_eq!(immersive_top_account_msg_hit(cw, qx, qy, comments_open, logged_in, false), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod login_qr_card_tests {
+    use super::*;
+
+    #[test]
+    fn login_qr_refresh_button_and_tile_stay_inside_card_without_overlap() {
+        for (cw, ch) in [(1280.0, 800.0), (1600.0, 900.0), (1024.0, 700.0), (900.0, 640.0)] {
+            let (mx, my, mw, mh) = login_modal_rect(cw, ch, false);
+            let (tx, ty, tw, th) = login_qr_tile_rect(cw, ch);
+            let (bx, by, bw, bh) = login_refresh_rect(cw, ch);
+            let (cx, cy, cw_btn, ch_btn) = login_close_rect(cw, ch, false);
+
+            assert!(tx >= mx + 8.0 && tx + tw <= mx + mw - 8.0, "二维码横向越界 {}", cw);
+            assert!(ty >= my + LOGIN_HEADER_H && ty + th < my + mh, "二维码纵向越界 {}", ch);
+            assert!(bx >= mx + 8.0 && bx + bw <= mx + mw - 8.0, "刷新按钮横向越界 {}", cw);
+            assert!(by >= ty + th + 8.0, "刷新按钮不得压住二维码 {}", ch);
+            assert!(by + bh <= my + mh - 30.0, "刷新按钮不得压住底部提示 {}", ch);
+            assert!(cx + cw_btn <= mx + mw && cy >= my && cy + ch_btn < ty, "关闭按钮不得压住二维码");
         }
     }
 }

@@ -72,7 +72,7 @@ impl LoginSession {
         Some(LoginSession {
             cookies,
             nickname: v.get("nickname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            avatar_url: v.get("avatar_url").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            avatar_url: crate::imgcache::canonical_avatar_url(v.get("avatar_url").and_then(|x| x.as_str()).unwrap_or("")),
             unique_id: v.get("unique_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             uid: v.get("uid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             saved_unix: v.get("saved_unix").and_then(|x| x.as_i64()).unwrap_or(0),
@@ -535,7 +535,11 @@ pub fn load_session(state_dir: &Path) -> Option<LoginSession> {
 
 pub fn save_session(state_dir: &Path, sess: &LoginSession) -> Result<(), String> {
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
-    let plain = sess.to_json();
+    let mut j: Value = serde_json::from_str(&sess.to_json()).map_err(|e| e.to_string())?;
+    if let Some(obj) = j.as_object_mut() {
+        obj.insert("avatar_url".to_string(), Value::String(crate::imgcache::canonical_avatar_url(&sess.avatar_url)));
+    }
+    let plain = serde_json::to_string(&j).map_err(|e| e.to_string())?;
     let cipher = dpapi_protect(plain.as_bytes())?;
     let mut blob = Vec::with_capacity(LOGIN_DPAPI_MAGIC.len() + cipher.len());
     blob.extend_from_slice(LOGIN_DPAPI_MAGIC);
@@ -610,14 +614,17 @@ pub fn fetch_profile(cookies: &[(String, String)]) -> Result<ProfileInfo, String
     if nickname.is_empty() {
         return Err("profile returned empty nickname".to_string());
     }
-    let avatar_url = u
-        .get("avatar_thumb")
-        .and_then(|a| a.get("url_list"))
-        .and_then(|a| a.as_array())
-        .and_then(|a| a.first())
-        .and_then(|x| x.as_str())
-        .unwrap_or("")
-        .to_string();
+    let pick_avatar = |key: &str| -> Option<&str> {
+        u.get(key)
+            .and_then(|a| a.get("url_list"))
+            .and_then(|a| a.as_array())
+            .and_then(|arr| arr.iter().filter_map(|x| x.as_str()).find(|s| !s.is_empty()))
+    };
+    let avatar_url = pick_avatar("avatar_thumb")
+        .or_else(|| pick_avatar("avatar_medium"))
+        .or_else(|| pick_avatar("avatar_larger"))
+        .map(crate::imgcache::canonical_avatar_url)
+        .unwrap_or_default();
     let unique_id = u
         .get("unique_id")
         .and_then(|x| x.as_str())
@@ -632,6 +639,13 @@ pub fn fetch_profile(cookies: &[(String, String)]) -> Result<ProfileInfo, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_avatar_from_json_is_canonicalized_for_legacy_signed_urls() {
+        let s = r#"{"nickname":"u","avatar_url":"https://p3-pc-sign.douyinpic.com/aweme/100x100/aweme-avatar/hash123?x-expires=1800000000&x-signature=abc","cookies":[{"name":"sessionid","value":"x"}]}"#;
+        let sess = LoginSession::from_json(s).expect("valid session");
+        assert_eq!(sess.avatar_url, "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/hash123");
+    }
 
     #[test]
     fn merge_login_header_preserves_rotated_cookies_and_switches_accounts() {

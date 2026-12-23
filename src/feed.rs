@@ -2102,17 +2102,26 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
                     if status == 200 && !text.trim().is_empty() {
                         match serde_json::from_str::<Value>(&text) {
                             Ok(v) => {
-                                let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                                if code == 0 {
+                                let code = crate::write_queue::json_i64(&v, "status_code");
+                                let msg_txt = v.get("status_msg").or_else(|| v.get("statusMsg")).and_then(|x| x.as_str()).unwrap_or("");
+                                if code == Some(0) {
                                     return Ok(v);
                                 }
-                                let msg = if code == 8 || code == 4 {
-                                    format!("{} 用户未登录 status_code={} msg={}", path, code, v.get("status_msg").and_then(|x| x.as_str()).unwrap_or(""))
-                                } else {
-                                    format!("{} status_code={} msg={}", path, code, v.get("status_msg").and_then(|x| x.as_str()).unwrap_or(""))
-                                };
-                                // 已到达业务层并返回明确错误码：不盲重试。
-                                return Err(msg);
+                                match code {
+                                    None => (allow_net_retry, format!("{} missing status_code", path)),
+                                    Some(8) => return Err(format!("{} 用户未登录 status_code=8 msg={}", path, msg_txt)),
+                                    Some(4) => return Err(format!("{} 需要安全验证 status_code=4 msg={}", path, msg_txt)),
+                                    Some(c) => {
+                                        let msg = if c == 5 {
+                                            format!("{} status_code={} msg={} (param)", path, c, msg_txt)
+                                        } else {
+                                            format!("{} status_code={} msg={}", path, c, msg_txt)
+                                        };
+                                        // 同类开源实现 sendResult 对非 8 业务码重试：digg/collect 等目标态幂等接口（allow_net_retry=true）
+                                        // 遇到非零业务码最多重试 3 次；参数错误(5)与不可盲重试写接口直接返回。
+                                        (allow_net_retry && c != 5, msg)
+                                    }
+                                }
                             }
                             Err(e) => (allow_net_retry, format!("{} bad JSON: {}", path, e)),
                         }
@@ -3258,9 +3267,24 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
         if !self.has_login() { return Err("请先登录".into()); }
         let body = format!("aweme_id={}&item_type=0&type={}", query_escape(aweme_id), if on { 1 } else { 0 });
         let referer = format!("https://www.douyin.com/video/{}", aweme_id);
-        let v = self.post_write_signed("/aweme/v1/web/commit/item/digg/", "", &body, &referer)?;
-        let raw = serde_json::to_string(&v).unwrap_or_default();
-        crate::write_queue::parse_write_response(&crate::write_queue::WriteKind::VideoLike { aweme_id: aweme_id.to_string(), on }, &raw)
+        let kind = crate::write_queue::WriteKind::VideoLike { aweme_id: aweme_id.to_string(), on };
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            match self.post_write_signed("/aweme/v1/web/commit/item/digg/", "", &body, &referer) {
+                Ok(v) => {
+                    let raw = serde_json::to_string(&v).unwrap_or_default();
+                    match crate::write_queue::parse_write_response(&kind, &raw) {
+                        Ok(v) => return Ok(v),
+                        Err(e) => last_err = e, // 仅 parse_write_response 非硬错（如缺 is_digg）走到这里短退避重试；is_digg 取值不比对 on
+                    }
+                }
+                Err(e) => return Err(e), // post_write_signed 内部已区分 8/4/5 与网络重试，外层不再叠加放大风控
+            }
+            if attempt < 2 {
+                std::thread::sleep(Duration::from_millis(300 + 300 * (attempt as u64)));
+            }
+        }
+        Err(last_err)
     }
 
     pub fn action_collect(&mut self, aweme_id: &str, aweme_type: i64, on: bool) -> Result<Value, String> {

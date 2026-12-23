@@ -17,23 +17,72 @@ use windows::Win32::System::Com::{
 };
 use std::time::{Duration, Instant, SystemTime};
 
-/// 抖音 `*-sign.douyinpic.com` 签名 CDN 域对普通客户端 GET 会返回 403 防盗链拦截；
-/// 去掉 host 的 `-sign` 后缀并保留原 path+query（lk3s/x-signature）即可正常返回 200。
-/// 统一在入队前规范化，让请求 URL 与磁盘缓存 key 一致并直接命中可用 CDN。
-/// 规范化封面/头像 URL：只做 `http://` -> `https://` 升级，**绝不剥离 `-sign`**。
-/// 实测铁证（2026-12-23 实时接口）：接口下发的 `p3-pc-sign.douyinpic.com` / `p9-pc-sign.douyinpic.com`
-/// 原样返回 200；去掉 `-sign` 后 `p3-pc` 返回 403 `{"code":1004,"error":"domain forbidden"}`、
-/// `p9-pc` 公网 DNS 根本不存在（os error 11001）。旧版去 `-sign` 规则导致整排封面全灰。
-pub fn normalize_img_url(url: &str) -> String {
-    if let Some(rest) = url.strip_prefix("http://") {
+fn upgrade_https(url: &str) -> String {
+    let u = url.trim();
+    if let Some(rest) = u.strip_prefix("http://") {
         format!("https://{}", rest)
     } else {
-        url.to_string()
+        u.to_string()
     }
 }
 
-/// 按优先级构造同一封面的候选下载 URL（绝不跨 `p3`/`p9` 前缀替换，因为 CDN 域授权绑定前缀）。
+fn avatar_path_of(url: &str) -> Option<&str> {
+    let u = url.trim();
+    let rest = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://"))?;
+    let (host, tail) = rest.split_once('/')?;
+    if !host.to_ascii_lowercase().ends_with(".douyinpic.com") {
+        return None;
+    }
+    let path = tail.split('?').next().unwrap_or(tail).split('#').next().unwrap_or("");
+    if path.is_empty() || !path.to_ascii_lowercase().contains("avatar") {
+        return None;
+    }
+    Some(path)
+}
+
+/// 头像 URL 规范化：**严格只处理头像路径**（path 含 `avatar`），封面/图文路径绝不动 `-sign`。
+/// 头像 `-sign` 域 URL 带 `x-expires`/`x-signature`（实测约 48h 有效期），过期后必 403；
+/// 而同一头像 path 在非签名域 `p3-pc.douyinpic.com` 去掉 query 实测 HTTP 200 且字节与签名版完全一致。
+/// 统一收敛到无时效的 `p3-pc` 无 query URL，既解决重启后头像偶发不显示，又让磁盘缓存 key 不随签名轮换而失效。
+pub fn canonical_avatar_url(url: &str) -> String {
+    let u = upgrade_https(url);
+    if let Some(path) = avatar_path_of(&u) {
+        return format!("https://p3-pc.douyinpic.com/{}", path);
+    }
+    u
+}
+
+/// 规范化图片 URL：头像走 `canonical_avatar_url`（去时效签名）；封面只做 `http://` -> `https://`。
+/// 封面铁律保持不变：`p3-pc-sign` / `p9-pc-sign` 封面原样带 query 请求，去掉 `-sign` 会触发
+/// `code 1004 domain forbidden` 或 DNS 不存在（旧版去 `-sign` 规则曾导致整排封面全灰）。
+pub fn normalize_img_url(url: &str) -> String {
+    canonical_avatar_url(url)
+}
+
+/// 按优先级构造同一图片的候选下载 URL。
+/// 头像优先无 query 非签名域（`p3-pc` -> `p11` -> `p3` -> `p26`，均已实测 200），原签名 URL 仅作最后兜底；
+/// 封面绝不跨 `p3`/`p9` 前缀替换（CDN 域授权绑定前缀），保留原 `-pc` -> `-pc-sign` 原 query 备选。
 pub fn candidate_urls(url: &str) -> Vec<String> {
+    if avatar_path_of(url).is_some() {
+        let canon = normalize_img_url(url);
+        let path = canon.strip_prefix("https://p3-pc.douyinpic.com/").unwrap_or("");
+        let mut out = Vec::new();
+        for u in [
+            canon.clone(),
+            format!("https://p11.douyinpic.com/{}", path),
+            format!("https://p3.douyinpic.com/{}", path),
+            format!("https://p26.douyinpic.com/{}", path),
+        ] {
+            if !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        let orig = upgrade_https(url);
+        if orig != canon && orig.starts_with("https://") && !out.contains(&orig) {
+            out.push(orig);
+        }
+        return out;
+    }
     let canon = normalize_img_url(url);
     let mut out = vec![canon.clone()];
     if let Some(rest) = canon.strip_prefix("https://") {
@@ -342,6 +391,23 @@ fn in_fail_cooldown(st: &State, key: &str) -> bool {
     }
 }
 
+/// 当前头像是否正处于下载失败冷却期（供 `poll_profile_backfill` 在 URL 非空但加载失败时补拉新 URL）。
+pub fn avatar_recently_failed(url: &str) -> bool {
+    let canon = normalize_img_url(url);
+    if canon.is_empty() {
+        return false;
+    }
+    let Some(st) = ST.get() else { return false };
+    let key = format!("u:{}", canon);
+    match st.failed_at.lock() {
+        Ok(f) => f
+            .get(&key)
+            .map(|t| t.elapsed() < Duration::from_secs(FAIL_COOLDOWN_SECS))
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
 pub fn request(url: &str) -> Option<PathBuf> {
     let canon = normalize_img_url(url);
     let url = canon.as_str();
@@ -468,7 +534,18 @@ fn fetch_decode_one(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u6
         .set("Origin", "https://www.douyin.com")
         .set("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
         .call()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| match e {
+            // 错误信息不拼 URL，避免日志截断后只看到签名链接而看不到 HTTP 状态码，也避免把签名参数写进日志。
+            ureq::Error::Status(code, _) => format!("HTTP {}", code),
+            ureq::Error::Transport(t) => {
+                let msg: String = t.message().unwrap_or("").chars().take(60).collect();
+                if msg.is_empty() {
+                    format!("transport {:?}", t.kind())
+                } else {
+                    format!("transport {:?} {}", t.kind(), msg)
+                }
+            }
+        })?;
     let mut raw = Vec::with_capacity(256 * 1024);
     let mut limited = resp.into_reader().take(max_bytes);
     limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
@@ -476,6 +553,36 @@ fn fetch_decode_one(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u6
         return Err("response too small".into());
     }
     decode_bytes(raw, max_side)
+}
+
+#[cfg(test)]
+mod url_tests {
+    use super::*;
+
+    #[test]
+    fn signed_avatar_urls_normalize_to_permanent_non_sign_url_with_fallbacks() {
+        let signed = "https://p3-pc-sign.douyinpic.com/aweme/100x100/aweme-avatar/abcDEF123?x-expires=1700000000&x-signature=deadbeef";
+        let canon = "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/abcDEF123";
+        assert_eq!(normalize_img_url(signed), canon);
+        assert_eq!(canonical_avatar_url("http://p11.douyinpic.com/aweme/100x100/aweme-avatar/abcDEF123?lk3s=1"), canon);
+        let cands = candidate_urls(signed);
+        assert_eq!(cands[0], canon);
+        assert!(cands.iter().any(|u| u == "https://p11.douyinpic.com/aweme/100x100/aweme-avatar/abcDEF123"));
+        assert_eq!(cands.last().unwrap(), signed, "原签名 URL 仅作最后兜底");
+        // 两个不同签名 query 指向同一头像 path 时缓存 key 一致（磁盘缓存命中）。
+        let signed2 = "https://p3-pc-sign.douyinpic.com/aweme/100x100/aweme-avatar/abcDEF123?x-expires=1799999999&x-signature=9999";
+        assert_eq!(candidate_urls(signed2)[0], candidate_urls(signed)[0]);
+    }
+
+    #[test]
+    fn cover_urls_keep_sign_and_query_untouched() {
+        let cover = "https://p3-pc-sign.douyinpic.com/tos-cn-i-0813c000-ce/oQExampleCover~tplv-dy-aweme-images:q75.webp?lk3s=138a59ce&x-expires=1700000000&x-signature=sig";
+        assert_eq!(normalize_img_url(cover), cover, "封面绝不剥离 -sign 或去 query（避免 code 1004）");
+        let cover_non_sign = "https://p3-pc.douyinpic.com/tos-cn-i-0813/oQExampleCover~tplv.webp?lk3s=1";
+        let cc = candidate_urls(cover_non_sign);
+        assert_eq!(cc[0], cover_non_sign);
+        assert_eq!(cc.len(), 2, "封面保留原 -pc -> -pc-sign 备选");
+    }
 }
 
 /// Decode compressed image bytes to premultiplied BGRA (max side `max_side`) through WIC.
@@ -498,8 +605,27 @@ fn decode_bytes(bytes: Vec<u8>, max_side: u32) -> Result<(u32, u32, Vec<u8>), St
 }
 
 /// Decode an official login QR PNG (512x512 palette PNG) to premultiplied BGRA, max side 320.
+/// WIC `CreateDecoderFromFilename` 按扩展名选解码器：跨域回退 `fetch` 拉到的官方二维码可能是 JPEG，
+/// 若统一写 `.png` 后缀会导致 PNG 解码器打不开 JPEG。按魔数选匹配扩展名（未知默认 `.png`）。
+pub(crate) fn qr_bytes_ext(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "jpg"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "gif"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "webp"
+    } else {
+        "png"
+    }
+}
+
 pub fn decode_qr_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let p = std::env::temp_dir().join(format!("rust-dy-qr-{}.png", std::process::id()));
+    static QR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = QR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let ext = qr_bytes_ext(bytes);
+    let p = std::env::temp_dir().join(format!("rust-dy-qr-{}-{}.{}", std::process::id(), seq, ext));
     fs::write(&p, bytes).map_err(|e| format!("qr tmp {}", e))?;
     let res = unsafe { wic_decode_file_impl(&p, 320) };
     let _ = fs::remove_file(&p);
@@ -691,5 +817,17 @@ mod tests {
         assert_eq!(sniff_img_ext(b"RIFF\x24\x00\x00\x00WEBPVP8 "), ".webp");
         assert_eq!(sniff_img_ext(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), ".jpg");
         assert_eq!(sniff_img_ext(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A]), ".png");
+    }
+}
+
+#[cfg(test)]
+mod qr_magic_ext_tests {
+    #[test]
+    fn qr_ext_follows_magic_bytes() {
+        assert_eq!(super::qr_bytes_ext(b"\x89PNG\r\n\x1a\nxxxx"), "png");
+        assert_eq!(super::qr_bytes_ext(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), "jpg");
+        assert_eq!(super::qr_bytes_ext(b"GIF89a...."), "gif");
+        assert_eq!(super::qr_bytes_ext(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp");
+        assert_eq!(super::qr_bytes_ext(b"unknown"), "png");
     }
 }

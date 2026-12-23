@@ -120,6 +120,23 @@ pub struct Prefs {
     pub reply_hint_seen: bool,
     /// P0：个人主页“保存登录信息”开关（默认开启）
     pub save_login_info: bool,
+    /// ---- 更新设置（设置 → 更新）----
+    /// 自动检查更新：每天检查一次，新版本在后台下载，安装前需手动确认（默认开启）
+    pub auto_check_update: bool,
+    /// 有新版本时发送通知：窗口隐藏在托盘或未处于前台时通过系统通知提示（默认开启）
+    pub notify_update: bool,
+    /// 更新后显示更新内容：关闭后仅在右下角提示已更新（默认开启）
+    pub show_whats_new: bool,
+    /// 更新通道：0=稳定版（默认） 1=测试版
+    pub update_channel: u8,
+    /// 下载线路：0=自动（GitHub、官方镜像、加速代理） 1=GitHub 2=官方镜像 3=加速代理
+    pub update_route: u8,
+    /// 加速代理选择（ACCEL_PROXIES 下标），默认 0=gh-proxy.com
+    pub update_proxy: u8,
+    /// 上次检查更新的时间（Unix 秒，0=从未）
+    pub update_last_check: u64,
+    /// 上次运行时的版本号（用于「更新后显示更新内容」判断）
+    pub last_run_version: String,
 }
 
 impl Default for Prefs {
@@ -165,6 +182,14 @@ impl Default for Prefs {
             rail_item_level: 1,
             reply_hint_seen: false,
             save_login_info: true,
+            auto_check_update: true,
+            notify_update: true,
+            show_whats_new: true,
+            update_channel: 0,
+            update_route: 0,
+            update_proxy: 0,
+            update_last_check: 0,
+            last_run_version: String::new(),
         }
     }
 }
@@ -184,7 +209,11 @@ pub fn load_from(dir: &Path) -> Prefs {
         .and_then(|s| serde_json::from_str::<Prefs>(&s).ok())
         .unwrap_or_default();
     p.cache_cap_mb = normalize_cache_cap_mb(p.cache_cap_mb);
-    p.settings_last_tab = p.settings_last_tab.min(4);
+    // 设置中心 6 个 Tab（0 基本 1 播放 2 存储 3 快捷键 4 关于 5 更新）
+    p.settings_last_tab = p.settings_last_tab.min(5);
+    p.update_channel = p.update_channel.min(1);
+    p.update_route = p.update_route.min(3);
+    p.update_proxy = p.update_proxy.min((crate::updater::ACCEL_PROXIES.len() - 1) as u8);
     p.cas_level = p.cas_level.min(3);
     if !p.play_speed.is_finite() {
         p.play_speed = 1.0;

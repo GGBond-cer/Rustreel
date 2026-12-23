@@ -249,19 +249,30 @@ pub fn build_request(kind: &WriteKind) -> PageWriteRequest {
     }
 }
 
-fn json_i64(v: &Value, key: &str) -> Option<i64> {
-    v.get(key).and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.parse().ok())))
+pub fn json_i64(v: &Value, key: &str) -> Option<i64> {
+    v.get(key).and_then(|x| x.as_i64().or_else(|| x.as_u64().map(|u| u as i64)).or_else(|| x.as_str().and_then(|s| s.trim().parse().ok())))
 }
 
-/// 解析页面内写接口回执：HTTP 200 由 `GuardPageFetch` 保证，这里校验业务 `status_code` 与状态字段。
-/// 返回成功时的 `Value`；点赞额外校验 `is_digg`（若返回了该字段，必须和请求目标一致）。
+/// 解析页面内写接口回执（对齐官方前端模块与参考实现 `outcome()`）：
+/// - `status_code` 必须存在且为 0 才算成功；缺失（多为 HTML 验证页/网关异常）返回可重试 Err，绝不 `unwrap_or(0)` 当成功；
+/// - 只有 `status_code == 8` 是未登录；`status_code == 4` 是风控/身份验证，文案不带“用户未登录”，避免误触发强制重新登录；
+/// - 点赞对齐官方 `item/digg` 封装模块（client-entry~4.31325f04.js）：`status_code===0 && is_digg===undefined` 时官方置 `statusCode=-1` 判异常，
+///   因此要求 `is_digg` 字段在场（允许布尔/数字/字符串），但**绝不把 `is_digg` 取值与目标 `on` 比对**——官方调用方（client-entry~63949b7a / routes-route）
+///   只解构 `statusCode`，成功分支完全按本地请求 `action` 更新 UI；服务端幂等/合并回包常出现 `status_code=0, is_digg=false`（也是客户端误报“抖音未更新点赞状态”的根因）；
+/// - 收藏官方响应本身没有 `is_collect` 字段（官方模块 303476 只取 `status_code`），不臆造 `is_collect` 校验。
 pub fn parse_write_response(kind: &WriteKind, text: &str) -> Result<Value, String> {
     let v: Value = serde_json::from_str(text).map_err(|e| format!("响应解析失败：{}", e))?;
-    let code = json_i64(&v, "status_code").unwrap_or(0);
-    let msg = v.get("status_msg").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let code = json_i64(&v, "status_code").or_else(|| json_i64(&v, "statusCode"));
+    let Some(code) = code else {
+        return Err(format!("{}响应缺少 status_code（疑似网关拦截或验证页）", kind.label()));
+    };
+    let msg = v.get("status_msg").or_else(|| v.get("statusMsg")).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
     let msg_short: String = msg.chars().take(48).collect();
-    if code == 8 || code == 4 {
-        return Err(format!("用户未登录 status_code={} {}", code, msg_short).trim_end().to_string());
+    if code == 8 {
+        return Err(format!("用户未登录 status_code=8 {}", msg_short).trim_end().to_string());
+    }
+    if code == 4 {
+        return Err(format!("{}触发风控或身份验证 status_code=4 {}", kind.label(), msg_short).trim_end().to_string());
     }
     if code != 0 {
         if msg_short.is_empty() {
@@ -269,23 +280,11 @@ pub fn parse_write_response(kind: &WriteKind, text: &str) -> Result<Value, Strin
         }
         return Err(format!("{} status_code={} msg={}", kind.label(), code, msg_short));
     }
-    match kind {
-        WriteKind::VideoLike { on, .. } => {
-            let server_digg = v
-                .get("is_digg")
-                .and_then(|x| x.as_bool().or_else(|| x.as_i64().map(|n| n != 0)));
-            if let Some(actual) = server_digg {
-                if actual != *on {
-                    return Err(format!("抖音未更新点赞状态（is_digg={}）", if actual { 1 } else { 0 }));
-                }
-            }
-        }
-        WriteKind::CommentPublish { .. } => {
-            if v.get("comment").map(|c| c.is_null()).unwrap_or(false) {
-                return Err("评论未被服务端接收（comment=null）".into());
-            }
-        }
-        _ => {}
+    if matches!(kind, WriteKind::CommentPublish { .. }) && v.get("comment").map(|c| c.is_null()).unwrap_or(false) {
+        return Err("评论未被服务端接收（comment=null）".into());
+    }
+    if matches!(kind, WriteKind::VideoLike { .. }) && v.get("is_digg").is_none() {
+        return Err("点赞响应缺少 is_digg 字段（官方模块判 statusCode=-1）".into());
     }
     Ok(v)
 }
@@ -528,10 +527,18 @@ mod tests {
     fn parse_response_checks_status_code_and_is_digg() {
         let k = WriteKind::VideoLike { aweme_id: "1".into(), on: true };
         assert!(parse_write_response(&k, r#"{"status_code":0,"is_digg":true}"#).is_ok());
-        assert!(parse_write_response(&k, r#"{"status_code":0}"#).is_ok(), "未带 is_digg 时以 status_code=0 为准（与参考实现一致）");
-        assert!(parse_write_response(&k, r#"{"status_code":0,"is_digg":false}"#).is_err(), "is_digg 与目标不一致判失败");
+        assert!(parse_write_response(&k, r#"{"status_code":0}"#).is_err(), "缺 is_digg 字段与官方一致判异常（statusCode=-1），走重试而非硬报错");
+        assert!(parse_write_response(&k, r#"{"status_code":0,"is_digg":false}"#).is_ok(), "is_digg=false 时官方与参考实现都不判失败，以 status_code=0 为准");
+        assert!(parse_write_response(&k, r#"{"status_code":"0","is_digg":"0"}"#).is_ok(), "字符串数字 status_code 兼容");
+        assert!(parse_write_response(&k, r#"{"is_digg":true}"#).is_err(), "缺失 status_code 不能默认当 0 成功");
+        assert!(parse_write_response(&k, "<html>verify</html>").is_err(), "非 JSON 判失败并可重试");
         let expired = parse_write_response(&k, r#"{"status_code":8,"status_msg":"用户未登录"}"#).unwrap_err();
         assert!(expired.contains("用户未登录") && expired.contains("status_code=8"));
+        let risk = parse_write_response(&k, r#"{"status_code":4,"status_msg":"verify"}"#).unwrap_err();
+        assert!(!risk.contains("用户未登录") && risk.contains("status_code=4"), "status_code=4 不能误判为未登录触发登出");
+        let ck = WriteKind::VideoCollect { aweme_id: "1".into(), aweme_type: 0, on: true };
+        assert!(parse_write_response(&ck, r#"{"status_code":0}"#).is_ok(), "收藏无 is_collect 字段，status_code=0 即成功");
+        assert!(parse_write_response(&ck, r#"{"status_code":2154,"status_msg":"collect fail"}"#).is_err());
         let pub_err = parse_write_response(
             &WriteKind::CommentPublish { aweme_id: "1".into(), text: "x".into(), reply_id: "".into(), reply_to_reply_id: "".into(), text_extra: "[]".into() },
             r#"{"status_code":0,"comment":null}"#,

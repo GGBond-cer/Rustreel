@@ -18,6 +18,7 @@ use crate::ffi::*;
 use crate::render::{self, MouseEv};
 use crate::session::{color_params, Session};
 use crate::ui::{self, Ui, UiModel};
+use crate::updater;
 use crate::{audio_frame_to_stereo, PS_CSO, VS_CSO};
 
 use serde_json::{json, Value};
@@ -3841,6 +3842,15 @@ struct LoginUi {
     expiry_src: String,
     profile_backfill: Option<Receiver<Result<crate::login::ProfileInfo, String>>>,
     profile_backfill_last: Option<Instant>,
+    qr_expired: bool,
+    qr_issued_at: Option<Instant>,
+    qr_auto_refreshes: u32,
+    qr_last_auto_refresh: Option<Instant>,
+    qr_manual_refresh_at: Option<Instant>,
+    qr_refresh_started_at: Option<Instant>,
+    qr_refresh_prev_hash: u64,
+    qr_reload_fallback_done: bool,
+    qr_stall_reloaded: bool,
 }
 
 impl Default for LoginUi {
@@ -3879,6 +3889,15 @@ impl Default for LoginUi {
             expiry_src: String::new(),
             profile_backfill: None,
             profile_backfill_last: None,
+            qr_expired: false,
+            qr_issued_at: None,
+            qr_auto_refreshes: 0,
+            qr_last_auto_refresh: None,
+            qr_manual_refresh_at: None,
+            qr_refresh_started_at: None,
+            qr_refresh_prev_hash: 0,
+            qr_reload_fallback_done: false,
+            qr_stall_reloaded: false,
         }
     }
 }
@@ -3895,6 +3914,15 @@ impl LoginUi {
         self.qr_signed_in = false;
         self.qr_err_count = 0;
         self.qr_decode_err_hash = 0;
+        self.qr_expired = false;
+        self.qr_issued_at = None;
+        self.qr_auto_refreshes = 0;
+        self.qr_last_auto_refresh = None;
+        self.qr_manual_refresh_at = None;
+        self.qr_refresh_started_at = None;
+        self.qr_refresh_prev_hash = 0;
+        self.qr_reload_fallback_done = false;
+        self.qr_stall_reloaded = false;
         self.capture_at = None;
         self.capture_sig = 0;
         self.capture_stable_at = None;
@@ -3916,6 +3944,7 @@ struct PendingAction {
     rx: Receiver<Result<Value, String>>,
 }
 
+#[derive(Clone)]
 enum ActionCtx {
     Like { aweme_id: String, on: bool },
     Collect { aweme_id: String, on: bool },
@@ -4618,6 +4647,8 @@ struct Shell {
     follow_cookie_sync_deadline: Option<Instant>,
     /// v1.0.86：上次发起关注请求的时间（1.2s 冷却，避免连续快速关注放大账号风控）。
     last_follow_at: Option<Instant>,
+    /// 当前在飞关注请求的热页重试计数 `(key, 已重试次数)`，防止偶发非零 status_code 一次判死。
+    follow_retry: Option<(String, u32)>,
     comments_for: Option<String>,
     comments_req: u64,
     /// v1.0.74：评论首页(cursor 0)短 TTL 会话缓存（LRU）。切回已看视频且面板开时命中即显，
@@ -4867,6 +4898,45 @@ struct Shell {
     cache_cap_mb: u32,
     cache_last_clean: u64,
     settings_last_tab: u8,
+    // ---- 更新（设置 → 更新）----
+    /// 后台检查 / 下载 / 更新说明线程 → 主循环消息通道
+    upd_tx: Sender<updater::UpdateMsg>,
+    upd_rx: Receiver<updater::UpdateMsg>,
+    /// 0=未检查 1=检查中 2=已是最新 3=发现新版本(待下载/下载失败) 4=下载中 5=已下载可安装 6=检查失败
+    upd_status: u8,
+    upd_release: Option<updater::Release>,
+    upd_last_check: u64,
+    upd_source: &'static str,
+    upd_error: String,
+    upd_progress: u8,
+    upd_speed_text: String,
+    upd_new_version: String,
+    upd_cancel: Arc<AtomicBool>,
+    upd_installer_path: Option<PathBuf>,
+    /// 本次会话已通知过的新版本号（避免同版本重复弹系统通知）
+    upd_notified_version: String,
+    /// 「查看本版更新」/ 更新后自动展示 / 通知点击的更新内容面板
+    upd_notes_open: bool,
+    upd_notes_title: String,
+    upd_notes_body: String,
+    upd_notes_loading: bool,
+    upd_notes_scroll: f32,
+    /// 已加载过的版本更新说明缓存：(version_text, body)
+    upd_notes_cache: Vec<(String, String)>,
+    /// 启动时检测到的旧版本号（上次运行版本 ≠ 当前版本 = 刚更新过）
+    upd_just_updated: Option<String>,
+    /// 启动时 prefs 里记录的「上次运行版本」（在任何 save_prefs 之前捕获）
+    upd_prev_run_version: String,
+    upd_startup_done: bool,
+    /// 本次启动是否已做过一次自动检查（启动后首轮立即检查一次，之后按 24h 间隔）
+    upd_boot_autocheck_done: bool,
+    /// 更新设置（与 prefs 同步）
+    auto_check_update: bool,
+    notify_update: bool,
+    show_whats_new: bool,
+    update_channel: u8,
+    update_route: u8,
+    update_proxy: u8,
     /// 最近一对帧的源分辨率（pump 补送合成帧时需要）
     interp_last_fwfh: Option<(i32, i32)>,
     /// v1.0.41：slot0 中当前存放的真实帧 PTS（一帧前瞻方案用于判断当前帧是否已上传）
@@ -10035,12 +10105,19 @@ fn request_feed_more(&mut self, force: bool) {
             if let Some(Ok(p)) = res {
                 if self.login_ui.logged_in && !self.login_ui.expired {
                     let mut changed = false;
-                    if self.login_ui.user_avatar.is_empty() && !p.avatar_url.is_empty() {
-                        self.login_ui.user_avatar = p.avatar_url.clone();
-                        changed = true;
+                    if !p.avatar_url.is_empty() {
+                        let fresh_avatar = crate::imgcache::canonical_avatar_url(&p.avatar_url);
+                        if !fresh_avatar.is_empty() && fresh_avatar != self.login_ui.user_avatar {
+                            self.login_ui.user_avatar = fresh_avatar;
+                            changed = true;
+                        }
                     }
                     if (self.login_ui.user_name.is_empty() || self.login_ui.user_name == "抖音用户") && !p.nickname.is_empty() {
                         self.login_ui.user_name = p.nickname.clone();
+                        changed = true;
+                    }
+                    if self.login_ui.user_unique.is_empty() && !p.unique_id.is_empty() {
+                        self.login_ui.user_unique = p.unique_id.clone();
                         changed = true;
                     }
                     if self.login_ui.user_uid.is_empty() && !p.uid.is_empty() {
@@ -10066,7 +10143,10 @@ fn request_feed_more(&mut self, force: bool) {
                 }
             }
         }
-        if !self.login_ui.logged_in || self.login_ui.expired || !self.login_ui.user_avatar.is_empty() || self.login_ui.profile_backfill.is_some() {
+        let avatar_legacy_signed = self.login_ui.user_avatar.contains("-sign.") || self.login_ui.user_avatar.contains("x-expires=");
+        let avatar_load_failed = !self.login_ui.user_avatar.is_empty() && crate::imgcache::avatar_recently_failed(&self.login_ui.user_avatar);
+        let avatar_needs_backfill = self.login_ui.user_avatar.is_empty() || avatar_legacy_signed || avatar_load_failed;
+        if !self.login_ui.logged_in || self.login_ui.expired || !avatar_needs_backfill || self.login_ui.profile_backfill.is_some() {
             return;
         }
         if let Some(t) = self.login_ui.profile_backfill_last {
@@ -10176,23 +10256,16 @@ fn request_feed_more(&mut self, force: bool) {
         self.login_ui.cookie_err_count = 0;
         self.login_ui.status = "正在打开抖音官方登录页…".to_string();
         self.login_ui.status_bad = false;
+        // 保留持久化 Profile 与 HTTP 缓存：s_v_web_id、ttwid 等安全 SDK 状态与已缓存静态 JS 能让官方 getQrcode 秒回。
+        // 旧代码每次打开都 reset_persistent_profile（UI 线程最多重试 ~1.9s 且删缓存），冷启 SPA + 重新设备风控是首码慢的主因；
+        // 显式退出登录时 logout_ui 已经清理过 Profile，正常关弹窗再开无需重复清。
         let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
-        if !self.login_ui.logged_in {
-            // 明确退出登录后重新打开登录：同步清理旧 Profile，确保不会复用旧会话。
-            if !crate::weblogin::reset_persistent_profile(&profile_dir) {
-                self.login_ui.status = "清理旧登录配置失败，请关闭弹窗后重试".to_string();
-                self.login_ui.status_bad = true;
-                crate::logln!("[login] persistent profile reset failed; abort login page open");
-                self.ui_dirty = true;
-                return;
-            }
-        }
         let (cw, ch) = self.logical_size();
         // Hidden full-page layout size; host window is placed offscreen by WebLogin::open.
         let rect = ui::login_web_rect(cw, ch, true);
         match crate::weblogin::WebLogin::open(self.hwnd, rect, ui::ui_scale(), profile_dir) {
             Ok(w) => {
-                crate::logln!("[login] WebView2 official login page opened (persistent profile, hidden QR extraction mode)");
+                crate::logln!("[login] WebView2 official login page opened (persistent profile kept, profile_reset=0, native QR mode)");
                 self.login_ui.web = Some(w);
             }
             Err(e) => {
@@ -10260,6 +10333,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.follow_verify_official = false;
         self.follow_cookie_sync_deadline = None;
         self.last_follow_at = None;
+        self.follow_retry = None;
         self.follow_page_pending = None;
         self.reply_guard_retry_inflight = false;
         self.reply_guard_cooldown = None;
@@ -10472,12 +10546,14 @@ fn request_feed_more(&mut self, force: bool) {
                     crate::logln!("[login] qr state read failed (count={}): {}", n, e);
                 }
                 if n == 10 && !self.login_ui.status_bad {
-                    self.set_login_status("读取官方二维码状态失败，请关闭弹窗后重试", true);
+                    self.set_login_status("读取官方二维码状态失败，正在重试…", false);
+                    self.login_ui.qr_err_count = 0;
                 }
                 return;
             }
         };
         if st.verify {
+            self.login_ui.qr_refresh_started_at = None;
             self.set_login_verify(true);
             self.set_login_status("请在官方页面完成安全验证，完成后自动继续登录", false);
             return;
@@ -10487,6 +10563,7 @@ fn request_feed_more(&mut self, force: bool) {
         }
         let old_scanned = self.login_ui.qr_scanned;
         let old_signed_in = self.login_ui.qr_signed_in;
+        let was_expired = self.login_ui.qr_expired;
         self.login_ui.qr_scanned = st.scanned;
         self.login_ui.qr_signed_in = st.signed_in;
         if old_scanned != st.scanned || old_signed_in != st.signed_in {
@@ -10499,18 +10576,40 @@ fn request_feed_more(&mut self, force: bool) {
             );
             self.ui_dirty = true;
         }
+        if st.scanned {
+            self.login_ui.qr_expired = false;
+            // 已进入手机确认阶段，撤销尚未落地的刷新等待，绝不在用户确认途中重载页面。
+            self.login_ui.qr_refresh_started_at = None;
+        }
         if !st.src.is_empty() {
             let hash = fnv1a64(st.src.as_bytes());
             if hash != self.login_ui.qr_src_hash {
                 let decoded = crate::weblogin::data_url_image_bytes(&st.src)
-                    .and_then(|b| crate::imgcache::decode_qr_png(&b));
+                    .and_then(|b| crate::imgcache::decode_qr_png(&b))
+                    .and_then(|(w, h, px)| {
+                        if crate::weblogin::qr_image_looks_valid(w, h, &px) {
+                            Ok((w, h, px))
+                        } else {
+                            Err("二维码像素特征校验未通过（疑似占位图）".into())
+                        }
+                    });
                 match decoded {
                     Ok((w, h, px)) => {
+                        let now = Instant::now();
+                        if let Some(t0) = self.login_ui.qr_refresh_started_at.take() {
+                            crate::logln!(
+                                "[login] QR refresh completed in {:.0}ms",
+                                t0.elapsed().as_secs_f32() * 1000.0
+                            );
+                        }
                         self.login_ui.qr_rev = self.login_ui.qr_rev.wrapping_add(1);
                         let key = format!("qr-{}", self.login_ui.qr_rev);
                         self.login_ui.qr = Some(LoginQrPix { key, w, h, px });
                         self.login_ui.qr_src_hash = hash;
+                        self.login_ui.qr_issued_at = Some(now);
                         self.login_ui.qr_decode_err_hash = 0;
+                        self.login_ui.qr_expired = false;
+                        self.login_ui.qr_stall_reloaded = false;
                         crate::logln!("[login] official QR decoded {}x{}", w, h);
                         self.ui_dirty = true;
                     }
@@ -10519,13 +10618,30 @@ fn request_feed_more(&mut self, force: bool) {
                             self.login_ui.qr_decode_err_hash = hash;
                             crate::logln!("[login] official QR decode failed: {}", e);
                         }
-                        if self.login_ui.qr.is_none() {
-                            self.set_login_status("读取官方二维码失败，正在重试…", true);
+                        if self.login_ui.qr.is_none() && !st.expired {
+                            self.set_login_status("读取官方二维码失败，正在重试…", false);
                         }
                     }
                 }
             }
         }
+
+        // 官方过期状态严格以页面 #douyin_login_comp_scan_code_qrcode_expired 为准（官方 JS 不写死固定秒数 TTL，
+        // 由服务端 status=4/5/expired 驱动，且出遮罩前官方已内部静默换码最多 5 次）。
+        // 记录每张码真实存活时长（只记录毫秒，不记录 token/URL），便于核对官方超时规律。
+        if st.expired && !was_expired {
+            if let Some(t0) = self.login_ui.qr_issued_at {
+                crate::logln!(
+                    "[login] official QR reported expired after {:.1}s",
+                    t0.elapsed().as_secs_f32()
+                );
+            }
+        }
+        self.login_ui.qr_expired = st.expired && !st.scanned;
+        if self.login_ui.qr_expired != was_expired {
+            self.ui_dirty = true;
+        }
+
         let opened_secs = self
             .login_ui
             .web
@@ -10534,19 +10650,161 @@ fn request_feed_more(&mut self, force: bool) {
             .unwrap_or(0);
         if st.scanned {
             self.set_login_status("已扫码，请在手机上确认登录", false);
-        } else if st.expired {
-            self.set_login_status("二维码已过期，正在刷新…", false);
         } else if st.signed_in {
+            self.login_ui.qr_refresh_started_at = None;
             self.set_login_status("已确认登录，正在读取登录状态…", false);
+        } else if self.login_ui.qr_expired {
+            let manual_recent = self
+                .login_ui
+                .qr_manual_refresh_at
+                .map(|t| t.elapsed().as_secs() < 6)
+                .unwrap_or(false);
+            if self.login_ui.qr_auto_refreshes < 2
+                && !manual_recent
+                && self.login_ui.qr_refresh_started_at.is_none()
+                && self.login_ui.guard_pending_cookies.is_none()
+            {
+                self.manual_refresh_login_qr(true);
+                return;
+            }
+            if self.login_ui.qr_refresh_started_at.is_some() {
+                self.set_login_status("二维码已过期，正在重新获取…", false);
+            } else {
+                self.set_login_status("二维码已过期，点击「刷新二维码」立即换新", false);
+            }
+        } else if self.login_ui.qr_refresh_started_at.is_some() {
+            self.set_login_status("正在刷新二维码…", false);
         } else if !st.src.is_empty() || self.login_ui.qr.is_some() {
             self.set_login_status("打开抖音 App，点击左上角 ≡ 扫一扫", false);
         } else if opened_secs >= 12 {
-            self.set_login_status("二维码加载较慢，请检查网络或关闭弹窗重试", false);
+            self.set_login_status("二维码加载较慢，请检查网络或点击「刷新二维码」", false);
         } else {
             self.set_login_status("正在获取官方登录二维码…", false);
         }
     }
 
+    /// 刷新二维码（手动按钮 auto=false；官方过期自动兜底 auto=true）。
+    /// - 非过期状态手动换码：保留 Profile/HTTP 缓存原地 `load_url(LOGIN_URL)`，干净重置官方 `M.current`/`S.current` 等全部 ref。
+    /// - 过期状态：优先原地点击官方 `#douyin_login_comp_scan_code_qrcode_expired`（走官方 `onRefresh` 秒级换 token 与新图）；
+    ///   若因官方 `F()` 不清 `M.current` 导致 3.2s 内仍无新码/再次过期，由看门狗自动升级为一次原地干净重载。
+    fn manual_refresh_login_qr(&mut self, auto: bool) {
+        if !self.login_ui.modal || self.login_ui.verify || self.login_ui.qr_scanned {
+            return;
+        }
+        if self.login_ui.guard_pending_cookies.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if auto {
+            if self.login_ui.qr_auto_refreshes >= 2 {
+                return;
+            }
+            if self
+                .login_ui
+                .qr_last_auto_refresh
+                .map(|t| now.duration_since(t).as_secs() < 10)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            self.login_ui.qr_auto_refreshes += 1;
+            self.login_ui.qr_last_auto_refresh = Some(now);
+        } else {
+            if self
+                .login_ui
+                .qr_manual_refresh_at
+                .map(|t| now.duration_since(t).as_secs_f32() < 2.5)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            self.login_ui.qr_manual_refresh_at = Some(now);
+        }
+
+        if self.login_ui.web.is_none() {
+            crate::logln!("[login] refresh requested but WebLogin missing; reopening login page");
+            self.start_login_page();
+            return;
+        }
+
+        self.login_ui.qr_err_count = 0;
+        self.login_ui.qr_decode_err_hash = 0;
+        self.login_ui.qr_reload_fallback_done = false;
+
+        if self.login_ui.qr_expired {
+            if let Some(w) = self.login_ui.web.as_mut() {
+                if let Err(e) = w.refresh_qr_official() {
+                    crate::logln!("[login] official refresh click failed: {}; reload directly", e);
+                    let _ = w.reload_login_page();
+                    self.login_ui.qr_reload_fallback_done = true;
+                }
+            }
+            self.login_ui.qr_refresh_started_at = Some(now);
+            self.login_ui.qr_refresh_prev_hash = self.login_ui.qr_src_hash;
+            self.set_login_status("二维码已过期，正在重新获取…", false);
+            crate::logln!("[login] {} QR refresh via official onRefresh", if auto { "auto" } else { "manual" });
+        } else {
+            if let Some(w) = self.login_ui.web.as_mut() {
+                if let Err(e) = w.reload_login_page() {
+                    crate::logln!("[login] reload_login_page failed: {}", e);
+                }
+            }
+            self.login_ui.qr = None;
+            self.login_ui.qr_src_hash = 0;
+            self.login_ui.qr_expired = false;
+            self.login_ui.qr_refresh_started_at = None;
+            self.login_ui.page_loaded = false;
+            self.set_login_status("正在刷新二维码…", false);
+            crate::logln!("[login] {} QR refresh via clean in-place reload (profile kept)", if auto { "auto" } else { "manual" });
+        }
+        self.ui_dirty = true;
+    }
+
+    fn tick_qr_refresh_watchdog(&mut self) {
+        if !self.login_ui.modal || self.login_ui.web.is_none() || self.login_ui.verify {
+            return;
+        }
+        if self.login_ui.qr_scanned || self.login_ui.qr_signed_in || self.login_ui.guard_pending_cookies.is_some() {
+            self.login_ui.qr_refresh_started_at = None;
+            return;
+        }
+        if let Some(t0) = self.login_ui.qr_refresh_started_at {
+            if t0.elapsed() >= Duration::from_millis(3200) {
+                self.login_ui.qr_refresh_started_at = None;
+                if !self.login_ui.qr_reload_fallback_done {
+                    self.login_ui.qr_reload_fallback_done = true;
+                    crate::logln!("[login] official onRefresh produced no new QR within 3.2s (likely M.current>=5); escalating to clean in-place reload");
+                    self.login_ui.qr = None;
+                    self.login_ui.qr_src_hash = 0;
+                    self.login_ui.qr_expired = false;
+                    self.login_ui.page_loaded = false;
+                    if let Some(w) = self.login_ui.web.as_mut() {
+                        let _ = w.reload_login_page();
+                    }
+                    self.set_login_status("正在重新获取二维码，请稍候…", false);
+                    self.ui_dirty = true;
+                }
+            }
+        }
+
+        // 首次拉码兜底：若打开超过 15s 仍完全没有二维码（且不在过期/验证/扫码中），自动原地重载一次。
+        let opened_ms = self.login_ui.web.as_ref().map(|w| w.opened_for().as_millis()).unwrap_or(0);
+        if self.login_ui.qr.is_none()
+            && !self.login_ui.qr_expired
+            && self.login_ui.qr_refresh_started_at.is_none()
+            && !self.login_ui.qr_stall_reloaded
+            && opened_ms >= 15_000
+        {
+            self.login_ui.qr_stall_reloaded = true;
+            crate::logln!("[login] no QR after 15s; triggering one clean in-place reload");
+            if let Some(w) = self.login_ui.web.as_mut() {
+                let _ = w.reload_login_page();
+            }
+            self.login_ui.page_loaded = false;
+            self.set_login_status("二维码加载较慢，已重新拉取…", false);
+            self.ui_dirty = true;
+        }
+    }
     fn poll_login_events(&mut self) {
         if !self.login_ui.modal {
             return;
@@ -10609,7 +10867,9 @@ fn request_feed_more(&mut self, force: bool) {
             cookie_result = w.take_cookie_result();
             qr_result = w.take_qr_result();
             guard_result = w.take_guard_result();
-            if page_loaded_before && qr_result.is_none() {
+            // 不再被 page_loaded 卡住：SPA 二次导航/部分资源跳转会把 page_loaded 短暂置 false；
+            // request_qr_state 自带 200ms 节流、单在飞去重与 2s 回调超时自释放。
+            if qr_result.is_none() {
                 if let Err(e) = w.request_qr_state() {
                     qr_req_err = Some(e);
                 }
@@ -10626,14 +10886,14 @@ fn request_feed_more(&mut self, force: bool) {
                 crate::weblogin::WebLoginEvent::PageStarted(host) => {
                     crate::logln!("[weblogin] page started host={}", host);
                     self.login_ui.page_loaded = false;
-                    if !self.login_ui.status_bad {
+                    if !self.login_ui.status_bad && self.login_ui.qr.is_none() {
                         self.set_login_status("正在加载抖音官方登录页…", false);
                     }
                 }
                 crate::weblogin::WebLoginEvent::PageLoaded(host) => {
                     crate::logln!("[weblogin] page loaded host={}", host);
                     self.login_ui.page_loaded = true;
-                    if !self.login_ui.verify {
+                    if !self.login_ui.verify && self.login_ui.qr.is_none() && !self.login_ui.qr_scanned {
                         self.set_login_status("正在获取官方登录二维码…", false);
                     }
                 }
@@ -10652,13 +10912,15 @@ fn request_feed_more(&mut self, force: bool) {
         }
         if !self.login_ui.status_bad
             && opened_secs >= 25
+            && self.login_ui.qr.is_none()
             && self.login_ui.status.contains("正在加载抖音官方登录页")
         {
-            self.set_login_status("官方登录页加载较慢，请检查网络；可关闭后重试", false);
+            self.set_login_status("官方登录页加载较慢，可点击「刷新二维码」重新拉取", false);
         }
         if let Some(r) = qr_result {
             self.apply_qr_state(r);
         }
+        self.tick_qr_refresh_watchdog();
         if let Some(e) = cookie_req_err {
             self.login_ui.cookie_err_count = self.login_ui.cookie_err_count.saturating_add(1);
             let n = self.login_ui.cookie_err_count;
@@ -10997,8 +11259,8 @@ fn request_feed_more(&mut self, force: bool) {
         match status {
             crate::weblogin::PageFetchPoll::Pending => {}
             crate::weblogin::PageFetchPoll::Done(text) => {
-                if let Some((key, _uid, on)) = self.follow_page_pending.take() {
-                    self.finish_follow_page(key, on, Ok(text));
+                if let Some((key, uid, on)) = self.follow_page_pending.take() {
+                    self.finish_or_retry_follow(key, uid, on, Ok(text));
                     return;
                 }
                 let Some((idx, aid, cid, _cursor)) = self.reply_page_pending.take() else { return };
@@ -11043,9 +11305,9 @@ fn request_feed_more(&mut self, force: bool) {
                 }
             }
             crate::weblogin::PageFetchPoll::Failed(reason) => {
-                if let Some((key, _uid, on)) = self.follow_page_pending.take() {
+                if let Some((key, uid, on)) = self.follow_page_pending.take() {
                     crate::logln!("[follow-page] failed: {}", reason);
-                    self.finish_follow_page(key, on, Err(reason));
+                    self.finish_or_retry_follow(key, uid, on, Err(reason));
                     return;
                 }
                 if let Some(mut pf) = self.reply_page_fetch.take() {
@@ -11156,10 +11418,10 @@ fn request_feed_more(&mut self, force: bool) {
                 }
                 crate::weblogin::PageFetchPoll::Done(text) => {
                     self.close_follow_verify_ui(true);
-                    if let Some((key, _uid, on)) = self.follow_page_pending.take() {
+                    if let Some((key, uid, on)) = self.follow_page_pending.take() {
                         crate::logln!("[follow-verify] official verify flow finished");
                         self.log_ctl("\"ev\":\"follow_verify\",\"passed\":true");
-                        self.finish_follow_page(key, on, Ok(text));
+                        self.finish_or_retry_follow(key, uid, on, Ok(text));
                     }
                 }
                 crate::weblogin::PageFetchPoll::Failed(e) => {
@@ -11321,41 +11583,130 @@ fn request_feed_more(&mut self, force: bool) {
 
     /// 按抖音返回值校验关注结果：status_code==0 且 follow_status 与请求一致才算成功；
     /// 失败回滚乐观状态，并通过 action_failed 区分登录过期/身份验证/一般失败提示。
-    fn finish_follow_page(&mut self, key: String, on: bool, res: Result<String, String>) {
-        let mut ok = false;
-        let mut err = String::new();
-        match res {
-            Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
-                Ok(v) => {
-                    let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                    if code != 0 {
-                        let msg = v.get("status_msg").and_then(|x| x.as_str()).unwrap_or("");
-                        err = format!("抖音返回错误 status_code={} {}", code, msg.chars().take(40).collect::<String>());
-                    } else {
-                        match v.get("follow_status").and_then(|x| x.as_i64()) {
-                            Some(fs) if (0..=2).contains(&fs) && ((fs != 0) == on) => ok = true,
-                            Some(fs) => err = format!("抖音未更新关注状态（follow_status={}）", fs),
-                            None => err = "抖音未返回关注状态".into(),
-                        }
-                    }
-                }
-                Err(e) => err = format!("关注响应解析失败：{}", e),
-            },
-            Err(e) => err = e,
+    fn parse_follow_response(text: &str, on: bool) -> Result<(), String> {
+        let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("关注响应解析失败：{}", e))?;
+        let code = crate::write_queue::json_i64(&v, "status_code")
+            .or_else(|| crate::write_queue::json_i64(&v, "statusCode"))
+            .or_else(|| crate::write_queue::json_i64(&v, "code"));
+        let Some(code) = code else {
+            return Err("关注响应缺少 status_code（疑似网关拦截或验证页）".into());
+        };
+        let msg = v.get("status_msg").or_else(|| v.get("statusMsg")).and_then(|x| x.as_str()).unwrap_or("");
+        let msg_short: String = msg.chars().take(40).collect();
+        if code == 8 {
+            return Err(format!("用户未登录 status_code=8 {}", msg_short).trim_end().to_string());
         }
-        if ok {
-            if on { self.followed.insert(key); } else { self.followed.remove(&key); }
-            self.toast_msg(if on { "已关注" } else { "已取消关注" });
-            crate::logln!("[ui] follow api ok via page on={}", on);
-            self.log_ctl(&format!("\"ev\":\"follow_result\",\"ok\":true,\"on\":{},\"via\":\"page\"", on));
+        if code == 4 {
+            return Err(format!("关注触发风控或身份验证 status_code=4 {}", msg_short).trim_end().to_string());
+        }
+        if code != 0 {
+            return Err(format!("抖音返回错误 status_code={} {}", code, msg_short).trim_end().to_string());
+        }
+        let fs = v.get("follow_status").or_else(|| v.get("followStatus")).and_then(|x| {
+            x.as_i64().or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok()))
+        });
+        match fs {
+            Some(f) if (0..=2).contains(&f) && ((f != 0) == on) => Ok(()),
+            Some(f) => Err(format!("抖音未更新关注状态（follow_status={}）", f)),
+            None => Err("抖音未返回关注状态".into()),
+        }
+    }
+
+    fn follow_err_non_retryable(err: &str) -> bool {
+        is_session_expired_err(err)
+            || err.contains("请先登录")
+            || err.contains("status_code=5")
+            || err.contains("参数")
+            || err.contains("身份验证已取消")
+            || err.contains("身份验证超时")
+            || err.contains("身份验证未完成")
+            || err.contains("需要安全验证")
+            || err.contains("风控或身份验证")
+    }
+
+    fn try_retry_follow(&mut self, key: &str, uid: &str, on: bool, err: &str) -> bool {
+        if Self::follow_err_non_retryable(err)
+            || self.login_ui.web.is_some()
+            || self.follow_verify.is_some()
+            || self.follow_page_pending.is_some()
+        {
+            return false;
+        }
+        let prev = self
+            .follow_retry
+            .as_ref()
+            .and_then(|(k, n)| if k == key { Some(*n) } else { None })
+            .unwrap_or(0);
+        if prev >= 1 {
+            return false;
+        }
+        let res = match self.reply_page_fetch.as_mut() {
+            Some(pf) if pf.is_idle() => pf.begin_follow(uid, on),
+            _ => Err("官方页非空闲".into()),
+        };
+        if res.is_ok() {
+            self.follow_page_pending = Some((key.to_string(), uid.to_string(), on));
+            self.follow_retry = Some((key.to_string(), prev + 1));
+            self.last_follow_at = Some(Instant::now());
+            crate::logln!("[follow-page] retrying once on warm page err={}", err.chars().take(100).collect::<String>());
+            true
         } else {
-            if on { self.followed.remove(&key); } else { self.followed.insert(key); }
-            self.action_failed("关注", on, err);
+            false
+        }
+    }
+
+    fn finish_or_retry_follow(&mut self, key: String, uid: String, on: bool, res: Result<String, String>) {
+        match res {
+            Ok(text) => match Self::parse_follow_response(&text, on) {
+                Ok(()) => self.finish_follow_page(key, on, Ok(text)),
+                Err(e) => {
+                    if self.try_retry_follow(&key, &uid, on, &e) {
+                        return;
+                    }
+                    self.finish_follow_page(key, on, Err(e));
+                }
+            },
+            Err(e) => {
+                if self.try_retry_follow(&key, &uid, on, &e) {
+                    return;
+                }
+                self.finish_follow_page(key, on, Err(e));
+            }
+        }
+    }
+
+    fn finish_follow_page(&mut self, key: String, on: bool, res: Result<String, String>) {
+        let parsed: Result<(), String> = match res {
+            Ok(text) => Self::parse_follow_response(&text, on),
+            Err(e) => Err(e),
+        };
+        self.follow_retry = None;
+        // 只有在当前 UI 乐观意图仍是本次 on 时才结算（成功提交或失败回滚），不覆盖用户后续的反向点击。
+        let current_on = self.followed.contains(&key);
+        match parsed {
+            Ok(()) => {
+                if current_on == on {
+                    if on { self.followed.insert(key); } else { self.followed.remove(&key); }
+                    self.toast_msg(if on { "已关注" } else { "已取消关注" });
+                    crate::logln!("[ui] follow api ok via page on={}", on);
+                    self.log_ctl(&format!("\"ev\":\"follow_result\",\"ok\":true,\"on\":{},\"via\":\"page\"", on));
+                } else {
+                    crate::logln!("[ui] stale follow ok ignored (newer intent exists) on={}", on);
+                }
+            }
+            Err(err) => {
+                self.last_follow_at = None;
+                if current_on == on {
+                    if on { self.followed.remove(&key); } else { self.followed.insert(key); }
+                    self.action_failed("关注", on, err);
+                } else {
+                    crate::logln!("[ui] stale follow failure ignored (newer intent exists) on={}", on);
+                }
+            }
         }
         self.start_follow_cookie_sync();
         self.ui_dirty = true;
     }
-
     fn fail_guard_refresh(&mut self, reason: String) {
         self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(60));
         self.reply_guard_retry_inflight = false;
@@ -13682,7 +14033,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             None if v.liked => {
                 self.liked.insert(v.aweme_id.clone());
             }
-            None => {}
+            None => {
+                // 未赞则移除旧残留，避免下次点击把 on 算反。
+                self.liked.remove(&v.aweme_id);
+            }
         }
         let ck = WriteKey::VideoCollect(v.aweme_id.clone());
         match self.write_sched.desired(&ck) {
@@ -13692,7 +14046,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             None if v.collected => {
                 self.collected.insert(v.aweme_id.clone());
             }
-            None => {}
+            None => {
+                self.collected.remove(&v.aweme_id);
+            }
         }
     }
 
@@ -13810,18 +14166,21 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         Ok(())
     }
 
-    fn dispatch_native_fallback_kind(&mut self, kind: &crate::write_queue::WriteKind, ctx: ActionCtx) {
+    fn dispatch_native_fallback_kind(&mut self, kind: &crate::write_queue::WriteKind, ctx: ActionCtx) -> bool {
         match ctx {
             ActionCtx::WatchLater { reply: outer } => {
                 if let crate::write_queue::WriteKind::WatchLater { aweme_id } = kind {
                     let (tx, rx) = mpsc::channel();
                     if self.write_tx.send(FeedCmd::WatchLaterAdd { aweme_id: aweme_id.clone(), reply: tx }).is_ok() {
                         self.pending_actions.push(PendingAction { ctx: ActionCtx::WatchLater { reply: outer }, rx });
+                        true
                     } else {
                         let _ = outer.send(Err("后台写线程已停止".into()));
+                        false
                     }
                 } else {
                     let _ = outer.send(Err("写请求类型不匹配".into()));
+                    false
                 }
             }
             ctx => {
@@ -13829,14 +14188,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     let (tx, rx) = mpsc::channel();
                     if self.write_tx.send(FeedCmd::Action { action, reply: tx }).is_ok() {
                         self.pending_actions.push(PendingAction { ctx, rx });
-                    } else {
-                        self.toast_msg("操作失败：后台写线程已停止");
+                        return true;
                     }
                 }
+                false
             }
         }
     }
-
     fn poll_page_writes(&mut self) {
         // 1) 在飞写任务（passport 验证弹窗期间由 poll_follow_verify 驱动，这里不重复 poll pf）。
         if self.active_write_job.is_some() && self.follow_verify.is_none() {
@@ -13863,8 +14221,24 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             .collect();
         if !expired.is_empty() {
             for id in expired {
-                self.write_job_meta.remove(&id);
+                let meta = self.write_job_meta.remove(&id);
                 self.write_sched.remove_by_id(id);
+                // 排队超时从未真正发出请求：若乐观 UI 仍是本次意图则回滚到 confirmed 基线，避免爱心/收藏亮着实际未生效。
+                if let Some(m) = meta {
+                    match m.ctx {
+                        ActionCtx::Like { aweme_id, on } if self.liked.contains(&aweme_id) == on => {
+                            let key = crate::write_queue::WriteKey::VideoLike(aweme_id.clone());
+                            let base = self.write_sched.confirmed(&key).unwrap_or(!on);
+                            self.set_video_liked_ui(&aweme_id, base);
+                        }
+                        ActionCtx::Collect { aweme_id, on } if self.collected.contains(&aweme_id) == on => {
+                            let key = crate::write_queue::WriteKey::VideoCollect(aweme_id.clone());
+                            let base = self.write_sched.confirmed(&key).unwrap_or(!on);
+                            self.set_video_collected_ui(&aweme_id, base);
+                        }
+                        _ => {}
+                    }
+                }
             }
             self.toast_msg("操作排队超时，请重试");
             self.ui_dirty = true;
@@ -13921,11 +14295,17 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.reply_page_fetch.is_none() {
             if let Err(e) = self.open_idle_hidden_write_page() {
                 crate::logln!("[write-page] open failed: {}; fallback to native write-worker", e.chars().take(120).collect::<String>());
-                self.dispatch_native_fallback_kind(&q.kind, meta.ctx);
+                let ctx_keep = meta.ctx.clone();
+                if !self.dispatch_native_fallback_kind(&q.kind, meta.ctx) {
+                    self.finish_page_write(q.kind, ctx_keep, Err("后台写线程已停止".into()));
+                }
                 // 页面打不开时本次剩余队列也直接走原生 write-worker，避免逐个重试开 WebView。
                 while let Some(q2) = self.write_sched.pop_next() {
                     if let Some(m2) = self.write_job_meta.remove(&q2.id) {
-                        self.dispatch_native_fallback_kind(&q2.kind, m2.ctx);
+                        let ctx2_keep = m2.ctx.clone();
+                        if !self.dispatch_native_fallback_kind(&q2.kind, m2.ctx) {
+                            self.finish_page_write(q2.kind, ctx2_keep, Err("后台写线程已停止".into()));
+                        }
                     }
                 }
                 return;
@@ -13955,7 +14335,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
             Err(e) => {
                 crate::logln!("[write-q] begin_write failed id={} err={}; fallback native", q.id, e.chars().take(120).collect::<String>());
-                self.dispatch_native_fallback_kind(&q.kind, meta.ctx);
+                let ctx_keep = meta.ctx.clone();
+                if !self.dispatch_native_fallback_kind(&q.kind, meta.ctx) {
+                    self.finish_page_write(q.kind, ctx_keep, Err("后台写线程已停止".into()));
+                }
             }
         }
     }
@@ -13970,11 +14353,23 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         match status {
             PageFetchPoll::Pending if !overall_timeout => {}
             PageFetchPoll::Done(text) => {
-                if let Some(job) = self.active_write_job.take() {
+                // 保留 active_write_job：业务 Err（非零 status_code/非 JSON/缺 status_code）也必须进入重试/原生兜底。
+                let parsed = self.active_write_job.as_ref().map(|job| {
                     crate::logln!("[write-q] done id={} kind={} ms={:.0}", job.id, job.kind.label(), job.started.elapsed().as_secs_f64() * 1000.0);
-                    let res = crate::write_queue::parse_write_response(&job.kind, &text);
-                    self.start_follow_cookie_sync();
-                    self.finish_page_write(job.kind, job.ctx, res);
+                    crate::write_queue::parse_write_response(&job.kind, &text)
+                });
+                match parsed {
+                    Some(Ok(v)) => {
+                        if let Some(job) = self.active_write_job.take() {
+                            self.start_follow_cookie_sync();
+                            self.finish_page_write(job.kind, job.ctx, Ok(v));
+                        }
+                    }
+                    Some(Err(e)) => {
+                        crate::logln!("[write-q] business err: {}", e.chars().take(120).collect::<String>());
+                        self.fail_or_retry_active_page_write(e);
+                    }
+                    None => {}
                 }
             }
             PageFetchPoll::VerifyShown => {
@@ -13988,12 +14383,35 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
+    fn write_err_hard_non_retryable(reason: &str) -> bool {
+        is_session_expired_err(reason)
+            || reason.contains("请先登录")
+            || reason.contains("status_code=5")
+            || reason.contains("参数")
+            || reason.contains("身份验证已取消")
+            || reason.contains("身份验证未完成")
+            || reason.contains("身份验证超时")
+    }
+
+    fn write_allow_native_fallback(kind: &crate::write_queue::WriteKind, reason: &str, hard: bool) -> bool {
+        if hard && !is_session_expired_err(reason) {
+            return false;
+        }
+        matches!(
+            kind,
+            crate::write_queue::WriteKind::VideoLike { .. }
+                | crate::write_queue::WriteKind::VideoCollect { .. }
+                | crate::write_queue::WriteKind::CommentLike { .. }
+                | crate::write_queue::WriteKind::CommentDislike { .. }
+        )
+    }
     fn fail_or_retry_active_page_write(&mut self, reason: String) {
-        // 对目标态明确的 toggle 操作给一次热页重发机会（非会话过期/参数错误）。
+        // 对目标态明确的 toggle 操作给一次热页重发机会（非会话过期/参数错误/用户取消验证）。
+        let hard = Self::write_err_hard_non_retryable(&reason);
         let should_retry = self
             .active_write_job
             .as_ref()
-            .map(|j| j.retries < 1 && j.kind.target_on().is_some() && !reason.contains("用户未登录") && !reason.contains("参数"))
+            .map(|j| !hard && j.retries < 1 && j.kind.target_on().is_some())
             .unwrap_or(false);
         if should_retry {
             let req_info = self
@@ -14002,8 +14420,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 .map(|j| crate::write_queue::build_request(&j.kind));
             if let Some(req) = req_info {
                 let res = match self.reply_page_fetch.as_mut() {
-                    Some(pf) => pf.begin_write(req.url, &req.content_type, &req.body, req.tries, req.retry_biz),
-                    None => Err("官方隐藏页已关闭".into()),
+                    Some(pf) if pf.is_idle() => pf.begin_write(req.url, &req.content_type, &req.body, req.tries, req.retry_biz),
+                    _ => Err("官方隐藏页非空闲".into()),
                 };
                 if res.is_ok() {
                     if let Some(job) = self.active_write_job.as_mut() {
@@ -14016,12 +14434,24 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
         if let Some(job) = self.active_write_job.take() {
-            crate::logln!("[write-q] failed id={} kind={} err={}", job.id, job.kind.label(), reason.chars().take(160).collect::<String>());
+            crate::logln!("[write-q] page write failed id={} kind={} err={}", job.id, job.kind.label(), reason.chars().take(160).collect::<String>());
             self.start_follow_cookie_sync();
+            // 目标态幂等写（点赞/收藏/评论赞踩）在页面通道失败时回退原生独立签名 write-worker；
+            // 隐藏页 Cookie 与本地 jar 可能不同步（页内报“未登录”但 login.json 仍有效），也允许回退原生实测一次，
+            // 避免误弹“登录已过期”toast；真正参数错/取消验证等硬错误仍直接结算。
+            // 保留 write_sched.desired/confirmed，结算由 poll_actions 复用 finish_page_write 处理，不盲目回滚新意图。
+            if Self::write_allow_native_fallback(&job.kind, &reason, hard) {
+                let ctx_for_err = job.ctx.clone();
+                crate::logln!("[write-q] fallback native write-worker id={} kind={}", job.id, job.kind.label());
+                if self.dispatch_native_fallback_kind(&job.kind, job.ctx) {
+                    return;
+                }
+                self.finish_page_write(job.kind, ctx_for_err, Err("后台写线程已停止".into()));
+                return;
+            }
             self.finish_page_write(job.kind, job.ctx, Err(reason));
         }
     }
-
     fn finish_page_write(&mut self, kind: crate::write_queue::WriteKind, ctx: ActionCtx, res: Result<Value, String>) {
         use crate::write_queue::{WriteKey, WriteKind};
         match (kind, ctx) {
@@ -14033,7 +14463,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         if self.write_sched.is_desired(&key, on) {
                             self.set_video_liked_ui(&aweme_id, on);
                             self.toast_msg(if on { "已点赞" } else { "已取消点赞" });
-                            crate::logln!("[ui] like api ok via page on={}", on);
+                            crate::logln!("[ui] like api ok via write_queue on={}", on);
                             self.log_ctl(&format!("\"ev\":\"like_result\",\"ok\":true,\"on\":{},\"via\":\"page\"", on));
                         } else {
                             crate::logln!("[ui] like result superseded ignored aweme_id_len={} on={}", aweme_id.len(), on);
@@ -14059,7 +14489,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         if self.write_sched.is_desired(&key, on) {
                             self.set_video_collected_ui(&aweme_id, on);
                             self.toast_msg(if on { "已收藏" } else { "已取消收藏" });
-                            crate::logln!("[ui] collect api ok via page on={}", on);
+                            crate::logln!("[ui] collect api ok via write_queue on={}", on);
                             self.log_ctl(&format!("\"ev\":\"collect_result\",\"ok\":true,\"on\":{},\"via\":\"page\"", on));
                         } else {
                             crate::logln!("[ui] collect result superseded ignored on={}", on);
@@ -14359,10 +14789,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.toast_msg("该视频缺少作者 UID，无法关注");
             return;
         }
-        if self.follow_page_pending.is_some() {
-            self.toast_msg("关注请求处理中，请稍候");
-            return;
-        }
         if on { self.followed.insert(key.clone()); } else { self.followed.remove(&key); }
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"follow\",\"on\":{},\"api\":true", on));
@@ -14428,6 +14854,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return Err("未找到登录网页资料，请重新扫码登录后再试".into());
         }
         let url = crate::weblogin::follow_page_url();
+        self.follow_retry = Some((key.clone(), 0));
         if let Some(pf) = self.reply_page_fetch.as_mut() {
             if pf.is_ready() && pf.is_idle() {
                 pf.begin_follow(uid, on)?;
@@ -16862,25 +17289,58 @@ unsafe fn submit_search(&mut self) {
             let Some(res) = res else { i += 1; continue };
             let p = self.pending_actions.remove(i);
             match (p.ctx, res) {
-                (ActionCtx::Like { aweme_id, on }, Ok(_)) => {
-                    self.set_video_liked_ui(&aweme_id, on);
-                    self.toast_msg(if on { "已点赞" } else { "已取消点赞" });
-                    crate::logln!("[ui] like api ok on={}", on);
-                    self.log_ctl(&format!("\"ev\":\"like_result\",\"ok\":true,\"on\":{}", on));
+                (ActionCtx::Like { aweme_id, on }, r) => {
+                    let key = crate::write_queue::WriteKey::VideoLike(aweme_id.clone());
+                    if self.write_sched.desired(&key).is_some() {
+                        // 来自写队列/页面回退原生通道：复用 finish_page_write 的 confirmed 基线与 is_desired 防旧回滚逻辑。
+                        let kind = crate::write_queue::WriteKind::VideoLike { aweme_id: aweme_id.clone(), on };
+                        self.finish_page_write(kind, ActionCtx::Like { aweme_id: aweme_id.clone(), on }, r);
+                    } else {
+                        match r {
+                            Ok(_) => {
+                                self.write_sched.confirm(&key, on);
+                                self.set_video_liked_ui(&aweme_id, on);
+                                self.toast_msg(if on { "已点赞" } else { "已取消点赞" });
+                                crate::logln!("[ui] like api ok on={}", on);
+                                self.log_ctl(&format!("\"ev\":\"like_result\",\"ok\":true,\"on\":{}", on));
+                            }
+                            Err(e) => {
+                                if self.liked.contains(&aweme_id) == on {
+                                    let base = self.write_sched.confirmed(&key).unwrap_or(!on);
+                                    self.set_video_liked_ui(&aweme_id, base);
+                                    self.action_failed("点赞", on, e);
+                                } else {
+                                    crate::logln!("[ui] stale native like failure ignored (newer intent exists) on={}", on);
+                                }
+                            }
+                        }
+                    }
                 }
-                (ActionCtx::Like { aweme_id, on }, Err(e)) => {
-                    self.set_video_liked_ui(&aweme_id, !on);
-                    self.action_failed("点赞", on, e);
-                }
-                (ActionCtx::Collect { aweme_id, on }, Ok(_)) => {
-                    self.set_video_collected_ui(&aweme_id, on);
-                    self.toast_msg(if on { "已收藏" } else { "已取消收藏" });
-                    crate::logln!("[ui] collect api ok on={}", on);
-                    self.log_ctl(&format!("\"ev\":\"collect_result\",\"ok\":true,\"on\":{}", on));
-                }
-                (ActionCtx::Collect { aweme_id, on }, Err(e)) => {
-                    self.set_video_collected_ui(&aweme_id, !on);
-                    self.action_failed("收藏", on, e);
+                (ActionCtx::Collect { aweme_id, on }, r) => {
+                    let key = crate::write_queue::WriteKey::VideoCollect(aweme_id.clone());
+                    if self.write_sched.desired(&key).is_some() {
+                        let kind = crate::write_queue::WriteKind::VideoCollect { aweme_id: aweme_id.clone(), aweme_type: 0, on };
+                        self.finish_page_write(kind, ActionCtx::Collect { aweme_id: aweme_id.clone(), on }, r);
+                    } else {
+                        match r {
+                            Ok(_) => {
+                                self.write_sched.confirm(&key, on);
+                                self.set_video_collected_ui(&aweme_id, on);
+                                self.toast_msg(if on { "已收藏" } else { "已取消收藏" });
+                                crate::logln!("[ui] collect api ok on={}", on);
+                                self.log_ctl(&format!("\"ev\":\"collect_result\",\"ok\":true,\"on\":{}", on));
+                            }
+                            Err(e) => {
+                                if self.collected.contains(&aweme_id) == on {
+                                    let base = self.write_sched.confirmed(&key).unwrap_or(!on);
+                                    self.set_video_collected_ui(&aweme_id, base);
+                                    self.action_failed("收藏", on, e);
+                                } else {
+                                    crate::logln!("[ui] stale native collect failure ignored (newer intent exists) on={}", on);
+                                }
+                            }
+                        }
+                    }
                 }
                 (ActionCtx::Dislike { aweme_id }, r) => match r {
                     Ok(_) => {
@@ -16894,27 +17354,49 @@ unsafe fn submit_search(&mut self) {
                         self.log_ctl("\"ev\":\"dislike_result\",\"ok\":false");
                     }
                 },
-                (ActionCtx::CommentDigg { idx, cid, on }, r) => match r {
-                    Ok(_) => {
-                        self.set_comment_liked_ui(idx, &cid, on);
-                        self.log_ctl(&format!("\"ev\":\"comment_digg_result\",\"ok\":true,\"on\":{}", on));
-                    }
-                    Err(e) => {
-                        self.set_comment_liked_ui(idx, &cid, !on);
-                        crate::logln!("[comments] digg failed: {}", e.chars().take(120).collect::<String>());
-                        self.action_failed("评论点赞", on, e);
+                (ActionCtx::CommentDigg { idx, cid, on }, r) => {
+                    let key = crate::write_queue::WriteKey::CommentLike(cid.clone());
+                    if self.write_sched.desired(&key).is_some() {
+                        let kind = crate::write_queue::WriteKind::CommentLike { aweme_id: String::new(), cid: cid.clone(), level: 1, on };
+                        self.finish_page_write(kind, ActionCtx::CommentDigg { idx, cid, on }, r);
+                    } else {
+                        match r {
+                            Ok(_) => {
+                                self.set_comment_liked_ui(idx, &cid, on);
+                                self.log_ctl(&format!("\"ev\":\"comment_digg_result\",\"ok\":true,\"on\":{}", on));
+                            }
+                            Err(e) => {
+                                let still_on = self.comments.get(idx).map(|c| c.cid == cid && c.liked == on).unwrap_or(false);
+                                if still_on {
+                                    self.set_comment_liked_ui(idx, &cid, !on);
+                                    crate::logln!("[comments] digg failed: {}", e.chars().take(120).collect::<String>());
+                                    self.action_failed("评论点赞", on, e);
+                                }
+                            }
+                        }
                     }
                 },
-                (ActionCtx::CommentDislike { idx, cid, on }, r) => match r {
-                    Ok(_) => {
-                        self.set_comment_disliked_ui(idx, &cid, on);
-                        self.toast_msg(if on { "已点踩" } else { "已取消点踩" });
-                        self.log_ctl(&format!("\"ev\":\"comment_dislike_result\",\"ok\":true,\"on\":{}", on));
-                    }
-                    Err(e) => {
-                        self.set_comment_disliked_ui(idx, &cid, !on);
-                        crate::logln!("[comments] dislike failed: {}", e.chars().take(120).collect::<String>());
-                        self.action_failed("评论点踩", on, e);
+                (ActionCtx::CommentDislike { idx, cid, on }, r) => {
+                    let key = crate::write_queue::WriteKey::CommentDislike(cid.clone());
+                    if self.write_sched.desired(&key).is_some() {
+                        let kind = crate::write_queue::WriteKind::CommentDislike { aweme_id: String::new(), cid: cid.clone(), level: 1, on };
+                        self.finish_page_write(kind, ActionCtx::CommentDislike { idx, cid, on }, r);
+                    } else {
+                        match r {
+                            Ok(_) => {
+                                self.set_comment_disliked_ui(idx, &cid, on);
+                                self.toast_msg(if on { "已点踩" } else { "已取消点踩" });
+                                self.log_ctl(&format!("\"ev\":\"comment_dislike_result\",\"ok\":true,\"on\":{}", on));
+                            }
+                            Err(e) => {
+                                let still_on = self.comments.get(idx).map(|c| c.cid == cid && c.disliked == on).unwrap_or(false);
+                                if still_on {
+                                    self.set_comment_disliked_ui(idx, &cid, !on);
+                                    crate::logln!("[comments] dislike failed: {}", e.chars().take(120).collect::<String>());
+                                    self.action_failed("评论点踩", on, e);
+                                }
+                            }
+                        }
                     }
                 },
                 (ActionCtx::Comment { aweme_id }, r) => match r {
@@ -17671,6 +18153,17 @@ unsafe fn submit_search(&mut self) {
                     }
                     // 1.0.61：设置中心滚轮滚动内容区（下拉/确认弹窗打开时不滚动）
                     if self.settings_open && !self.stage_full() {
+                        if self.upd_notes_open {
+                            // 更新内容面板打开时：滚轮滚动面板正文，不滚动底层设置页
+                            let total = ui::settings_update_notes_text_h(
+                                &crate::updater::plain_notes(&self.upd_notes_body),
+                                508.0,
+                            );
+                            let max_s = (total - 404.0).max(0.0);
+                            self.upd_notes_scroll = (self.upd_notes_scroll - d as f32 * 48.0).clamp(0.0, max_s);
+                            self.ui_dirty = true;
+                            continue;
+                        }
                         if self.settings_confirm.is_none() && self.settings_dropdown == 0 {
                             let max_s = {
                                 let s = self.settings_ui_now();
@@ -17884,6 +18377,7 @@ unsafe fn submit_search(&mut self) {
                         if self.login_ui.modal {
                             match hit {
                                 ui::UiHit::LoginClose | ui::UiHit::LoginMask => self.close_login_modal(),
+                                ui::UiHit::LoginRefresh => self.manual_refresh_login_qr(false),
                                 _ => {}
                             }
                         } else if self.help_open {
@@ -18455,7 +18949,12 @@ unsafe fn submit_search(&mut self) {
                                 self.settings_item_action(i);
                                 continue;
                             }
-                            ui::UiHit::SettingsSwallow => continue,
+                            ui::UiHit::SettingsSwallow | ui::UiHit::SettingsNotesSwallow => continue,
+                            ui::UiHit::SettingsNotesClose | ui::UiHit::SettingsNotesMask => {
+                                self.upd_notes_open = false;
+                                self.ui_dirty = true;
+                                continue;
+                            }
                             _ => {
                                 self.settings_open = false;
                                 self.ui_dirty = true;
@@ -18476,7 +18975,10 @@ unsafe fn submit_search(&mut self) {
                         | ui::UiHit::SettingsMask
                         | ui::UiHit::SettingsConfirmOk
                         | ui::UiHit::SettingsConfirmCancel
-                        | ui::UiHit::SettingsConfirmSwallow => {}
+                        | ui::UiHit::SettingsConfirmSwallow
+                        | ui::UiHit::SettingsNotesClose
+                        | ui::UiHit::SettingsNotesSwallow
+                        | ui::UiHit::SettingsNotesMask => {}
                         // 1.0.21 settings dropdown（待并发设置下拉功能接入，先保证枚举穷尽）
                         ui::UiHit::SettingsDropdown(_, _) => {
                             self.ui_dirty = true;
@@ -19015,7 +19517,7 @@ unsafe fn submit_search(&mut self) {
                             if self.settings_open {
                                 self.close_settings();
                             } else {
-                                let t = self.settings_last_tab.min(4);
+                                let t = self.settings_last_tab.min(ui::SETTINGS_TAB_MAX);
                                 self.open_settings_tab(t);
                                 self.log_ctl(&format!("\"ev\":\"settings\",\"open\":true,\"tab\":{}", t));
                             }
@@ -19191,7 +19693,7 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::MineSaveLogin => self.mine_toggle_save_login(),
                         ui::UiHit::MineSwallow => {}
                         ui::UiHit::LoginBtn => self.open_login_modal(),
-                        ui::UiHit::LoginClose | ui::UiHit::LogoutBtn | ui::UiHit::LoginSwallow | ui::UiHit::LoginMask => {}
+                        ui::UiHit::LoginClose | ui::UiHit::LogoutBtn | ui::UiHit::LoginSwallow | ui::UiHit::LoginMask | ui::UiHit::LoginRefresh => {}
                         ui::UiHit::DanmakuToggle => self.toggle_danmaku(),
                         ui::UiHit::AutoNext => self.toggle_auto_next(),
                         ui::UiHit::ClearScreen => self.toggle_clear_screen(),
@@ -20691,6 +21193,7 @@ unsafe fn submit_search(&mut self) {
             login_follow_verify: self.follow_verify.is_some(),
             login_has_web: self.login_ui.web.is_some(),
             login_qr_scanned: self.login_ui.qr_scanned,
+            login_qr_expired: self.login_ui.qr_expired,
             login_qr: self
                 .login_ui
                 .qr
@@ -20712,7 +21215,7 @@ unsafe fn submit_search(&mut self) {
             perf_hud: &self.hud,
             settings_dropdown: self.settings_dropdown,
             settings: crate::ui::SettingsUi {
-                tab: self.settings_tab.min(4),
+                tab: self.settings_tab.min(ui::SETTINGS_TAB_MAX),
                 scroll: self.settings_scroll.max(0.0),
                 dropdown: self.settings_dropdown,
                 auto_clean: self.auto_clean,
@@ -20746,6 +21249,26 @@ unsafe fn submit_search(&mut self) {
                 font_group_collapsed: self.font_group_collapsed,
                 comment_avatar: self.comment_avatar_level.min(2),
                 rail_item: self.rail_item_level.min(2),
+                update: crate::ui::SettingsUpdateUi {
+                    status: self.upd_status,
+                    auto_check: self.auto_check_update,
+                    notify: self.notify_update,
+                    show_whats_new: self.show_whats_new,
+                    channel: self.update_channel,
+                    route: self.update_route,
+                    proxy: self.update_proxy,
+                    last_check_ts: self.upd_last_check,
+                    source_text: self.upd_source,
+                    new_version: &self.upd_new_version,
+                    progress: self.upd_progress,
+                    speed_text: &self.upd_speed_text,
+                    error_text: &self.upd_error,
+                    notes_open: self.upd_notes_open,
+                    notes_title: &self.upd_notes_title,
+                    notes_body: &self.upd_notes_body,
+                    notes_loading: self.upd_notes_loading,
+                    notes_scroll: self.upd_notes_scroll,
+                },
             },
             interp_manual_count: self.interp_manual_count,
             comment_input: &self.comment_input,
@@ -21132,8 +21655,9 @@ unsafe fn submit_search(&mut self) {
 
     /// 1.0.13: 设置 → 性能监测 / 托盘 / 窗口记忆 / 开机自启 / 键盘快捷键 / 关于.
     /// 1.0.61: 增加缓存管理偏好（自动清理 / 上限档位 / 上次 Tab / 上次清理时间）。
-    fn save_prefs(&self) {
-        let p = crate::prefs::Prefs {
+    /// 当前全部偏好字段的快照（save_prefs 与诊断日志共用，保证两者一致）。
+    fn current_prefs(&self) -> crate::prefs::Prefs {
+        crate::prefs::Prefs {
             tray_close: self.tray_close_on,
             remember_window: self.remember_window,
             autostart: self.autostart_on,
@@ -21145,7 +21669,7 @@ unsafe fn submit_search(&mut self) {
             interp_target: self.interp_target_choice,
             auto_clean: self.auto_clean,
             cache_cap_mb: self.cache_cap_mb,
-            settings_last_tab: self.settings_last_tab.min(4),
+            settings_last_tab: self.settings_last_tab.min(ui::SETTINGS_TAB_MAX),
             cache_last_clean: self.cache_last_clean,
             cas_level: self.cas_level.min(3),
             deband: self.deband.min(2),
@@ -21175,7 +21699,21 @@ unsafe fn submit_search(&mut self) {
             comment_avatar_level: self.comment_avatar_level.min(2),
             rail_item_level: self.rail_item_level.min(2),
             reply_hint_seen: self.reply_hint_seen,
-        };
+            auto_check_update: self.auto_check_update,
+            notify_update: self.notify_update,
+            show_whats_new: self.show_whats_new,
+            update_channel: self.update_channel.min(1),
+            update_route: self.update_route.min(3),
+            update_proxy: self
+                .update_proxy
+                .min((updater::ACCEL_PROXIES.len() - 1) as u8),
+            update_last_check: self.upd_last_check,
+            last_run_version: updater::current_version().text(),
+        }
+    }
+
+    fn save_prefs(&self) {
+        let p = self.current_prefs();
         crate::prefs::save_to(&self.opts.state_dir, &p);
     }
 
@@ -21487,7 +22025,7 @@ unsafe fn submit_search(&mut self) {
     fn settings_ui_now(&self) -> crate::ui::SettingsUi<'_> {
         let cap_choice = crate::prefs::cache_cap_choice(self.cache_cap_mb);
         crate::ui::SettingsUi {
-            tab: self.settings_tab.min(4),
+            tab: self.settings_tab.min(ui::SETTINGS_TAB_MAX),
             scroll: self.settings_scroll.max(0.0),
             dropdown: self.settings_dropdown,
             auto_clean: self.auto_clean,
@@ -21525,12 +22063,36 @@ unsafe fn submit_search(&mut self) {
             font_group_collapsed: self.font_group_collapsed,
             comment_avatar: self.comment_avatar_level.min(2),
             rail_item: self.rail_item_level.min(2),
+            update: self.settings_update_ui(),
+        }
+    }
+
+    fn settings_update_ui(&self) -> crate::ui::SettingsUpdateUi<'_> {
+        crate::ui::SettingsUpdateUi {
+            status: self.upd_status,
+            auto_check: self.auto_check_update,
+            notify: self.notify_update,
+            show_whats_new: self.show_whats_new,
+            channel: self.update_channel,
+            route: self.update_route,
+            proxy: self.update_proxy,
+            last_check_ts: self.upd_last_check,
+            source_text: self.upd_source,
+            new_version: &self.upd_new_version,
+            progress: self.upd_progress,
+            speed_text: &self.upd_speed_text,
+            error_text: &self.upd_error,
+            notes_open: self.upd_notes_open,
+            notes_title: &self.upd_notes_title,
+            notes_body: &self.upd_notes_body,
+            notes_loading: self.upd_notes_loading,
+            notes_scroll: self.upd_notes_scroll,
         }
     }
 
     fn open_settings_tab(&mut self, tab: u8) {
         self.settings_open = true;
-        self.settings_tab = tab.min(4);
+        self.settings_tab = tab.min(ui::SETTINGS_TAB_MAX);
         self.settings_last_tab = self.settings_tab;
         self.settings_scroll = 0.0;
         self.settings_dropdown = 0;
@@ -21546,13 +22108,14 @@ unsafe fn submit_search(&mut self) {
         self.settings_open = false;
         self.settings_dropdown = 0;
         self.settings_confirm = None;
+        self.upd_notes_open = false;
         self.settings_scroll = 0.0;
         self.ui_dirty = true;
         self.log_ctl("\"ev\":\"settings\",\"open\":false");
     }
 
     fn set_settings_tab(&mut self, tab: u8) {
-        let tab = tab.min(4);
+        let tab = tab.min(ui::SETTINGS_TAB_MAX);
         if self.settings_tab == tab {
             return;
         }
@@ -21569,6 +22132,293 @@ unsafe fn submit_search(&mut self) {
         self.log_ctl(&format!("\"ev\":\"settings_tab\",\"tab\":{}", tab));
     }
 
+    // ================= 更新（设置 → 更新） =================
+
+    /// 启动首帧后的一次性逻辑 + 后台消息处理 + 通知点击 + 每日自动检查。
+    fn poll_updater(&mut self) {
+        // 1) 启动：检测「刚更新过」（上次运行版本 ≠ 当前版本）
+        if !self.upd_startup_done {
+            self.upd_startup_done = true;
+            let cur = updater::current_version().text();
+            let prev = std::mem::take(&mut self.upd_prev_run_version);
+            if !prev.is_empty() && prev != cur {
+                self.upd_just_updated = Some(prev.clone());
+                if self.show_whats_new {
+                    self.open_settings_tab(5);
+                    self.open_update_notes(cur.clone(), format!("Rustreel {} 更新内容", cur));
+                } else {
+                    self.toast_msg(format!("已更新到 v{}", cur));
+                }
+                self.log_ctl(&format!(
+                    "\"ev\":\"updated\",\"from\":\"{}\",\"to\":\"{}\"",
+                    prev, cur
+                ));
+            }
+            // 写入 last_run_version=当前版本（下次启动不再触发「刚更新」）
+            self.save_prefs();
+        }
+        // 2) 后台线程消息
+        while let Ok(msg) = self.upd_rx.try_recv() {
+            match msg {
+                updater::UpdateMsg::CheckDone(outcome, ts) => {
+                    self.upd_last_check = ts;
+                    self.upd_source = outcome.source;
+                    self.ui_dirty = true;
+                    if let Some(err) = outcome.error {
+                        self.upd_status = 6;
+                        self.upd_error = err;
+                        self.upd_speed_text.clear();
+                        self.upd_release = None;
+                        self.upd_new_version.clear();
+                        self.log_ctl("\"ev\":\"update_check_done\",\"ok\":false");
+                    } else if let Some(rel) = outcome.release {
+                        self.upd_new_version = rel.version_text.clone();
+                        self.upd_release = Some(rel.clone());
+                        self.upd_error.clear();
+                        self.upd_status = 3;
+                        self.upd_progress = 0;
+                        self.upd_speed_text.clear();
+                        self.log_ctl(&format!(
+                            "\"ev\":\"update_check_done\",\"ok\":true,\"version\":\"{}\"",
+                            rel.version_text
+                        ));
+                        // 有新版本时发送通知：仅在窗口隐藏到托盘 / 最小化 / 非前台时；
+                        // 关闭后仅在窗口内提示（状态卡显示发现新版本）。
+                        if self.notify_update
+                            && self.upd_notified_version != rel.version_text
+                            && render::window_in_background(self.hwnd)
+                        {
+                            self.upd_notified_version = rel.version_text.clone();
+                            let title = format!("发现新版本 v{}", rel.version_text);
+                            unsafe {
+                                render::tray_notify(self.hwnd, &title, "点击查看更新内容");
+                            }
+                        }
+                        // 自动检查开启：新版本后台下载，安装前需手动确认
+                        if self.auto_check_update {
+                            self.start_update_download();
+                        }
+                    } else {
+                        self.upd_status = 2;
+                        self.upd_release = None;
+                        self.upd_new_version.clear();
+                        self.upd_error.clear();
+                        self.upd_progress = 0;
+                        self.upd_speed_text.clear();
+                        self.log_ctl("\"ev\":\"update_check_done\",\"ok\":true,\"latest\":true");
+                    }
+                    self.save_prefs();
+                }
+                updater::UpdateMsg::Download(tick) => {
+                    if self.upd_status == 4 {
+                        self.upd_progress = tick.percent.min(100);
+                        self.upd_speed_text = if tick.speed_text.is_empty() {
+                            tick.source
+                        } else {
+                            format!("{} · {}", tick.source, tick.speed_text)
+                        };
+                        self.ui_dirty = true;
+                    }
+                }
+                updater::UpdateMsg::DownloadDone(res) => match res {
+                    Ok(path) => {
+                        self.upd_installer_path = Some(path);
+                        self.upd_status = 5;
+                        self.upd_progress = 100;
+                        self.upd_error.clear();
+                        self.ui_dirty = true;
+                        if self.upd_new_version.is_empty() {
+                            self.toast_msg("新版本已下载，可在「设置 → 更新」中安装");
+                        } else {
+                            self.toast_msg(format!(
+                                "新版本 v{} 已下载，可在「设置 → 更新」中安装",
+                                self.upd_new_version
+                            ));
+                        }
+                        self.log_ctl("\"ev\":\"update_download_done\",\"ok\":true");
+                    }
+                    Err(e) => {
+                        if e.contains("已取消") {
+                            // 旧下载线程被「切换线路 / 代理」取消：由新下载线程接管，不改状态
+                        } else {
+                            self.upd_status = 3;
+                            self.upd_error = e;
+                            self.upd_speed_text.clear();
+                            self.ui_dirty = true;
+                            self.log_ctl("\"ev\":\"update_download_done\",\"ok\":false");
+                        }
+                    }
+                },
+                updater::UpdateMsg::Notes { version, title: _, body } => match body {
+                    Ok(b) => {
+                        if !self.upd_notes_cache.iter().any(|(v, _)| *v == version) {
+                            self.upd_notes_cache.push((version.clone(), b.clone()));
+                        }
+                        if self.upd_notes_open && self.upd_notes_title.contains(&version) {
+                            self.upd_notes_body = b;
+                            self.upd_notes_loading = false;
+                            self.ui_dirty = true;
+                        }
+                    }
+                    Err(e) => {
+                        if self.upd_notes_open && self.upd_notes_title.contains(&version) {
+                            self.upd_notes_body = format!("加载更新内容失败：{}", e);
+                            self.upd_notes_loading = false;
+                            self.ui_dirty = true;
+                        }
+                    }
+                },
+            }
+        }
+        // 3) 单击系统更新通知 → 恢复窗口 → 设置 → 更新页，并查看新版本更新内容
+        if render::UPDATE_NOTIFY_CLICKED.swap(false, Ordering::AcqRel) {
+            unsafe {
+                render::window_show_foreground(self.hwnd);
+            }
+            self.open_settings_tab(5);
+            if !self.upd_new_version.is_empty() {
+                let v = self.upd_new_version.clone();
+                if let Some(rel) = self.upd_release.as_ref() {
+                    if !rel.notes.trim().is_empty()
+                        && !self.upd_notes_cache.iter().any(|(cv, _)| *cv == v)
+                    {
+                        self.upd_notes_cache.push((v.clone(), rel.notes.clone()));
+                    }
+                }
+                self.open_update_notes(v.clone(), format!("发现新版本 v{} · 更新内容", v));
+            }
+        }
+        // 4) 自动检查更新：启动后首轮检查一次，此后每天一次（正在检查 / 下载时不重复触发）
+        if self.auto_check_update && !matches!(self.upd_status, 1 | 4) {
+            let now = crate::cache::now_unix_s();
+            let boot_first = !self.upd_boot_autocheck_done;
+            if boot_first || now.saturating_sub(self.upd_last_check) >= updater::CHECK_INTERVAL_SECS {
+                self.upd_boot_autocheck_done = true;
+                self.start_update_check(false);
+            }
+        }
+    }
+
+    /// 下载中切换线路 / 代理：取消当前下载并回到「发现新版本」；返回 true 表示应立即按新线路重下。
+    fn cancel_update_download_for_route_change(&mut self) -> bool {
+        if self.upd_status == 4 {
+            self.upd_cancel.store(true, Ordering::SeqCst);
+            self.upd_status = 3;
+            self.upd_progress = 0;
+            self.upd_speed_text.clear();
+            self.upd_error.clear();
+            self.ui_dirty = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn start_update_check(&mut self, manual: bool) {
+        if self.upd_status == 1 || self.upd_status == 4 {
+            return;
+        }
+        self.upd_status = 1;
+        self.upd_error.clear();
+        self.upd_speed_text.clear();
+        self.ui_dirty = true;
+        self.log_ctl(&format!(
+            "\"ev\":\"update_check\",\"manual\":{},\"channel\":{}",
+            manual, self.update_channel
+        ));
+        let state_dir = self.opts.state_dir.clone();
+        let include_preview = self.update_channel == 1;
+        let installed = updater::current_version();
+        let tx = self.upd_tx.clone();
+        std::thread::spawn(move || {
+            let outcome = updater::check_for_update(include_preview, &installed, &state_dir);
+            let ts = crate::cache::now_unix_s();
+            let _ = tx.send(updater::UpdateMsg::CheckDone(outcome, ts));
+        });
+    }
+
+    fn start_update_download(&mut self) {
+        if self.upd_status == 1 || self.upd_status == 4 {
+            return;
+        }
+        let Some(rel) = self.upd_release.clone() else {
+            return;
+        };
+        if let Err(e) = updater::validate_release(&rel) {
+            self.upd_status = 3;
+            self.upd_error = e;
+            self.ui_dirty = true;
+            return;
+        }
+        self.upd_status = 4;
+        self.upd_error.clear();
+        self.upd_progress = 0;
+        self.upd_speed_text.clear();
+        self.upd_installer_path = None;
+        self.upd_cancel.store(false, Ordering::SeqCst);
+        self.ui_dirty = true;
+        self.log_ctl(&format!(
+            "\"ev\":\"update_download\",\"version\":\"{}\",\"route\":{},\"proxy\":{}",
+            rel.version_text, self.update_route, self.update_proxy
+        ));
+        let dir = updater::updates_dir(&self.opts.state_dir);
+        let route = self.update_route;
+        let proxy = self.update_proxy as usize;
+        let cancel = self.upd_cancel.clone();
+        let tx = self.upd_tx.clone();
+        std::thread::spawn(move || {
+            let mut prog = |tick: updater::DownloadTick| {
+                let _ = tx.send(updater::UpdateMsg::Download(tick));
+            };
+            let res = updater::download_installer(&rel, route, proxy, &dir, &cancel, &mut prog);
+            let _ = tx.send(updater::UpdateMsg::DownloadDone(res));
+        });
+    }
+
+    /// 安装已下载并通过校验的更新：启动辅助脚本（等本进程退出 → 静默安装 → 拉起新版本）并退出。
+    fn install_update_now(&mut self) {
+        let Some(path) = self.upd_installer_path.clone() else {
+            self.toast_msg("尚未下载更新安装包");
+            return;
+        };
+        let dir = updater::updates_dir(&self.opts.state_dir);
+        match updater::launch_installer(&path, &dir) {
+            Ok(()) => {
+                self.log_ctl(&format!("\"ev\":\"update_install\",\"path\":\"{}\"", path.display()));
+                unsafe {
+                    render::quit_window(self.hwnd);
+                }
+            }
+            Err(e) => self.toast_msg(format!("无法启动安装程序：{}", e)),
+        }
+    }
+
+    /// 打开更新内容面板：优先使用缓存，否则后台拉取该版本 Release 说明。
+    fn open_update_notes(&mut self, version: String, title: String) {
+        self.upd_notes_open = true;
+        self.upd_notes_title = title;
+        self.upd_notes_scroll = 0.0;
+        if let Some((_, body)) = self.upd_notes_cache.iter().find(|(v, _)| *v == version) {
+            self.upd_notes_body = body.clone();
+            self.upd_notes_loading = false;
+            self.ui_dirty = true;
+            return;
+        }
+        self.upd_notes_body.clear();
+        self.upd_notes_loading = true;
+        self.ui_dirty = true;
+        let state_dir = self.opts.state_dir.clone();
+        let tx = self.upd_tx.clone();
+        std::thread::spawn(move || {
+            let body = updater::fetch_release_notes(&version, &state_dir);
+            let _ = tx.send(updater::UpdateMsg::Notes {
+                title: String::new(),
+                version,
+                body,
+            });
+        });
+    }
+
     fn cache_cap_label(mb: u32) -> &'static str {
         match crate::prefs::normalize_cache_cap_mb(mb) {
             200 => "200 MB",
@@ -21577,12 +22427,120 @@ unsafe fn submit_search(&mut self) {
         }
     }
 
+    /// 设置 → 关于 →「诊断日志」：把两遍脱敏后的诊断报告写到桌面，并复制到剪贴板。
+    /// 只记录事件结果（ok/copied/chars），不把桌面路径写入日志。
+    fn export_diagnostic_log(&mut self) {
+        crate::flush_log();
+        let mut rc = RECT::default();
+        unsafe {
+            let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(self.hwnd, &mut rc);
+        }
+        let (ww, wh) = ((rc.right - rc.left).max(0), (rc.bottom - rc.top).max(0));
+        let prefs = self.current_prefs();
+        let playback = crate::diagnostic::PlaybackDiag {
+            video: self.s.as_ref().map(|s| crate::diagnostic::VideoDiag {
+                width: s.width,
+                height: s.height,
+                vcodec: s.vcodec_name.clone(),
+                acodec: s.acodec_name.clone(),
+                hw_active: s.hw_active,
+                fps: if s.fps_den > 0 { s.fps_num as f32 / s.fps_den as f32 } else { 0.0 },
+                sample_rate: s.a_sample_rate,
+            }),
+            audio_underruns: self
+                .audio
+                .as_ref()
+                .map(|a| a.shared.underruns.load(Ordering::Relaxed))
+                .unwrap_or(0),
+            audio_ring_drops: self
+                .audio
+                .as_ref()
+                .map(|a| a.shared.ring_drops.load(Ordering::Relaxed))
+                .unwrap_or(0),
+        };
+        let interp = crate::diagnostic::InterpDiag {
+            on: self.interp_on,
+            req_quality: self.interp_requested_quality,
+            run_quality: self.interp_quality,
+            target_hz: self.interp_target_hz,
+            out_hz: self.interp_out_hz,
+            occlusion: self.interp_occlusion,
+            cas_level: self.cas_level,
+            deband: self.deband,
+        };
+        let update = crate::diagnostic::UpdateDiag {
+            status: self.upd_status,
+            channel: self.update_channel,
+            route: self.update_route,
+            proxy: self.update_proxy,
+            last_check: self.upd_last_check,
+            new_version: self.upd_new_version.clone(),
+            source: self.upd_source.to_string(),
+        };
+        let paths = self.cache_paths();
+        let mem_log = crate::recent_log_lines();
+        let ffmpeg_version = unsafe { self.f.version_info() };
+        let inp = crate::diagnostic::DiagInput {
+            version: env!("CARGO_PKG_VERSION"),
+            build_profile: if cfg!(debug_assertions) { "debug" } else { "release" },
+            ffmpeg_version: &ffmpeg_version,
+            prefs: &prefs,
+            gpu_name: &self.gpu_name,
+            gpu_driver: &self.gpu_driver,
+            ui_scale: ui::ui_scale(),
+            window_w: ww,
+            window_h: wh,
+            fullscreen: self.stage_full(),
+            mini: self.mini,
+            panel_hz: self.display_hz,
+            max_panel_hz: self.max_panel_hz,
+            display_hz: self.window_panel_hz,
+            logged_in: self.login_ui.logged_in && !self.login_ui.expired,
+            interp,
+            playback,
+            update,
+            log_current: paths.log_current.clone(),
+            log_prev: paths.log_prev(),
+            mem_log,
+        };
+        match crate::diagnostic::generate_to_desktop(&inp) {
+            Ok((path, report)) => {
+                let copied = copy_text_clipboard(&report);
+                let name = path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                if copied {
+                    self.toast_msg(format!("诊断日志已保存到桌面并复制到剪贴板：{}", name));
+                } else {
+                    self.toast_msg(format!("诊断日志已保存到桌面：{}", name));
+                }
+                self.log_ctl(&format!(
+                    "\"ev\":\"about_diagnostic\",\"ok\":true,\"copied\":{},\"chars\":{}",
+                    copied as u8,
+                    report.chars().count()
+                ));
+            }
+            Err(e) => {
+                self.toast_msg(format!("诊断日志生成失败：{}", e));
+                self.log_ctl(&format!(
+                    "\"ev\":\"about_diagnostic\",\"ok\":false,\"error\":\"{}\"",
+                    e.replace('"', "'")
+                ));
+            }
+        }
+    }
+
     /// 设置中心内所有可点击控件的统一分发。
     fn handle_settings_hit(&mut self, hit: ui::UiHit) {
         use ui::UiHit as H;
         match hit {
             H::SettingsClose | H::SettingsMask => self.close_settings(),
-            H::SettingsModalSwallow | H::SettingsConfirmSwallow | H::SettingsSwallow | H::SettingsDropdownSwallow => {}
+            H::SettingsModalSwallow | H::SettingsConfirmSwallow | H::SettingsSwallow | H::SettingsDropdownSwallow | H::SettingsNotesSwallow => {}
+            H::SettingsNotesClose | H::SettingsNotesMask => {
+                self.upd_notes_open = false;
+                self.ui_dirty = true;
+            }
             H::SettingsTab(i) => self.set_settings_tab(i),
             H::SettingsToggle(id) => match id {
                 ui::ST_TOGGLE_TRAY => self.settings_item_action(4),
@@ -21620,6 +22578,34 @@ unsafe fn submit_search(&mut self) {
                     self.ui_dirty = true;
                     self.toast_msg(if self.auto_clean { "已开启启动时自动清理" } else { "已关闭启动时自动清理" });
                     self.log_ctl(&format!("\"ev\":\"cache_auto_clean\",\"on\":{}", self.auto_clean));
+                }
+                ui::ST_TOGGLE_AUTOCHECK => {
+                    self.auto_check_update = !self.auto_check_update;
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    if self.auto_check_update {
+                        // 重新开启后若已超过一天未检查，立即补一次
+                        let now = crate::cache::now_unix_s();
+                        if now.saturating_sub(self.upd_last_check) >= updater::CHECK_INTERVAL_SECS {
+                            self.start_update_check(false);
+                        }
+                    }
+                    self.toast_msg(if self.auto_check_update { "已开启自动检查更新（每天一次）" } else { "已关闭自动检查更新" });
+                    self.log_ctl(&format!("\"ev\":\"update_auto_check\",\"on\":{}", self.auto_check_update));
+                }
+                ui::ST_TOGGLE_UPDATE_NOTIFY => {
+                    self.notify_update = !self.notify_update;
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    self.toast_msg(if self.notify_update { "已开启新版本通知" } else { "已关闭新版本通知" });
+                    self.log_ctl(&format!("\"ev\":\"update_notify\",\"on\":{}", self.notify_update));
+                }
+                ui::ST_TOGGLE_WHATS_NEW => {
+                    self.show_whats_new = !self.show_whats_new;
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    self.toast_msg(if self.show_whats_new { "更新后将显示更新内容" } else { "更新后仅在右下角提示" });
+                    self.log_ctl(&format!("\"ev\":\"update_whats_new\",\"on\":{}", self.show_whats_new));
                 }
                 _ => {}
             },
@@ -21673,6 +22659,50 @@ unsafe fn submit_search(&mut self) {
                     self.ui_dirty = true;
                     self.toast_msg(&format!("缓存上限：{}", Self::cache_cap_label(mb)));
                     self.log_ctl(&format!("\"ev\":\"cache_cap\",\"mb\":{}", mb));
+                }
+                ui::ST_DD_CHANNEL => {
+                    self.settings_dropdown = 0;
+                    self.update_channel = idx.min(1);
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    let label = updater::CHANNEL_LABELS[(self.update_channel as usize).min(1)];
+                    // 切换通道后重新检查：稳定版 / 测试版的「已是最新」判断不同
+                    if !matches!(self.upd_status, 1 | 4) {
+                        self.upd_status = 0;
+                        self.upd_release = None;
+                        self.upd_error.clear();
+                        self.upd_new_version.clear();
+                        self.start_update_check(true);
+                    }
+                    self.toast_msg(&format!("更新通道：{}", label));
+                    self.log_ctl(&format!("\"ev\":\"update_channel\",\"channel\":{}", self.update_channel));
+                }
+                ui::ST_DD_ROUTE => {
+                    self.settings_dropdown = 0;
+                    self.update_route = idx.min(3);
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    let label = updater::ROUTE_LABELS[(self.update_route as usize).min(3)];
+                    // 下载中切换线路：取消当前下载，回到「发现新版本」，再按新线路重新下载
+                    let resume = self.cancel_update_download_for_route_change();
+                    self.toast_msg(&format!("下载线路：{}", label));
+                    self.log_ctl(&format!("\"ev\":\"update_route\",\"route\":{}", self.update_route));
+                    if resume {
+                        self.start_update_download();
+                    }
+                }
+                ui::ST_DD_PROXY => {
+                    self.settings_dropdown = 0;
+                    self.update_proxy = idx.min((updater::ACCEL_PROXIES.len() - 1) as u8);
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    let label = updater::ACCEL_PROXY_LABELS[(self.update_proxy as usize).min(updater::ACCEL_PROXY_LABELS.len() - 1)];
+                    let resume = self.cancel_update_download_for_route_change();
+                    self.toast_msg(&format!("加速代理：{}", label));
+                    self.log_ctl(&format!("\"ev\":\"update_proxy\",\"proxy\":{}", self.update_proxy));
+                    if resume {
+                        self.start_update_download();
+                    }
                 }
                 _ => {}
             },
@@ -21821,6 +22851,16 @@ unsafe fn submit_search(&mut self) {
                 self.toast_msg("已恢复默认快捷键");
                 self.log_ctl("\"ev\":\"help_reset\"");
             }
+            ui::ST_BTN_UPDATE_CHECK => match self.upd_status {
+                0 | 2 | 6 => self.start_update_check(true),
+                3 => self.start_update_download(),
+                5 => self.install_update_now(),
+                _ => {}
+            },
+            ui::ST_BTN_WHATS_NEW => {
+                let cur = updater::current_version().text();
+                self.open_update_notes(cur.clone(), format!("Rustreel {} 更新内容", cur));
+            }
             ui::ST_BTN_COPY_VERSION => {
                 let v = env!("CARGO_PKG_VERSION");
                 if copy_text_clipboard(v) {
@@ -21830,6 +22870,7 @@ unsafe fn submit_search(&mut self) {
                     self.toast_msg(&format!("Rustreel v{}", v));
                 }
             }
+            ui::ST_BTN_DIAGNOSTIC => self.export_diagnostic_log(),
             _ if id >= ui::ST_BTN_CLEAR_ITEM_BASE && id < ui::ST_BTN_CLEAR_ITEM_BASE + 7 => {
                 let i = (id - ui::ST_BTN_CLEAR_ITEM_BASE) as usize;
                 let row = match self.cache_ui.rows.get(i) {
@@ -22976,6 +24017,7 @@ unsafe fn submit_search(&mut self) {
             self.sync_interp_live_bypass();
             self.poll_search_hot();
             self.poll_download();
+            self.poll_updater();
             self.poll_related();
             self.poll_watch_later();
             if !crate::imgcache::drain_ready().is_empty() {
@@ -23124,18 +24166,22 @@ unsafe fn submit_search(&mut self) {
                         verify_applied = true;
                         self.settings_open = true;
                         if let Some(t) = self.verify_tab {
-                            self.settings_tab = t.min(4);
+                            self.settings_tab = t.min(ui::SETTINGS_TAB_MAX);
                             self.settings_last_tab = self.settings_tab;
                         }
                         self.settings_scroll = 0.0;
                         self.refresh_cache_ui(true);
                         if let Some(n) = self.verify_dropdown {
-                            // 兼容旧参数：2=插帧目标、3=插帧档位；4=缓存上限；6=下载画质
+                            // 兼容旧参数：2=插帧目标、3=插帧档位；4=缓存上限；6=下载画质；
+                            // 7/8/9=更新通道 / 下载线路 / 加速代理
                             self.settings_dropdown = match n {
                                 2 | 1 => ui::ST_DD_TARGET,
                                 3 => ui::ST_DD_QUALITY,
                                 4 => ui::ST_DD_CAP,
                                 6 => ui::ST_DD_DOWNLOAD,
+                                7 => ui::ST_DD_CHANNEL,
+                                8 => ui::ST_DD_ROUTE,
+                                9 => ui::ST_DD_PROXY,
                                 _ => 0,
                             };
                         }
@@ -24156,6 +25202,7 @@ pub fn cmd_shell(
         let frame = (f.av_frame_alloc)();
         let aframe = (f.av_frame_alloc)();
         let (open_tx, open_rx) = mpsc::channel::<OpenResp>();
+        let (upd_tx, upd_rx) = mpsc::channel::<updater::UpdateMsg>();
         let switch_mb = OpenMailbox::new();
         let pref_mb = [OpenMailbox::new(), OpenMailbox::new()];
         let mut shell = Shell {
@@ -24440,6 +25487,7 @@ pub fn cmd_shell(
             follow_verify_official: false,
             follow_cookie_sync_deadline: None,
             last_follow_at: None,
+            follow_retry: None,
             comments_for: None,
             comments_req: 0,
             comments_first_cache: Vec::new(),
@@ -24597,7 +25645,7 @@ pub fn cmd_shell(
             verify_settings: false,
             verify_dropdown: None,
             verify_tab: None,
-            settings_tab: prefs0.settings_last_tab.min(4),
+            settings_tab: prefs0.settings_last_tab.min(ui::SETTINGS_TAB_MAX),
             settings_scroll: 0.0,
             settings_confirm: None,
             cache_ui: crate::ui::SettingsCacheUi::default(),
@@ -24609,7 +25657,39 @@ pub fn cmd_shell(
             auto_clean: prefs0.auto_clean,
             cache_cap_mb: crate::prefs::normalize_cache_cap_mb(prefs0.cache_cap_mb),
             cache_last_clean: prefs0.cache_last_clean,
-            settings_last_tab: prefs0.settings_last_tab.min(4),
+            settings_last_tab: prefs0.settings_last_tab.min(ui::SETTINGS_TAB_MAX),
+            // ---- 更新（设置 → 更新）----
+            upd_tx,
+            upd_rx,
+            upd_status: 0,
+            upd_release: None,
+            upd_last_check: prefs0.update_last_check,
+            upd_source: "GitHub",
+            upd_error: String::new(),
+            upd_progress: 0,
+            upd_speed_text: String::new(),
+            upd_new_version: String::new(),
+            upd_cancel: Arc::new(AtomicBool::new(false)),
+            upd_installer_path: None,
+            upd_notified_version: String::new(),
+            upd_notes_open: false,
+            upd_notes_title: String::new(),
+            upd_notes_body: String::new(),
+            upd_notes_loading: false,
+            upd_notes_scroll: 0.0,
+            upd_notes_cache: Vec::new(),
+            upd_just_updated: None,
+            upd_prev_run_version: prefs0.last_run_version.clone(),
+            upd_startup_done: false,
+            upd_boot_autocheck_done: false,
+            auto_check_update: prefs0.auto_check_update,
+            notify_update: prefs0.notify_update,
+            show_whats_new: prefs0.show_whats_new,
+            update_channel: prefs0.update_channel.min(1),
+            update_route: prefs0.update_route.min(3),
+            update_proxy: prefs0
+                .update_proxy
+                .min((updater::ACCEL_PROXIES.len() - 1) as u8),
             interp_last_fwfh: None,
             interp_slot0_pts: None,
             interp_pipeline_key: None,
@@ -25414,3 +26494,55 @@ mod fix_regress_tests {
         assert!(!live_interp_bypass(false, false, false)); // 普通点播不受影响
     }
 }
+
+#[cfg(test)]
+mod write_status_tests {
+    use super::*;
+
+    #[test]
+    fn follow_response_parses_numbers_and_strings_and_rejects_missing_status_code() {
+        assert!(Shell::parse_follow_response(r#"{"status_code":0,"follow_status":1}"#, true).is_ok());
+        assert!(Shell::parse_follow_response(r#"{"status_code":"0","follow_status":"1"}"#, true).is_ok(), "字符串数字兼容");
+        assert!(Shell::parse_follow_response(r#"{"statusCode":0,"followStatus":2}"#, true).is_ok(), "驼峰键兼容");
+        assert!(Shell::parse_follow_response(r#"{"status_code":0,"follow_status":0}"#, false).is_ok());
+        assert!(Shell::parse_follow_response(r#"{"status_code":0,"follow_status":0}"#, true).is_err());
+        assert!(Shell::parse_follow_response(r#"{"follow_status":1}"#, true).is_err(), "缺 status_code 不能默认 0");
+        let unlogin = Shell::parse_follow_response(r#"{"status_code":8}"#, true).unwrap_err();
+        assert!(unlogin.contains("用户未登录") && is_session_expired_err(&unlogin));
+        let risk = Shell::parse_follow_response(r#"{"status_code":4}"#, true).unwrap_err();
+        assert!(!is_session_expired_err(&risk), "status_code=4 不得判为未登录");
+        assert!(Shell::follow_err_non_retryable(&unlogin));
+        assert!(Shell::follow_err_non_retryable("身份验证已取消"));
+        assert!(!Shell::follow_err_non_retryable("关注响应缺少 status_code"));
+        assert!(!Shell::write_err_hard_non_retryable("点赞响应缺少 status_code"));
+        assert!(Shell::write_err_hard_non_retryable("用户未登录 status_code=8"));
+    }
+
+    #[test]
+    fn parse_write_response_likes_collects_align_with_official() {
+        let lk = crate::write_queue::WriteKind::VideoLike { aweme_id: "a".into(), on: true };
+        let ck = crate::write_queue::WriteKind::VideoCollect { aweme_id: "a".into(), aweme_type: 0, on: true };
+        assert!(crate::write_queue::parse_write_response(&lk, r#"{"status_code":0,"is_digg":false}"#).is_ok());
+        assert!(crate::write_queue::parse_write_response(&lk, r#"{"status_code":"0","is_digg":0}"#).is_ok());
+        assert!(crate::write_queue::parse_write_response(&lk, r#"{"status_code":0}"#).is_err(), "缺 is_digg 按官方 statusCode=-1 判异常走重试");
+        assert!(crate::write_queue::parse_write_response(&lk, r#"{"is_digg":true}"#).is_err());
+        assert!(crate::write_queue::parse_write_response(&ck, r#"{"status_code":0}"#).is_ok(), "收藏官方无 is_collect，status_code=0 即成功");
+        assert!(crate::write_queue::parse_write_response(&ck, r#"{"status_code":"0"}"#).is_ok());
+        assert!(crate::write_queue::parse_write_response(&ck, r#"{"collect_count":12}"#).is_err());
+        assert!(!Shell::write_err_hard_non_retryable("点赞触发风控或身份验证 status_code=4"));
+        let risk4 = crate::write_queue::parse_write_response(&lk, r#"{"status_code":4,"status_msg":"verify"}"#).unwrap_err();
+        assert!(!risk4.contains("用户未登录") && !is_session_expired_err(&risk4) && !Shell::write_err_hard_non_retryable(&risk4));
+    }
+
+    #[test]
+    fn native_fallback_allows_page_not_logged_in_but_not_hard_param_errors() {
+        let like = crate::write_queue::WriteKind::VideoLike { aweme_id: "1".into(), on: true };
+        let col = crate::write_queue::WriteKind::VideoCollect { aweme_id: "1".into(), aweme_type: 0, on: true };
+        assert!(Shell::write_allow_native_fallback(&like, "用户未登录 status_code=8", true));
+        assert!(Shell::write_allow_native_fallback(&col, "用户未登录 status_code=8", true));
+        assert!(!Shell::write_allow_native_fallback(&like, "点赞 status_code=5 msg=参数不合法", true));
+        assert!(Shell::write_allow_native_fallback(&like, "点赞触发风控或身份验证 status_code=4", false));
+        assert!(Shell::write_allow_native_fallback(&like, "官方页面写请求超时", false));
+        let pub_c = crate::write_queue::WriteKind::CommentPublish { aweme_id: "1".into(), text: "x".into(), reply_id: String::new(), reply_to_reply_id: String::new(), text_extra: String::new() };
+        assert!(!Shell::write_allow_native_fallback(&pub_c, "用户未登录 status_code=8", true));
+    }}

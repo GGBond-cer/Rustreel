@@ -40,7 +40,7 @@ const LOGIN_URL: &str = "https://www.douyin.com/user/self";
 const HOME_URL: &str = "https://www.douyin.com/";
 const PROFILE_PREFIX: &str = "rustdy-webview-";
 const PROFILE_DIR_NAME: &str = "webview2-profile";
-const QR_POLL_MS: u64 = 450;
+const QR_POLL_MS: u64 = 200;
 
 /// WebView2 浏览器参数：禁止任何音频输出。wry 0.50 默认 `autoplay=true`
 /// （会追加 `--autoplay-policy=no-user-gesture-required`），隐藏加载的官方首页
@@ -263,141 +263,238 @@ pub fn sweep_stale_profiles() {
 
 
 /// 只读扫描官方登录页 DOM：返回官方二维码 data URL 与扫码/过期/验证状态。
-/// 逻辑移植自同类开源实现 internal/dy/web_login.go 的 LoginStateJS，未改官方请求与页面脚本。
+/// 严格对齐官方扫码组件 DOM 契约（仅读 DOM、不改官方请求与脚本）：
+/// - 过期只认可见的 `#douyin_login_comp_scan_code_qrcode_expired`（或严格限定在二维码框内的短失效文案），
+///   不再向上爬 4 层父容器匹配 `失效|过期`（避免把说明文字误判为过期）；
+/// - 不在 JS 内自动点击「刷新」：官方 `checkQrconnect` 遇到 status=4/5 本就会自动静默换码最多 5 次，
+///   盲目高频点击会干扰官方换 token 节奏并诱发风控；刷新统一由 Rust 手动按钮 + 有界自动兜底控制；
+/// - 优先取 `#douyin_login_comp_scan_code_qrcode img[aria-label="二维码"]`；跨域 https 图先走 canvas 快路径，
+///   污染抛错时回退 `fetch(no-cors)` -> `FileReader` 异步写入缓存（opaque 响应字节仍可读），规避 canvas 污染拿不到图。
 const QR_STATE_JS: &str = r##"(function () {
 try {
-  const vis = e => {
+  const visDeep = e => {
     if (!e) return false;
     const r = e.getBoundingClientRect();
-    const cs = getComputedStyle(e);
-    return r.width > 0 && r.height > 0 && cs.visibility === "visible" && cs.display !== "none" && cs.opacity !== "0";
+    if (!(r.width > 0 && r.height > 0)) return false;
+    let cur = e;
+    for (let i = 0; i < 8 && cur && cur.nodeType === 1; i++) {
+      const cs = getComputedStyle(cur);
+      if (cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0") return false;
+      cur = cur.parentElement;
+    }
+    return true;
   };
   const captchaFrameSelector = "iframe[src*='/verifycenter/captcha/']";
   const captchaSelector = captchaFrameSelector + ", #vc_captcha_wrapper, .captcha_verify_container, .vc-captcha-verify-container, #secsdk-captcha-drag-wrapper";
   const secondVerifySelector = "#uc-second-verify *, .second-verify-mask, [class*='second_verify_mask'], [class*='face_auth_mask'], .vc-second-valid-container, .vc-second-valid-mask";
   const captchaHidden = [...document.querySelectorAll(captchaFrameSelector)].some(e => getComputedStyle(e).visibility === "hidden");
-  const hasCaptcha = captchaHidden || [...document.querySelectorAll(captchaSelector)].some(vis)
-    || [...document.querySelectorAll("#captcha_container > *")].some(e => e.id !== "nocaptcha-container" && !e.classList.contains("nocaptcha-container") && vis(e));
-  const hasSecondVerify = [...document.querySelectorAll(secondVerifySelector)].some(vis);
-  const qrHidden = e => {
-    if (!e || e.closest("#uc-second-verify, .vc-second-valid-container")) return true;
-    const cs = getComputedStyle(e);
-    return cs.display === "none" || cs.visibility === "hidden" || cs.opacity === "0";
-  };
-  const qrDims = e => {
+  const hasCaptcha = captchaHidden || [...document.querySelectorAll(captchaSelector)].some(visDeep)
+    || [...document.querySelectorAll("#captcha_container > *")].some(e => e.id !== "nocaptcha-container" && !e.classList.contains("nocaptcha-container") && visDeep(e));
+  const hasSecondVerify = [...document.querySelectorAll(secondVerifySelector)].some(visDeep);
+
+  const root = document.getElementById("douyin_login_comp_scan_code");
+  const qrBox = document.getElementById("douyin_login_comp_scan_code_qrcode");
+  const expiredEl = document.getElementById("douyin_login_comp_scan_code_qrcode_expired");
+  const hasExpiredControl = visDeep(expiredEl);
+
+  let expiredByText = false;
+  if (!hasExpiredControl && qrBox && visDeep(qrBox)) {
+    const leaves = [...qrBox.querySelectorAll("p, span, div")].filter(e => e.children.length === 0 && visDeep(e));
+    expiredByText = leaves.some(e => {
+      const t = (e.textContent || "").trim();
+      return t.length <= 24 && /二维码.*(失效|过期)|^(失效|过期|已过期|点击刷新)$/.test(t);
+    });
+  }
+  const expired = !hasCaptcha && !hasSecondVerify && (hasExpiredControl || expiredByText);
+
+  const dims = e => {
     const r = e.getBoundingClientRect();
-    let w = r.width, h = r.height;
-    if (w === 0 || h === 0) {
-      if (e.tagName === "IMG") { w = e.naturalWidth || 0; h = e.naturalHeight || 0; }
-      else if (e.tagName === "CANVAS") { w = e.width || 0; h = e.height || 0; }
-    }
-    return { w: w, h: h, laidOut: r.width > 0 && r.height > 0 };
+    return { w: r.width || e.naturalWidth || 0, h: r.height || e.naturalHeight || 0 };
   };
-  const qrSquare = (d, minSide) => d.w >= minSide && d.h >= minSide && d.w <= 460 && Math.abs(d.w - d.h) <= Math.max(12, d.w * 0.15);
-  const qrHint = e => {
-    let cur = e;
-    for (let i = 0; i < 6 && cur; i++) {
-      const meta = ((cur.id || "") + " " + (typeof cur.className === "string" ? cur.className : "") + " " + ((cur.getAttribute && (cur.getAttribute("alt") || cur.getAttribute("aria-label"))) || "")).toLowerCase();
-      if (/qr|qrcode|scan|login|passport|sso|auth/.test(meta)) return true;
-      cur = cur.parentElement;
-    }
-    return false;
+  const isSquare = (w, h) => w >= 80 && h >= 80 && w <= 500 && Math.abs(w - h) <= Math.max(10, w * 0.12);
+
+  if (!window.__rdyQrCache || typeof window.__rdyQrCache !== "object") window.__rdyQrCache = {};
+  const cache = window.__rdyQrCache;
+  const cachePut = (k, v) => {
+    cache[k] = v;
+    const ks = Object.keys(cache);
+    while (ks.length > 8) { delete cache[ks.shift()]; }
   };
-  const body = document.body ? (document.body.innerText || "") : "";
-  const loginContext = /扫码|二维码|登录/.test(body) || !!document.querySelector("[id*='douyin_login'], [class*='login'], [class*='qrcode']");
-  const imgToData = e => {
+  const fetchConvert = url => {
+    cachePut(url, "loading");
+    fetch(url, { mode: "no-cors", credentials: "include", cache: "force-cache" })
+      .then(resp => resp.blob())
+      .then(blob => new Promise((resolve, reject) => {
+        const fr = new FileReader();
+        fr.onload = () => resolve(String(fr.result || ""));
+        fr.onerror = reject;
+        fr.readAsDataURL(blob);
+      }))
+      .then(dataUrl => {
+        const comma = dataUrl.indexOf(",");
+        if (dataUrl.startsWith("data:") && comma > 0) {
+          const semi = dataUrl.indexOf(";");
+          const metaPart = semi > 5 ? dataUrl.slice(5, semi).toLowerCase() : "";
+          const mime = (metaPart.indexOf("jpeg") >= 0 || metaPart.indexOf("jpg") >= 0) ? "image/jpeg" : "image/png";
+          cachePut(url, "data:" + mime + ";base64," + dataUrl.slice(comma + 1));
+        } else {
+          delete cache[url];
+        }
+      })
+      .catch(() => { delete cache[url]; });
+  };
+  const toDataUrl = img => {
     try {
-      const s = e.currentSrc || e.src || "";
+      const s = (img.currentSrc || img.src || "").trim();
       if (!s) return "";
       if (s.startsWith("data:image/")) return s;
-      const w = e.naturalWidth || Math.round(e.getBoundingClientRect().width) || 0;
-      const h = e.naturalHeight || Math.round(e.getBoundingClientRect().height) || 0;
-      if (w < 80 || h < 80) return "";
-      const cv = document.createElement("canvas");
-      cv.width = w; cv.height = h;
-      cv.getContext("2d").drawImage(e, 0, 0, w, h);
-      const out = cv.toDataURL("image/png");
-      return out && out.length > 200 ? out : "";
-    } catch (err) { return ""; }
+      const hit = cache[s];
+      if (typeof hit === "string" && hit.startsWith("data:image/")) return hit;
+      if (img.complete && (img.naturalWidth || 0) >= 80) {
+        try {
+          const cv = document.createElement("canvas");
+          cv.width = img.naturalWidth;
+          cv.height = img.naturalHeight;
+          cv.getContext("2d").drawImage(img, 0, 0);
+          const out = cv.toDataURL("image/png");
+          if (out && out.length > 200) { cachePut(s, out); return out; }
+        } catch (err) {}
+      }
+      if (hit !== "loading") fetchConvert(s);
+    } catch (e) {}
+    return "";
   };
+  const tryImg = im => {
+    if (!im || !visDeep(im)) return "";
+    const d = dims(im);
+    if (!isSquare(d.w, d.h)) return "";
+    return toDataUrl(im);
+  };
+
   let qrEl = null;
   let qrSrc = "";
   if (!hasCaptcha && !hasSecondVerify) {
-    const imgs = [...document.querySelectorAll("img")];
-    const dataImg = imgs.find(e => {
-      if (qrHidden(e) || !e.src || !e.src.startsWith("data:image/")) return false;
-      const d = qrDims(e);
-      return (d.laidOut && d.w >= 100 && Math.abs(d.w - d.h) < 8) || qrSquare(d, 80);
-    });
-    if (dataImg) { qrEl = dataImg; qrSrc = dataImg.src; }
-    if (!qrSrc) {
-      const canvases = [...document.querySelectorAll("canvas")];
-      for (const cv of canvases) {
-        if (qrHidden(cv)) continue;
-        const d = qrDims(cv);
-        if (!qrSquare(d, 80)) continue;
-        if (!qrHint(cv) && !loginContext) continue;
-        try {
-          const out = cv.toDataURL("image/png");
-          if (out && out.startsWith("data:image/") && out.length > 200) { qrEl = cv; qrSrc = out; break; }
-        } catch (err) {}
+    if (qrBox && visDeep(qrBox)) {
+      for (const im of [...qrBox.querySelectorAll("img")]) {
+        const out = tryImg(im);
+        if (out) { qrEl = im; qrSrc = out; break; }
+        if (!qrEl) qrEl = im;
+      }
+      if (!qrSrc) {
+        const cv = [...qrBox.querySelectorAll("canvas")].find(c => visDeep(c) && isSquare(c.width, c.height));
+        if (cv) {
+          try { const out = cv.toDataURL("image/png"); if (out && out.length > 200) { qrSrc = out; qrEl = cv; } } catch (e) {}
+        }
       }
     }
     if (!qrSrc) {
-      const urlImg = imgs.find(e => {
-        if (qrHidden(e)) return false;
-        const s = e.currentSrc || e.src || "";
-        if (!s || s.startsWith("data:image/")) return false;
-        if (!s.startsWith("blob:") && !s.startsWith("http://") && !s.startsWith("https://")) return false;
-        const d = qrDims(e);
-        if (!qrSquare(d, 80)) return false;
-        return qrHint(e) || /qr|qrcode|passport|sso/i.test(s);
-      });
-      if (urlImg) { const converted = imgToData(urlImg); if (converted) { qrEl = urlImg; qrSrc = converted; } }
+      for (const im of [...document.querySelectorAll("img[aria-label='二维码']")]) {
+        const out = tryImg(im);
+        if (out) { qrEl = im; qrSrc = out; break; }
+      }
     }
     if (!qrSrc) {
-      const bgEl = [...document.querySelectorAll("div, span, a")].find(e => {
-        if (qrHidden(e)) return false;
-        const d = qrDims(e);
-        if (!qrSquare(d, 80)) return false;
-        if (!qrHint(e) && !loginContext) return false;
-        const bg = getComputedStyle(e).backgroundImage || "";
-        return /url\(["']?data:image\//i.test(bg);
+      const fallback = [...document.querySelectorAll("img")].find(im => {
+        if (!visDeep(im) || !im.src || !im.src.startsWith("data:image/")) return false;
+        if (im.closest("#douyin_login_comp_scan_code_avatar, [class*='avatar']")) return false;
+        const d = dims(im);
+        if (!isSquare(d.w, d.h)) return false;
+        const meta = (im.className || "") + " " + (im.id || "") + " " + (im.parentElement ? ((im.parentElement.id || "") + " " + (im.parentElement.className || "")) : "");
+        return /qr|qrcode|scan/i.test(meta);
       });
-      if (bgEl) {
-        const m = (getComputedStyle(bgEl).backgroundImage || "").match(/url\(["']?(data:image\/[^"')]+)["']?\)/i);
-        if (m && m[1]) { qrEl = bgEl; qrSrc = m[1]; }
+      if (fallback) { qrEl = fallback; qrSrc = fallback.src; }
+    }
+  }
+
+  if (!qrEl && !expired && !hasCaptcha && !hasSecondVerify && document.readyState !== "loading") {
+    const now = Date.now();
+    if (!window.__rdyLastTabClick || now - window.__rdyLastTabClick > 4000) {
+      const landing = document.getElementById("douyin_login_landing_flat_container");
+      const scope = landing || document;
+      const tab = [...scope.querySelectorAll("div, span, li, button")].find(e => {
+        if (e.tagName === "A" || e.closest("a") || e.children.length > 0) return false;
+        return (e.textContent || "").trim() === "扫码登录" && visDeep(e);
+      });
+      if (tab) {
+        window.__rdyLastTabClick = now;
+        try { tab.click(); } catch (e) {}
       }
     }
   }
-  let qrPanel = qrEl;
-  for (let i = 0; i < 4 && qrPanel && qrPanel.parentElement; i++) qrPanel = qrPanel.parentElement;
-  const near = qrPanel ? (qrPanel.innerText || "") : "";
+
+  const body = document.body ? (document.body.innerText || "") : "";
   const scanAvatar = document.getElementById("douyin_login_comp_scan_code_avatar");
   const scanDesc = document.getElementById("douyin_login_comp_scan_code_avatar_desc_id");
-  const scanText = vis(scanDesc) ? (scanDesc.innerText || "") : "";
-  const expiredEl = document.getElementById("douyin_login_comp_scan_code_qrcode_expired");
-  const hasExpiredControl = vis(expiredEl);
-  const expired = !hasCaptcha && !hasSecondVerify && (hasExpiredControl || /失效|过期/.test(near));
-  if (expired) {
-    const scope = hasExpiredControl ? expiredEl : qrPanel;
-    const r = scope ? ([...scope.querySelectorAll("*")].find(e => e.children.length === 0 && /刷新/.test(e.textContent || "") && vis(e)) || (hasExpiredControl ? expiredEl : null)) : null;
-    if (r) { try { r.click(); } catch (err) {} }
-  }
+  const scanText = visDeep(scanDesc) ? (scanDesc.innerText || "") : "";
+  const rootText = root ? (root.innerText || "") : "";
   const profile = document.readyState === "complete" && /抖音号/.test(body) && !/未登录|扫码登录/.test(body);
   const verifyText = /身份验证|安全验证|短信验证|二次验证|扫码验证|刷脸验证|验证身份|验证登录密码|接收短信验证码|请使用验证码登录|本次登录需|当前账号未激活/.test(body);
-  const verify = hasCaptcha || hasSecondVerify || (!qrEl && !profile && verifyText);
-  const scanned = !expired && !verify && (vis(scanAvatar) || /扫码成功|确认登录|手机上确认|正在进行确认|正在登录/.test(near + "\n" + scanText));
+  const verify = hasCaptcha || hasSecondVerify || (!qrEl && !profile && !expired && verifyText);
+  const scanned = !expired && !verify && (
+    visDeep(scanAvatar)
+    || /需在.{1,12}上进行确认|扫码成功|手机上确认/.test(scanText + "\n" + rootText)
+  );
   const signedIn = !qrSrc && !verify && !scanned && !expired && profile;
-  if (!qrSrc && !expired && !verify && !scanned && !signedIn && !window.__rdyTabClicked) {
-    const tab = [...document.querySelectorAll("button, div, span, li, a")].find(e => e.children.length === 0 && (e.textContent || "").trim() === "扫码登录" && vis(e));
-    if (tab) { window.__rdyTabClicked = true; try { tab.click(); } catch (err) {} }
-  }
   return JSON.stringify({ src: qrSrc, scanned: scanned, expired: expired, verify: verify, signedIn: signedIn, captchaHidden: captchaHidden, error: "" });
 } catch (err) {
   return JSON.stringify({ src: "", scanned: false, expired: false, verify: false, signedIn: false, captchaHidden: false, error: String((err && err.message) || err) });
 }
 })()"##;
+
+/// 手动/自动原地刷新二维码（过期遮罩存在时）：清图片转码缓存并点击官方过期遮罩触发官方 `onRefresh`。
+const QR_REFRESH_JS: &str = r##"(function () {
+try {
+  window.__rdyQrCache = {};
+  const ex = document.getElementById("douyin_login_comp_scan_code_qrcode_expired");
+  if (ex) {
+    const r = ex.getBoundingClientRect();
+    const cs = getComputedStyle(ex);
+    if (r.width > 0 && r.height > 0 && cs.display !== "none" && cs.visibility !== "hidden") {
+      ex.click();
+      return "clicked-official-expired";
+    }
+  }
+  return "no-expired-control";
+} catch (err) { return "err"; }
+})()"##;
+
+/// 轻量像素级校验，防止把方形头像、灰底骨架占位图误当二维码画到登录卡片上。
+/// `px` 为 premultiplied BGRA（WIC `wic_decode_file_impl` 输出）。
+pub fn qr_image_looks_valid(w: u32, h: u32, px: &[u8]) -> bool {
+    if w < 96 || h < 96 {
+        return false;
+    }
+    let diff = (w as i32 - h as i32).unsigned_abs() as u32;
+    if diff > (w.max(h) / 10).max(4) {
+        return false;
+    }
+    let total = (w as usize).saturating_mul(h as usize);
+    if px.len() < total.saturating_mul(4) || total == 0 {
+        return false;
+    }
+    let step = (total / 4096).max(1);
+    let mut dark = 0usize;
+    let mut light = 0usize;
+    let mut samples = 0usize;
+    let mut idx = 0usize;
+    while idx < total {
+        let o = idx * 4;
+        let a = px[o + 3] as u32;
+        let r = px[o + 2] as u32;
+        let lum = (r * a + 255 * (255 - a)) / 255;
+        if lum < 80 {
+            dark += 1;
+        } else if lum > 200 {
+            light += 1;
+        }
+        samples += 1;
+        idx += step;
+    }
+    if samples == 0 {
+        return false;
+    }
+    dark * 100 >= samples * 6 && light * 100 >= samples * 15
+}
 
 fn parse_qr_raw(raw: &str) -> Result<QrState, String> {
     let t = raw.trim();
@@ -553,7 +650,7 @@ pub struct WebLogin {
     cookie_inflight_since: Option<Instant>,
     qr_tx: Sender<String>,
     qr_rx: Receiver<String>,
-    qr_inflight: bool,
+    qr_inflight_since: Option<Instant>,
     last_qr_poll: Instant,
     guard_tx: Sender<String>,
     guard_rx: Receiver<String>,
@@ -657,7 +754,7 @@ impl WebLogin {
             cookie_inflight_since: None,
             qr_tx,
             qr_rx,
-            qr_inflight: false,
+            qr_inflight_since: None,
             last_qr_poll: Instant::now() - Duration::from_millis(QR_POLL_MS),
             guard_tx,
             guard_rx,
@@ -678,41 +775,68 @@ impl WebLogin {
         self.opened_at.elapsed()
     }
 
-    /// 后台读取官方页面二维码状态（节流、同一时刻只有一个在途脚本）。
+    /// 后台读取官方页面二维码状态（节流、同一时刻只有一个在途脚本；回调因导航丢失时 2s 超时自动释放，防永久卡死）。
+    /// 不依赖 `page_loaded`：脚本本身只读 DOM，官方 SPA 渲染后即可拿到码（`PageLoaded` 可能比 React 出码晚或二次触发）。
     /// 返回 true 表示本次已发出读取；结果由 `take_qr_result` 取回。
     pub fn request_qr_state(&mut self) -> Result<bool, String> {
-        if self.qr_inflight || self.last_qr_poll.elapsed() < Duration::from_millis(QR_POLL_MS) {
+        if let Some(t0) = self.qr_inflight_since {
+            if t0.elapsed() < Duration::from_millis(2000) {
+                return Ok(false);
+            }
+            crate::logln!("[weblogin] qr poll timed out waiting for callback (>2s, likely navigation); releasing slot");
+            self.qr_inflight_since = None;
+            while self.qr_rx.try_recv().is_ok() {}
+        }
+        if self.last_qr_poll.elapsed() < Duration::from_millis(QR_POLL_MS) {
             return Ok(false);
         }
         let wv = self.webview.as_ref().ok_or_else(|| "WebView2 closed".to_string())?;
         self.last_qr_poll = Instant::now();
-        self.qr_inflight = true;
         let tx = self.qr_tx.clone();
         match wv.evaluate_script_with_callback(QR_STATE_JS, move |raw| {
             let _ = tx.send(raw);
         }) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                self.qr_inflight_since = Some(Instant::now());
+                Ok(true)
+            }
             Err(e) => {
-                self.qr_inflight = false;
+                self.qr_inflight_since = None;
                 Err(format!("执行二维码读取脚本失败：{}", e))
             }
         }
     }
 
     pub fn take_qr_result(&mut self) -> Option<Result<QrState, String>> {
-        match self.qr_rx.try_recv() {
-            Ok(raw) => {
-                self.qr_inflight = false;
-                Some(parse_qr_raw(&raw))
-            }
-            Err(TryRecvError::Empty) => None,
-            Err(TryRecvError::Disconnected) => {
-                self.qr_inflight = false;
-                None
-            }
+        let mut latest = None;
+        while let Ok(raw) = self.qr_rx.try_recv() {
+            latest = Some(parse_qr_raw(&raw));
         }
+        if latest.is_some() {
+            self.qr_inflight_since = None;
+        }
+        latest
     }
 
+    /// 原地触发官方过期遮罩的 `onRefresh`（`F()` -> `D()` -> `getQrcodeRequest`），不清 Profile、不重载整页，秒级换新码。
+    pub fn refresh_qr_official(&mut self) -> Result<(), String> {
+        self.qr_inflight_since = None;
+        self.last_qr_poll = Instant::now() - Duration::from_millis(QR_POLL_MS);
+        let wv = self.webview.as_ref().ok_or_else(|| "WebView2 closed".to_string())?;
+        wv.evaluate_script(QR_REFRESH_JS).map_err(|e| format!("触发官方二维码刷新失败：{}", e))
+    }
+
+    /// 保留持久化 Profile 与 HTTP 缓存，原地重新导航官方登录入口（重置官方 `M.current`/`S.current` 等全部内部 ref 与轮询链）。
+    /// 官方 `onRefresh`（`F()`）不清 `M.current`（满 5 后手动点遮罩可能秒级再次 expired），此干净重载用于兜底。
+    pub fn reload_login_page(&mut self) -> Result<(), String> {
+        self.qr_inflight_since = None;
+        while self.qr_rx.try_recv().is_ok() {}
+        self.last_qr_poll = Instant::now() - Duration::from_millis(QR_POLL_MS);
+        let wv = self.webview.as_ref().ok_or_else(|| "WebView2 closed".to_string())?;
+        wv.load_url(LOGIN_URL).map_err(|e| format!("重新加载官方登录页失败：{}", e))?;
+        crate::logln!("[weblogin] in-place reload of official login URL issued (profile & cache kept)");
+        Ok(())
+    }
     /// 登录收尾时异步读取页面 localStorage 里的 ticket-guard 素材（节流、同时只发一个）。
     pub fn request_guard_state(&mut self) -> Result<bool, String> {
         if self.guard_inflight || self.last_guard_poll.elapsed() < Duration::from_millis(350) {
@@ -1185,7 +1309,7 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
   iv = setInterval(() => {
     if (!out.done && hasCaptcha()) { out.done = true; out.verify = true; abortNow(); stop(); }
   }, 200);
-  to = setTimeout(() => { if (!out.done) { out.done = true; out.verify = true; abortNow(); } stop(); }, totalTimeoutMs);
+  to = setTimeout(() => { if (!out.done) { out.done = true; out.error = "page fetch overall timeout"; abortNow(); } stop(); }, totalTimeoutMs);
   const isPost = method !== "GET" && method !== "HEAD";
   const start = async () => {
     if (isPost) {
@@ -1221,11 +1345,18 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
         out.http = r.status; out.text = t; out.passport = pp; out.error = "";
         if (out.done) break;
         if (pp) { out.done = true; stop(); return; }
-        let code = null;
-        try { const j = JSON.parse(t); const sc = j ? j.status_code : null; if (typeof sc === "number") code = sc; else if (typeof sc === "string" && sc.trim() !== "" && !isNaN(Number(sc))) code = Number(sc); } catch (_) {}
+        let code = null, likeMissingDigg = false;
+        try {
+          const j = JSON.parse(t);
+          const sc = j ? (j.status_code !== undefined ? j.status_code : j.statusCode) : null;
+          if (typeof sc === "number") code = sc; else if (typeof sc === "string" && sc.trim() !== "" && !isNaN(Number(sc))) code = Number(sc);
+          // 官方点赞模块：status_code===0 && is_digg===undefined 视为异常（statusCode=-1），页内先退避重试再交 Rust。
+          if (j && code === 0 && url.indexOf("/aweme/v1/web/commit/item/digg") >= 0 && j.is_digg === undefined) likeMissingDigg = true;
+        } catch (_) {}
         if (r.status === 200 && t.length > 0) {
-          if (code === null || code === 0 || code === 8 || !retryBiz) { out.done = true; stop(); return; }
-          shouldRetry = attempt < tries;
+          // code===null（非 JSON 或缺 status_code）是网关/风控异常：retryBiz（目标态幂等写）时必须重试，不能当完成态交回判死。
+          if (!likeMissingDigg && (code === 0 || code === 8 || code === 5)) { out.done = true; stop(); return; }
+          shouldRetry = retryBiz && code !== 8 && code !== 5 && attempt < tries;
         } else {
           shouldRetry = attempt < tries;
         }
@@ -1256,7 +1387,7 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
   const ct = __RUSTDY_CT__;
   const uid = __RUSTDY_UID__;
   const ftype = __RUSTDY_TYPE__;
-  const out = { token: __RUSTDY_TOKEN__, done: false, http: 0, text: "", verify: false, passport: "", error: "" };
+  const out = { token: __RUSTDY_TOKEN__, done: false, http: 0, text: "", verify: false, passport: "", error: "", attempts: 0 };
   window.__rustdyPageFetch = out;
   const visible = (el) => {
     if (!el) return false;
@@ -1286,19 +1417,17 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
     return false;
   };
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-  let iv = 0, to = 0;
+  let iv = 0, to = 0, curCtrl = null;
   const stop = () => { clearInterval(iv); clearTimeout(to); };
-  const startedAt = Date.now();
-  // 整次交互（含官方身份验证弹窗等待）最长 300s
-  to = setTimeout(() => { if (!out.done) { out.done = true; out.error = "关注请求超时，请重试"; stop(); } }, 300000);
+  to = setTimeout(() => { if (!out.done) { out.done = true; out.error = "关注请求超时，请重试"; if (curCtrl) { try { curCtrl.abort(); } catch (_) {} } stop(); } }, 48000);
   iv = setInterval(() => {
     if (out.done) return;
-    // 官方二次验证弹窗由页面 axios 拦截器渲染在 WebView 内；命中后通知 Rust 把页面显示出来并继续等待。
-    if (scanVerify() || Date.now() - startedAt > 3000) out.verify = true;
+    // 仅在真实出现滑块/二次验证弹窗时置 verify（旧逻辑 >3s 就置 verify，会把慢但成功的关注误判成验证拦截）。
+    if (scanVerify()) out.verify = true;
   }, 250);
 
   const waitSigningReady = async () => {
-    for (let i = 0; i < 40; i++) {
+    for (let i = 0; i < 30; i++) {
       const sdk = window.ucSecureConsumerSDK;
       const status = sdk && typeof sdk.getStatus === "function" && sdk.getStatus();
       if (document.readyState === "complete" && window.bdms && (!status || status.state === "ready")) return true;
@@ -1330,55 +1459,101 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
     return null;
   };
 
-  const rawFetch = () => {
-    const opt = { method: "POST", credentials: "include", headers: { "content-type": ct }, body: body };
-    fetch(url, opt).then(async (r) => {
-      const t = await r.text();
-      out.http = r.status; out.text = t; out.done = true; stop();
-      try { out.passport = r.headers.get("x-tt-verify-passport-decision") || ""; } catch (_) {}
-    }).catch((e) => {
-      out.error = String((e && e.message) || e); out.done = true; stop();
-    });
+  const toNum = (x) => {
+    if (typeof x === "number" && isFinite(x)) return Math.trunc(x);
+    if (typeof x === "string" && /^-?\d+$/.test(x.trim())) return parseInt(x.trim(), 10);
+    return null;
+  };
+  const normalizeBody = (raw) => {
+    let r = raw;
+    if (r && typeof r === "object" && r.data && typeof r.data === "object" &&
+        r.status_code === undefined && r.statusCode === undefined && r.data.status_code !== undefined) {
+      r = r.data;
+    }
+    const code = toNum(r && (r.status_code !== undefined ? r.status_code : r.statusCode));
+    const fs = toNum(r && (r.follow_status !== undefined ? r.follow_status : r.followStatus));
+    const msg = (r && (r.status_msg || r.statusMsg || r.errMsg || r.err_msg)) || "";
+    const norm = {};
+    if (code !== null) norm.status_code = code;
+    if (fs !== null) norm.follow_status = fs;
+    if (msg) norm.status_msg = String(msg);
+    return norm;
+  };
+
+  // rawFetch 多重重试回退（对齐参考实现 SetFollowed sendResult tries=3）：
+  // 网络异常/HTTP 403/429/5xx/空 200/非 JSON/缺 status_code/非 8 非 5 的非零业务码均以 700ms*attempt 退避后重试。
+  const runRawFetch = async (maxAttempts) => {
+    for (let attempt = 1; attempt <= maxAttempts && !out.done; attempt++) {
+      out.attempts = attempt;
+      const ctrl = new AbortController();
+      curCtrl = ctrl;
+      const at = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, 9000);
+      try {
+        const opt = { method: "POST", credentials: "include", headers: { "content-type": ct }, body: body, signal: ctrl.signal };
+        const r = await fetch(url, opt);
+        clearTimeout(at);
+        const t = await r.text();
+        if (out.done) return;
+        let pp = "";
+        try { pp = r.headers.get("x-tt-verify-passport-decision") || ""; } catch (_) {}
+        if (pp) {
+          out.http = r.status; out.text = ""; out.passport = pp; out.done = true; stop();
+          return;
+        }
+        let norm = null;
+        try { norm = normalizeBody(JSON.parse(t)); } catch (_) {}
+        const lastCode = norm && typeof norm.status_code === "number" ? norm.status_code : null;
+        if (r.status === 200 && lastCode === 0) {
+          out.http = r.status; out.text = JSON.stringify(norm); out.error = ""; out.done = true; stop();
+          return;
+        }
+        const nonRetry = (lastCode === 8 || lastCode === 5);
+        if (nonRetry || attempt >= maxAttempts) {
+          out.http = r.status; out.text = t || JSON.stringify(norm || {}); out.error = ""; out.done = true; stop();
+          return;
+        }
+      } catch (e) {
+        clearTimeout(at);
+        if (out.done) return;
+        out.error = String((e && e.message) || e);
+        if (attempt >= maxAttempts) { out.done = true; stop(); return; }
+      }
+      await sleep(700 * attempt);
+    }
+    if (!out.done) { out.done = true; stop(); }
   };
 
   (async () => {
     if (!(await waitSigningReady())) { out.error = "抖音网页签名尚未就绪，请稍后重试"; out.done = true; stop(); return; }
     let fn = null;
-    for (let i = 0; i < 20 && !fn; i++) { fn = findOfficialFollow(); if (!fn) await sleep(150); }
-    if (!fn) {
-      window.__rustdyPageFetchMode = "fetch";
-      rawFetch();
-      return;
-    }
-    window.__rustdyPageFetchMode = "official";
-    try {
-      // 官方关注函数：v_("/aweme/v1/web/commit/follow/user/", {...官方公共参数}, {user_id, type})。
-      // 命中身份验证时官方 axios 拦截器会弹出官方二次验证弹窗，用户通过后自动 e.request(t.config) 重放。
-      const r = await fn(uid, ftype);
-      const code = r && (r.statusCode !== undefined ? r.statusCode : r.status_code);
-      const fs = r && (r.followStatus !== undefined ? r.followStatus : r.follow_status);
-      const msg = (r && (r.errMsg || r.status_msg)) || "";
-      let norm = { status_code: typeof code === "number" ? code : -1 };
-      if (typeof fs === "number") norm.follow_status = fs;
-      if (msg) norm.status_msg = String(msg);
-      out.http = 200;
-      out.text = JSON.stringify(norm);
-      out.done = true;
-      stop();
-    } catch (e) {
-      let m = String((e && e.message) || e);
-      if (/captcha close/i.test(m)) { out.error = "身份验证已取消"; out.done = true; stop(); return; }
-      if (!out.verify && /is not a function|Cannot read|not defined|undefined/i.test(m)) {
-        // 官方模块在首页环境调用异常：回退原来的手拼 URL 页面内 fetch。
-        out.error = "";
-        window.__rustdyPageFetchMode = "fetch";
-        rawFetch();
-        return;
+    for (let i = 0; i < 15 && !fn && !out.done; i++) { fn = findOfficialFollow(); if (!fn) await sleep(120); }
+    if (out.done) return;
+    if (fn) {
+      window.__rustdyPageFetchMode = "official";
+      try {
+        // 官方关注函数：v_("/aweme/v1/web/commit/follow/user/", {...官方公共参数}, {user_id, type})。
+        // 命中身份验证时官方 axios 拦截器会弹出官方二次验证弹窗，用户通过后自动 e.request(t.config) 重放。
+        const r = await fn(uid, ftype);
+        if (out.done) return;
+        const norm = normalizeBody(r);
+        const code = typeof norm.status_code === "number" ? norm.status_code : null;
+        if (code === 0 || code === 8) {
+          out.http = 200;
+          out.text = JSON.stringify(norm);
+          out.done = true;
+          stop();
+          return;
+        }
+        // 官方模块返回非 0 非 8（或缺少 status_code）时自动回退页面 rawFetch 多重重试。
+      } catch (e) {
+        let m = String((e && e.message) || e);
+        if (/captcha close/i.test(m)) { out.error = "身份验证已取消"; out.done = true; stop(); return; }
+        if (out.verify || out.done) return;
       }
-      out.error = m;
-      out.done = true;
-      stop();
     }
+    window.__rustdyPageFetchMode = "fetch";
+    out.error = "";
+    await runRawFetch(3);
   })();
   return "1";
 })()"##;
@@ -1806,8 +1981,8 @@ impl GuardPageFetch {
             "application/x-www-form-urlencoded; charset=UTF-8",
             &body,
             PageReqKind::Follow { uid: uid.to_string(), on },
-            1,
-            false,
+            3,
+            true,
         )
     }
 
@@ -2096,7 +2271,7 @@ impl GuardPageFetch {
                         crate::logln!("[reply-page] fetch error after {:.0}ms attempts={}: {}", took, st.attempts, st.error.chars().take(140).collect::<String>());
                         return PageFetchPoll::Failed(format!("page fetch error: {}", st.error));
                     }
-                    if st.verify {
+                    if st.verify && st.text.is_empty() {
                         crate::logln!("[reply-page] in-page verification/captcha after {:.0}ms attempts={}", took, st.attempts);
                         return PageFetchPoll::Failed("page fetch held back by verification".into());
                     }
@@ -2312,5 +2487,32 @@ mod tests {
         assert!(parse_guard_raw(r#"{"ticket":"tk","ts_sign":"","private_key":"","server_cert":""}"#)
             .unwrap()
             .is_none());
+    }
+}
+
+#[cfg(test)]
+mod qr_image_valid_tests {
+    use super::*;
+
+    #[test]
+    fn qr_pixel_check_rejects_placeholders_and_accepts_high_contrast_square() {
+        let (w, h) = (220u32, 220u32);
+        let mut gray = vec![0u8; (w * h * 4) as usize];
+        for p in gray.chunks_exact_mut(4) {
+            p[0] = 160; p[1] = 160; p[2] = 160; p[3] = 255;
+        }
+        assert!(!qr_image_looks_valid(w, h, &gray), "纯灰占位图不得当二维码");
+
+        let mut qr = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let o = ((y * w + x) * 4) as usize;
+                let v: u8 = if ((x / 6) + (y / 6)) % 2 == 0 { 10 } else { 245 };
+                qr[o] = v; qr[o + 1] = v; qr[o + 2] = v; qr[o + 3] = 255;
+            }
+        }
+        assert!(qr_image_looks_valid(w, h, &qr), "黑白高对比方图应通过");
+        assert!(!qr_image_looks_valid(400, 120, &qr[..(400 * 120 * 4) as usize]), "非方形横幅应拒绝");
+        assert!(!qr_image_looks_valid(60, 60, &qr[..(60 * 60 * 4) as usize]), "过小尺寸应拒绝");
     }
 }

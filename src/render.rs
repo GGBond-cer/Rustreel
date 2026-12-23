@@ -139,6 +139,44 @@ pub unsafe fn quit_window(hwnd: HWND) {
     let _ = DestroyWindow(hwnd);
 }
 
+/// 从托盘恢复并置前主窗口（托盘左键 / 单击更新通知共用）。
+pub unsafe fn window_show_foreground(hwnd: HWND) {
+    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    let _ = SetForegroundWindow(hwnd);
+}
+
+/// 更新通知被单击（托盘气泡 NIN_BALLOONUSERCLICK）：由主循环轮询后打开设置 → 更新页。
+pub static UPDATE_NOTIFY_CLICKED: AtomicBool = AtomicBool::new(false);
+
+/// 窗口是否处于后台（隐藏到托盘 / 最小化 / 非前台）：用于决定要不要发系统通知。
+pub fn window_in_background(hwnd: HWND) -> bool {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return true;
+        }
+        GetForegroundWindow() != hwnd
+    }
+}
+
+/// 通过系统托盘气泡发送 Windows 通知（标题 + 正文，单击后会收到 NIN_BALLOONUSERCLICK）。
+pub unsafe fn tray_notify(hwnd: HWND, title: &str, body: &str) {
+    let mut nid = tray_nid(hwnd);
+    nid.uFlags = 0x10; // NIF_INFO
+    nid.uCallbackMessage = WM_TRAY;
+    nid.dwInfoFlags = 0x1; // NIIF_INFO
+    nid.uTimeoutOrVersion = 10_000;
+    let tt: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    for (i, c) in tt.iter().take(63).enumerate() {
+        nid.szInfoTitle[i] = *c;
+    }
+    let bb: Vec<u16> = body.encode_utf16().chain(std::iter::once(0)).collect();
+    for (i, c) in bb.iter().take(255).enumerate() {
+        nid.szInfo[i] = *c;
+    }
+    let _ = Shell_NotifyIconW(1, &nid); // NIM_MODIFY
+}
+
 // ---------------------------------------------------------------- 1.0.13 tray + window geometry
 const WM_TRAY: u32 = 0x8001;
 #[repr(C)]
@@ -596,11 +634,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         msg if msg == WM_TRAY => {
             let ev = (lparam.0 & 0xffff) as u32;
             if ev == WM_LBUTTONUP || ev == WM_LBUTTONDBLCLK {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = SetForegroundWindow(hwnd);
+                window_show_foreground(hwnd);
             } else if ev == WM_RBUTTONUP {
                 tray_menu(hwnd);
+            } else if ev == 0x0405 {
+                // NIN_BALLOONUSERCLICK：单击更新通知 → 打开设置 → 更新页查看更新内容
+                UPDATE_NOTIFY_CLICKED.store(true, Ordering::Release);
             }
             LRESULT(0)
         }
