@@ -11538,7 +11538,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let ver_line = format!("版本 {}", s.version);
                 self.text(&ver_line, 12.5, 400, 1, 0, false, bx, sy(16.0 + wm_h + 12.0), bw, 18.0, &t2);
                 self.text(
-                    "与抖音 / 字节跳动无官方关联，仅供个人学习使用",
+                    "Rustreel 是个人开源学习项目，与抖音及字节跳动旗下任何其他产品没有任何官方关联、授权或背书",
                     11.5,
                     400,
                     1,
