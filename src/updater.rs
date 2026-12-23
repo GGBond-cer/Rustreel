@@ -558,38 +558,202 @@ pub fn check_for_update(include_preview: bool, installed: &Version, state_dir: &
     }
 }
 
-/// 从本地 API 缓存 / 按 tag 请求获取指定版本的更新说明（纯文本，Markdown 原文）。
-pub fn fetch_release_notes(version_text: &str, state_dir: &Path) -> Result<String, String> {
-    let ver = Version::parse(version_text).ok_or_else(|| "版本号无效".to_string())?;
-    // 1) 先看本地 API 缓存里有没有这个版本（检查更新后通常直接命中，不再发请求）
-    let cache = read_api_cache(state_dir);
-    if !cache.body.is_empty() {
-        if let Ok(arr) = serde_json::from_str::<Vec<ApiRelease>>(&cache.body) {
-            for r in &arr {
-                if let Some(v) = Version::parse(&r.tag_name) {
-                    if v == ver {
-                        let body = r.body.clone().unwrap_or_default();
-                        return Ok(if body.trim().is_empty() {
-                            "该版本暂无更新说明。".to_string()
-                        } else {
-                            body
-                        });
+/// 从 GitHub Releases 列表 JSON 中取指定版本的说明正文。
+fn notes_from_api_list(body: &str, ver: &Version) -> Option<String> {
+    let arr = serde_json::from_str::<Vec<ApiRelease>>(body).ok()?;
+    for r in &arr {
+        if let Some(v) = Version::parse(&r.tag_name) {
+            if v == *ver {
+                return Some(r.body.clone().unwrap_or_default());
+            }
+        }
+    }
+    None
+}
+
+fn notes_or_placeholder(notes: String) -> String {
+    if notes.trim().is_empty() {
+        "该版本暂无更新说明。".to_string()
+    } else {
+        notes
+    }
+}
+
+fn friendly_notes_error(err: String) -> String {
+    if err.contains("HTTP 404") {
+        "该版本更新说明尚未发布，请稍后重试".to_string()
+    } else {
+        err
+    }
+}
+
+/// 解码 XML/HTML 常见实体（含十进制与十六进制数字实体）。
+fn xml_unescape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let tail = &rest[pos..];
+        let Some(semi) = tail.find(';') else {
+            out.push_str(tail);
+            return out;
+        };
+        if semi > 12 {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        }
+        let ent = &tail[1..semi];
+        let decoded = match ent {
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "amp" => Some('&'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ if ent.starts_with("#x") || ent.starts_with("#X") => {
+                u32::from_str_radix(&ent[2..], 16).ok().and_then(char::from_u32)
+            }
+            _ if ent.starts_with('#') => ent[1..].parse::<u32>().ok().and_then(char::from_u32),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &tail[semi + 1..];
+        } else {
+            out.push('&');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// 把 Releases Atom 里的 HTML 正文还原成与 Markdown 接近的纯文本。
+fn html_notes_to_text(html: &str) -> String {
+    let mut s = String::with_capacity(html.len());
+    let mut i = 0usize;
+    while i < html.len() {
+        if html.as_bytes()[i] == b'<' {
+            if let Some(rel_end) = html[i + 1..].find('>') {
+                let end = i + 1 + rel_end;
+                let raw = html[i + 1..end].trim();
+                let closing = raw.starts_with('/');
+                let tag = raw
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match tag.as_str() {
+                    "h2" => s.push_str(if closing { "\n\n" } else { "## " }),
+                    "h3" => s.push_str(if closing { "\n\n" } else { "### " }),
+                    "h4" => s.push_str(if closing { "\n\n" } else { "#### " }),
+                    "li" => s.push_str(if closing { "\n" } else { "- " }),
+                    "p" => {
+                        if closing {
+                            s.push_str("\n\n");
+                        }
+                    }
+                    "br" => s.push('\n'),
+                    _ => {}
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        let ch = html[i..].chars().next().unwrap();
+        s.push(ch);
+        i += ch.len_utf8();
+    }
+    let text = xml_unescape(&s);
+    let mut lines: Vec<String> = Vec::new();
+    let mut blank_run = 0usize;
+    for raw in text.replace("\r\n", "\n").lines() {
+        let line = raw.trim_end();
+        if line.trim().is_empty() {
+            blank_run += 1;
+            if blank_run <= 1 && !lines.is_empty() {
+                lines.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            lines.push(line.trim_start().to_string());
+        }
+    }
+    while lines.last().map(|s| s.is_empty()).unwrap_or(false) {
+        lines.pop();
+    }
+    lines.join("\n")
+}
+
+/// 从 Releases Atom XML 中按 tag 提取更新说明正文。
+fn notes_from_atom_feed(atom: &str, tag: &str) -> Option<String> {
+    let href_needle = format!("{}{}\"", TAG_PREFIX, tag);
+    let mut rest = atom;
+    while let Some(start) = rest.find("<entry>") {
+        let entry_part = &rest[start..];
+        let end = entry_part
+            .find("</entry>")
+            .map(|i| i + "</entry>".len())
+            .unwrap_or(entry_part.len());
+        let entry = &entry_part[..end];
+        if entry.contains(&href_needle) {
+            if let Some(cstart) = entry.find("<content") {
+                if let Some(gt_rel) = entry[cstart..].find('>') {
+                    let content_start = cstart + gt_rel + 1;
+                    if let Some(cend) = entry[content_start..].find("</content>") {
+                        let raw = &entry[content_start..content_start + cend];
+                        let html = xml_unescape(raw);
+                        let text = html_notes_to_text(&html);
+                        if !text.trim().is_empty() {
+                            return Some(text);
+                        }
                     }
                 }
             }
         }
+        rest = &entry_part[end..];
     }
-    // 2) 按 tag 查询 GitHub API
+    None
+}
+
+fn fetch_release_notes_from_atom(tag: &str) -> Option<String> {
+    let atom = fetch_inner_string(RELEASES_ATOM, "application/atom+xml, text/xml, */*").ok()?;
+    notes_from_atom_feed(&atom, tag)
+}
+
+/// 从本地 API 缓存 / 刷新发布列表 / 按 tag 请求 / Atom 回退获取指定版本的更新说明。
+pub fn fetch_release_notes(version_text: &str, state_dir: &Path) -> Result<String, String> {
+    let ver = Version::parse(version_text).ok_or_else(|| "版本号无效".to_string())?;
+    // 1) 先看本地 API 缓存里有没有这个版本（检查更新后通常直接命中，不再发请求）
+    let cache = read_api_cache(state_dir);
+    if let Some(notes) = notes_from_api_list(&cache.body, &ver) {
+        return Ok(notes_or_placeholder(notes));
+    }
+    // 2) 缓存过期或尚未写入时，先刷新发布列表（同时更新检查缓存）
+    if let Ok(body) = fetch_api_json(state_dir) {
+        if let Some(notes) = notes_from_api_list(&body, &ver) {
+            return Ok(notes_or_placeholder(notes));
+        }
+    }
+    // 3) 按 tag 查询 GitHub API
     let tag = format!("v{}", ver.text());
     let url = format!("{}{}", RELEASE_BY_TAG_API, tag);
-    let body = fetch_inner_string(&url, "application/vnd.github+json")?;
-    let r: ApiRelease = serde_json::from_str(&body).map_err(|e| format!("解析更新说明失败：{}", e))?;
-    let notes = r.body.unwrap_or_default();
-    Ok(if notes.trim().is_empty() {
-        "该版本暂无更新说明。".to_string()
-    } else {
-        notes
-    })
+    match fetch_inner_string(&url, "application/vnd.github+json") {
+        Ok(body) => {
+            let r: ApiRelease =
+                serde_json::from_str(&body).map_err(|e| format!("解析更新说明失败：{}", e))?;
+            Ok(notes_or_placeholder(r.body.unwrap_or_default()))
+        }
+        Err(api_err) => {
+            // 4) API 失败（404 / 限流 / 网络受限等）时回退到 GitHub Releases Atom
+            if let Some(notes) = fetch_release_notes_from_atom(&tag) {
+                return Ok(notes);
+            }
+            Err(friendly_notes_error(api_err))
+        }
+    }
 }
 
 // ------------------------------------------------------------------ 本地时间展示
@@ -1148,5 +1312,44 @@ mod tests {
         );
         assert!(!out.contains('#'));
         assert!(!out.contains("**"));
+    }
+
+    #[test]
+    fn fetch_release_notes_hits_local_api_cache() {
+        let state = std::env::temp_dir().join("rustreel_notes_cache_unit_test");
+        let _ = fs::remove_dir_all(&state);
+        fs::create_dir_all(&state).unwrap();
+        let api = r###"[{"tag_name":"v1.1.6","body":"old"},{"tag_name":"v1.1.7","body":"## Rustreel 1.1.7\n\n- 修复更新说明加载"}]"###;
+        let cache = ApiCache {
+            etag: "\"etag\"".into(),
+            body: api.into(),
+        };
+        fs::write(api_cache_path(&state), serde_json::to_string(&cache).unwrap()).unwrap();
+        let notes = fetch_release_notes("1.1.7", &state).expect("应命中本地更新缓存");
+        assert!(notes.contains("Rustreel 1.1.7"));
+        assert!(notes.contains("修复更新说明加载"));
+        let _ = fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn atom_feed_notes_fallback_converts_html() {
+        let atom = r#"<feed><entry><id>tag:github.com,2008:Repository/1/v1.1.6</id><link rel="alternate" type="text/html" href="https://github.com/GGBond-cer/Rustreel/releases/tag/v1.1.6"/><content type="html">&lt;h2&gt;Rustreel 1.1.6&lt;/h2&gt;</content></entry><entry><id>tag:github.com,2008:Repository/1/v1.1.7</id><link rel="alternate" type="text/html" href="https://github.com/GGBond-cer/Rustreel/releases/tag/v1.1.7"/><content type="html">&lt;h2&gt;Rustreel 1.1.7&lt;/h2&gt;&lt;h3&gt;主要更新&lt;/h3&gt;&lt;ul&gt;&lt;li&gt;修复&lt;strong&gt;更新说明&lt;/strong&gt;加载&lt;/li&gt;&lt;li&gt;降低重影&lt;/li&gt;&lt;/ul&gt;</content></entry></feed>"#;
+        let notes = notes_from_atom_feed(atom, "v1.1.7").expect("应解析 v1.1.7 的 Atom 正文");
+        assert!(notes.contains("Rustreel 1.1.7"));
+        assert!(notes.contains("- 修复更新说明加载"));
+        assert!(notes.contains("- 降低重影"));
+        assert!(!notes.contains("1.1.6"));
+        assert!(!notes.contains('<'));
+        let cleaned = plain_notes(&notes);
+        assert_eq!(cleaned.lines().next(), Some("Rustreel 1.1.7"));
+    }
+
+    #[test]
+    fn notes_error_404_is_friendly() {
+        assert_eq!(
+            friendly_notes_error("HTTP 404".into()),
+            "该版本更新说明尚未发布，请稍后重试"
+        );
+        assert_eq!(friendly_notes_error("网络错误：x".into()), "网络错误：x");
     }
 }

@@ -22183,6 +22183,22 @@ unsafe fn submit_search(&mut self) {
                         self.upd_status = 3;
                         self.upd_progress = 0;
                         self.upd_speed_text.clear();
+                        // 检查更新已经拿到本版说明，顺手写入缓存，避免再请求 tags 接口。
+                        if !rel.notes.trim().is_empty() {
+                            if let Some(entry) =
+                                self.upd_notes_cache.iter_mut().find(|(v, _)| *v == rel.version_text)
+                            {
+                                entry.1 = rel.notes.clone();
+                            } else {
+                                self.upd_notes_cache
+                                    .push((rel.version_text.clone(), rel.notes.clone()));
+                            }
+                            if self.upd_notes_open && self.upd_notes_title.contains(&rel.version_text)
+                            {
+                                self.upd_notes_body = rel.notes.clone();
+                                self.upd_notes_loading = false;
+                            }
+                        }
                         self.log_ctl(&format!(
                             "\"ev\":\"update_check_done\",\"ok\":true,\"version\":\"{}\"",
                             rel.version_text
@@ -22415,7 +22431,14 @@ unsafe fn submit_search(&mut self) {
         let state_dir = self.opts.state_dir.clone();
         let tx = self.upd_tx.clone();
         std::thread::spawn(move || {
-            let body = updater::fetch_release_notes(&version, &state_dir);
+            let mut body = updater::fetch_release_notes(&version, &state_dir);
+            // 刚更新后首启可能恰好赶上 Release 说明尚未同步完成，短暂重试一次。
+            if let Err(ref e) = body {
+                if e.contains("尚未发布") {
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    body = updater::fetch_release_notes(&version, &state_dir);
+                }
+            }
             let _ = tx.send(updater::UpdateMsg::Notes {
                 title: String::new(),
                 version,
