@@ -1,8 +1,10 @@
 # Rustreel
 
 <p align="center"><img src="icons/rustreel-wordmark.png" width="520" alt="Rustreel"></p>
+<img width="1560" height="874" alt="448f20a7-c0ca-4700-b5de-7c0d2e72e09a" src="https://github.com/user-attachments/assets/dbbd5140-b28e-4a70-879d-c586880f130d" />
+<img width="960" height="688" alt="d808adff-e043-42f7-999f-eed522cda75a" src="https://github.com/user-attachments/assets/ab291cb3-98fd-4b2e-90f8-f7ec0a5572c4" />
 
-抖音 PC 客户端界面复刻，使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染，仅在登录期间启用 WebView2 完成官方扫码登录。
+使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染，仅在登录期间启用 WebView2 完成官方扫码登录。
 
 > [!IMPORTANT]
 > Rustreel 是个人开源学习项目，与抖音及字节跳动旗下任何其他产品没有任何官方关联、授权或背书；解码后端为官方 FFmpeg（LGPL-3.0，运行时动态加载），项目不包含、不加载任何字节跳动闭源组件。所有数据仅存储于本地，零遥测收集；请仅使用个人账号并遵守对应平台条款。
@@ -13,7 +15,7 @@
 
 ## 功能概览
 
-- 顶部导航、左侧栏目、视频播放区与右侧互动栏按抖音 PC 端布局复刻
+- 顶部导航、左侧栏目、视频播放区与右侧互动栏
 - 精选、推荐（抖音原版 `tab/feed` 推荐流，登录后为个性化推荐）、关注（hover 显示关注中正在直播的账号浮层，可点击直接看直播）、朋友、搜索、直播、通知、消息
 - 评论区 1:1 双 Tab 抽屉：「评论」含大家都在搜、全部评论(N)、最热/最新切换、回复/分享/点赞、展开回复、底部圆角输入条（图片/@/表情面板/发送）；「TA的作品」两列封面网格，支持滚动加载与点击播放（不含 AI 与相关推荐）
 - 视频右键菜单与右侧「更多（…）」菜单（不感兴趣 / 举报 / 下载视频 / 复制链接 / 清屏）
