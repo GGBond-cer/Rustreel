@@ -1748,7 +1748,61 @@ impl FeedState {
 
     /// Raw GET through the shared signed_query chain (+ websign): returns (HTTP status, body, signed).
     fn signed_get_raw(&mut self, path: &str, extra: &str, referer: &str) -> Result<(u16, String, bool), String> {
+        self.signed_get_raw_uifid(path, extra, referer, true)
+    }
+
+    /// use_uifid=false 时真正不发送 uifid header / x-tt-argus，也不把 uifid 放进 websign：
+    /// 必须在外层 sync_from_jar 之后临时 take 掉 self.uifid，并调用不做 sync_from_jar 的 inner，
+    /// 否则 inner 第一行 sync_from_jar 会立刻把 uifid 从 cookie jar 填回来（旧版「去 uifid」假回退根因）。
+    fn signed_get_raw_uifid(&mut self, path: &str, extra: &str, referer: &str, use_uifid: bool) -> Result<(u16, String, bool), String> {
         self.sync_from_jar();
+        let saved = if use_uifid { String::new() } else { std::mem::take(&mut self.uifid) };
+        let res = self.signed_get_raw_inner(path, extra, referer);
+        if !use_uifid && !saved.is_empty() {
+            self.uifid = saved;
+        }
+        res
+    }
+
+    /// 搜索 uifid 变体顺序（纯函数）：有 uifid 时首发必须带 uifid（true），失败再去 uifid（false）。
+    pub fn search_uifid_variants(has_uifid: bool) -> Vec<bool> {
+        if has_uifid { vec![true, false] } else { vec![false] }
+    }
+
+    /// 搜索专用轻量请求：最多 2 次尝试（避免外层 2 variant × 内层 3 重试 = 最坏 6 次串行慢请求放大）。
+fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use_uifid: bool) -> Result<Value, String> {
+        let mut last_err = String::new();
+        for attempt in 0..2u32 {
+            match self.signed_get_raw_uifid(path, extra, referer, use_uifid) {
+                Ok((status, body, _)) => {
+                    if status == 200 && !body.trim().is_empty() {
+                        let r = parse_list_json(path, status, &body);
+                        // 业务拒绝（如 2483 请先登录 / 风控）重试同一 variant 无意义，立即交给外层 variant 切换。
+                        match &r {
+                            Ok(_) => return r,
+                            Err(e) => {
+                                if e.contains("status_code=2483") || e.contains("请先登录") || e.contains("status_code=8") {
+                                    return r;
+                                }
+                                last_err = e.clone();
+                            }
+                        }
+                    } else {
+                        if status == 403 { self.invalidate_csrf(); }
+                        let short: String = body.chars().take(100).collect();
+                        last_err = format!("search HTTP {} body={}", status, if short.is_empty() { "(empty)".into() } else { short });
+                    }
+                }
+                Err(e) => last_err = e,
+            }
+            if attempt == 0 {
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        }
+        Err(last_err)
+    }
+
+    fn signed_get_raw_inner(&mut self, path: &str, extra: &str, referer: &str) -> Result<(u16, String, bool), String> {
         // Reference (同类开源实现 internal/dy/client.go): uifid travels as a header (with x-tt-argus),
         // never as a query parameter; the a_bogus signature covers only the real query + body.
         // (websign, when signed, adds uifid into the query itself as the SDK requires.)
@@ -3046,44 +3100,28 @@ impl FeedState {
         Ok(list)
     }
 
-    fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<RawFeedPage, String> {
+fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<RawFeedPage, String> {
+        // 关键：先从共享 cookie jar 同步 uifid 到内存字段，再判断 variants（否则首次判断永远为空导致首发去掉 uifid 触发 2483）。
+        self.sync_from_jar();
         let base = format!(
             "search_channel=aweme_video_web&keyword={}&search_source=normal_search&query_correct_type=1&is_filter_search=0&sort_type={}",
             query_escape(keyword), sort_type.min(2)
         );
         let extra = if offset == 0 {
-            // 官方网页端首屏固定 count=20，并显式带上空的 search_id 字段建立搜索会话；
-            // 后续翻页 count=10，offset 用上一页 cursor，search_id 用首屏 log_pb.impr_id。
             format!("{}&offset=0&count=20&search_id=", base)
         } else {
             format!("{}&offset={}&count=10&search_id={}", base, offset, query_escape(&self.search_sid))
         };
         let referer = format!("https://www.douyin.com/search/{}", query_escape(keyword));
-        // Logged-in sessions attach `uifid` to every signed request; the search endpoint has been
-        // observed to refuse that variant (guest searches worked because guest sessions carry no
-        // uifid). Try the logged-in variant first, then fall back to a clean request without the
-        // uifid query/header and keep the failure text of every attempt in the log.
-        let mut variants: Vec<bool> = Vec::new();
-        if !self.uifid.is_empty() {
-            variants.push(true);
-        }
-        variants.push(false);
+        let variants = Self::search_uifid_variants(!self.uifid.is_empty());
         let mut last_err = String::new();
         for (attempt, with_uifid) in variants.into_iter().enumerate() {
-            let saved = if with_uifid { String::new() } else { std::mem::take(&mut self.uifid) };
-            let res = self.get_json_signed("/aweme/v1/web/search/item/", &extra, &referer);
-            if !with_uifid && !saved.is_empty() {
-                self.uifid = saved;
-            }
+            let res = self.get_json_signed_search("/aweme/v1/web/search/item/", &extra, &referer, with_uifid);
             match res {
                 Ok(v) => {
                     let items = parse_search_items(&v);
-                    if items.is_empty() && offset == 0 {
-                        last_err = format!("search attempt {} (uifid={}): 没有找到相关视频", attempt + 1, with_uifid);
-                        continue;
-                    }
+                    // parse_list_json 已确保 status_code==0；此时空列表就是真实「无结果」，走正常空态不报错。
                     if offset == 0 {
-                        // 首屏响应里的 impr_id 是后续翻页必需的 search_id。
                         self.search_sid = v
                             .get("log_pb")
                             .and_then(|e| e.get("impr_id"))
@@ -3093,12 +3131,12 @@ impl FeedState {
                             .to_string();
                     }
                     let n = items.len() as i64;
+                    if items.is_empty() {
+                        return Ok(RawFeedPage { items, has_more: false, next_cursor: 0 });
+                    }
                     let api_cursor = v.get("cursor").and_then(|x| x.as_i64()).filter(|c| *c > offset as i64);
                     let next_cursor = api_cursor.unwrap_or(offset as i64 + n);
                     let more = v.get("has_more").and_then(|x| x.as_i64()).map(|x| x != 0).unwrap_or(n > 0);
-                    if attempt > 0 {
-                        self.log.push(format!("search ok with fallback attempt {} (uifid={})", attempt + 1, with_uifid));
-                    }
                     return Ok(RawFeedPage { items, has_more: more, next_cursor });
                 }
                 Err(e) => {
@@ -3106,7 +3144,15 @@ impl FeedState {
                 }
             }
         }
-        Err(if last_err.is_empty() { "没有找到相关视频".into() } else { last_err })
+        Err(last_err)
+    }
+
+    /// 独立搜索 worker 专用入口：直接返回原始 aweme JSON 列表、下一页游标与 has_more，
+    /// 不经过 feed-worker 串行队列，也不与推荐/精选流的 current_source 耦合。
+    pub fn fetch_search_page(&mut self, keyword: &str, cursor: i64, sort: u8) -> Result<(Vec<Value>, i64, bool), String> {
+        let offset = cursor.max(0) as u64;
+        let page = self.fetch_search(keyword, offset, sort)?;
+        Ok((page.items, page.next_cursor, page.has_more))
     }
 
     /// "我的" page sources (login required): 0 = 作品, 1 = 喜欢, 2 = 收藏, 3 = 观看历史.
@@ -5820,5 +5866,15 @@ mod tests {
     fn parse_suggest_trims_and_dedupes() {
         let v: Value = serde_json::from_str(r#"{"status_code":0,"sug_list":[{"content":"猫咪 "},{"content":"猫咪视频"},{"content":"猫咪 "},{"sug":"猫咪日常"},{"content":""}]}"#).unwrap();
         assert_eq!(parse_suggest(&v), vec!["猫咪", "猫咪视频", "猫咪日常"]);
+    }
+}
+
+
+#[cfg(test)]
+mod search_variant_tests {
+    #[test]
+    fn uifid_variants_always_try_with_uifid_first_when_present() {
+        assert_eq!(super::FeedState::search_uifid_variants(true), vec![true, false]);
+        assert_eq!(super::FeedState::search_uifid_variants(false), vec![false]);
     }
 }

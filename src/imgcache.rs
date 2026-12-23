@@ -1,7 +1,7 @@
 //! Background image cache (avatars / emoji / default images).
 //! - Downloads only from ByteDance/Douyin image CDN hosts (https, 443).
 //! - Decodes via the `image` crate in the worker, stores premultiplied BGRA + 8-byte dims header.
-//! - Cache dir: %LOCALAPPDATA%\douyin-rs\image_cache (or DOUYIN_IMG_CACHE); cap 50 MB, prune to 45 MB.
+//! - Cache dir: %LOCALAPPDATA%\douyin-rs\image_cache (or DOUYIN_IMG_CACHE); cap 256 MB, prune to 220 MB (throttled).
 use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::fs;
@@ -20,26 +20,65 @@ use std::time::{Duration, Instant, SystemTime};
 /// 抖音 `*-sign.douyinpic.com` 签名 CDN 域对普通客户端 GET 会返回 403 防盗链拦截；
 /// 去掉 host 的 `-sign` 后缀并保留原 path+query（lk3s/x-signature）即可正常返回 200。
 /// 统一在入队前规范化，让请求 URL 与磁盘缓存 key 一致并直接命中可用 CDN。
+/// 规范化封面/头像 URL：只做 `http://` -> `https://` 升级，**绝不剥离 `-sign`**。
+/// 实测铁证（2026-12-23 实时接口）：接口下发的 `p3-pc-sign.douyinpic.com` / `p9-pc-sign.douyinpic.com`
+/// 原样返回 200；去掉 `-sign` 后 `p3-pc` 返回 403 `{"code":1004,"error":"domain forbidden"}`、
+/// `p9-pc` 公网 DNS 根本不存在（os error 11001）。旧版去 `-sign` 规则导致整排封面全灰。
 pub fn normalize_img_url(url: &str) -> String {
-    for scheme in ["https://", "http://"] {
-        if let Some(rest) = url.strip_prefix(scheme) {
-            if let Some((host, tail)) = rest.split_once('/') {
-                if let Some(sub) = host.strip_suffix("-sign.douyinpic.com") {
-                    if !sub.is_empty() && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
-                        return format!("{}{}.douyinpic.com/{}", scheme, sub, tail);
+    if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{}", rest)
+    } else {
+        url.to_string()
+    }
+}
+
+/// 按优先级构造同一封面的候选下载 URL（绝不跨 `p3`/`p9` 前缀替换，因为 CDN 域授权绑定前缀）。
+pub fn candidate_urls(url: &str) -> Vec<String> {
+    let canon = normalize_img_url(url);
+    let mut out = vec![canon.clone()];
+    if let Some(rest) = canon.strip_prefix("https://") {
+        if let Some((host, tail)) = rest.split_once('/') {
+            if let Some(prefix) = host.strip_suffix("-pc.douyinpic.com") {
+                let digits_ok = !prefix.is_empty()
+                    && prefix.starts_with('p')
+                    && prefix[1..].bytes().all(|b| b.is_ascii_digit());
+                if digits_ok {
+                    let alt = format!("https://{}-pc-sign.douyinpic.com/{}", prefix, tail);
+                    if alt != canon {
+                        out.push(alt);
                     }
                 }
             }
         }
     }
-    url.to_string()
+    out
+}
+
+/// 根据图片魔数识别真实扩展名（WIC `CreateDecoderFromFilename` 依赖扩展名选择解码器，
+/// 旧的固定 `.src` 后缀会让 WebP/PNG 在部分机器上选不到 codec）。
+fn sniff_img_ext(bytes: &[u8]) -> &'static str {
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        ".webp"
+    } else if bytes.starts_with(&[0x89, b'P', b'N', b'G']) {
+        ".png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ".jpg"
+    } else if bytes.len() >= 12 && &bytes[4..8] == b"ftyp" {
+        ".heic"
+    } else if bytes.starts_with(&[0x47, 0x49, 0x46, 0x38]) {
+        ".gif"
+    } else {
+        ".jpg"
+    }
 }
 
 /// 下载失败后的冷却秒数：防止坏 URL 每帧重绘都重新入队，打满图片 worker 并刷屏日志。
-const FAIL_COOLDOWN_SECS: u64 = 20;
+const FAIL_COOLDOWN_SECS: u64 = 6;
 
-const CAP: u64 = 50 * 1024 * 1024;
-const PRUNE_TO: u64 = 45 * 1024 * 1024;
+const CAP: u64 = 256 * 1024 * 1024;
+const PRUNE_TO: u64 = 220 * 1024 * 1024;
+/// 图片并发下载 worker 数：原 1 个串行 worker 遇到慢头像/慢大图会队头阻塞所有封面。
+const IMG_WORKERS: usize = 4;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 struct ImgJob {
@@ -185,6 +224,19 @@ pub fn prune_in(dir: &Path) {
     prune(&dir.to_path_buf());
 }
 
+static LAST_PRUNE: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
+
+fn prune_throttled(dir: &PathBuf) {
+    let cell = LAST_PRUNE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut last) = cell.lock() {
+        let due = last.map(|t| t.elapsed() >= Duration::from_secs(30)).unwrap_or(true);
+        if due {
+            *last = Some(Instant::now());
+            prune(dir);
+        }
+    }
+}
+
 pub fn init() -> &'static State {
     ST.get_or_init(|| {
         let dir = cache_dir();
@@ -192,60 +244,83 @@ pub fn init() -> &'static State {
         prune(&dir);
         let (tx, rx) = mpsc::channel::<ImgJob>();
         let (rtx, rrx) = mpsc::channel::<String>();
-        let wdir = dir.clone();
-        let _ = std::thread::Builder::new()
-            .name("img-worker".into())
-            .spawn(move || {
-                unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
-                let agent = ureq::AgentBuilder::new()
-                    .timeout_connect(Duration::from_secs(4))
-                    .timeout(Duration::from_secs(8))
-                    .build();
-                while let Ok(job) = rx.recv() {
-                    let is_large = job.key.starts_with("L:");
-                    let path = if is_large { cache_path_large(&wdir, &job.url) } else { cache_path(&wdir, &job.url) };
-                    let mut ok = path.exists();
-                    if !ok {
-                        let max_side = if is_large { LARGE_MAX_SIDE } else { DECODE_MAX_SIDE };
-                        let max_bytes = if is_large { 12 * 1024 * 1024 } else { 3 * 1024 * 1024 };
-                        match fetch_decode(&agent, &job.url, max_side, max_bytes) {
-                            Ok((w, h, px)) => {
-                                let mut buf = Vec::with_capacity(8 + px.len());
-                                buf.extend_from_slice(&w.to_le_bytes());
-                                buf.extend_from_slice(&h.to_le_bytes());
-                                buf.extend_from_slice(&px);
-                                let tmp = path.with_extension("bgra.tmp");
-                                if fs::write(&tmp, &buf).is_ok() {
-                                    let _ = fs::rename(&tmp, &path);
+        let shared_rx = std::sync::Arc::new(Mutex::new(rx));
+        let work_dir = dir.clone();
+        for wid in 0..IMG_WORKERS {
+            let work_rx = shared_rx.clone();
+            let wdir = work_dir.clone();
+            let rtx = rtx.clone();
+            std::thread::Builder::new()
+                .name(format!("img-worker-{}", wid))
+                .spawn(move || {
+                    unsafe { let _ = CoInitializeEx(None, COINIT_MULTITHREADED); }
+                    let agent = ureq::AgentBuilder::new()
+                        .timeout_connect(Duration::from_secs(3))
+                        .timeout(Duration::from_secs(6))
+                        .user_agent(UA)
+                        .build();
+                    loop {
+                        let job = {
+                            let guard = match work_rx.lock() {
+                                Ok(g) => g,
+                                Err(_) => break,
+                            };
+                            match guard.recv() {
+                                Ok(j) => j,
+                                Err(_) => break,
+                            }
+                        };
+                        let is_large = job.key.starts_with("L:");
+                        let path = if is_large { cache_path_large(&wdir, &job.url) } else { cache_path(&wdir, &job.url) };
+                        let mut ok = path.exists();
+                        if !ok {
+                            let max_side = if is_large { LARGE_MAX_SIDE } else { DECODE_MAX_SIDE };
+                            let max_bytes = if is_large { 12 * 1024 * 1024 } else { 3 * 1024 * 1024 };
+                            match fetch_decode(&agent, &job.url, max_side, max_bytes) {
+                                Ok((w, h, px)) => {
+                                    let mut buf = Vec::with_capacity(8 + px.len());
+                                    buf.extend_from_slice(&w.to_le_bytes());
+                                    buf.extend_from_slice(&h.to_le_bytes());
+                                    buf.extend_from_slice(&px);
+                                    let tmp = path.with_extension(format!("tmp{}", wid));
+                                    if fs::write(&tmp, &buf).is_ok() {
+                                        if fs::rename(&tmp, &path).is_err() {
+                                            let _ = fs::remove_file(&tmp);
+                                        }
+                                    } else {
+                                        let _ = fs::remove_file(&tmp);
+                                    }
+                                    ok = path.exists();
                                 }
-                                ok = path.exists();
-                            }
-                            Err(e) => {
-                                crate::logln!("[img] fail host={} err={} (cooldown {}s)", host_of(&job.url).unwrap_or("?"), e, FAIL_COOLDOWN_SECS);
-                            }
-                        }
-                    }
-                    if let Some(st) = ST.get() {
-                        if let Ok(mut p) = st.pending.lock() {
-                            p.remove(&job.key);
-                        }
-                        if let Ok(mut f) = st.failed_at.lock() {
-                            if ok {
-                                f.remove(&job.key);
-                            } else {
-                                f.insert(job.key.clone(), Instant::now());
-                                if f.len() > 256 {
-                                    f.retain(|_, t| t.elapsed() < Duration::from_secs(FAIL_COOLDOWN_SECS * 4));
+                                Err(e) => {
+                                    crate::logln!("[img] fail host={} err={} (cooldown {}s)", host_of(&job.url).unwrap_or("?"), e.chars().take(120).collect::<String>(), FAIL_COOLDOWN_SECS);
                                 }
                             }
                         }
+                        if let Some(st) = ST.get() {
+                            if let Ok(mut p) = st.pending.lock() {
+                                p.remove(&job.key);
+                            }
+                            if let Ok(mut f) = st.failed_at.lock() {
+                                if ok {
+                                    f.remove(&job.key);
+                                } else {
+                                    f.insert(job.key.clone(), Instant::now());
+                                    if f.len() > 256 {
+                                        f.retain(|_, t| t.elapsed() < Duration::from_secs(FAIL_COOLDOWN_SECS * 4));
+                                    }
+                                }
+                            }
+                        }
+                        if path.exists() {
+                            let _ = rtx.send(job.url);
+                        }
+                        prune_throttled(&wdir);
                     }
-                    if path.exists() {
-                        let _ = rtx.send(job.url);
-                    }
-                    prune(&wdir);
-                }
-            });
+                    unsafe { CoUninitialize(); }
+                })
+                .ok();
+        }
         State { tx, rx: Mutex::new(rrx), pending: Mutex::new(HashSet::new()), failed_at: Mutex::new(HashMap::new()), dir }
     })
 }
@@ -373,27 +448,49 @@ pub fn load_bgra(path: &PathBuf) -> Option<(u32, u32, Vec<u8>)> {
 }
 
 fn fetch_decode(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u64) -> Result<(u32, u32, Vec<u8>), String> {
-    if !is_allowed_host(url) {
-        return Err("host not allowed".into());
+    let cands = candidate_urls(url);
+    let mut last_err = String::new();
+    for cand in &cands {
+        match fetch_decode_one(agent, cand, max_side, max_bytes) {
+            Ok(v) => return Ok(v),
+            Err(e) => {
+                last_err = format!("{}: {}", host_of(cand).unwrap_or("?"), e);
+            }
+        }
     }
+    Err(last_err)
+}
+
+fn fetch_decode_one(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u64) -> Result<(u32, u32, Vec<u8>), String> {
     let resp = agent
         .get(url)
-        .set("User-Agent", UA)
         .set("Referer", "https://www.douyin.com/")
+        .set("Origin", "https://www.douyin.com")
+        .set("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
         .call()
-        .map_err(|e| format!("http {}", e))?;
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(max_bytes)
-        .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
-    decode_bytes(bytes, max_side)
+    let mut raw = Vec::with_capacity(256 * 1024);
+    let mut limited = resp.into_reader().take(max_bytes);
+    limited.read_to_end(&mut raw).map_err(|e| e.to_string())?;
+    if raw.len() < 64 {
+        return Err("response too small".into());
+    }
+    decode_bytes(raw, max_side)
 }
 
 /// Decode compressed image bytes to premultiplied BGRA (max side `max_side`) through WIC.
 fn decode_bytes(bytes: Vec<u8>, max_side: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    let dir = dir().clone();
-    let tmp = dir.join(format!("dec_{}.src", std::process::id()));
+    // 唯一临时文件名（进程内原子序号 + 全量字节 FNV-1a 哈希 + 长度）+ 魔数真实后缀，
+    // 保证多 worker 并发解码绝不写同一临时路径，且 WIC 按真实魔数选中正确 codec。
+    let ext = sniff_img_ext(&bytes);
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in &bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let tmp = std::env::temp_dir().join(format!("rfd_{}_{}_{}_{}{}", std::process::id(), seq, h, bytes.len(), ext));
     fs::write(&tmp, &bytes).map_err(|e| format!("tmp {}", e))?;
     let res = unsafe { wic_decode_file_impl(&tmp, max_side) };
     let _ = fs::remove_file(&tmp);
@@ -554,16 +651,45 @@ pub fn cache_stats() -> (usize, u64) {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_img_url;
+    use super::{candidate_urls, is_allowed_host, normalize_img_url, sniff_img_ext};
 
     #[test]
-    fn normalize_sign_douyinpic_host_keeps_path_and_query() {
-        let u = "https://p3-pc-sign.douyinpic.com/aweme/100x100/aweme-avatar/tos-cn-i-abc.jpeg?lk3s=100&x-expires=179&x-signature=Sig%3D%3D";
-        let n = normalize_img_url(u);
-        assert_eq!(n, "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/tos-cn-i-abc.jpeg?lk3s=100&x-expires=179&x-signature=Sig%3D%3D");
-        assert_eq!(normalize_img_url(&n), n);
-        assert_eq!(normalize_img_url("https://p3-pc.douyinpic.com/a.jpeg"), "https://p3-pc.douyinpic.com/a.jpeg");
+    fn normalize_preserves_sign_host_and_upgrades_http() {
+        let u = "https://p3-pc-sign.douyinpic.com/tos-cn-i-dy/abc~tplv-dy-cropcenter:323:430.jpeg?lk3s=100&x-signature=Sig%3D";
+        assert_eq!(normalize_img_url(u), u);
+        assert_eq!(normalize_img_url(&normalize_img_url(u)), u);
+        assert_eq!(
+            normalize_img_url("http://p9-pc-sign.douyinpic.com/a.jpeg"),
+            "https://p9-pc-sign.douyinpic.com/a.jpeg"
+        );
         assert_eq!(normalize_img_url("https://p3-sign.byteimg.com/a.jpeg"), "https://p3-sign.byteimg.com/a.jpeg");
         assert_eq!(normalize_img_url("https://example.com/a.jpeg"), "https://example.com/a.jpeg");
+        assert!(is_allowed_host(&normalize_img_url(u)));
+        assert!(is_allowed_host(&normalize_img_url("http://p9-pc-sign.douyinpic.com/a.jpeg")));
+    }
+
+    #[test]
+    fn candidate_urls_fallback_keeps_same_pc_prefix() {
+        let u3 = "https://p3-pc.douyinpic.com/tos-cn-i-dy/a.jpeg?x-signature=S";
+        let c3 = candidate_urls(u3);
+        assert_eq!(c3[0], u3);
+        assert_eq!(c3[1], "https://p3-pc-sign.douyinpic.com/tos-cn-i-dy/a.jpeg?x-signature=S");
+        assert_eq!(c3.len(), 2);
+
+        let u9 = "https://p9-pc.douyinpic.com/tos-cn-i-dy/b.jpeg?l=123";
+        let c9 = candidate_urls(u9);
+        assert_eq!(c9[1], "https://p9-pc-sign.douyinpic.com/tos-cn-i-dy/b.jpeg?l=123");
+
+        let us = "https://p3-pc-sign.douyinpic.com/tos-cn-i-dy/a.jpeg";
+        assert_eq!(candidate_urls(us), vec![us.to_string()]);
+        let ub = "https://evil-pc.douyinpic.com/a.jpeg";
+        assert_eq!(candidate_urls(ub), vec![ub.to_string()]);
+    }
+
+    #[test]
+    fn sniff_img_ext_matches_real_magic() {
+        assert_eq!(sniff_img_ext(b"RIFF\x24\x00\x00\x00WEBPVP8 "), ".webp");
+        assert_eq!(sniff_img_ext(&[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]), ".jpg");
+        assert_eq!(sniff_img_ext(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A]), ".png");
     }
 }

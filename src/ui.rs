@@ -1345,7 +1345,7 @@ pub const SETTINGS_TAB_SUBS: [&str; 5] = [
     "补帧与性能显示 · 改动即时生效并写入 prefs.json",
     "管理 Rustreel 在本机产生的缓存、使用记录与下载文件",
     "F1 可从任意界面直达本页；快捷键一览与默认方案",
-    "版本信息与运行环境",
+    "版本信息",
 ];
 
 /// 设置中心下拉框 id（独立于旧版 2/3 编号）。
@@ -1649,15 +1649,23 @@ impl Default for SettingsLayout {
     }
 }
 
-fn st_pill_w(label: &str) -> f32 {
-    (label.chars().count() as f32 * 12.5 + 26.0).max(52.0)
-}
-
-fn st_dd_w(val: &str) -> f32 {
-    (val.chars().count() as f32 * 7.6 + 48.0).clamp(84.0, 150.0)
-}
-
 const ST_SEC_H: f32 = 34.0;
+/// 设置页统一行高（基本/播放/存储列表行、开关行、下拉行一致）。
+pub const ST_ROW_H: f32 = 58.0;
+/// 下拉框统一尺寸（右对齐，不再随文案长短抖动）。
+const ST_DD_W: f32 = 124.0;
+const ST_DD_H: f32 = 30.0;
+/// 小号开关：命中区 40×24，轨道 32×18，开启态红 / 关闭态深灰。
+const ST_TOG_HIT_W: f32 = 40.0;
+const ST_TOG_HIT_H: f32 = 24.0;
+pub const ST_TOG_TRACK_W: f32 = 32.0;
+pub const ST_TOG_TRACK_H: f32 = 18.0;
+/// 行尾操作按钮（清理/清空/打开文件夹/复制）统一尺寸，右对齐。
+pub const ST_ACTION_W: f32 = 80.0;
+pub const ST_ACTION_H: f32 = 28.0;
+/// 快捷键页键帽统一尺寸。
+const ST_KEYCAP_W: f32 = 54.0;
+const ST_KEYCAP_H: f32 = 24.0;
 
 /// 设置中心交互布局：绘制与命中测试共用同一份几何（保证 1:1 对齐）。
 pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
@@ -1696,9 +1704,8 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
         };
     }
     macro_rules! st_push_dd {
-        ($elems:expr, $id:expr, $val:expr, $row_local_y:expr, $row_h:expr) => {{
-            let w = st_dd_w($val);
-            let r = (right - 16.0 - w, body_top + $row_local_y - scroll + ($row_h - 30.0) * 0.5, w, 30.0);
+        ($elems:expr, $id:expr, $row_local_y:expr, $row_h:expr) => {{
+            let r = (right - 16.0 - ST_DD_W, body_top + $row_local_y - scroll + ($row_h - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H);
             $elems.push(SettingsLayoutElem { hit: SettingsHit::Dropdown($id), rect: r, in_body: true });
             r
         }};
@@ -1706,48 +1713,56 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
     macro_rules! st_push_toggle {
         ($elems:expr, $id:expr, $row_local_y:expr, $row_h:expr) => {{
             let cy = body_top + $row_local_y - scroll + $row_h * 0.5;
-            let r = (right - 16.0 - 46.0, cy - 17.0, 52.0, 34.0);
+            let r = (right - 16.0 - ST_TOG_HIT_W, cy - ST_TOG_HIT_H * 0.5, ST_TOG_HIT_W, ST_TOG_HIT_H);
             $elems.push(SettingsLayoutElem { hit: SettingsHit::Toggle($id), rect: r, in_body: true });
+        }};
+    }
+    macro_rules! st_push_action {
+        ($elems:expr, $hit:expr, $row_local_y:expr, $row_h:expr) => {{
+            $elems.push(SettingsLayoutElem {
+                hit: $hit,
+                rect: (
+                    right - 16.0 - ST_ACTION_W,
+                    body_top + $row_local_y - scroll + ($row_h - ST_ACTION_H) * 0.5,
+                    ST_ACTION_W,
+                    ST_ACTION_H,
+                ),
+                in_body: true,
+            });
         }};
     }
 
     let content_h;
     match s.tab.min(4) {
         0 => {
-            // 基本设置：窗口与启动 / 偏好记忆 / 使用记录 / 存储
+            // 基本设置：窗口与启动 / 偏好记忆 / 使用记录 / 存储 / 字体大小（折叠入口）/ 界面布局
             let mut y = 0.0f32;
             y += ST_SEC_H;
             for i in 0..3usize {
-                let row_y = y + i as f32 * 62.0;
                 let tid = [ST_TOGGLE_TRAY, ST_TOGGLE_REMEMBER, ST_TOGGLE_AUTOSTART][i];
-                st_push_toggle!(lay.elems,tid, row_y, 62.0);
+                st_push_toggle!(lay.elems, tid, y + i as f32 * ST_ROW_H, ST_ROW_H);
             }
-            y += 3.0 * 62.0;
+            y += 3.0 * ST_ROW_H;
             y += ST_SEC_H;
-            st_push_toggle!(lay.elems, ST_TOGGLE_REMEMBER_SETTINGS, y, 62.0);
-            y += 62.0;
+            st_push_toggle!(lay.elems, ST_TOGGLE_REMEMBER_SETTINGS, y, ST_ROW_H);
+            y += ST_ROW_H;
             y += ST_SEC_H;
-            let hist_y = y;
             if s.cache.search_history_count > 0 {
-                let pw = st_pill_w("清空");
-                st_push_body!(lay.elems,
-                    SettingsHit::Button(ST_BTN_CLEAR_HISTORY),
-                    (right - 16.0 - pw, body_top + hist_y - scroll + (62.0 - 28.0) * 0.5, pw, 28.0),
-                );
+                st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_CLEAR_HISTORY), y, ST_ROW_H);
             }
-            y += 62.0;
+            y += ST_ROW_H;
             y += ST_SEC_H;
-            let storage_y = y;
-            st_push_body!(lay.elems,SettingsHit::Row(ST_ROW_STORAGE), (bx, body_top + storage_y - scroll, bw, 62.0));
-            y += 62.0;
-            // 「字体大小」分组标题整行可点击折叠/展开；展开时含 5 行字体 + 2 行尺寸档位（评论头像、右侧操作栏）
-            let font_sec_y = y;
-            st_push_body!(lay.elems, SettingsHit::Button(ST_BTN_FONT_TOGGLE), (bx, body_top + font_sec_y - scroll, bw, ST_SEC_H));
+            st_push_body!(lay.elems, SettingsHit::Row(ST_ROW_STORAGE), (bx, body_top + y - scroll, bw, ST_ROW_H));
+            y += ST_ROW_H;
+            // 「字体大小」收成一行入口卡片：点开才在同一张卡片内列出 5 类文字 × 3 档 + 评论区头像 / 右侧操作栏尺寸
             y += ST_SEC_H;
+            let font_entry_y = y;
+            st_push_body!(lay.elems, SettingsHit::Button(ST_BTN_FONT_TOGGLE), (bx, body_top + font_entry_y - scroll, bw, ST_ROW_H));
+            y += ST_ROW_H;
             if !s.font_group_collapsed {
                 let font_y = y;
                 for cat in 0..7usize {
-                    let row_y = font_y + cat as f32 * 62.0;
+                    let row_y = font_y + cat as f32 * ST_ROW_H;
                     let base_id = if cat < 5 {
                         ST_BTN_FONT_BASE + (cat as u8) * 3
                     } else if cat == 5 {
@@ -1760,44 +1775,37 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
                         st_push_body!(
                             lay.elems,
                             SettingsHit::Button(base_id + level),
-                            (bx0, body_top + row_y - scroll + 16.0, 54.0, 30.0)
+                            (bx0, body_top + row_y - scroll + (ST_ROW_H - 30.0) * 0.5, 54.0, 30.0)
                         );
                     }
                 }
-                y += 7.0 * 62.0;
+                y += 7.0 * ST_ROW_H;
             }
-            content_h = y;
+content_h = y;
         }
         1 => {
             // 播放与画质
             let mut y = 0.0f32;
             y += ST_SEC_H;
-            st_push_toggle!(lay.elems,ST_TOGGLE_INTERP, y, 62.0);
-            let target_label = s
-                .target_opts
-                .get(settings_dd_selected(s, ST_DD_TARGET))
-                .cloned()
-                .unwrap_or_else(|| "自动".to_string());
+            st_push_toggle!(lay.elems, ST_TOGGLE_INTERP, y, ST_ROW_H);
             if s.interp_on {
-                st_push_dd!(lay.elems,ST_DD_TARGET, &target_label, y + 62.0, 62.0);
-                let q = ["性能", "均衡", "画质"][(s.interp_quality as usize).min(2)];
-                st_push_dd!(lay.elems,ST_DD_QUALITY, q, y + 124.0, 62.0);
-                st_push_toggle!(lay.elems,ST_TOGGLE_OCCLUSION, y + 186.0, 62.0);
+                st_push_dd!(lay.elems, ST_DD_TARGET, y + ST_ROW_H, ST_ROW_H);
+                st_push_dd!(lay.elems, ST_DD_QUALITY, y + 2.0 * ST_ROW_H, ST_ROW_H);
+                st_push_toggle!(lay.elems, ST_TOGGLE_OCCLUSION, y + 3.0 * ST_ROW_H, ST_ROW_H);
             }
-            y += 4.0 * 62.0;
+            y += 4.0 * ST_ROW_H;
             y += ST_SEC_H;
-            st_push_dd!(lay.elems,ST_DD_CAS, crate::prefs::cas_level_label(s.cas_level), y, 62.0);
-            y += 62.0;
-            st_push_dd!(lay.elems,ST_DD_DEBAND, ["关","低","中"][(s.deband as usize).min(2)], y, 62.0);
-            y += 62.0;
+            st_push_dd!(lay.elems, ST_DD_CAS, y, ST_ROW_H);
+            y += ST_ROW_H;
+            st_push_dd!(lay.elems, ST_DD_DEBAND, y, ST_ROW_H);
+            y += ST_ROW_H;
             y += ST_SEC_H;
-            let dq = crate::prefs::DOWNLOAD_QUALITY_LABELS[(s.download_quality as usize).min(2)];
-            st_push_dd!(lay.elems,ST_DD_DOWNLOAD, dq, y, 62.0);
-            y += 62.0;
+            st_push_dd!(lay.elems, ST_DD_DOWNLOAD, y, ST_ROW_H);
+            y += ST_ROW_H;
             y += ST_SEC_H;
-            st_push_toggle!(lay.elems,ST_TOGGLE_PERF, y, 62.0);
-            y += 62.0;
-            y += 14.0 + 64.0; // hint 卡片
+            st_push_toggle!(lay.elems, ST_TOGGLE_PERF, y, ST_ROW_H);
+            y += ST_ROW_H;
+            y += 14.0 + 56.0; // hint 说明卡
             content_h = y;
         }
         2 => {
@@ -1819,52 +1827,35 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
             y += hero_h;
             y += ST_SEC_H;
             for i in 0..7usize {
-                let row_y = y + i as f32 * 74.0;
+                let row_y = y + i as f32 * ST_ROW_H;
                 let can = s.cache.rows.get(i).map(|r| r.clearable_bytes > 0).unwrap_or(false);
                 if can {
-                    let pw = st_pill_w("清理");
-                    st_push_body!(lay.elems,
-                        SettingsHit::Button(ST_BTN_CLEAR_ITEM_BASE + i as u8),
-                        (right - 16.0 - pw, body_top + row_y - scroll + (74.0 - 28.0) * 0.5, pw, 28.0),
-                    );
+                    st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_CLEAR_ITEM_BASE + i as u8), row_y, ST_ROW_H);
                 }
             }
-            y += 7.0 * 74.0;
+            y += 7.0 * ST_ROW_H;
             y += ST_SEC_H;
-            y += 74.0; // 登录会话与网页数据（只读）
+            y += ST_ROW_H; // 登录会话与网页数据（只读）
             y += ST_SEC_H;
             let hist_y = y;
             if s.cache.search_history_count > 0 {
-                let pw = st_pill_w("清空");
-                st_push_body!(lay.elems,
-                    SettingsHit::Button(ST_BTN_CLEAR_HISTORY),
-                    (right - 16.0 - pw, body_top + hist_y - scroll + (60.0 - 28.0) * 0.5, pw, 28.0),
-                );
+                st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_CLEAR_HISTORY), hist_y, ST_ROW_H);
             }
-            let rep_y = y + 60.0;
+            let rep_y = y + ST_ROW_H;
             if s.cache.reports_count > 0 {
-                let pw = st_pill_w("清空");
-                st_push_body!(lay.elems,
-                    SettingsHit::Button(ST_BTN_CLEAR_REPORTS),
-                    (right - 16.0 - pw, body_top + rep_y - scroll + (60.0 - 28.0) * 0.5, pw, 28.0),
-                );
+                st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_CLEAR_REPORTS), rep_y, ST_ROW_H);
             }
-            y += 2.0 * 60.0;
+            y += 2.0 * ST_ROW_H;
             y += ST_SEC_H;
             let dl_y = y;
-            let dl_w = st_pill_w("打开文件夹");
-            st_push_body!(lay.elems,
-                SettingsHit::Button(ST_BTN_OPEN_DOWNLOADS),
-                (right - 16.0 - dl_w, body_top + dl_y - scroll + (66.0 - 28.0) * 0.5, dl_w, 28.0),
-            );
-            y += 66.0;
+            st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_OPEN_DOWNLOADS), dl_y, ST_ROW_H);
+            y += ST_ROW_H;
             y += ST_SEC_H;
-            st_push_toggle!(lay.elems,ST_TOGGLE_AUTOCLEAN, y, 64.0);
+            st_push_toggle!(lay.elems, ST_TOGGLE_AUTOCLEAN, y, ST_ROW_H);
             if s.auto_clean {
-                let cap = ["200 MB", "500 MB", "1 GB"][(s.cap_choice as usize).min(2)];
-                st_push_dd!(lay.elems,ST_DD_CAP, cap, y + 64.0, 64.0);
+                st_push_dd!(lay.elems, ST_DD_CAP, y + ST_ROW_H, ST_ROW_H);
             }
-            y += 2.0 * 64.0;
+            y += 2.0 * ST_ROW_H;
             y += 14.0 + 44.0; // foot note
             content_h = y;
         }
@@ -1884,33 +1875,22 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
             let rows = (items.len() + 1) / 2;
             y += rows as f32 * 48.0 + (rows.saturating_sub(1)) as f32 * 8.0;
             y += 16.0;
+            // 恢复默认 / 保存修改 放右下角右对齐（保存修改绘制在恢复默认右侧，无独立热区，改键逻辑不变）
             st_push_body!(lay.elems,
                 SettingsHit::Button(ST_BTN_KEYS_RESET),
-                (bx, body_top + y - scroll, 96.0, 36.0),
+                (right - 16.0 - 96.0 - 10.0 - 96.0, body_top + y - scroll, 96.0, 36.0),
             );
             y += 36.0;
             content_h = y;
         }
         _ => {
-            // 关于 Rust-DY
-            let group_y = 186.0f32;
-            {
-                let pw = st_pill_w("复制");
-                st_push_body!(lay.elems,
-                    SettingsHit::Button(ST_BTN_COPY_VERSION),
-                    (right - 16.0 - pw, body_top + group_y - scroll + (64.0 - 28.0) * 0.5, pw, 28.0),
-                );
-                let ow = st_pill_w("打开目录");
-                st_push_body!(lay.elems,
-                    SettingsHit::Button(ST_BTN_OPEN_STATE_DIR),
-                    (right - 16.0 - ow, body_top + group_y + 2.0 * 64.0 - scroll + (64.0 - 28.0) * 0.5, ow, 28.0),
-                );
-                st_push_body!(lay.elems,
-                    SettingsHit::Row(ST_ROW_KEYS),
-                    (bx, body_top + group_y + 3.0 * 64.0 - scroll, bw, 64.0),
-                );
-            }
-            content_h = group_y + 4.0 * 64.0 + 14.0 + 24.0;
+            // 关于 Rustreel：只保留字标、版本号、免责声明与「版本信息」卡片
+            // （去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口三项）
+            let wm_w = 300.0f32;
+            let wm_h = wm_w / WORDMARK_ASPECT;
+            let group_y = 16.0 + wm_h + 56.0 + 24.0;
+            st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_COPY_VERSION), group_y, ST_ROW_H);
+            content_h = group_y + ST_ROW_H + 14.0 + 24.0;
         }
     }
 
@@ -10946,17 +10926,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // 通用控件绘制
         let draw_toggle = |r: (f32, f32, f32, f32), on: bool, enabled: bool| {
             let a = if enabled { 1.0 } else { 0.42 };
-            let tx = r.0 + 6.0;
-            let ty = r.1 + (r.3 - 22.0) * 0.5;
+            let tx = r.0 + (r.2 - ST_TOG_TRACK_W) * 0.5;
+            let ty = r.1 + (r.3 - ST_TOG_TRACK_H) * 0.5;
+            // 开启态红，关闭态深灰（不抢视觉，红只留选中态）
             let track = if on {
                 solid(&self.ctx, 0.9961, 0.1725, 0.3333, a)
             } else {
-                solid(&self.ctx, 1.0, 1.0, 1.0, 0.16 * a)
+                solid(&self.ctx, 0.27, 0.28, 0.31, a)
             };
-            self.fill_rr(tx, ty, 40.0, 22.0, 11.0, &track);
-            let kx = tx + if on { 29.0 } else { 11.0 };
+            self.fill_rr(tx, ty, ST_TOG_TRACK_W, ST_TOG_TRACK_H, ST_TOG_TRACK_H * 0.5, &track);
+            let rad = 6.5f32;
+            let kx = tx + if on { ST_TOG_TRACK_W - 2.5 - rad } else { 2.5 + rad };
             let kb = solid(&self.ctx, 1.0, 1.0, 1.0, if enabled { 1.0 } else { 0.55 });
-            self.fill_circle(kx, ty + 11.0, 8.0, &kb);
+            self.fill_circle(kx, ty + ST_TOG_TRACK_H * 0.5, rad, &kb);
         };
         let draw_dd = |r: (f32, f32, f32, f32), val: &str, open: bool, enabled: bool| {
             let a = if enabled { 1.0 } else { 0.42 };
@@ -11035,11 +11017,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             );
         };
         let keycap = |x: f32, y: f32, label: &str| -> f32 {
-            let kw = (est_text_w(label, 11.5) + 16.0).max(30.0);
-            self.fill_rr(x, y, kw, 26.0, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.09));
-            stroke_rr(x + 0.5, y + 0.5, kw - 1.0, 25.0, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.13), 1.0);
-            self.fill_rr(x + 3.0, y + 22.5, kw - 6.0, 2.0, 1.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.38));
-            self.text(label, 11.5, 600, 1, 1, false, x, y, kw, 25.0, &t0);
+            // 键位徽章统一尺寸（所有键帽同宽同高，文字居中）
+            let kw = ST_KEYCAP_W;
+            self.fill_rr(x, y, kw, ST_KEYCAP_H, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.09));
+            stroke_rr(x + 0.5, y + 0.5, kw - 1.0, ST_KEYCAP_H - 1.0, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.13), 1.0);
+            self.fill_rr(x + 3.0, y + ST_KEYCAP_H - 3.5, kw - 6.0, 2.0, 1.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.38));
+            self.text(label, 11.5, 600, 1, 1, false, x, y, kw, ST_KEYCAP_H - 1.0, &t0);
             kw
         };
 
@@ -11050,31 +11033,43 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         match tab {
             0 => {
                 // ---- 基本设置 ----
-                sec(0.0, "窗口与启动");
-                group(34.0, 186.0, &[62.0, 62.0, 62.0]);
+                let mut y = 0.0f32;
+                // 窗口与启动
+                sec(y, "窗口与启动");
+                let g1 = y + ST_SEC_H;
+                group(g1, 3.0 * ST_ROW_H, &[ST_ROW_H; 3]);
                 let togs = [
                     (ST_TOGGLE_TRAY, s.tray_close),
                     (ST_TOGGLE_REMEMBER, s.remember_window),
                     (ST_TOGGLE_AUTOSTART, s.autostart),
                 ];
                 for i in 0..3usize {
-                    let ly = 34.0 + i as f32 * 62.0;
-                    row_text(ly, 62.0, ST_BASIC_ROWS[i].0, ST_BASIC_ROWS[i].1, 84.0, false, false);
-                    let r = find(SettingsHit::Toggle(togs[i].0)).unwrap_or((right - 62.0, sy(ly) + 14.0, 52.0, 34.0));
+                    let ly = g1 + i as f32 * ST_ROW_H;
+                    row_text(ly, ST_ROW_H, ST_BASIC_ROWS[i].0, ST_BASIC_ROWS[i].1, 84.0, false, false);
+                    let r = find(SettingsHit::Toggle(togs[i].0))
+                        .unwrap_or((right - 16.0 - ST_TOG_HIT_W, sy(ly) + (ST_ROW_H - ST_TOG_HIT_H) * 0.5, ST_TOG_HIT_W, ST_TOG_HIT_H));
                     draw_toggle(r, togs[i].1, true);
                 }
-                sec(220.0, "偏好记忆");
-                group(254.0, 62.0, &[62.0]);
-                row_text(254.0, 62.0, ST_REMEMBER_SETTINGS_ROW.0, ST_REMEMBER_SETTINGS_ROW.1, 84.0, false, false);
+                y = g1 + 3.0 * ST_ROW_H;
+
+                // 偏好记忆
+                sec(y, "偏好记忆");
+                let g2 = y + ST_SEC_H;
+                group(g2, ST_ROW_H, &[ST_ROW_H]);
+                row_text(g2, ST_ROW_H, ST_REMEMBER_SETTINGS_ROW.0, ST_REMEMBER_SETTINGS_ROW.1, 84.0, false, false);
                 if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_REMEMBER_SETTINGS)) {
                     draw_toggle(r, s.remember_settings, true);
                 } else {
-                    let tr = (right - 16.0 - 46.0, sy(254.0) + 14.0, 46.0, 34.0);
+                    let tr = (right - 16.0 - ST_TOG_HIT_W, sy(g2) + (ST_ROW_H - ST_TOG_HIT_H) * 0.5, ST_TOG_HIT_W, ST_TOG_HIT_H);
                     draw_toggle(tr, s.remember_settings, false);
                 }
-                sec(316.0, "使用记录");
-                group(350.0, 62.0, &[62.0]);
-                row_text(350.0, 62.0, "搜索历史", "最近搜索词保存在本机，最多 12 条；搜索面板内仍可逐条删除", 190.0, false, false);
+                y = g2 + ST_ROW_H;
+
+                // 使用记录
+                sec(y, "使用记录");
+                let g3 = y + ST_SEC_H;
+                group(g3, ST_ROW_H, &[ST_ROW_H]);
+                row_text(g3, ST_ROW_H, "搜索历史", "最近搜索词保存在本机，最多 12 条；搜索面板内仍可逐条删除", 170.0, false, false);
                 let cnt_s = format!("{} 条", s.cache.search_history_count);
                 self.text(
                     &cnt_s,
@@ -11083,57 +11078,73 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     2,
                     1,
                     false,
-                    right - 16.0 - 52.0 - 10.0 - 80.0,
-                    sy(350.0),
-                    80.0,
-                    62.0,
+                    right - 16.0 - ST_ACTION_W - 8.0 - 64.0,
+                    sy(g3),
+                    64.0,
+                    ST_ROW_H,
                     if s.cache.search_history_count == 0 { &weak } else { &t1 },
                 );
                 let pr = find(SettingsHit::Button(ST_BTN_CLEAR_HISTORY))
-                    .unwrap_or((right - 16.0 - 52.0, sy(350.0) + 17.0, 52.0, 28.0));
+                    .unwrap_or((right - 16.0 - ST_ACTION_W, sy(g3) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                 draw_pill(pr, "清空", s.cache.search_history_count > 0);
+                y = g3 + ST_ROW_H;
 
-                sec(412.0, "存储");
-                group(446.0, 62.0, &[62.0]);
-                let row_r = (bx, sy(446.0), bw, 62.0);
+                // 存储
+                sec(y, "存储");
+                let g4 = y + ST_SEC_H;
+                group(g4, ST_ROW_H, &[ST_ROW_H]);
+                let row_r = (bx, sy(g4), bw, ST_ROW_H);
                 if hover(model.mouse, row_r) {
                     self.fill_rr(row_r.0, row_r.1, row_r.2, row_r.3, 12.0, &row_hover);
                 }
-                row_text(446.0, 62.0, "缓存管理", "图片缓存、网页缓存、暂存数据与自动清理规则", 190.0, false, false);
+                row_text(g4, ST_ROW_H, "缓存管理", "图片缓存、网页缓存、暂存数据与自动清理规则", 170.0, false, false);
                 let total_s = crate::cache::fmt_bytes(s.cache.total_clearable);
-                self.text(&total_s, 13.5, 600, 2, 1, false, right - 16.0 - 22.0 - 160.0, sy(446.0), 160.0, 62.0, &t0);
-                self.icon(&self.icons.chev_right, right - 16.0 - 16.0, sy(446.0) + 23.0, 16.0, &t2, 1.6);
+                self.text(&total_s, 13.5, 600, 2, 1, false, right - 16.0 - 22.0 - 140.0, sy(g4), 140.0, ST_ROW_H, &t0);
+                self.icon(&self.icons.chev_right, right - 16.0 - 16.0, sy(g4) + (ST_ROW_H - 16.0) * 0.5, 16.0, &t2, 1.6);
+                y = g4 + ST_ROW_H;
 
-                // 「字体大小」分组标题（点击折叠/展开，持久化记忆），展开时含 5 行字体 + 2 行尺寸设置
-                sec(508.0, "字体大小");
-                let tgl_r = find(SettingsHit::Button(ST_BTN_FONT_TOGGLE)).unwrap_or((bx, sy(508.0), bw, ST_SEC_H));
+                // 字体大小：一行入口卡片（点击展开/收起；展开后在同一张卡片内列出 5 类文字 + 2 项尺寸）
+                y += ST_SEC_H;
+                let g5 = y;
+                let font_open = !s.font_group_collapsed;
+                let frows: usize = if font_open { 8 } else { 1 };
+                group(g5, frows as f32 * ST_ROW_H, &vec![ST_ROW_H; frows]);
+                let tgl_r = find(SettingsHit::Button(ST_BTN_FONT_TOGGLE)).unwrap_or((bx, sy(g5), bw, ST_ROW_H));
                 if hover(model.mouse, tgl_r) {
-                    self.fill_rr(bx, sy(508.0) + 3.0, bw, ST_SEC_H - 6.0, 8.0, &row_hover);
-                    sec(508.0, "字体大小");
+                    self.fill_rr(bx, sy(g5), bw, ST_ROW_H, 12.0, &row_hover);
+                    self.fill_r(bx + 16.0, sy(g5), bw - 32.0, 1.0, &sep);
                 }
+                row_text(
+                    g5,
+                    ST_ROW_H,
+                    "字体大小",
+                    "界面、评论、导航栏、弹幕与视频详情文字；评论区头像与右侧操作栏大小",
+                    150.0,
+                    false,
+                    false,
+                );
                 let fold_hint = if s.font_group_collapsed { "已收起 · 点击展开" } else { "点击收起" };
-                let fhw = est_text_w(fold_hint, 11.5) + 34.0;
-                self.text(fold_hint, 11.5, 400, 1, 1, false, right - fhw, sy(508.0) + 8.0, fhw - 26.0, 22.0, &t2);
+                let fhw = est_text_w(fold_hint, 11.5) + 30.0;
+                self.text(fold_hint, 11.5, 400, 1, 1, false, right - 18.0 - fhw, sy(g5), fhw - 22.0, ST_ROW_H, &t2);
                 self.icon(
                     if s.font_group_collapsed { &self.icons.chev_right } else { &self.icons.chev_down },
-                    right - 22.0,
-                    sy(508.0) + 10.0,
+                    right - 18.0 - 16.0,
+                    sy(g5) + (ST_ROW_H - 14.0) * 0.5,
                     14.0,
                     &t2,
                     1.6,
                 );
-                if !s.font_group_collapsed {
-                    group(542.0, 7.0 * 62.0, &[62.0, 62.0, 62.0, 62.0, 62.0, 62.0, 62.0]);
+                if font_open {
                     let font_levels = [s.font_ui, s.font_comment, s.font_nav, s.font_danmaku, s.font_detail];
                     for cat in 0..5usize {
-                        let ly = 542.0 + cat as f32 * 62.0;
-                        row_text(ly, 62.0, ST_FONT_ROWS[cat].0, ST_FONT_ROWS[cat].1, 180.0, false, false);
+                        let ly = g5 + (1 + cat) as f32 * ST_ROW_H;
+                        row_text(ly, ST_ROW_H, ST_FONT_ROWS[cat].0, ST_FONT_ROWS[cat].1, 180.0, false, false);
                         let cur = font_levels[cat].min(2) as usize;
                         let sgx = right - 16.0 - 174.0 - 3.0;
-                        self.fill_rr(sgx, sy(ly) + 16.0, 180.0, 30.0, 15.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+                        self.fill_rr(sgx, sy(ly) + (ST_ROW_H - 30.0) * 0.5, 180.0, 30.0, 15.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
                         for level in 0..3usize {
                             let r = find(SettingsHit::Button(ST_BTN_FONT_BASE + cat as u8 * 3 + level as u8))
-                                .unwrap_or((right - 16.0 - 174.0 + level as f32 * 60.0, sy(ly) + 16.0, 54.0, 30.0));
+                                .unwrap_or((right - 16.0 - 174.0 + level as f32 * 60.0, sy(ly) + (ST_ROW_H - 30.0) * 0.5, 54.0, 30.0));
                             let on = cur == level;
                             let hot = hover(model.mouse, r);
                             if on {
@@ -11150,14 +11161,14 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         (ST_BTN_RAIL_SIZE_BASE, "右侧操作栏大小", "作者头像、关注与点赞/评论/收藏/分享图标及数字", s.rail_item.min(2), &RAIL_ITEM_LABELS),
                     ];
                     for (i, (base_id, title, sub, cur_u8, labels)) in extra_rows.iter().enumerate() {
-                        let ly = 542.0 + (5 + i) as f32 * 62.0;
-                        row_text(ly, 62.0, title, sub, 180.0, false, false);
+                        let ly = g5 + (6 + i) as f32 * ST_ROW_H;
+                        row_text(ly, ST_ROW_H, title, sub, 180.0, false, false);
                         let cur = (*cur_u8).min(2) as usize;
                         let sgx = right - 16.0 - 174.0 - 3.0;
-                        self.fill_rr(sgx, sy(ly) + 16.0, 180.0, 30.0, 15.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+                        self.fill_rr(sgx, sy(ly) + (ST_ROW_H - 30.0) * 0.5, 180.0, 30.0, 15.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
                         for level in 0..3usize {
                             let r = find(SettingsHit::Button(*base_id + level as u8))
-                                .unwrap_or((right - 16.0 - 174.0 + level as f32 * 60.0, sy(ly) + 16.0, 54.0, 30.0));
+                                .unwrap_or((right - 16.0 - 174.0 + level as f32 * 60.0, sy(ly) + (ST_ROW_H - 30.0) * 0.5, 54.0, 30.0));
                             let on = cur == level;
                             let hot = hover(model.mouse, r);
                             if on {
@@ -11173,15 +11184,22 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             1 => {
                 // ---- 播放与画质 ----
-                sec(0.0, "视频补帧");
-                group(34.0, 248.0, &[62.0, 62.0, 62.0, 62.0]);
+                let mut y = 0.0f32;
+                // 视频插帧
+                sec(y, "视频插帧");
+                let g1 = y + ST_SEC_H;
+                group(g1, 4.0 * ST_ROW_H, &[ST_ROW_H; 4]);
+                let r0 = g1;
+                let r1 = g1 + ST_ROW_H;
+                let r2 = g1 + 2.0 * ST_ROW_H;
+                let r3 = g1 + 3.0 * ST_ROW_H;
                 let sub0 = if s.interp_on { s.interp_out_text } else { ST_PLAY_ROWS[0].1 };
-                row_text(34.0, 62.0, ST_PLAY_ROWS[0].0, sub0, 84.0, false, false);
+                row_text(r0, ST_ROW_H, ST_PLAY_ROWS[0].0, sub0, 84.0, false, false);
                 if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_INTERP)) {
                     draw_toggle(r, s.interp_on, true);
                 }
                 let dim = !s.interp_on;
-                row_text(96.0, 62.0, ST_PLAY_ROWS[1].0, ST_PLAY_ROWS[1].1, 170.0, dim, false);
+                row_text(r1, ST_ROW_H, ST_PLAY_ROWS[1].0, ST_PLAY_ROWS[1].1, 170.0, dim, false);
                 let tlabel = s
                     .target_opts
                     .get(settings_dd_selected(s, ST_DD_TARGET))
@@ -11190,8 +11208,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_TARGET)) {
                     draw_dd(r, &tlabel, s.dropdown == ST_DD_TARGET, true);
                 } else {
-                    let w = st_dd_w(&tlabel);
-                    draw_dd((right - 16.0 - w, sy(96.0) + 16.0, w, 30.0), &tlabel, false, false);
+                    draw_dd((right - 16.0 - ST_DD_W, sy(r1) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), &tlabel, false, false);
                 }
                 // v1.0.68 方案C：下拉显示用户请求档；若性能保护自动降档，副标题标注当前运行档。
                 let qsub = if s.interp_on && s.interp_runtime_quality < s.interp_quality {
@@ -11202,55 +11219,64 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 } else {
                     ST_PLAY_ROWS[2].1.to_string()
                 };
-                row_text(158.0, 62.0, ST_PLAY_ROWS[2].0, &qsub, 150.0, dim, false);
+                row_text(r2, ST_ROW_H, ST_PLAY_ROWS[2].0, &qsub, 150.0, dim, false);
                 let qlabel = ["性能", "均衡", "画质"][(s.interp_quality as usize).min(2)];
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_QUALITY)) {
                     draw_dd(r, qlabel, s.dropdown == ST_DD_QUALITY, true);
                 } else {
-                    let w = st_dd_w(qlabel);
-                    draw_dd((right - 16.0 - w, sy(158.0) + 16.0, w, 30.0), qlabel, false, false);
+                    draw_dd((right - 16.0 - ST_DD_W, sy(r2) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), qlabel, false, false);
                 }
-                row_text(220.0, 62.0, ST_OCCL_ROW.0, ST_OCCL_ROW.1, 170.0, dim, false);
+                row_text(r3, ST_ROW_H, ST_OCCL_ROW.0, ST_OCCL_ROW.1, 170.0, dim, false);
                 if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_OCCLUSION)) {
                     draw_toggle(r, s.interp_occlusion, true);
                 } else {
-                    let tr = (right - 16.0 - 46.0, sy(220.0) + 14.0, 46.0, 34.0);
+                    let tr = (right - 16.0 - ST_TOG_HIT_W, sy(r3) + (ST_ROW_H - ST_TOG_HIT_H) * 0.5, ST_TOG_HIT_W, ST_TOG_HIT_H);
                     draw_toggle(tr, s.interp_occlusion, false);
                 }
-                sec(282.0, "画质增强");
-                group(316.0, 62.0, &[62.0]);
-                row_text(316.0, 62.0, ST_CAS_ROW.0, ST_CAS_ROW.1, 120.0, false, false);
+                y = g1 + 4.0 * ST_ROW_H;
+
+                // 画质增强
+                sec(y, "画质增强");
+                let g2 = y + ST_SEC_H;
+                group(g2, 2.0 * ST_ROW_H, &[ST_ROW_H; 2]);
+                let c1 = g2;
+                let c2 = g2 + ST_ROW_H;
+                row_text(c1, ST_ROW_H, ST_CAS_ROW.0, ST_CAS_ROW.1, 150.0, false, false);
                 let cas_label = crate::prefs::cas_level_label(s.cas_level);
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_CAS)) {
                     draw_dd(r, cas_label, s.dropdown == ST_DD_CAS, true);
                 } else {
-                    let w = st_dd_w(cas_label);
-                    draw_dd((right - 16.0 - w, sy(316.0) + 16.0, w, 30.0), cas_label, false, false);
+                    draw_dd((right - 16.0 - ST_DD_W, sy(c1) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), cas_label, false, false);
                 }
-                group(378.0, 62.0, &[62.0]);
-                row_text(378.0, 62.0, ST_DEBAND_ROW.0, ST_DEBAND_ROW.1, 120.0, false, false);
+                row_text(c2, ST_ROW_H, ST_DEBAND_ROW.0, ST_DEBAND_ROW.1, 150.0, false, false);
                 let db_label = ["关", "低", "中"][(s.deband as usize).min(2)];
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_DEBAND)) {
                     draw_dd(r, db_label, s.dropdown == ST_DD_DEBAND, true);
                 } else {
-                    let w = st_dd_w(db_label);
-                    draw_dd((right - 16.0 - w, sy(378.0) + 16.0, w, 30.0), db_label, false, false);
+                    draw_dd((right - 16.0 - ST_DD_W, sy(c2) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), db_label, false, false);
                 }
-                sec(440.0, "视频下载");
-                group(474.0, 62.0, &[62.0]);
-                row_text(474.0, 62.0, ST_DOWNLOAD_ROW.0, ST_DOWNLOAD_ROW.1, 120.0, false, false);
+                y = g2 + 2.0 * ST_ROW_H;
+
+                // 视频下载
+                sec(y, "视频下载");
+                let g3 = y + ST_SEC_H;
+                group(g3, ST_ROW_H, &[ST_ROW_H]);
+                row_text(g3, ST_ROW_H, ST_DOWNLOAD_ROW.0, ST_DOWNLOAD_ROW.1, 150.0, false, false);
                 let dq_label = crate::prefs::DOWNLOAD_QUALITY_LABELS[(s.download_quality as usize).min(2)];
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_DOWNLOAD)) {
                     draw_dd(r, dq_label, s.dropdown == ST_DD_DOWNLOAD, true);
                 } else {
-                    let w = st_dd_w(dq_label);
-                    draw_dd((right - 16.0 - w, sy(474.0) + 16.0, w, 30.0), dq_label, false, false);
+                    draw_dd((right - 16.0 - ST_DD_W, sy(g3) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), dq_label, false, false);
                 }
-                sec(536.0, "状态显示");
-                group(570.0, 62.0, &[62.0]);
+                y = g3 + ST_ROW_H;
+
+                // 状态显示
+                sec(y, "状态显示");
+                let g4 = y + ST_SEC_H;
+                group(g4, ST_ROW_H, &[ST_ROW_H]);
                 row_text(
-                    570.0,
-                    62.0,
+                    g4,
+                    ST_ROW_H,
                     "性能监测",
                     "在画面上方显示帧率、丢帧与插帧抖动数据（仍可用快捷键切换）",
                     84.0,
@@ -11260,8 +11286,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_PERF)) {
                     draw_toggle(r, s.perf_hud, true);
                 }
-                let hy = sy(646.0);
-                self.fill_rr(bx, hy, bw, 64.0, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.025));
+                y = g4 + ST_ROW_H;
+
+                // 说明卡
+                let hy = sy(y + 14.0);
+                self.fill_rr(bx, hy, bw, 56.0, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.025));
                 self.text(
                     "插帧耗时样本缓存在本机（interp_flow_cache.json），更换显卡、驱动或客户端版本后会自动失效并重新测速；可在「存储与缓存」中手动清理。",
                     11.5,
@@ -11270,9 +11299,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     0,
                     true,
                     bx + 12.0,
-                    hy + 10.0,
+                    hy + 8.0,
                     bw - 24.0,
-                    48.0,
+                    44.0,
                     &t2,
                 );
             }
@@ -11368,19 +11397,20 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     if link_hot { &white } else { &link_col },
                 );
 
-                // 可清理缓存 7 项
-                sec(216.0, "可清理缓存 · 7 项（一键清理不包含登录数据、使用记录与下载文件）");
-                let g1 = 250.0f32;
-                group(g1, 518.0, &[74.0, 74.0, 74.0, 74.0, 74.0, 74.0, 74.0]);
+                // 可清理缓存 7 项（统一行高 58 / 统一清理按钮 80×28 右对齐）
+                let mut y = 216.0f32;
+                sec(y, "可清理缓存 · 7 项（一键清理不包含登录数据、使用记录与下载文件）");
+                let g1 = y + ST_SEC_H;
+                group(g1, 7.0 * ST_ROW_H, &[ST_ROW_H; 7]);
                 for i in 0..7usize {
-                    let ly = g1 + i as f32 * 74.0;
+                    let ly = g1 + i as f32 * ST_ROW_H;
                     let row = match s.cache.rows.get(i) {
                         Some(r) => r,
                         None => continue,
                     };
-                    row_text(ly, 74.0, row.name, &row.desc, 186.0, false, true);
+                    row_text(ly, ST_ROW_H, row.name, &row.desc, 186.0, false, false);
                     let pr = find(SettingsHit::Button(ST_BTN_CLEAR_ITEM_BASE + i as u8))
-                        .unwrap_or((right - 16.0 - 52.0, sy(ly) + 23.0, 52.0, 28.0));
+                        .unwrap_or((right - 16.0 - ST_ACTION_W, sy(ly) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                     draw_pill(pr, "清理", row.clearable_bytes > 0);
                     let size_s = crate::cache::fmt_bytes(row.bytes);
                     self.text(
@@ -11390,64 +11420,74 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         2,
                         1,
                         false,
-                        right - 16.0 - 52.0 - 10.0 - 92.0,
+                        right - 16.0 - ST_ACTION_W - 8.0 - 84.0,
                         sy(ly),
-                        92.0,
-                        74.0,
+                        84.0,
+                        ST_ROW_H,
                         if row.bytes == 0 { &weak } else { &t1 },
                     );
                 }
+                y = g1 + 7.0 * ST_ROW_H;
 
-                // 登录与账号数据
-                sec(768.0, "登录与账号数据");
-                group(802.0, 74.0, &[74.0]);
+                // 登录与账号数据（只读，不参与缓存清理）
+                sec(y, "登录与账号数据");
+                let g2 = y + ST_SEC_H;
+                group(g2, ST_ROW_H, &[ST_ROW_H]);
                 row_text(
-                    802.0,
-                    74.0,
+                    g2,
+                    ST_ROW_H,
                     "登录会话与网页数据",
                     "Cookies、Local Storage 与登录凭证 · 仅在「退出登录」时清除，不参与缓存清理",
-                    236.0,
+                    240.0,
                     false,
-                    true,
+                    false,
                 );
                 let login_sz = crate::cache::fmt_bytes(s.cache.session_bytes);
-                self.text(&login_sz, 12.5, 500, 2, 1, false, right - 16.0 - 92.0, sy(802.0), 92.0, 74.0, &t1);
+                self.text(&login_sz, 12.5, 500, 2, 1, false, right - 16.0 - 84.0, sy(g2), 84.0, ST_ROW_H, &t1);
                 let tag_w = 106.0;
-                let tag_r = (right - 16.0 - 92.0 - 8.0 - tag_w, sy(802.0) + 26.0, tag_w, 22.0);
+                let tag_r = (right - 16.0 - 84.0 - 8.0 - tag_w, sy(g2) + (ST_ROW_H - 22.0) * 0.5, tag_w, 22.0);
                 self.fill_rr(tag_r.0, tag_r.1, tag_r.2, tag_r.3, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
                 stroke_rr(tag_r.0 + 0.5, tag_r.1 + 0.5, tag_r.2 - 1.0, tag_r.3 - 1.0, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10), 1.0);
                 self.text("随退出登录清除", 11.0, 500, 1, 1, false, tag_r.0, tag_r.1, tag_r.2, tag_r.3, &t2);
+                y = g2 + ST_ROW_H;
 
                 // 使用记录
-                sec(876.0, "使用记录");
-                group(910.0, 120.0, &[60.0, 60.0]);
-                row_text(910.0, 60.0, "搜索历史", "最近搜索词（search_history.json）· 最多 12 条", 160.0, false, false);
+                sec(y, "使用记录");
+                let g3 = y + ST_SEC_H;
+                group(g3, 2.0 * ST_ROW_H, &[ST_ROW_H; 2]);
+                let hg = g3;
+                let rg = g3 + ST_ROW_H;
+                row_text(hg, ST_ROW_H, "搜索历史", "最近搜索词（search_history.json）· 最多 12 条", 170.0, false, false);
                 let hc = format!("{} 条", s.cache.search_history_count);
-                self.text(&hc, 12.5, 500, 2, 1, false, right - 16.0 - 52.0 - 10.0 - 72.0, sy(910.0), 72.0, 60.0, if s.cache.search_history_count == 0 { &weak } else { &t1 });
-                let hpr = find(SettingsHit::Button(ST_BTN_CLEAR_HISTORY)).unwrap_or((right - 16.0 - 52.0, sy(910.0) + 16.0, 52.0, 28.0));
+                self.text(&hc, 12.5, 500, 2, 1, false, right - 16.0 - ST_ACTION_W - 8.0 - 64.0, sy(hg), 64.0, ST_ROW_H, if s.cache.search_history_count == 0 { &weak } else { &t1 });
+                let hpr = find(SettingsHit::Button(ST_BTN_CLEAR_HISTORY)).unwrap_or((right - 16.0 - ST_ACTION_W, sy(hg) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                 draw_pill(hpr, "清空", s.cache.search_history_count > 0);
-                row_text(970.0, 60.0, "举报记录", "本机提交的举报记录（reports.jsonl）· 长期保留，不自动清理", 160.0, false, false);
+                row_text(rg, ST_ROW_H, "举报记录", "本机提交的举报记录（reports.jsonl）· 长期保留，不自动清理", 170.0, false, false);
                 let rc = format!("{} 条", s.cache.reports_count);
-                self.text(&rc, 12.5, 500, 2, 1, false, right - 16.0 - 52.0 - 10.0 - 72.0, sy(970.0), 72.0, 60.0, if s.cache.reports_count == 0 { &weak } else { &t1 });
-                let rpr = find(SettingsHit::Button(ST_BTN_CLEAR_REPORTS)).unwrap_or((right - 16.0 - 52.0, sy(970.0) + 16.0, 52.0, 28.0));
+                self.text(&rc, 12.5, 500, 2, 1, false, right - 16.0 - ST_ACTION_W - 8.0 - 64.0, sy(rg), 64.0, ST_ROW_H, if s.cache.reports_count == 0 { &weak } else { &t1 });
+                let rpr = find(SettingsHit::Button(ST_BTN_CLEAR_REPORTS)).unwrap_or((right - 16.0 - ST_ACTION_W, sy(rg) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                 draw_pill(rpr, "清空", s.cache.reports_count > 0);
+                y = g3 + 2.0 * ST_ROW_H;
 
                 // 下载文件
-                sec(1030.0, "下载文件");
-                group(1064.0, 66.0, &[66.0]);
+                sec(y, "下载文件");
+                let g4 = y + ST_SEC_H;
+                group(g4, ST_ROW_H, &[ST_ROW_H]);
                 let dl_sub = format!("下载目录：{} · 用户文件，不参与缓存清理", s.cache.downloads_dir);
-                row_text(1064.0, 66.0, "下载的视频", &dl_sub, 240.0, false, true);
-                let dl_r = find(SettingsHit::Button(ST_BTN_OPEN_DOWNLOADS)).unwrap_or((right - 16.0 - 88.0, sy(1064.0) + 19.0, 88.0, 28.0));
+                row_text(g4, ST_ROW_H, "下载的视频", &dl_sub, 250.0, false, false);
+                let dl_r = find(SettingsHit::Button(ST_BTN_OPEN_DOWNLOADS)).unwrap_or((right - 16.0 - ST_ACTION_W, sy(g4) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                 draw_pill(dl_r, "打开文件夹", true);
                 let dl_s = format!("{} 个 · {}", s.cache.downloads_count, crate::cache::fmt_bytes(s.cache.downloads_bytes));
-                self.text(&dl_s, 12.5, 500, 2, 1, false, dl_r.0 - 8.0 - 124.0, sy(1064.0), 124.0, 66.0, if s.cache.downloads_count == 0 { &weak } else { &t1 });
+                self.text(&dl_s, 12.5, 500, 2, 1, false, dl_r.0 - 8.0 - 110.0, sy(g4), 110.0, ST_ROW_H, if s.cache.downloads_count == 0 { &weak } else { &t1 });
+                y = g4 + ST_ROW_H;
 
                 // 自动清理
-                sec(1130.0, "自动清理");
-                group(1164.0, 128.0, &[64.0, 64.0]);
+                sec(y, "自动清理");
+                let g5 = y + ST_SEC_H;
+                group(g5, 2.0 * ST_ROW_H, &[ST_ROW_H; 2]);
                 row_text(
-                    1164.0,
-                    64.0,
+                    g5,
+                    ST_ROW_H,
                     "启动时自动清理",
                     "清理过期条目；可清理缓存总和超过上限时按最久未用淘汰（清理至上限的 80%）",
                     84.0,
@@ -11457,19 +11497,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_AUTOCLEAN)) {
                     draw_toggle(r, s.auto_clean, true);
                 }
-                row_text(1228.0, 64.0, "可清理缓存上限", "超过此值后自动淘汰最旧缓存；默认 500 MB", 170.0, !s.auto_clean, false);
+                let cap_y = g5 + ST_ROW_H;
+                row_text(cap_y, ST_ROW_H, "可清理缓存上限", "超过此值后自动淘汰最旧缓存；默认 500 MB", 170.0, !s.auto_clean, false);
                 let cap = ["200 MB", "500 MB", "1 GB"][(s.cap_choice as usize).min(2)];
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_CAP)) {
                     draw_dd(r, cap, s.dropdown == ST_DD_CAP, true);
                 } else {
-                    let w = st_dd_w(cap);
-                    draw_dd((right - 16.0 - w, sy(1228.0) + 17.0, w, 30.0), cap, false, false);
+                    draw_dd((right - 16.0 - ST_DD_W, sy(cap_y) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), cap, false, false);
                 }
                 let note = format!(
                     "缓存目录：{}　·　清理时正在被占用的文件会自动跳过，不影响正常观看；清理不会退出登录，也不会改动个人设置。",
                     s.cache.cache_dir
                 );
-                self.text(&note, 11.3, 400, 0, 0, true, bx + 2.0, sy(1306.0), bw - 4.0, 44.0, &weak);
+                self.text(&note, 11.3, 400, 0, 0, true, bx + 2.0, sy(g5 + 2.0 * ST_ROW_H + 14.0), bw - 4.0, 44.0, &weak);
             }
             3 => {
                 // ---- 快捷键 ----
@@ -11500,16 +11540,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     let y = sy(gy0 + row as f32 * (rh + vgap));
                     self.fill_rr(x, y, col_w, rh, 10.0, &card);
                     stroke_rr(x + 0.5, y + 0.5, col_w - 1.0, rh - 1.0, 10.0, &card_edge, 1.0);
-                    // 右侧键帽（从右向左排布，支持空格分隔的多键）
+                    // 右侧键帽（统一尺寸，从右向左排布；支持空格分隔的多键）
                     let toks: Vec<&str> = key.split(' ').collect();
-                    let mut total_w = 0.0f32;
-                    for t in &toks {
-                        total_w += (est_text_w(t, 11.5) + 16.0).max(30.0) + 4.0;
-                    }
-                    total_w -= 4.0;
+                    let total_w = toks.len() as f32 * (ST_KEYCAP_W + 4.0) - 4.0;
                     let mut kx = x + col_w - 10.0 - total_w;
                     for t in &toks {
-                        let kw = keycap(kx, y + 11.0, t);
+                        let kw = keycap(kx, y + (rh - ST_KEYCAP_H) * 0.5, t);
                         kx += kw + 4.0;
                     }
                     let lw = (col_w - 28.0 - total_w - 8.0).max(40.0);
@@ -11517,19 +11553,23 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 }
                 let rows = (items.len() + 1) / 2;
                 let fy = gy0 + rows as f32 * rh + rows.saturating_sub(1) as f32 * vgap + 16.0;
-                if let Some(r) = find(SettingsHit::Button(ST_BTN_KEYS_RESET)) {
-                    let hot = hover(model.mouse, r);
-                    self.fill_rr(r.0, r.1, r.2, r.3, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if hot { 0.14 } else { 0.08 }));
-                    self.text("恢复默认", 13.0, 500, 1, 1, false, r.0, r.1, r.2, r.3, &t0);
-                    // 保存修改（当前版本未实现自定义改键，禁用态）
-                    let sr = (r.0 + r.2 + 10.0, r.1, 96.0, 36.0);
-                    self.fill_rr(sr.0, sr.1, sr.2, sr.3, 18.0, &solid(&self.ctx, 0.9961, 0.1725, 0.3333, 0.32));
-                    self.text("保存修改", 13.0, 600, 1, 1, false, sr.0, sr.1, sr.2, sr.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.55));
-                }
+                // 底部主操作按钮：恢复默认（深灰）+ 保存修改（主题红），整体右下角右对齐
+                let btn_y = sy(fy);
+                let save_r = (right - 16.0 - 96.0, btn_y, 96.0, 36.0);
+                let reset_r = (save_r.0 - 10.0 - 96.0, btn_y, 96.0, 36.0);
+                let r = find(SettingsHit::Button(ST_BTN_KEYS_RESET)).unwrap_or(reset_r);
+                let hot = hover(model.mouse, r);
+                self.fill_rr(r.0, r.1, r.2, r.3, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if hot { 0.14 } else { 0.08 }));
+                self.text("恢复默认", 13.0, 500, 1, 1, false, r.0, r.1, r.2, r.3, &t0);
+                // 「保存修改」主题红实心（当前版本未实现自定义改键，无热区，改键逻辑不变）
+                self.fill_rr(save_r.0, save_r.1, save_r.2, save_r.3, 18.0, &solid(&self.ctx, 0.9961, 0.1725, 0.3333, 1.0));
+                self.text("保存修改", 13.0, 600, 1, 1, false, save_r.0, save_r.1, save_r.2, save_r.3, &white);
                 let _ = fy;
             }
             _ => {
                 // ---- 关于 Rustreel ----
+                // 只保留：rustreel 字标、版本号、免责声明、版本信息卡片
+                // （去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口三项）
                 let cxm = bx + bw * 0.5;
                 // 艺术字置顶（透明底白字定版，等比显示：不拉伸变形、不加描边阴影、不改字距）
                 let wm_w = 300.0f32;
@@ -11551,30 +11591,13 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     &solid(&self.ctx, 1.0, 1.0, 1.0, 0.34),
                 );
 
-                let g0 = 186.0f32;
-                group(g0, 256.0, &[64.0, 64.0, 64.0, 64.0]);
-                // 行 0：版本信息
-                row_text(g0, 64.0, "版本信息", &format!("当前构建 {}（2026-12-21 设计基线）", s.version), 160.0, false, false);
-                let cp = find(SettingsHit::Button(ST_BTN_COPY_VERSION)).unwrap_or((right - 16.0 - 52.0, sy(g0) + 18.0, 52.0, 28.0));
+                let g0 = 16.0 + wm_h + 56.0 + 24.0;
+                group(g0, ST_ROW_H, &[ST_ROW_H]);
+                // 仅保留「版本信息」一行
+                row_text(g0, ST_ROW_H, "版本信息", &format!("当前构建 {}（2026-12-21 设计基线）", s.version), 170.0, false, false);
+                let cp = find(SettingsHit::Button(ST_BTN_COPY_VERSION)).unwrap_or((right - 16.0 - ST_ACTION_W, sy(g0) + (ST_ROW_H - ST_ACTION_H) * 0.5, ST_ACTION_W, ST_ACTION_H));
                 draw_pill(cp, "复制", true);
-                self.text(s.version, 12.5, 500, 2, 1, false, cp.0 - 8.0 - 64.0, sy(g0), 64.0, 64.0, &t1);
-                // 行 1：运行环境
-                row_text(g0 + 64.0, 64.0, "运行环境", "Windows 11 · Direct2D 渲染 · WebView2 Runtime（仅登录页使用）", 16.0, false, false);
-                // 行 2：配置与缓存目录
-                row_text(g0 + 128.0, 64.0, "配置与缓存目录", s.state_dir, 130.0, false, false);
-                let op = find(SettingsHit::Button(ST_BTN_OPEN_STATE_DIR)).unwrap_or((right - 16.0 - 76.0, sy(g0 + 128.0) + 18.0, 76.0, 28.0));
-                draw_pill(op, "打开目录", true);
-                // 行 3：键盘快捷键（整行可点）
-                let krow = (bx, sy(g0 + 192.0), bw, 64.0);
-                if hover(model.mouse, krow) {
-                    self.fill_rr(krow.0, krow.1, krow.2, krow.3, 12.0, &row_hover);
-                    // 重画底部分隔线以保持行间边界
-                    self.fill_r(bx + 16.0, krow.1, bw - 32.0, 1.0, &sep);
-                }
-                row_text(g0 + 192.0, 64.0, "键盘快捷键", "查看或修改全部快捷键", 100.0, false, false);
-                let f1w = keycap(right - 16.0 - 16.0 - 10.0 - 30.0, sy(g0 + 192.0) + 19.0, "F1");
-                let _ = f1w;
-                self.icon(&self.icons.chev_right, right - 16.0 - 14.0, sy(g0 + 192.0) + 24.0, 14.0, &t2, 1.6);
+                self.text(s.version, 12.5, 500, 2, 1, false, cp.0 - 8.0 - 64.0, sy(g0), 64.0, ST_ROW_H, &t1);
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
@@ -14425,7 +14448,7 @@ impl Ui {
             let mut imgs = self.imgs.borrow_mut();
             // Bound the decoded-bitmap cache: fast scrolling through dozens of videos would
             // otherwise retain every author/comment avatar for the whole session.
-            if imgs.len() >= 128 {
+            if imgs.len() >= 256 {
                 if let Some(k) = imgs.keys().next().cloned() {
                     imgs.remove(&k);
                 }
@@ -14438,7 +14461,7 @@ impl Ui {
     /// Draw a circular real avatar from cache; returns false if not cached yet (caller draws fallback).
     /// Draw an image (cover thumbnail) into a rectangle, letterbox-cropped to fill. Returns false
     /// while the image is still being fetched (the caller's placeholder stays visible).
-    unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
         if url.is_empty() || w <= 1.0 || h <= 1.0 {
             return false;
         }
@@ -14451,9 +14474,35 @@ impl Ui {
             let sz = bmp.GetSize();
             (sz.width.max(1.0), sz.height.max(1.0))
         };
-        // Center-crop: source rect keeps the target aspect ratio.
         let target_ar = w / h;
         let src_ar = iw / ih;
+        let ar_ratio = src_ar / target_ar;
+        // 竖图塞进宽横框（或横图塞进窄竖框）时，硬 center-crop 会砍掉超过 ~22% 的画面（人物/标题被切掉）。
+        // 改为「同源淡化铺满背景 + 原图完整等比居中」：不变形、上下/左右内容完整可见、无灰边。
+        if !(0.78..=1.28).contains(&ar_ratio) {
+            let dark_bg = solid(&self.ctx, 0.07, 0.07, 0.09, 1.0);
+            self.fill_r(x, y, w, h, &dark_bg);
+            let (bx, by, bw, bh) = if src_ar > target_ar {
+                let bh = w / src_ar;
+                (x, y + (h - bh) * 0.5, w, bh)
+            } else {
+                let bw = h * src_ar;
+                (x + (w - bw) * 0.5, y, bw, h)
+            };
+            let bg_dst = d2dc::D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
+            let _ = self.ctx.DrawBitmap(&bmp, Some(&bg_dst), 0.38, d2d::D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            let (fw, fh) = if src_ar > target_ar {
+                (w, w / src_ar)
+            } else {
+                (h * src_ar, h)
+            };
+            let fx = x + (w - fw) * 0.5;
+            let fy = y + (h - fh) * 0.5;
+            let fg_dst = d2dc::D2D_RECT_F { left: fx, top: fy, right: fx + fw, bottom: fy + fh };
+            let _ = self.ctx.DrawBitmap(&bmp, Some(&fg_dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            return true;
+        }
+        // Center-crop: source rect keeps the target aspect ratio.
         let (sx, sy, sw, sh) = if src_ar > target_ar {
             let sw = ih * target_ar;
             ((iw - sw) * 0.5, 0.0, sw, ih)
@@ -15708,13 +15757,14 @@ mod comment_layout_tests {
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
             cas_level: 0, deband: 0, download_quality: 0, target_opts: &[], interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
-            font_danmaku: 1, font_detail: 1, font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
+            font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
+            comment_avatar: 1, rail_item: 1,
         };
         let s_open = SettingsUi { font_group_collapsed: false, ..base_s };
         let s_fold = SettingsUi { font_group_collapsed: true, scroll: 9999.0, ..base_s };
         let l_open = settings_layout(1440.0, 900.0, &s_open);
         let l_fold = settings_layout(1440.0, 900.0, &s_fold);
-        assert!((l_open.content_h - l_fold.content_h - 434.0).abs() < 0.01, "折叠应收起 7*62=434px 高度");
+        assert!((l_open.content_h - l_fold.content_h - 7.0 * ST_ROW_H).abs() < 0.01, "折叠应收起 7 行高度");
         let has_btn = |lay: &SettingsLayout, id: u8| lay.elems.iter().any(|e| e.hit == SettingsHit::Button(id));
         assert!(has_btn(&l_fold, ST_BTN_FONT_TOGGLE));
         assert!(!has_btn(&l_fold, ST_BTN_FONT_BASE));
@@ -15727,8 +15777,86 @@ mod comment_layout_tests {
         assert!(has_btn(&l_open, ST_BTN_RAIL_SIZE_BASE) && has_btn(&l_open, ST_BTN_RAIL_SIZE_BASE + 2));
         // 即使 scroll 传入超出 max_scroll 的大值，返回的热区 y 也应与绘制端 scroll.clamp(0.0, lay.max_scroll) 一致
         let tgl = l_fold.elems.iter().find(|e| e.hit == SettingsHit::Button(ST_BTN_FONT_TOGGLE)).unwrap();
-        let expected_y = l_fold.body.1 + 508.0 - s_fold.scroll.clamp(0.0, l_fold.max_scroll);
+        // 折叠入口卡片 y：前面 6 行列表*58 + 5 处组头留白*34（窗口与启动/偏好记忆/使用记录/存储/字体入口前）
+        let entry_y = 6.0 * ST_ROW_H + 5.0 * ST_SEC_H;
+        let expected_y = l_fold.body.1 + entry_y - s_fold.scroll.clamp(0.0, l_fold.max_scroll);
         assert!((tgl.rect.1 - expected_y).abs() < 0.01, "scroll 超限时命中矩形与绘制位置必须对齐: {} vs {}", tgl.rect.1, expected_y);
+    }
+
+    #[test]
+    fn settings_layout_uniform_controls_and_about_cleanup() {
+        let cache = SettingsCacheUi {
+            rows: Vec::new(), total_clearable: 0, session_bytes: 0, search_history_count: 0,
+            reports_count: 0, downloads_count: 0, downloads_bytes: 0,
+            cache_dir: String::new(), downloads_dir: String::new(),
+        };
+        let base_s = SettingsUi {
+            tab: 1, scroll: 0.0, dropdown: 0, auto_clean: true, cap_choice: 0, last_clean_text: "",
+            cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
+            remember_settings: false, autostart: false, interp_on: true, interp_quality: 1,
+            interp_runtime_quality: 1, interp_occlusion: true, perf_hud: false,
+            target_choice: 0, cas_level: 0, deband: 0, download_quality: 0,
+            target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
+            font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
+            font_group_collapsed: true, comment_avatar: 1, rail_item: 1,
+        };
+        // 播放页：所有下拉框统一 ST_DD_W×ST_DD_H，所有开关命中区统一 40×24
+        let l = settings_layout(1440.0, 900.0, &base_s);
+        let mut dd_count = 0;
+        let mut tog_count = 0;
+        for e in &l.elems {
+            match e.hit {
+                SettingsHit::Dropdown(_) => {
+                    dd_count += 1;
+                    assert!((e.rect.2 - ST_DD_W).abs() < 0.01 && (e.rect.3 - ST_DD_H).abs() < 0.01, "下拉框尺寸不统一: {:?}", e.rect);
+                }
+                SettingsHit::Toggle(_) => {
+                    tog_count += 1;
+                    assert!((e.rect.2 - ST_TOG_HIT_W).abs() < 0.01 && (e.rect.3 - ST_TOG_HIT_H).abs() < 0.01, "开关命中区不统一: {:?}", e.rect);
+                }
+                _ => {}
+            }
+        }
+        assert!(dd_count >= 4 && tog_count >= 3, "dd={dd_count} tog={tog_count}");
+
+        // 存储页：行尾操作按钮统一 ST_ACTION_W×ST_ACTION_H 且右边缘对齐
+        let cache2 = SettingsCacheUi {
+            rows: (0..7)
+                .map(|_| SettingsCacheRowUi { name: "x", desc: String::new(), bytes: 1, clearable_bytes: 1 })
+                .collect(),
+            total_clearable: 7,
+            session_bytes: 1,
+            search_history_count: 1,
+            reports_count: 1,
+            downloads_count: 1,
+            downloads_bytes: 1,
+            cache_dir: String::new(),
+            downloads_dir: String::new(),
+        };
+        let s2 = SettingsUi { tab: 2, cache: &cache2, ..base_s };
+        let l2 = settings_layout(1440.0, 900.0, &s2);
+        let mut act_count = 0;
+        for e in &l2.elems {
+            if let SettingsHit::Button(id) = e.hit {
+                let is_item = id >= ST_BTN_CLEAR_ITEM_BASE && id < ST_BTN_CLEAR_ITEM_BASE + 7;
+                if is_item || id == ST_BTN_OPEN_DOWNLOADS
+                    || id == ST_BTN_CLEAR_HISTORY || id == ST_BTN_CLEAR_REPORTS
+                {
+                    act_count += 1;
+                    assert!((e.rect.2 - ST_ACTION_W).abs() < 0.01 && (e.rect.3 - ST_ACTION_H).abs() < 0.01, "操作按钮尺寸不统一: {:?}", e.rect);
+                }
+            }
+        }
+        assert!(act_count >= 8, "act={act_count}");
+
+        // 关于页：去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口，只留版本信息复制
+        let s4 = SettingsUi { tab: 4, ..base_s };
+        let l4 = settings_layout(1440.0, 900.0, &s4);
+        let has_btn = |lay: &SettingsLayout, id: u8| lay.elems.iter().any(|e| e.hit == SettingsHit::Button(id));
+        assert!(has_btn(&l4, ST_BTN_COPY_VERSION));
+        assert!(!has_btn(&l4, ST_BTN_OPEN_STATE_DIR));
+        assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_KEYS)));
+        assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_STORAGE)));
     }
 }
 

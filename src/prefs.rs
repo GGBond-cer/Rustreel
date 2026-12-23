@@ -159,7 +159,8 @@ impl Default for Prefs {
             font_nav: 1,
             font_danmaku: 1,
             font_detail: 1,
-            font_group_collapsed: false,
+            // 字体大小默认收成一行入口（点开才展开 5 类文字 × 3 档 + 评论头像 / 操作栏尺寸）
+            font_group_collapsed: true,
             comment_avatar_level: 1,
             rail_item_level: 1,
             reply_hint_seen: false,
@@ -311,7 +312,7 @@ mod tests {
         assert!(p.danmaku_on);
         assert_eq!(p.perf_hud_pos, None);
         assert_eq!((p.font_ui, p.font_comment, p.font_nav, p.font_danmaku, p.font_detail), (1, 1, 1, 1, 1));
-        assert_eq!((p.font_group_collapsed, p.comment_avatar_level, p.rail_item_level), (false, 1, 1));
+        assert_eq!((p.font_group_collapsed, p.comment_avatar_level, p.rail_item_level), (true, 1, 1));
         assert!(!p.reply_hint_seen);
         assert_eq!(p.download_quality, DEFAULT_DOWNLOAD_QUALITY);
     }

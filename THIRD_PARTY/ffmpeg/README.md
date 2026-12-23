@@ -51,8 +51,7 @@ dav1d 软解编入 avcodec；Rustreel **运行时严格硬解**（get_format 只
   https://github.com/FFmpeg/FFmpeg/archive/fc652537fd46691a7f29c9dcd2de4aaca45cec6f.zip
 - 构建脚本与配置（BtbN）：https://github.com/BtbN/FFmpeg-Builds
   （release `autobuild-2026-12-21-12-44` 对应的仓库快照；构建配置见下节）
-- 原始 zip 已在本地留档（仓库外）。
-  （SHA256 见上；BtbN 会清理旧 release，留档保证可追溯）
+- 原始 zip 不入库；BtbN 会清理旧 release，可按上节 URL 下载后用 SHA256 校验，或从本地留档恢复
 
 ## 4. 构建配置（ffprobe -buildconf 实测输出）
 

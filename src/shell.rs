@@ -335,6 +335,8 @@ pub enum FeedCmd {
     FetchMine { tab: usize, cursor: i64, reply: Sender<Result<(Vec<Value>, i64, bool), String>> },
     FetchSelfProfile { reply: Sender<Result<feed::SelfProfile, String>> },
     FetchSuggest { keyword: String, reply: Sender<Result<Vec<String>, String>> },
+    /// 独立搜索列表请求：走专用 search-feed-worker，彻底避开 feed-worker 慢拉流与联想队头阻塞。
+    FetchSearchPage { kw: String, sort: u8, cursor: i64, reply: Sender<Result<(Vec<Value>, i64, bool), String>> },
     FetchFollowLive { reply: Sender<Result<Vec<feed::FollowLiveEntry>, String>> },
     /// D19：我的关注列表分页（登录态）
     FetchFollowingList { max_time: u64, count: u32, reply: Sender<Result<crate::live::FollowingPage, String>> },
@@ -1154,6 +1156,108 @@ fn comments_cache_store(cache: &mut Vec<(String, Instant, CommentsPage)>, id: St
 /// 写操作（发评论/赞/踩）即失效该视频首页缓存。
 fn comments_cache_invalidate(cache: &mut Vec<(String, Instant, CommentsPage)>, id: &str) {
     cache.retain(|(k, _, _)| k != id);
+}
+
+/// 搜索分类胶囊构造（纯函数，便于 TDD）：
+/// 严格只接受「为当前关键词 kw 拉到的联想词」（sugs_kw == kw.trim()），
+/// 绝不混入上一个输入词残留的 search_sugs，也不拿无关联的搜索历史凑数。
+pub fn build_search_chips(kw: &str, sugs_kw: &str, sugs: &[String]) -> Vec<String> {
+    let kw = kw.trim();
+    let mut out = vec!["全部".to_string()];
+    if !kw.is_empty() && sugs_kw == kw {
+        for s in sugs {
+            let t = s.trim();
+            if t.is_empty() || t == kw {
+                continue;
+            }
+            if !out.iter().any(|x| x == t) {
+                out.push(t.to_string());
+                if out.len() >= 11 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// 直播场景运行时插帧旁路判定（纯函数）：直播视频项 / 直播间 overlay / 直播频道源任一为真即不插帧。
+pub fn live_interp_bypass(is_live_item: bool, live_overlay_open: bool, live_source: bool) -> bool {
+    is_live_item || live_overlay_open || live_source
+}
+
+/// 独立搜索请求 worker：只处理搜索分页拉取（及登录态同步），与 feed-worker 的推荐/精选拉流、
+/// 联想请求完全隔离，按下回车毫秒级直达抖音搜索接口，不排在任何慢请求后面。
+fn spawn_search_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sender<FeedCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+    std::thread::Builder::new()
+        .name("search-feed-worker".into())
+        .spawn(move || {
+            let mut st: Option<feed::FeedState> =
+                match feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()) {
+                    Ok(mut s) => {
+                        s.warm_start();
+                        Some(s)
+                    }
+                    Err(_) => None,
+                };
+            let mut login_cookie: String = String::new();
+            let mut login_uid: String = String::new();
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    FeedCmd::Stop => break,
+                    FeedCmd::SetLoginCookie { cookie } => {
+                        login_cookie = cookie.clone();
+                        if st.is_none() {
+                            st = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()).ok();
+                        }
+                        if let Some(s) = st.as_mut() {
+                            s.set_login_cookie(cookie);
+                        }
+                    }
+                    FeedCmd::SetLoginUid { uid } => {
+                        login_uid = uid.clone();
+                        if let Some(s) = st.as_mut() {
+                            s.set_login_uid(uid);
+                        }
+                    }
+                    FeedCmd::FetchSearchPage { kw, sort, cursor, reply } => {
+                        let r: Result<(Vec<Value>, i64, bool), String> = (|| {
+                            if st.is_none() {
+                                st = Some(feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?);
+                            }
+                            if let Some(s) = st.as_mut() {
+                                if !login_cookie.trim().is_empty() {
+                                    s.set_login_cookie(login_cookie.clone());
+                                }
+                                if !login_uid.trim().is_empty() {
+                                    s.set_login_uid(login_uid.clone());
+                                }
+                                return s.fetch_search_page(&kw, cursor, sort).map(|(raw_items, next_cursor, has_more)| {
+                                    // 与主 feed-worker 一致：用标准 parse_aweme 扁平化并过滤广告/不可播项
+                                    // （VideoItem::from_value 读取扁平键 cover/author/duration_ms/play_url）。
+                                    let raw_n = raw_items.len();
+                                    let items: Vec<serde_json::Value> = raw_items
+                                        .iter()
+                                        .filter_map(|a| feed::parse_aweme(a))
+                                        .collect();
+                                    crate::logln!(
+                                        "[search] parse_aweme kw_len={} cursor={} raw={} parsed={}",
+                                        kw.len(), cursor, raw_n, items.len()
+                                    );
+                                    (items, next_cursor, has_more)
+                                });
+                            }
+                            Err("搜索会话初始化失败".into())
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .expect("spawn search-feed-worker");
+    cmd_tx
 }
 
 fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sender<FeedCmd> {
@@ -4214,6 +4318,7 @@ struct Shell {
     // feed
     cmd_tx: Sender<FeedCmd>,
     cmt_tx: Sender<FeedCmd>,
+    search_feed_tx: Sender<FeedCmd>,
     write_tx: Sender<FeedCmd>,
     write_sched: crate::write_queue::Scheduler,
     write_next_id: u64,
@@ -4270,11 +4375,18 @@ struct Shell {
     search_focus: bool,
     search_sel_all: bool,
     search_sugs: Vec<String>,
+    search_sugs_kw: String,
     search_sug_sel: Option<usize>,
     search_sug_rx: Option<(u64, String, Receiver<Result<Vec<String>, String>>)>,
     search_sug_seq: u64,
     search_sug_due: Option<Instant>,
     search_sug_loading: bool,
+    search_chip_sug_rx: Option<(String, Receiver<Result<Vec<String>, String>>)>,
+    search_gen: u64,
+    search_cursor: i64,
+    search_has_more: bool,
+    search_empty_done: bool,
+    search_page_rx: Option<(u64, bool, i64, Receiver<Result<(Vec<Value>, i64, bool), String>>)>,
     // 1.0.13: 搜索历史 / 热搜榜 / 结果分类
     search_history: Vec<String>,
     search_hot: Vec<String>,
@@ -6168,10 +6280,36 @@ fn note_video_presented(&mut self, now: Instant) {
         self.interp_swap_pending = false;
     }
 
+    /// 运行时真实生效的插帧开关：用户开了 `interp_on` 且当前不在直播场景时才为 true。
+    /// 只旁路运行时行为，绝不修改 `self.interp_on`（设置页开关状态不变），退出直播自动恢复。
+    fn interp_effectively_on(&self) -> bool {
+        if !self.interp_on {
+            return false;
+        }
+        let is_live_item = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .map(|v| v.is_live || !v.live_room_id.is_empty())
+            .unwrap_or(false);
+        let overlay_open = self.live_room.is_some();
+        let live_src = matches!(self.feed_source, feed::FeedSource::Live);
+        !live_interp_bypass(is_live_item, overlay_open, live_src)
+    }
+
+    /// 直播旁路生效时清空残留插帧 pending/pair，避免进入直播前排队的合成帧继续送显或积压。
+    fn sync_interp_live_bypass(&mut self) {
+        if self.interp_on && !self.interp_effectively_on() {
+            if !self.interp_pending.is_empty() || self.interp_pair_ready {
+                self.interp_reset_runtime(false);
+                crate::logln!("[interp] live bypass: runtime pipeline paused (setting preserved)");
+            }
+        }
+    }
+
     /// 1.0.22：统一入口——按当前档位/分辨率补送已到期的合成帧。
     /// 抽出来是因为它需要在主循环的**每个分支**都能调用（含队列满的短睡分支）。
     unsafe fn interp_pump_due(&mut self) -> u32 {
-        if !self.interp_on || self.interp_pending.is_empty() || self.slide.is_some() {
+        if !self.interp_effectively_on() || self.interp_pending.is_empty() || self.slide.is_some() {
             return 0;
         }
         let q = self.interp_quality.min(2) as usize;
@@ -6260,7 +6398,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 self.ir_last_t = Some(nowi);
             }
         }
-        if !self.interp_on {
+        if !self.interp_effectively_on() {
             return;
         }
         let sample = match self.rend.as_mut() {
@@ -6746,7 +6884,11 @@ fn note_video_presented(&mut self, now: Instant) {
         self.ui_dirty = true;
     }
 
-    fn request_feed_more(&mut self, force: bool) {
+fn request_feed_more(&mut self, force: bool) {
+        if matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
+            self.request_search_page(force);
+            return;
+        }
         if self.fetching && !force {
             return;
         }
@@ -6762,7 +6904,165 @@ fn note_video_presented(&mut self, now: Instant) {
         let _ = self.cmd_tx.send(FeedCmd::FetchMore);
     }
 
+    /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
+    fn request_search_page(&mut self, force: bool) {
+        if self.fetching && !force {
+            return;
+        }
+        if !force {
+            if !self.search_has_more {
+                return;
+            }
+            // 存在未消除的错误时不做任何非强制自动重发（只允许用户重试/回车 force=true）。
+            if self.feed_error.is_some() {
+                return;
+            }
+            if let Some(t) = self.fetch_cooldown {
+                if Instant::now() < t {
+                    return;
+                }
+            }
+        }
+        if self.search_page_rx.is_some() && !force {
+            return;
+        }
+        let (kw, sort) = match &self.feed_source {
+            feed::FeedSource::Search(k, s) => (k.clone(), *s),
+            _ => return,
+        };
+        let is_first = self.videos.is_empty() && self.search_cursor == 0;
+        let cursor = if is_first { 0 } else { self.search_cursor };
+        let gen = self.search_gen;
+        self.fetching = true;
+        self.fetch_cooldown = None;
+        self.search_empty_done = false;
+        let (tx, rx) = mpsc::channel();
+        if self.search_feed_tx.send(FeedCmd::FetchSearchPage { kw: kw.clone(), sort, cursor, reply: tx }).is_ok() {
+            self.search_page_rx = Some((gen, is_first, cursor, rx));
+            crate::logln!("[search] dispatch page gen={} first={} cursor={} sort={} kw_len={}", gen, is_first, cursor, sort, kw.len());
+        } else {
+            self.fetching = false;
+            self.feed_error = Some("搜索服务暂不可用，请重试".into());
+            self.ui_dirty = true;
+        }
+    }
+
+    fn poll_search_page(&mut self) {
+        enum PRes {
+            Empty,
+            Done(u64, bool, Result<(Vec<Value>, i64, bool), String>),
+            Gone(u64),
+        }
+        let cur_gen = self.search_page_rx.as_ref().map(|r| r.0);
+        let res = match self.search_page_rx.as_ref() {
+            None => PRes::Empty,
+            Some((gen, is_first, _, rx)) => match rx.try_recv() {
+                Ok(r) => PRes::Done(*gen, *is_first, r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => PRes::Empty,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => PRes::Gone(*gen),
+            },
+        };
+        let _ = cur_gen;
+        match res {
+            PRes::Empty => {}
+            PRes::Gone(gen) => {
+                if self.search_page_rx.as_ref().map(|r| r.0) == Some(gen) {
+                    self.search_page_rx = None;
+                    self.fetching = false;
+                    self.ui_dirty = true;
+                }
+            }
+            PRes::Done(gen, is_first, r) => {
+                // 代次不匹配说明用户已发起更新的搜索或离开搜索页：绝不替换当前新请求的 rx / 列表！
+                if gen != self.search_gen || !matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
+                    crate::logln!("[search] stale page ignored gen={} cur_gen={}", gen, self.search_gen);
+                    return;
+                }
+                self.search_page_rx = None;
+                self.fetching = false;
+                match r {
+                    Ok((items, next_cursor, has_more)) => {
+                        if is_first {
+                            unsafe { self.clear_pref_ready(); }
+                            self.pref_inflight = [None, None];
+                            self.pref_started = [None, None];
+                            self.pending_switch = None;
+                            self.pending_advance = false;
+                            self.videos.clear();
+                            self.seen.clear();
+                            self.startup_cache_ids.clear();
+                            self.current = None;
+                            self.comments_open = false;
+                            self.comment_input_focus = false;
+                            self.comment_input.clear();
+                            self.comments.clear();
+                            self.comments_for = None;
+                            self.comments_error = None;
+                            self.comments_available = true;
+                        }
+                        self.search_cursor = next_cursor;
+                        self.search_has_more = has_more;
+                        let mut added = 0usize;
+                        for val in &items {
+                            if let Some(v) = VideoItem::from_value(val) {
+                                if self.seen.insert(v.aweme_id.clone()) {
+                                    self.sync_video_interaction_from_feed(&v);
+                                    if v.followed {
+                                        let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                                        self.followed.insert(fk);
+                                    }
+                                    self.videos.push(v);
+                                    added += 1;
+                                } else {
+                                    self.duplicates_skipped += 1;
+                                }
+                            }
+                        }
+                        self.log_feed(&format!("search page gen={} first={} raw={} added={} total={} has_more={}", gen, is_first, items.len(), added, self.videos.len(), has_more));
+                        if self.videos.is_empty() {
+                            self.search_empty_done = true;
+                            self.search_has_more = false;
+                            self.feed_error = None;
+                            self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(600));
+                        } else {
+                            self.search_empty_done = false;
+                            self.feed_error = None;
+                            self.fetch_cooldown = None;
+                            self.empty_feed_pages = 0;
+                        }
+                        self.ui_dirty = true;
+                    }
+                    Err(e) => {
+                        crate::logln!("[search] page failed gen={} first={} err={}", gen, is_first, e.chars().take(200).collect::<String>());
+                        // 友好提示且不自动重试；用户按回车或点搜索按钮（force=true）可随时手动重试。
+                        let tip = if e.contains("status_code=2483") || e.contains("请先登录") {
+                            "当前需要登录后才能搜索，请先登录后再试".to_string()
+                        } else if is_first {
+                            "搜索加载失败，请检查网络后重新搜索".to_string()
+                        } else {
+                            self.feed_error.clone().unwrap_or_else(|| "加载更多失败，请稍后重试".to_string())
+                        };
+                        if !is_first {
+                            self.feed_error = self.feed_error.clone();
+                            self.search_has_more = false;
+                        } else {
+                            self.feed_error = Some(tip);
+                        }
+                        self.search_empty_done = true;
+                        self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1200));
+                        self.ui_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
     fn maybe_fetch_more(&mut self) {
+        // 搜索页网格由用户显式动作/滚动驱动（request_search_page），绝不按播放器索引自动补流，
+        // 否则搜索失败或列表为空时会每帧触发重发形成无限重试风暴。
+        if matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
+            return;
+        }
         let near_end = match self.current {
             Some(i) => i + 5 >= self.videos.len(),
             None => self.videos.is_empty(),
@@ -9663,10 +9963,10 @@ fn note_video_presented(&mut self, now: Instant) {
         self.panel_error = None;
         let hdr = sess.cookie_header();
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr });
         let _ = self.cmd_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
         let _ = self.cmt_tx.send(FeedCmd::ReloadGuard);
         let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
@@ -9990,10 +10290,10 @@ fn note_video_presented(&mut self, now: Instant) {
         self.login_ui.status_bad = false;
         self.reset_write_channel_state();
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
         let _ = self.cmd_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
         let _ = self.write_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
         self.followed.clear();
         self.liked.clear();
@@ -10947,7 +11247,7 @@ fn note_video_presented(&mut self, now: Instant) {
         self.login_ui.cookies = snapshot.clone();
         let hdr = crate::login::cookie_header(&snapshot);
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr });
         // 只记录变化的键名，不记录值（避免日志泄露会话凭据）。
         crate::logln!(
@@ -11627,7 +11927,7 @@ fn note_video_presented(&mut self, now: Instant) {
         self.current.and_then(|i| self.videos.get(i)).cloned()
     }
 
-    unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) {
+unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) {
         if source.needs_login() && !self.login_ui.logged_in {
             self.open_login_modal();
             return;
@@ -11651,13 +11951,18 @@ fn note_video_presented(&mut self, now: Instant) {
         // 图文播放页切走（回推荐/搜索/精选等）时先停背景音乐与图文状态（D17）。
         self.stop_image_post();
         self.feed_source = source.clone();
+        // 搜索代次递增 + 清空在途接收器：任何新切源都会作废旧的搜索回包。
+        self.search_gen = self.search_gen.wrapping_add(1);
+        self.search_page_rx = None;
+        self.search_chip_sug_rx = None;
+        self.search_cursor = 0;
+        self.search_has_more = true;
+        self.search_empty_done = false;
         self.pick_tab = match &source {
             feed::FeedSource::Picks(t) => feed::PICK_TABS.iter().position(|(id, _)| id == t).unwrap_or(0),
             _ => self.pick_tab,
         };
         self.reset_on_next_page = true;
-        // 切回推荐：先用磁盘缓存里「没刷过的」条目秒开；已经在推荐页再次点推荐（nav_refresh）
-        // 按原版网页端行为：立即清空当前队列/画面并重新请求推荐第一页（而不是只把新页追加到旧队列末尾）。
         if matches!(source, feed::FeedSource::Recommend) {
             let nav_refresh = was_recommend && reason == "nav_refresh";
             if was_recommend && !nav_refresh {
@@ -11686,7 +11991,7 @@ fn note_video_presented(&mut self, now: Instant) {
                     self.reset_on_next_page = false;
                     self.ended = false;
                     self.eof_time = None;
-        self.eof_pending = false;
+                    self.eof_pending = false;
                     self.play_error = None;
                     self.play_error_skip = false;
                     self.loading_since = None;
@@ -11719,12 +12024,23 @@ fn note_video_presented(&mut self, now: Instant) {
         self.search_filter_open = false;
         let to_browse = matches!(&source, feed::FeedSource::Picks(_) | feed::FeedSource::Search(_, _));
         if to_browse {
+            // 不恢复之前的详情来源列表（否则 suspend_for_browse 会 begin_switch 拉起旧推荐播放画面）
+            self.author_detail_home = None;
             self.suspend_for_browse();
+            // 立即清空旧 videos：切到搜索页第一帧网格即 n==0，立刻显示「正在搜索…」，
+            // 绝不把上一页推荐/精选残留卡片当搜索结果先画出来（图5根因）。
+            self.videos.clear();
+            self.seen.clear();
+            self.startup_cache_ids.clear();
+            self.current = None;
+            self.pending_switch = None;
+            self.pending_advance = false;
+            self.reset_on_next_page = false;
         }
         if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend {
             self.seed_startup_cache();
         }
-        let _ = self.cmd_tx.send(FeedCmd::SetSource { source });
+        let _ = self.cmd_tx.send(FeedCmd::SetSource { source: self.feed_source.clone() });
         self.request_feed_more(true);
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"source\",\"kind\":\"{}\",\"reason\":\"{}\"", kind, reason));
@@ -16044,7 +16360,28 @@ fn note_video_presented(&mut self, now: Instant) {
     }
 
     /// 读取联想结果并在防抖到期后派发新请求。旧请求的结果通过序号丢弃。
-    fn poll_search_suggest(&mut self) {
+fn poll_search_suggest(&mut self) {
+        // 先轮询「为当前搜索词补充的分类胶囊联想」回包（与输入框是否聚焦无关）
+        if let Some((kw, rx)) = self.search_chip_sug_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    let kw = kw.clone();
+                    self.search_chip_sug_rx = None;
+                    let still_here = self.search_kw_last == kw
+                        && self.search_text.trim() == kw
+                        && matches!(self.feed_source, feed::FeedSource::Search(_, _))
+                        && self.search_chip_active == 0;
+                    if still_here && !list.is_empty() {
+                        self.search_chips = build_search_chips(&kw, &kw, &list);
+                        self.ui_dirty = true;
+                    }
+                }
+                Ok(Err(_)) => { self.search_chip_sug_rx = None; }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => { self.search_chip_sug_rx = None; }
+            }
+        }
+
         enum SugRes {
             Empty,
             Done(u64, String, Result<Vec<String>, String>),
@@ -16071,6 +16408,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 if seq == self.search_sug_seq && self.search_focus && kw == self.search_text.trim() {
                     match r {
                         Ok(list) => {
+                            self.search_sugs_kw = kw.clone();
                             self.search_sugs = list;
                             self.search_sug_sel = None;
                             self.ui_dirty = true;
@@ -16098,7 +16436,8 @@ fn note_video_presented(&mut self, now: Instant) {
                 self.search_sug_seq = self.search_sug_seq.wrapping_add(1);
                 let seq = self.search_sug_seq;
                 let (tx, rx) = mpsc::channel();
-                if self.cmd_tx.send(FeedCmd::FetchSuggest { keyword: kw.clone(), reply: tx }).is_ok() {
+                // 发往 cmt_tx（comment-worker 支持 FetchSuggest），不再占用 feed-worker 主队列
+                if self.cmt_tx.send(FeedCmd::FetchSuggest { keyword: kw.clone(), reply: tx }).is_ok() {
                     self.search_sug_rx = Some((seq, kw, rx));
                 } else {
                     self.search_sug_loading = false;
@@ -16107,13 +16446,12 @@ fn note_video_presented(&mut self, now: Instant) {
         }
     }
 
-    unsafe fn submit_search(&mut self) {
+unsafe fn submit_search(&mut self) {
         let kw = self.search_text.trim().to_string();
         if kw.is_empty() {
             self.toast_msg("请输入搜索内容");
             return;
         }
-        // 搜索完成页进入前记录来源（返回按钮回到原页面）
         if self.browse_page_kind() != ui::BROWSE_SEARCH || self.search_back.is_none() {
             if !matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
                 self.search_back = Some((self.feed_source.clone(), self.nav_sel));
@@ -16121,26 +16459,10 @@ fn note_video_presented(&mut self, now: Instant) {
                 self.search_back = Some((feed::FeedSource::Recommend, 1));
             }
         }
-        // 分类胶囊来自输入时的联想词（排除当前关键词）
-        let mut chips = vec!["全部".to_string()];
-        for s in &self.search_sugs {
-            let t = s.trim();
-            if !t.is_empty() && t != kw && !chips.iter().any(|c| c == t) {
-                chips.push(t.to_string());
-                if chips.len() >= 11 { break; }
-            }
-        }
-        if chips.len() <= 1 {
-            // 联想尚未返回时从搜索历史补充相关词，避免分类栏只剩「全部」
-            for s in &self.search_history {
-                let t = s.trim();
-                if !t.is_empty() && t != kw && !chips.iter().any(|c| c == t) {
-                    chips.push(t.to_string());
-                    if chips.len() >= 8 { break; }
-                }
-            }
-        }
-        self.search_chips = chips;
+        // 胶囊只取属于当前词 kw 的联想词（sugs_kw 校验），旧词联想与无关历史一概不混用（图5串词根因）。
+        self.search_sug_due = None;
+        self.search_chip_sug_rx = None;
+        self.search_chips = build_search_chips(&kw, &self.search_sugs_kw, &self.search_sugs);
         self.search_chip_active = 0;
         self.search_focus = false;
         self.search_filter_open = false;
@@ -16152,7 +16474,6 @@ fn note_video_presented(&mut self, now: Instant) {
         self.record_search_history(&kw);
         self.search_kw_last = kw.clone();
         self.search_sort = 0;
-        // v1.0.72 U08：新搜索重置用户结果（首次切到「用户」页签时再拉取）
         self.search_users.clear();
         self.search_users_for.clear();
         self.search_users_offset = 0;
@@ -16164,6 +16485,14 @@ fn note_video_presented(&mut self, now: Instant) {
         self.nav_sel = 99;
         self.log_ctl("\"ev\":\"search_submit\"");
         self.switch_feed_source(feed::FeedSource::Search(kw, 0), "search");
+        // 若提交瞬间当前词的联想还没回来（sugs_kw != kw），立刻为当前词异步拉取一次联想刷新胶囊。
+        if self.search_chips.len() <= 1 {
+            let kw2 = self.search_kw_last.clone();
+            let (tx, rx) = mpsc::channel();
+            if self.cmt_tx.send(FeedCmd::FetchSuggest { keyword: kw2.clone(), reply: tx }).is_ok() {
+                self.search_chip_sug_rx = Some((kw2, rx));
+            }
+        }
     }
 
     /// 点击相关搜索 / 分类胶囊时发起一次新的搜索。
@@ -20525,7 +20854,7 @@ fn note_video_presented(&mut self, now: Instant) {
             browse_cards: &browse_cards,
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
-            browse_loading: self.fetching || (self.videos.is_empty() && self.feed_error.is_none()),
+            browse_loading: self.fetching || (self.videos.is_empty() && self.feed_error.is_none() && !self.search_empty_done),
             browse_error: if self.videos.is_empty() { self.feed_error.as_deref() } else { None },
             search_tab: self.search_tab,
             search_filter_open: self.search_filter_open,
@@ -21998,7 +22327,7 @@ fn note_video_presented(&mut self, now: Instant) {
         }
         // v1.0.41：插帧开启时 HUD“帧间隔”改用实际输出 Present 间隔（hud_pres_ts），
     // 不再用真实解码帧到达间隔（30fps 源 → 永远显示 33ms，与实际 90fps 输出矛盾）。
-        let output_iv: Vec<f32> = if self.interp_on && self.hud_pres_ts.len() >= 2 {
+        let output_iv: Vec<f32> = if self.interp_effectively_on() && self.hud_pres_ts.len() >= 2 {
             self.hud_pres_ts
                 .iter()
                 .zip(self.hud_pres_ts.iter().skip(1))
@@ -22037,6 +22366,7 @@ fn note_video_presented(&mut self, now: Instant) {
             self.interp_target_hz,
             self.current_src_fps().unwrap_or(0.0),
         );
+        let eff_interp_on_for_hud = self.interp_effectively_on();
         let h = &mut self.hud;
         h.tick = h.tick.wrapping_add(1);
         // v1.0.91：窗口所在屏实测刷新率 + swapchain 合成时钟（验收要求面板显示当前屏刷新率）。
@@ -22091,7 +22421,7 @@ fn note_video_presented(&mut self, now: Instant) {
         h.dur_s = dur_s;
         h.intervals = output_iv;
         // 1.0.16 插帧统计
-        h.interp_on = self.interp_on;
+        h.interp_on = eff_interp_on_for_hud;
         h.interp_quality = INTERP_QUALITY_NAMES[self.interp_quality.min(2) as usize];
         h.interp_target_hz = interp_actual_out;
         h.interp_gen = self.interp_gen_count;
@@ -22131,7 +22461,7 @@ fn note_video_presented(&mut self, now: Instant) {
             // Stage 1: P010/HDR frames bypass the NV12-only optical-flow compute path and are
             // presented as real frames through the P010 pixel shader (no chroma loss / wrong gamma).
             let interp_fmt_ok = self.s.as_ref().map(|s| s.sw_format == crate::ffi::pix_nv12()).unwrap_or(true);
-            if self.interp_on && !interp_fmt_ok && self.interp_pair_pts.is_none() {
+            if self.interp_effectively_on() && !interp_fmt_ok && self.interp_pair_pts.is_none() {
                 crate::logln!("[interp] bypass: source pool is not NV12 (P010/HDR path uses real-frame shader)");
             }
             let (tex_w, tex_h) = self.s.as_ref().map(|s| (s.tex_w, s.tex_h)).unwrap_or((0, 0));
@@ -22198,7 +22528,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 //     暂停重绘、窗口 resize 都依赖它；
                 //   * 下一帧进来时由 `free_held()` 统一释放上一份，所有权链始终唯一。
                 let mut interp_owns_present = false;
-                if self.interp_on && interp_fmt_ok {
+                if self.interp_effectively_on() && interp_fmt_ok {
                     self.free_held();
                     self.held = Some(HeldFrame {
                         frm: qf.frm,
@@ -22642,6 +22972,8 @@ fn note_video_presented(&mut self, now: Instant) {
             self.poll_session_cookies();
             self.poll_profile_backfill();
             self.poll_search_suggest();
+            self.poll_search_page();
+            self.sync_interp_live_bypass();
             self.poll_search_hot();
             self.poll_download();
             self.poll_related();
@@ -22750,7 +23082,7 @@ fn note_video_presented(&mut self, now: Instant) {
                     // v1.0.52：插帧开启时仍禁止在这里 raw held 重绘（会多插一次 Present、打乱输出时隙），
                     // 但不能清掉 ui_dirty —— 保留给下一帧 interp_pump_pending 的 draw_ui_overlay 去重建
                     // 静态叠加层缓存并在绘制后清除，否则连播/清屏/导航悬停等 UI 要等很久才刷新。
-                    if !(self.interp_on && self.slide.is_none()) {
+                    if !(self.interp_effectively_on() && self.slide.is_none()) {
                         self.repaint_current();
                         if anim_active {
                             self.note_anim_frame(Instant::now());
@@ -23123,7 +23455,7 @@ fn note_video_presented(&mut self, now: Instant) {
             // 这是「开插帧后画面抖动」的第二个来源。插帧路径自己保证送显密度。
             let steady_phase = self.slide.is_none()
                 && self.switch_t0.is_none()
-                && !self.interp_on
+                && !self.interp_effectively_on()
                 && !self.audio_settle_until.map(|t| Instant::now() < t).unwrap_or(false);
             if steady_phase && self.held.is_some() {
                 // 1.0.25: don't inject a duplicate hold frame right before a real frame that is
@@ -23182,7 +23514,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 // 1.0.22：队列够深时也要按插帧时隙唤醒，否则 8ms 休眠粒度会把
                 // 合成帧的送显时刻量化成 8/16/24ms（90fps 时隙只有 11.1ms），
                 // 表现为「目标 90fps 但帧间隔 p50=32ms」的持续抖动。
-                if self.interp_on && !self.interp_pending.is_empty() {
+                if self.interp_effectively_on() && !self.interp_pending.is_empty() {
                     // 1.0.22：睡到下一个待送帧的到期时刻。
                     // 90fps 时隙只有 11.1ms，8ms 的粗粒度休眠会把节拍量化成 8/16ms，
                     // 实测 steady p50 卡在 16.55ms（= 60fps）。这里按到期时刻精确睡，
@@ -23227,7 +23559,7 @@ fn note_video_presented(&mut self, now: Instant) {
                     }
                     PumpStep::Fed => {}
                     PumpStep::Idle => {
-                        if self.interp_on && !self.interp_pending.is_empty() {
+                        if self.interp_effectively_on() && !self.interp_pending.is_empty() {
                             let wait = self.interp_next_due_in().min(Duration::from_millis(2));
                             wait_precise(wait);
                             self.interp_pump_due();
@@ -23818,6 +24150,7 @@ pub fn cmd_shell(
         let search_history0 = load_search_history();
         let (cmd_tx, msg_rx) = spawn_feed_worker(opts.state_dir.clone(), jar.clone());
         let cmt_tx = spawn_comments_worker(opts.state_dir.clone(), jar.clone());
+        let search_feed_tx = spawn_search_feed_worker(opts.state_dir.clone(), jar.clone());
         let write_tx = spawn_write_worker(opts.state_dir.clone(), jar.clone());
         let pkt = (f.av_packet_alloc)();
         let frame = (f.av_frame_alloc)();
@@ -23849,6 +24182,7 @@ pub fn cmd_shell(
             pcm: Vec::with_capacity(4096),
             cmd_tx,
             cmt_tx,
+            search_feed_tx,
             write_tx,
             write_sched: crate::write_queue::Scheduler::new(),
             write_next_id: 1,
@@ -23901,11 +24235,18 @@ pub fn cmd_shell(
             search_focus: false,
             search_sel_all: false,
             search_sugs: Vec::new(),
+            search_sugs_kw: String::new(),
             search_sug_sel: None,
             search_sug_rx: None,
             search_sug_seq: 0,
             search_sug_due: None,
             search_sug_loading: false,
+            search_chip_sug_rx: None,
+            search_gen: 0,
+            search_cursor: 0,
+            search_has_more: true,
+            search_empty_done: false,
+            search_page_rx: None,
             search_history: search_history0,
             search_guess_shift: 0,
             search_hot: Vec::new(),
@@ -25031,5 +25372,45 @@ mod download_pick_tests {
         assert_eq!(label, "H.264 576p");
         assert_eq!(url, v.default_play_url);
         assert!(url.contains("file_id=f540low"), "url={url}");
+    }
+}
+
+
+#[cfg(test)]
+mod fix_regress_tests {
+    use super::{build_search_chips, live_interp_bypass};
+
+    #[test]
+    fn search_chips_never_mix_stale_sugs_or_history() {
+        // 场景复刻图5：上一次搜索「中国制造进阶记」留下了联想列表，输入「甘肃会宁」后联想未返回就回车。
+        let old_sugs = vec![
+            "中国制造进阶记".to_string(),
+            "中国制造进阶记6".to_string(),
+            "中国制造进阶记2026".to_string(),
+        ];
+        // 新词提交时 sugs_kw 仍是旧词：必须只输出「全部」，绝不出现任何旧词胶囊！
+        let chips = build_search_chips("甘肃会宁抗震救灾取得阶段性成效", "中国制造进阶记", &old_sugs);
+        assert_eq!(chips, vec!["全部".to_string()]);
+        // 即便 sugs_kw 为空（未记录来源）也拒绝使用，宁缺毋滥。
+        let chips2 = build_search_chips("甘肃会宁", "", &old_sugs);
+        assert_eq!(chips2, vec!["全部".to_string()]);
+        // 当前词的联想已就绪时正常展示（去重、去空、排除与 kw 完全相同的项）。
+        let new_sugs = vec![
+            "甘肃会宁".to_string(),
+            "甘肃会宁地震".to_string(),
+            "甘肃会宁救灾最新进展".to_string(),
+            "甘肃会宁地震".to_string(),
+        ];
+        let chips3 = build_search_chips("甘肃会宁", "甘肃会宁", &new_sugs);
+        assert_eq!(chips3, vec!["全部", "甘肃会宁地震", "甘肃会宁救灾最新进展"]);
+    }
+
+    #[test]
+    fn live_bypass_disables_interp_in_all_live_modes() {
+        assert!(live_interp_bypass(true, false, false));   // 正在播放 is_live 流
+        assert!(live_interp_bypass(false, true, false));   // 直播间 overlay 打开
+        assert!(live_interp_bypass(false, false, true));   // 直播频道源
+        assert!(live_interp_bypass(true, true, true));
+        assert!(!live_interp_bypass(false, false, false)); // 普通点播不受影响
     }
 }
