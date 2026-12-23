@@ -81,6 +81,8 @@ pub struct Prefs {
     pub cas_level: u8,
     /// 1.0.79 deband 去色带：0=关 1=低（默认） 2=中；暗场/低码率色带改善，GPU 开销小
     pub deband: u8,
+    /// FSR1 EASU 超分开关（设置 → 播放与画质）：默认开；仅放大场景生效，下采样仍走 bicubic
+    pub fsr_easu: bool,
     /// 1.0.62 双向流显式遮挡 mask 平滑混合（默认开启；关闭回退 v1.0.60 硬回退路径）
     pub interp_occlusion: bool,
     /// 1.0.64「记住这些设置」：记住播放/音量/清晰度/连播/清屏/弹幕与性能监测小窗位置
@@ -155,6 +157,7 @@ impl Default for Prefs {
             cache_last_clean: 0,
             cas_level: DEFAULT_CAS_LEVEL,
             deband: 1,
+            fsr_easu: true,
             interp_occlusion: true,
             remember_settings: true,
             play_speed: 1.0,
@@ -344,6 +347,20 @@ mod tests {
         assert_eq!((p.font_group_collapsed, p.comment_avatar_level, p.rail_item_level), (true, 1, 1));
         assert!(!p.reply_hint_seen);
         assert_eq!(p.download_quality, DEFAULT_DOWNLOAD_QUALITY);
+        assert!(p.fsr_easu, "FSR 超分默认开启");
+    }
+
+    #[test]
+    fn fsr_easu_prefs_roundtrip() {
+        let off: Prefs = serde_json::from_str(r#"{"fsr_easu":false}"#).unwrap();
+        assert!(!off.fsr_easu);
+        let dir = std::env::temp_dir().join(format!("rust-dy-prefs-fsr-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        save_to(&dir, &off);
+        assert!(!load_from(&dir).fsr_easu, "关闭状态需持久化");
+        save_to(&dir, &Prefs::default());
+        assert!(load_from(&dir).fsr_easu, "默认开启需持久化");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

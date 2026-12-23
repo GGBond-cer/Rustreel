@@ -4789,6 +4789,8 @@ struct Shell {
     interp_quality: u8,
     /// AMD CAS 锐化档位：0=关 1=低（默认）2=中 3=高（prefs 持久化）
     cas_level: u8,
+    /// FSR1 EASU 超分开关（设置 → 播放与画质，默认开；仅放大场景生效）
+    fsr_easu: bool,
     /// 1.0.79 deband 去色带档位：0=关 1=低（默认）2=中（prefs 持久化）
     deband: u8,
     /// 1.0.62 双向流遮挡平滑开关（默认开；关闭回退旧硬回退路径）
@@ -21234,6 +21236,7 @@ unsafe fn submit_search(&mut self) {
                 interp_occlusion: self.interp_occlusion,
                 cas_level: self.cas_level.min(3),
                 deband: self.deband.min(2),
+                fsr_easu: self.fsr_easu,
                 download_quality: self.download_quality.min(2),
                 perf_hud: self.perf_hud_on,
                 target_choice: self.interp_target_choice.min(3),
@@ -21675,6 +21678,7 @@ unsafe fn submit_search(&mut self) {
             deband: self.deband.min(2),
             download_quality: self.download_quality.min(2),
             interp_occlusion: self.interp_occlusion,
+            fsr_easu: self.fsr_easu,
             remember_settings: self.remember_settings,
             save_login_info: self.save_login_info,
             play_speed: self.play_speed,
@@ -22048,6 +22052,7 @@ unsafe fn submit_search(&mut self) {
             interp_occlusion: self.interp_occlusion,
             cas_level: self.cas_level.min(3),
             deband: self.deband.min(2),
+            fsr_easu: self.fsr_easu,
             download_quality: self.download_quality.min(2),
             perf_hud: self.perf_hud_on,
             target_choice: self.interp_target_choice.min(3),
@@ -22467,6 +22472,7 @@ unsafe fn submit_search(&mut self) {
             occlusion: self.interp_occlusion,
             cas_level: self.cas_level,
             deband: self.deband,
+            fsr_easu: self.fsr_easu,
         };
         let update = crate::diagnostic::UpdateDiag {
             status: self.upd_status,
@@ -22549,6 +22555,20 @@ unsafe fn submit_search(&mut self) {
                 ui::ST_TOGGLE_REMEMBER_SETTINGS => self.settings_item_action(9),
                 ui::ST_TOGGLE_INTERP => self.settings_item_action(1),
                 ui::ST_TOGGLE_PERF => self.settings_item_action(0),
+                ui::ST_TOGGLE_FSR => {
+                    self.fsr_easu = !self.fsr_easu;
+                    if let Some(rr) = self.rend.as_mut() {
+                        rr.set_fsr_easu(self.fsr_easu);
+                    }
+                    self.save_prefs();
+                    self.ui_dirty = true;
+                    self.toast_msg(if self.fsr_easu {
+                        "已开启 FSR 超分（放大场景生效）"
+                    } else {
+                        "已关闭 FSR 超分（回退 bicubic）"
+                    });
+                    self.log_ctl(&format!("\"ev\":\"fsr_easu\",\"on\":{}", self.fsr_easu));
+                }
                 ui::ST_TOGGLE_OCCLUSION => {
                     if self.interp_on {
                         self.interp_occlusion = !self.interp_occlusion;
@@ -25601,6 +25621,7 @@ pub fn cmd_shell(
             interp_quality: prefs0.interp_quality.min(2),
             cas_level: prefs0.cas_level.min(3),
             deband: prefs0.deband.min(2),
+            fsr_easu: prefs0.fsr_easu,
             interp_occlusion: prefs0.interp_occlusion,
             interp_occl_scale: 1.0,
             interp_occl_base_ms: 0.0,
@@ -25815,6 +25836,7 @@ pub fn cmd_shell(
         }
         if let Some(rr) = shell.rend.as_mut() {
             rr.set_cas_level(shell.cas_level);
+            rr.set_fsr_easu(shell.fsr_easu);
         }
         // 1.0.21：截图/自动化验证用的启动参数（不影响正常使用）
         //   --open-settings          启动即展开设置中心

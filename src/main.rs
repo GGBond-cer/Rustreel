@@ -11,6 +11,7 @@ mod cache;
 mod diagnostic;
 mod cas_selftest;
 mod scaling_selftest;
+mod fsr_selftest;
 mod feed;
 mod ffi;
 mod guard;
@@ -407,6 +408,7 @@ fn main() {
         "interp-gt" => interp_gt_selftest::run(),
         "cas-selftest" => cas_selftest::run(),
         "scaling-selftest" => scaling_selftest::run(),
+        "fsr-selftest" => fsr_selftest::run(),
         "dropdown-geom" => ui::dropdown_geometry_selftest(),
         _ => Err(format!("unknown command {} (usage: Rustreel [shell|abi|probe|feed|play])", cmd)),
     };

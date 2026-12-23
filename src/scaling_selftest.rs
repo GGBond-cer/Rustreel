@@ -16,7 +16,7 @@ const WIN_W: u32 = 1280;
 const WIN_H: u32 = 720;
 
 /// RGBA -> NV12 (BT.709 limited)，Y plane + 半分辨率 interleaved UV plane。
-fn rgba_to_nv12(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn rgba_to_nv12(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![0u8; (w * h * 3 / 2) as usize];
     let ysize = (w * h) as usize;
     for y in 0..h {
@@ -40,7 +40,7 @@ fn rgba_to_nv12(rgba: &[u8], w: u32, h: u32) -> Vec<u8> {
     out
 }
 
-unsafe fn make_nv12(device: &ID3D11Device, w: u32, h: u32, nv12: &[u8]) -> Result<ID3D11Texture2D, String> {
+pub(crate) unsafe fn make_nv12(device: &ID3D11Device, w: u32, h: u32, nv12: &[u8]) -> Result<ID3D11Texture2D, String> {
     let desc = D3D11_TEXTURE2D_DESC {
         Width: w,
         Height: h,
@@ -64,7 +64,7 @@ unsafe fn make_nv12(device: &ID3D11Device, w: u32, h: u32, nv12: &[u8]) -> Resul
 }
 
 /// Tenengrad 锐度：luma Sobel 梯度平方均值（越高越锐）。
-fn tenengrad(rgb: &[u8], w: u32, h: u32) -> f64 {
+pub(crate) fn tenengrad(rgb: &[u8], w: u32, h: u32) -> f64 {
     let luma = |x: u32, y: u32| -> f64 {
         let o = ((y * w + x) * 3) as usize;
         0.2126 * rgb[o] as f64 + 0.7152 * rgb[o + 1] as f64 + 0.0722 * rgb[o + 2] as f64
@@ -85,7 +85,7 @@ fn tenengrad(rgb: &[u8], w: u32, h: u32) -> f64 {
 }
 
 /// 左右拼接两张同尺寸 RGB 为一张对比图（左 A 右 B）。
-fn hconcat(a: &[u8], b: &[u8], w: u32, h: u32) -> Vec<u8> {
+pub(crate) fn hconcat(a: &[u8], b: &[u8], w: u32, h: u32) -> Vec<u8> {
     let mut out = vec![0u8; (w * 2 * h * 3) as usize];
     for y in 0..h {
         let src = (y * w * 3) as usize;
@@ -142,6 +142,8 @@ pub fn run() -> Result<(), String> {
         let mut rr = crate::render::Renderer::new(device.as_raw(), hwnd, WIN_W, WIN_H, crate::VS_CSO, crate::PS_CSO)?;
         rr.set_cas_level(0);
         rr.set_deband_level(0);
+        // 自测隔离 bicubic vs bilinear：关闭 FSR EASU（其自身对比见 fsr-selftest）。
+        rr.set_fsr_easu(false);
         let (params, _, _) = crate::session::color_params(1, 1, 1080);
 
         let mut manifest = String::from("condition,source,filter,tenengrad,file\n");

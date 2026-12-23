@@ -44,6 +44,10 @@ const DEBAND_PS_CSO: &[u8] = include_bytes!("../shaders/deband_ps.cso");
 const P010_PS_CSO: &[u8] = include_bytes!("../shaders/p010_ps.cso");
 // v1.0.87 缩放清晰度：NV12 luma Catmull-Rom bicubic（16-tap）放大/缩小，门控切换。
 const NV12_BICUBIC_PS_CSO: &[u8] = include_bytes!("../shaders/nv12_bicubic_ps.cso");
+// FSR1 EASU 超分：放大场景替代 bicubic luma 缩放（AMD FidelityFX-FSR v1.20210629，MIT；
+// 头文件与许可说明见 shaders/third_party/）。下采样仍走上面的 bicubic 路径。
+const FSR_EASU_NV12_PS_CSO: &[u8] = include_bytes!("../shaders/fsr_easu_nv12_ps.cso");
+const FSR_EASU_RGBA_PS_CSO: &[u8] = include_bytes!("../shaders/fsr_easu_rgba_ps.cso");
 pub static REQ_H: AtomicU32 = AtomicU32::new(0);
 pub static RESIZED: AtomicBool = AtomicBool::new(false);
 static MINIMIZED: AtomicBool = AtomicBool::new(false);
@@ -464,7 +468,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // WM_NCHITTEST 的 HTCAPTION 吞掉（表现为点击无响应）。
                     let (bx, by, bw, bh) = crate::ui::browse_search_back_rect();
                     let on_back = lx >= bx - 6.0 && lx <= bx + bw + 6.0 && ly >= by - 6.0 && ly <= by + bh + 6.0;
-                    if !on_search && !on_back && lx < cwl - 350.0 {
+                    // 沉浸式视频详情页（个人/TA 作品页进入播放）左上返回箭头与搜索胶囊在 y=42..80，
+                    // 上半部落在 TOP_H=64 的标题栏拖动区；旧代码只排除搜索页返回钮，沉浸返回钮
+                    // y<64 的部分会被 HTCAPTION 吞掉（表现为悬停正常但点击无响应/变成拖窗）。
+                    let on_immersive = crate::ui::immersive_topbar_client_at(lx, ly, cwl);
+                    if !on_search && !on_back && !on_immersive && lx < cwl - 350.0 {
                         return LRESULT(HTCAPTION as isize);
                     }
                     return LRESULT(HTCLIENT as isize);
@@ -856,6 +864,50 @@ pub fn cas_effective_for_scale(fw: i32, fh: i32, scale: f32, level: u8) -> bool 
     fw > 0 && fh > 0 && level > 0 && scale.is_finite() && scale > 0.0
 }
 
+/// FSR1 EASU 仅在「放大」场景替代 bicubic：送显缩放系数 > 1（窗口/舞台大于源帧）。
+/// 下采样与 1:1 仍走现有 bicubic；用户开关或 DOUYIN_SCALE_BICUBIC=0 兜底时也不启用。
+pub fn fsr_easu_active(fsr_on: bool, scale_bicubic: bool, scale: f32) -> bool {
+    fsr_on && scale_bicubic && scale.is_finite() && scale > 1.0 + 1e-4
+}
+
+/// FsrEasuCon() 的 CPU 侧等价实现（ffx_fsr1.h 常量打包，按 f32 位模式写入 uint4）。
+/// vp_w/vp_h = 源有效画面（inputViewportInPixels），tex_w/tex_h = 源纹理实际尺寸
+/// （inputSizeInPixels），out_w/out_h = 目标视口像素尺寸（outputSizeInPixels）。
+pub fn fsr_easu_con(vp_w: f32, vp_h: f32, tex_w: f32, tex_h: f32, out_w: f32, out_h: f32) -> [u32; 16] {
+    let iow = 1.0 / out_w.max(1.0);
+    let ioh = 1.0 / out_h.max(1.0);
+    let itw = 1.0 / tex_w.max(1.0);
+    let ith = 1.0 / tex_h.max(1.0);
+    let f = |v: f32| v.to_bits();
+    [
+        f(vp_w * iow),
+        f(vp_h * ioh),
+        f(0.5 * vp_w * iow - 0.5),
+        f(0.5 * vp_h * ioh - 0.5),
+        f(itw),
+        f(ith),
+        f(itw),
+        f(-ith),
+        f(-itw),
+        f(2.0 * ith),
+        f(itw),
+        f(2.0 * ith),
+        f(0.0),
+        f(4.0 * ith),
+        0,
+        0,
+    ]
+}
+
+/// 读取纹理格式是否为 P010（10-bit HDR 路径，保持原 p010 shader，不启用 EASU）。
+unsafe fn tex_raw_is_p010(tex_raw: *mut c_void) -> bool {
+    let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
+    let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
+    tex.GetDesc(&mut td);
+    std::mem::forget(tex);
+    td.Format == DXGI_FORMAT_P010
+}
+
 /// P2-1: best-effort driver version lookup for the display-adapter class key.
 /// DXGI_ADAPTER_DESC has no driver version, so read the matching display class
 /// subkey (`DriverVersion`); returns empty on any failure — the cache key still
@@ -993,6 +1045,34 @@ impl Renderer {
             );
         }
     }
+
+    /// FSR EASU 生效状态日志（状态变化才打印）：下采样/关闭开关/bicubic 兜底/P010 时明确 active=off。
+    fn note_fsr(&mut self, fw: i32, fh: i32, scale: f32, is_p010: bool) {
+        let reason = if !self.fsr_easu {
+            "toggle_off"
+        } else if !self.scale_bicubic {
+            "bicubic_off"
+        } else if !(scale.is_finite() && scale > 1.0 + 1e-4) {
+            "downscale"
+        } else if is_p010 {
+            "p010_hdr"
+        } else {
+            "upscale"
+        };
+        let active = reason == "upscale";
+        let key = (active, fw, fh, reason);
+        if self.fsr_log_key != Some(key) {
+            self.fsr_log_key = Some(key);
+            crate::logln!(
+                "[video] fsr easu active={} reason={} src={}x{} display_scale={:.2}",
+                if active { "on" } else { "off" },
+                reason,
+                fw,
+                fh,
+                scale
+            );
+        }
+    }
 }
 
 /// v1.0.39：vblank 送显间隔验收统计（来自 DXGI `GetFrameStatistics`）。
@@ -1124,6 +1204,13 @@ pub struct Renderer {
     /// v1.0.87 缩放清晰度：NV12 luma bicubic 缩放 shader（门控 scale_bicubic 启用）。
     ps_nv12_bicubic: ID3D11PixelShader,
     scale_bicubic: bool,
+    /// FSR1 EASU 超分像素着色器：NV12 真实帧（luma EASU）与 RGBA 插帧合成帧。
+    ps_fsr_nv12: ID3D11PixelShader,
+    ps_fsr_rgba: ID3D11PixelShader,
+    /// FSR 超分开关（prefs 持久化，默认开；仅放大场景生效）。
+    fsr_easu: bool,
+    /// FSR 生效状态/原因变更日志去重键：(active, fw, fh, reason)。
+    fsr_log_key: Option<(bool, i32, i32, &'static str)>,
     // Stage 1: per-frame HDR metadata for the P010 shader path: [mode(0 SDR/1 PQ/2 HLG), wide, full_range, 0].
     hdr_meta: [f32; 4],
     ps_blur: ID3D11PixelShader,
@@ -1290,6 +1377,18 @@ impl Renderer {
             .CreatePixelShader(NV12_BICUBIC_PS_CSO, None, Some(&mut psbic_opt))
             .map_err(|e| format!("CreatePixelShader(nv12 bicubic): {}", e))?;
         let ps_nv12_bicubic = psbic_opt.ok_or("CreatePixelShader(nv12 bicubic) returned null")?;
+
+        let mut psfsrnv_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(FSR_EASU_NV12_PS_CSO, None, Some(&mut psfsrnv_opt))
+            .map_err(|e| format!("CreatePixelShader(fsr easu nv12): {}", e))?;
+        let ps_fsr_nv12 = psfsrnv_opt.ok_or("CreatePixelShader(fsr easu nv12) returned null")?;
+
+        let mut psfsrrgba_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(FSR_EASU_RGBA_PS_CSO, None, Some(&mut psfsrrgba_opt))
+            .map_err(|e| format!("CreatePixelShader(fsr easu rgba): {}", e))?;
+        let ps_fsr_rgba = psfsrrgba_opt.ok_or("CreatePixelShader(fsr easu rgba) returned null")?;
         // v1.0.87 缩放清晰度：NV12 真实帧前景默认 Catmull-Rom bicubic（16-tap）缩放，
         // 实测 Tenengrad downscale +24% / upscale +39% 且 present_rate 不回归（87.6=87.6）。
         // DOUYIN_SCALE_BICUBIC=0 回退双线性（弱 GPU 兜底）。
@@ -1366,7 +1465,8 @@ impl Renderer {
         let raster_scissor = rs_opt.ok_or("CreateRasterizerState(scissor) returned null")?;
 
         let mut bd = D3D11_BUFFER_DESC {
-            ByteWidth: 64,
+            // 256B：前 16 float 供既有 shader（nv12/p010/cas/deband），FSR EASU 需要到 32 float。
+            ByteWidth: 256,
             Usage: D3D11_USAGE_DEFAULT,
             BindFlags: D3D11_BIND_CONSTANT_BUFFER.0 as u32,
             CPUAccessFlags: 0,
@@ -1402,6 +1502,10 @@ impl Renderer {
             ps_p010,
             ps_nv12_bicubic,
             scale_bicubic,
+            ps_fsr_nv12,
+            ps_fsr_rgba,
+            fsr_easu: true,
+            fsr_log_key: None,
             hdr_meta: [0.0; 4],
             ps_blur,
             ps_blit,
@@ -1467,6 +1571,21 @@ impl Renderer {
     /// v1.0.87 缩放清晰度：切换 NV12 真实帧前景 bicubic 缩放（自测/门控用）。
     pub fn set_scale_bicubic(&mut self, on: bool) {
         self.scale_bicubic = on;
+        self.fsr_log_key = None;
+    }
+
+    /// FSR1 EASU 超分开关（设置页「FSR 超分」，默认开）；仅放大场景生效，下采样仍走 bicubic。
+    pub fn set_fsr_easu(&mut self, on: bool) {
+        if self.fsr_easu != on {
+            self.fsr_easu = on;
+            self.fsr_log_key = None;
+            crate::logln!("[video] fsr_easu={}", if on { "on" } else { "off" });
+        }
+    }
+
+    /// 自测/门控用：当前 FSR 开关状态。
+    pub fn fsr_easu_enabled(&self) -> bool {
+        self.fsr_easu
     }
 
 
@@ -2110,18 +2229,66 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         self.hdr_meta = [mode, wide, full, 0.0];
     }
 
-    unsafe fn update_cb(&self, cb: [f32; 12]) -> Result<(), String> {
+    unsafe fn write_cbuf(&self, full: &[f32; 64]) -> Result<(), String> {
         let cb_res: ID3D11Resource = self.cbuf.cast().map_err(|e| e.to_string())?;
         self.ctx
-            .UpdateSubresource(&cb_res, 0, None, cb.as_ptr() as *const c_void, 0, 0);
+            .UpdateSubresource(&cb_res, 0, None, full.as_ptr() as *const c_void, 0, 0);
         Ok(())
     }
 
+    /// cbuf 实际 ByteWidth=256（64 float）：每次都以完整 256B 零填充数组上传，避免越界读。
+    unsafe fn update_cb(&self, cb: [f32; 12]) -> Result<(), String> {
+        let mut full = [0.0f32; 64];
+        full[..12].copy_from_slice(&cb);
+        self.write_cbuf(&full)
+    }
+
     unsafe fn update_cb16(&self, cb: [f32; 16]) -> Result<(), String> {
-        let cb_res: ID3D11Resource = self.cbuf.cast().map_err(|e| e.to_string())?;
-        self.ctx
-            .UpdateSubresource(&cb_res, 0, None, cb.as_ptr() as *const c_void, 0, 0);
-        Ok(())
+        let mut full = [0.0f32; 64];
+        full[..16].copy_from_slice(&cb);
+        self.write_cbuf(&full)
+    }
+
+    unsafe fn update_cb32(&self, cb: [f32; 32]) -> Result<(), String> {
+        let mut full = [0.0f32; 64];
+        full[..32].copy_from_slice(&cb);
+        self.write_cbuf(&full)
+    }
+
+    /// RGBA 合成帧送显缩放的 cbuffer：非 FSR 与旧 blit/bicubic 布局一致（12 float），
+    /// FSR 时追加 con0..3 + rect（与 fsr_easu_rgba.hlsl 的 FsrCB 布局一致）。
+    unsafe fn update_rgba_scale_cb(
+        &self,
+        fsr_up: bool,
+        fw: i32,
+        fh: i32,
+        out_w: f32,
+        out_h: f32,
+    ) -> Result<(), String> {
+        if fsr_up {
+            let mut cb = [0.0f32; 32];
+            cb[0] = 1.0;
+            cb[1] = if fw > 0 { 1.0 / fw as f32 } else { 0.0 };
+            cb[2] = if fh > 0 { 1.0 / fh as f32 } else { 0.0 };
+            let con = fsr_easu_con(
+                fw as f32, fh as f32, fw as f32, fh as f32,
+                out_w.max(1.0), out_h.max(1.0),
+            );
+            for i in 0..16 {
+                cb[12 + i] = f32::from_bits(con[i]);
+            }
+            cb[28] = 0.0;
+            cb[29] = 0.0;
+            cb[30] = out_w.max(1.0);
+            cb[31] = out_h.max(1.0);
+            self.update_cb32(cb)
+        } else {
+            let mut cb = [0.0f32; 12];
+            cb[0] = 1.0;
+            cb[1] = if fw > 0 { 1.0 / fw as f32 } else { 0.0 };
+            cb[2] = if fh > 0 { 1.0 / fh as f32 } else { 0.0 };
+            self.update_cb(cb)
+        }
     }
 
     unsafe fn bind_nv12(
@@ -2133,6 +2300,9 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         tex_w: i32,
         tex_h: i32,
         params: &[f32; 8],
+        fsr_up: bool,
+        out_w: f32,
+        out_h: f32,
     ) -> Result<(), String> {
         let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
         let res: ID3D11Resource = tex.cast().map_err(|e| format!("cast texture: {}", e))?;
@@ -2184,20 +2354,45 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
         std::mem::forget(tex);
 
-        let mut cb: [f32; 16] = [0.0; 16];
-        cb[..8].copy_from_slice(params);
-        cb[8] = if tex_w > 0 { fw as f32 / tex_w as f32 } else { 1.0 };
-        cb[9] = if tex_h > 0 { fh as f32 / tex_h as f32 } else { 1.0 };
-        // P1-1: one source texel step for the CAS shader's 5-tap luma kernel (uvscale.zw).
-        cb[10] = if tex_w > 0 { 1.0 / tex_w as f32 } else { 0.0 };
-        cb[11] = if tex_h > 0 { 1.0 / tex_h as f32 } else { 0.0 };
-        // Stage 1: P010 path reads hdr.xyz (mode, wide gamut, full range).
-        cb[12..16].copy_from_slice(&self.hdr_meta);
-        self.update_cb16(cb)?;
+        let use_fsr = fsr_up && !is_p010 && self.fsr_easu && self.scale_bicubic;
+        if use_fsr {
+            // FSR1 EASU：前 12 float 与 nv12 shader 相同，其后 con0..3（16 float）+ rect（4 float）。
+            let mut cb: [f32; 32] = [0.0; 32];
+            cb[..8].copy_from_slice(params);
+            cb[8] = if tex_w > 0 { fw as f32 / tex_w as f32 } else { 1.0 };
+            cb[9] = if tex_h > 0 { fh as f32 / tex_h as f32 } else { 1.0 };
+            cb[10] = if tex_w > 0 { 1.0 / tex_w as f32 } else { 0.0 };
+            cb[11] = if tex_h > 0 { 1.0 / tex_h as f32 } else { 0.0 };
+            let con = fsr_easu_con(
+                fw as f32, fh as f32, tex_w as f32, tex_h as f32,
+                out_w.max(1.0), out_h.max(1.0),
+            );
+            for i in 0..16 {
+                cb[12 + i] = f32::from_bits(con[i]);
+            }
+            cb[28] = 0.0;
+            cb[29] = 0.0;
+            cb[30] = out_w.max(1.0);
+            cb[31] = out_h.max(1.0);
+            self.update_cb32(cb)?;
+        } else {
+            let mut cb: [f32; 16] = [0.0; 16];
+            cb[..8].copy_from_slice(params);
+            cb[8] = if tex_w > 0 { fw as f32 / tex_w as f32 } else { 1.0 };
+            cb[9] = if tex_h > 0 { fh as f32 / tex_h as f32 } else { 1.0 };
+            // P1-1: one source texel step for the CAS shader's 5-tap luma kernel (uvscale.zw).
+            cb[10] = if tex_w > 0 { 1.0 / tex_w as f32 } else { 0.0 };
+            cb[11] = if tex_h > 0 { 1.0 / tex_h as f32 } else { 0.0 };
+            // Stage 1: P010 path reads hdr.xyz (mode, wide gamut, full range).
+            cb[12..16].copy_from_slice(&self.hdr_meta);
+            self.update_cb16(cb)?;
+        }
         self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         self.ctx.VSSetShader(&self.vs, None);
         let ps = if is_p010 {
             &self.ps_p010
+        } else if use_fsr {
+            &self.ps_fsr_nv12
         } else if self.scale_bicubic {
             &self.ps_nv12_bicubic
         } else {
@@ -2366,6 +2561,9 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         }
         let cas_active = cas_effective_for_scale(fw, fh, scale, self.cas_level);
         self.note_cas(cas_active, fw, fh, scale);
+        // FSR1 EASU：仅放大场景替换 bicubic luma 缩放（下采样/1:1 保持原路径）。
+        let fsr_up = fsr_easu_active(self.fsr_easu, self.scale_bicubic, scale);
+        self.note_fsr(fw, fh, scale, tex_raw_is_p010(tex_raw));
 
         if blur {
             self.ensure_bg(sw, sh)?;
@@ -2392,7 +2590,7 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             };
             self.ctx.RSSetViewports(Some(&[cvp]));
             // Background is blurred/darkened: never sharpen it.
-            self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params)?;
+            self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params, false, 0.0, 0.0)?;
             self.ctx.Draw(3, 0);
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
 
@@ -2465,7 +2663,7 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             self.ctx.RSSetScissorRects(Some(&[sc_rect]));
             self.ctx.RSSetState(Some(&self.raster_scissor));
         }
-        self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params)?;
+        self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params, fsr_up, fg_vp.Width, fg_vp.Height)?;
         self.ctx.Draw(3, 0);
         self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         if use_scissor {
@@ -2711,6 +2909,9 @@ impl Renderer {
         }
         let cas_active = cas_effective_for_scale(fw, fh, scale, self.cas_level);
         self.note_cas(cas_active, fw, fh, scale);
+        // FSR1 EASU：合成帧与真实帧统一放大路径（避免真假帧清晰度交替的静态呼吸）。
+        let fsr_up = fsr_easu_active(self.fsr_easu, self.scale_bicubic, scale);
+        self.note_fsr(fw, fh, scale, false);
 
         self.ensure_bg(sw, sh)?;
         let bw = self.bg_w;
@@ -2815,14 +3016,17 @@ impl Renderer {
             self.ctx.RSSetScissorRects(Some(&[sc_rect]));
             self.ctx.RSSetState(Some(&self.raster_scissor));
         }
-        // v1.0.87：合成帧前景与真实帧统一 bicubic 缩放，消除静态呼吸（双线性合成帧 delta 37.9%）。
-        let fg_ps = if self.scale_bicubic { &self.ps_blit_bicubic } else { &self.ps_blit };
+        // v1.0.87：合成帧前景与真实帧统一缩放，消除静态呼吸（双线性合成帧 delta 37.9%）。
+        // FSR 超分：放大场景与真实帧同样走 EASU（RGBA 三通道），下采样保持 bicubic。
+        let fg_ps = if fsr_up {
+            &self.ps_fsr_rgba
+        } else if self.scale_bicubic {
+            &self.ps_blit_bicubic
+        } else {
+            &self.ps_blit
+        };
         self.ctx.PSSetShader(fg_ps, None);
-        let mut cb4 = [0.0f32; 12];
-        cb4[0] = 1.0;
-        cb4[1] = if fw > 0 { 1.0 / fw as f32 } else { 0.0 };
-        cb4[2] = if fh > 0 { 1.0 / fh as f32 } else { 0.0 };
-        self.update_cb(cb4)?;
+        self.update_rgba_scale_cb(fsr_up, fw, fh, fg_vp.Width, fg_vp.Height)?;
         self.ctx.PSSetShaderResources(0, Some(&[Some(srv.clone())]));
         self.ctx.Draw(3, 0);
         self.ctx.PSSetShaderResources(0, Some(&[None]));
@@ -3027,5 +3231,49 @@ mod cas_policy_tests {
         assert!(!cas_effective_for_scale(0, 1080, 2.0, 1));
         assert!(!cas_effective_for_scale(1920, 1080, f32::NAN, 1));
         assert!(!cas_effective_for_scale(1920, 1080, 0.0, 1));
+    }
+}
+
+#[cfg(test)]
+mod fsr_policy_tests {
+    use super::{fsr_easu_active, fsr_easu_con};
+
+    #[test]
+    fn fsr_only_enabled_for_upscale() {
+        // 1080p -> 1440p (scale 1.333) 放大启用
+        assert!(fsr_easu_active(true, true, 2560.0 / 1920.0));
+        // 1:1 与下采样（4K -> 1440p）保持 bicubic，不启用 EASU
+        assert!(!fsr_easu_active(true, true, 1.0));
+        assert!(!fsr_easu_active(true, true, 2560.0 / 3840.0));
+        // 用户关闭 / DOUYIN_SCALE_BICUBIC=0 兜底
+        assert!(!fsr_easu_active(false, true, 1.5));
+        assert!(!fsr_easu_active(true, false, 1.5));
+        // 非法缩放
+        assert!(!fsr_easu_active(true, true, f32::NAN));
+        assert!(!fsr_easu_active(true, true, f32::INFINITY));
+        assert!(!fsr_easu_active(true, true, 0.0));
+    }
+
+    #[test]
+    fn fsr_con_matches_reference_constants() {
+        // 1080p -> 1440p：inputViewport = inputSize = 1920x1080, output = 2560x1440
+        let c = fsr_easu_con(1920.0, 1080.0, 1920.0, 1080.0, 2560.0, 1440.0);
+        let f = |i: usize| f32::from_bits(c[i]);
+        assert!((f(0) - 0.75).abs() < 1e-6, "con0.x = 1920/2560");
+        assert!((f(1) - 0.75).abs() < 1e-6);
+        assert!((f(2) - (0.5 * 0.75 - 0.5)).abs() < 1e-6);
+        assert!((f(3) - (0.5 * 0.75 - 0.5)).abs() < 1e-6);
+        assert!((f(4) - 1.0 / 1920.0).abs() < 1e-9);
+        assert!((f(7) + 1.0 / 1080.0).abs() < 1e-9);
+        assert!((f(9) - 2.0 / 1080.0).abs() < 1e-9);
+        assert!((f(13) - 4.0 / 1080.0).abs() < 1e-9);
+        assert_eq!(c[14], 0);
+        assert_eq!(c[15], 0);
+
+        // 纹理对齐 padding：viewport 1920x1080，纹理 1920x1088，输出 2560x1440
+        let pad = fsr_easu_con(1920.0, 1080.0, 1920.0, 1088.0, 2560.0, 1440.0);
+        assert!((f32::from_bits(pad[0]) - 0.75).abs() < 1e-6, "viewport 比例不随纹理 padding 变化");
+        assert!((f32::from_bits(pad[5]) - 1.0 / 1088.0).abs() < 1e-9, "采样归一化用实际纹理高度");
+        assert!((f32::from_bits(pad[13]) - 4.0 / 1088.0).abs() < 1e-9);
     }
 }

@@ -240,6 +240,9 @@ pub fn run() -> Result<(), String> {
             crate::PS_CSO,
         )?;
 
+        // 隔离 CAS 锐化效果：关闭 FSR EASU（其自身对比见 fsr-selftest）。
+        rr.set_fsr_easu(false);
+
         let mut manifest = String::new();
         manifest.push_str("condition,source,level,sharpness,file,crop_file,fnv64\n");
 

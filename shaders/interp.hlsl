@@ -769,6 +769,65 @@ void blend_v3(uint3 id)
     } else {
         outc = (wA * cA + wB * cB) / (wA + wB + 1e-8);
     }
+    // v1.1.7 静态覆盖层保护（硬字幕/台标/静态 UI）：
+    // v1.1.3 统一切到 blend_v3 后缺少静态保护，DIS 光流在硬字幕字形处误跟背景大运动，
+    // 把字形整块拉偏、挖空换成背景或撕成半透明重影（表现为字幕“消散又出现抽搐”）。
+    // 不能只按 A/B 原位差做全局 staticness（v1.1.3 前的旧做法）：连续亚像素/低频运动区
+    // A/B 同位差也很小，直接叠化会把准确的运动补偿换成线性混合，interp-gt 暴降（38→29.6dB）。
+    // 这里判定「静态覆盖层」同时满足三条，缺一不可：
+    //   1) 原位 A/B 亮度差小（像素自身不动，p3.y..p3.z，默认 0.03..0.10）
+    //   2) 3x3 邻域 A/B 均值差小（整字/整块铺开，非单点巧合；运动纹理的均值不同）
+    //   3) 光流端点无法解释原位像素：B(X+mF)≈A(X) 与 A(X+mB)≈B(X) 的双线性残差都大
+    //      （p4.x..p4.y，默认 0.06..0.16）。真实亚像素/周期运动纹理的光流能对上端点，
+    //      残差小 → 不触发保护；字幕处光流指向背景落点，端点颜色对不上 → 触发。
+    // 触发后回退原位 A/B 线性混合（静态内容与真实中间帧一致），按 protect 平滑过渡。
+    {
+        float3 cA0 = texRGB_A.Load(int3(id.xy, 0)).rgb;
+        float3 cB0 = texRGB_B.Load(int3(id.xy, 0)).rgb;
+        float yA0 = dot(cA0, LUM);
+        float yB0 = dot(cB0, LUM);
+        float rawAB = abs(yA0 - yB0);
+        if (rawAB < p3.z)
+        {
+            int2 lim = int2((int)w - 1, (int)h - 1);
+            float sumA = 0.0, sumB = 0.0;
+            [unroll] for (int dy = -1; dy <= 1; ++dy)
+            {
+                [unroll] for (int dx = -1; dx <= 1; ++dx)
+                {
+                    int2 q = clamp(id.xy + int2(dx, dy), int2(0, 0), lim);
+                    if (dx == 0 && dy == 0) { sumA += yA0; sumB += yB0; }
+                    else
+                    {
+                        sumA += dot(texRGB_A.Load(int3(q, 0)).rgb, LUM);
+                        sumB += dot(texRGB_B.Load(int3(q, 0)).rgb, LUM);
+                    }
+                }
+            }
+            float boxDiff = abs(sumA - sumB) * (1.0 / 9.0);
+            float stRaw = 1.0 - smoothstep(p3.y, p3.z, rawAB);
+            float stBox = 1.0 - smoothstep(p3.y, p3.z, boxDiff);
+            float st = stRaw * stBox;
+            if (st > 1e-4)
+            {
+                float2 pClampMax = float2((float)w - 1.0, (float)h - 1.0);
+                float2 mF = texMF.SampleLevel(samp, (X + 0.5) * invFull, 0).xy * flowToFull;
+                float2 mB = texMB.SampleLevel(samp, (X + 0.5) * invFull, 0).xy * flowToFull;
+                float2 posB = clamp(X + mF, float2(0.0, 0.0), pClampMax);
+                float2 posA = clamp(X + mB, float2(0.0, 0.0), pClampMax);
+                float yEndF = dot(texRGB_B.SampleLevel(samp, (posB + 0.5) * invFull, 0).rgb, LUM);
+                float yEndB = dot(texRGB_A.SampleLevel(samp, (posA + 0.5) * invFull, 0).rgb, LUM);
+                float eF = abs(yA0 - yEndF);
+                float eB = abs(yB0 - yEndB);
+                float er = smoothstep(p4.x, p4.y, max(eF, eB));
+                float protect = st * er;
+                if (protect > 1e-4)
+                {
+                    outc = lerp(outc, lerp(cA0, cB0, t), protect);
+                }
+            }
+        }
+    }
     outRGBA[id.xy] = float4(saturate(outc), 1.0);
 }
 

@@ -44,6 +44,8 @@ pub struct InterpDiag {
     pub occlusion: bool,
     pub cas_level: u8,
     pub deband: u8,
+    /// FSR1 EASU 超分开关（仅放大场景生效）
+    pub fsr_easu: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1044,8 +1046,8 @@ fn prefs_summary(p: &Prefs, dump: &mut String) {
     );
     let _ = writeln!(
         dump,
-        "interp_on={} interp_quality={} interp_target={} interp_occlusion={} cas_level={} deband={}",
-        p.interp_on, p.interp_quality, p.interp_target, p.interp_occlusion, p.cas_level, p.deband
+        "interp_on={} interp_quality={} interp_target={} interp_occlusion={} cas_level={} deband={} fsr_easu={}",
+        p.interp_on, p.interp_quality, p.interp_target, p.interp_occlusion, p.cas_level, p.deband, p.fsr_easu
     );
     let _ = writeln!(
         dump,
@@ -1117,8 +1119,8 @@ fn runtime_summary(inp: &DiagInput) -> String {
     );
     let _ = writeln!(
         s,
-        "画面处理：CAS={} · 去色带={} · 音频 underruns={} ring_drops={}",
-        inp.interp.cas_level, inp.interp.deband, inp.playback.audio_underruns, inp.playback.audio_ring_drops
+        "画面处理：CAS={} · 去色带={} · FSR超分={} · 音频 underruns={} ring_drops={}",
+        inp.interp.cas_level, inp.interp.deband, inp.interp.fsr_easu, inp.playback.audio_underruns, inp.playback.audio_ring_drops
     );
     let ch_label = crate::updater::CHANNEL_LABELS
         .get(inp.update.channel as usize)
@@ -1439,7 +1441,7 @@ mod tests {
             max_panel_hz: 180.0,
             display_hz: 180.0,
             logged_in: false,
-            interp: InterpDiag { on: true, req_quality: 1, run_quality: 1, target_hz: 90.0, out_hz: 90.0, occlusion: true, cas_level: 1, deband: 1 },
+            interp: InterpDiag { on: true, req_quality: 1, run_quality: 1, target_hz: 90.0, out_hz: 90.0, occlusion: true, cas_level: 1, deband: 1, fsr_easu: true },
             playback: PlaybackDiag {
                 video: Some(VideoDiag { width: 1920, height: 1080, vcodec: "h264".into(), acodec: "aac".into(), hw_active: true, fps: 30.0, sample_rate: 44100 }),
                 audio_underruns: 2,

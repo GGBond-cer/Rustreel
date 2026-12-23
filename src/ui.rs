@@ -1045,6 +1045,20 @@ pub fn back_arrow_rect() -> (f32, f32, f32, f32) {
     (42.0, 42.0, 40.0, 38.0)
 }
 
+/// 沉浸式详情页顶栏左上交互控件（返回箭头 + 搜索胶囊）命中判定，含 6px 外扩（逻辑坐标）。
+/// 供 render.rs 的 WM_NCHITTEST 排除标题栏拖动区：这两个控件位于 y=42..80，上半部在
+/// TOP_H 内，若返回 HTCAPTION 真实鼠标点击会被系统当成拖窗而吞掉。
+pub fn immersive_topbar_client_at(lx: f32, ly: f32, cw: f32) -> bool {
+    if !immersive_layout_ctx() {
+        return false;
+    }
+    let pad = 6.0;
+    let hit = |r: (f32, f32, f32, f32)| {
+        lx >= r.0 - pad && lx <= r.0 + r.2 + pad && ly >= r.1 - pad && ly <= r.1 + r.3 + pad
+    };
+    hit(back_arrow_rect()) || hit(search_rect(cw, true))
+}
+
 pub fn drawer_rect(_cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     (0.0, 0.0, 196.0, ch.max(1.0))
 }
@@ -1380,6 +1394,8 @@ pub const ST_TOGGLE_REMEMBER_SETTINGS: u8 = 7;
 pub const ST_TOGGLE_AUTOCHECK: u8 = 8;
 pub const ST_TOGGLE_UPDATE_NOTIFY: u8 = 9;
 pub const ST_TOGGLE_WHATS_NEW: u8 = 10;
+/// FSR 超分开关（设置 → 播放与画质 → 画质增强）
+pub const ST_TOGGLE_FSR: u8 = 11;
 
 /// 按钮 id。
 pub const ST_BTN_CLEAR_ALL: u8 = 1;
@@ -1435,6 +1451,10 @@ pub const ST_PLAY_ROWS: [(&str, &str); 3] = [
     ("插帧目标", "按显示器刷新率选择；非整数倍时给出抖动提示"),
     ("插帧档位", "画质档耗时最高，核显或老显卡建议「性能」"),
 ];
+pub const ST_FSR_ROW: (&str, &str) = (
+    "FSR 超分",
+    "窗口大于片源时用 FSR1 EASU 放大替代 bicubic（默认开）；下采样仍走 bicubic",
+);
 pub const ST_CAS_ROW: (&str, &str) = (
     "CAS 锐化",
     "AMD FidelityFX 对比度自适应锐化，默认低档；关闭/低/中/高即时生效",
@@ -1621,6 +1641,8 @@ pub struct SettingsUi<'a> {
     pub target_choice: u8,
     pub cas_level: u8,
     pub deband: u8,
+    /// FSR1 EASU 超分开关（默认开；仅放大场景生效）
+    pub fsr_easu: bool,
     /// 下载画质模式：0=跟随当前播放 1=最高画质 2=最低画质
     pub download_quality: u8,
     pub target_opts: &'a [String],
@@ -1882,6 +1904,8 @@ content_h = y;
             }
             y += 4.0 * ST_ROW_H;
             y += ST_SEC_H;
+            st_push_toggle!(lay.elems, ST_TOGGLE_FSR, y, ST_ROW_H);
+            y += ST_ROW_H;
             st_push_dd!(lay.elems, ST_DD_CAS, y, ST_ROW_H);
             y += ST_ROW_H;
             st_push_dd!(lay.elems, ST_DD_DEBAND, y, ST_ROW_H);
@@ -11504,9 +11528,17 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 // 画质增强
                 sec(y, "画质增强");
                 let g2 = y + ST_SEC_H;
-                group(g2, 2.0 * ST_ROW_H, &[ST_ROW_H; 2]);
-                let c1 = g2;
-                let c2 = g2 + ST_ROW_H;
+                group(g2, 3.0 * ST_ROW_H, &[ST_ROW_H; 3]);
+                let c0 = g2;
+                let c1 = g2 + ST_ROW_H;
+                let c2 = g2 + 2.0 * ST_ROW_H;
+                row_text(c0, ST_ROW_H, ST_FSR_ROW.0, ST_FSR_ROW.1, 150.0, false, false);
+                if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_FSR)) {
+                    draw_toggle(r, s.fsr_easu, true);
+                } else {
+                    let tr = (right - 16.0 - ST_TOG_HIT_W, sy(c0) + (ST_ROW_H - ST_TOG_HIT_H) * 0.5, ST_TOG_HIT_W, ST_TOG_HIT_H);
+                    draw_toggle(tr, s.fsr_easu, false);
+                }
                 row_text(c1, ST_ROW_H, ST_CAS_ROW.0, ST_CAS_ROW.1, 150.0, false, false);
                 let cas_label = crate::prefs::cas_level_label(s.cas_level);
                 if let Some(r) = find(SettingsHit::Dropdown(ST_DD_CAS)) {
@@ -11521,7 +11553,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 } else {
                     draw_dd((right - 16.0 - ST_DD_W, sy(c2) + (ST_ROW_H - ST_DD_H) * 0.5, ST_DD_W, ST_DD_H), db_label, false, false);
                 }
-                y = g2 + 2.0 * ST_ROW_H;
+                y = g2 + 3.0 * ST_ROW_H;
 
                 // 视频下载
                 sec(y, "视频下载");
@@ -16236,7 +16268,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 2,
             interp_runtime_quality: 2, interp_occlusion: false, perf_hud: false, target_choice: 3,
-            cas_level: 0, deband: 0, download_quality: 0, target_opts: &opts, interp_out_text: "",
+            cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0, target_opts: &opts, interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
             update: SettingsUpdateUi::default(),
@@ -16246,6 +16278,7 @@ mod comment_layout_tests {
         assert_eq!(s.target_opts.get(settings_dd_selected(&s, ST_DD_TARGET)).map(String::as_str), Some("45 fps"));
 
         let lay = settings_layout(1440.0, 900.0, &s);
+        assert!(lay.elems.iter().any(|e| e.hit == SettingsHit::Toggle(ST_TOGGLE_FSR)), "播放页必须包含 FSR 超分开关命中区");
         let (_, mr) = lay.dropdown_menu.expect("下拉展开菜单矩形必须存在");
         assert!((mr.3 - (4.0 * 34.0 + 10.0)).abs() < 0.01, "4 项菜单高度应为 146，实际 {}", mr.3);
         for i in 0..4u8 {
@@ -16267,7 +16300,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
-            cas_level: 0, deband: 0, download_quality: 0, target_opts: &[], interp_out_text: "",
+            cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0, target_opts: &[], interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
             comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
@@ -16307,7 +16340,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 1,
             interp_runtime_quality: 1, interp_occlusion: true, perf_hud: false,
-            target_choice: 0, cas_level: 0, deband: 0, download_quality: 0,
+            target_choice: 0, cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0,
             target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
             font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
             font_group_collapsed: true, comment_avatar: 1, rail_item: 1,
@@ -16393,7 +16426,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
-            cas_level: 0, deband: 0, download_quality: 0, target_opts: &[], interp_out_text: "",
+            cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0, target_opts: &[], interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
             comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
@@ -16497,6 +16530,39 @@ mod works_top_icon_tests {
             let (qx, qy) = center(search_rect_ex(cw, logged_in, false));
             assert_eq!(immersive_top_account_msg_hit(cw, qx, qy, comments_open, logged_in, false), None);
         }
+    }
+}
+
+#[cfg(test)]
+mod immersive_topbar_hittest_tests {
+    use super::*;
+
+    // v1.1.7：沉浸式详情页左上的返回箭头与搜索胶囊整个外接框（含 6px 外扩）都必须返回 true
+    // （WM_NCHITTEST 走 HTCLIENT），否则 y<TOP_H 的上半部会被当成标题栏拖动吞掉点击。
+    #[test]
+    fn immersive_topbar_client_at_covers_whole_back_arrow_and_search_pill() {
+        set_immersive_layout(true);
+        let cw = 1554.0;
+        let (bx, by, bw, bh) = back_arrow_rect();
+        for iy in 0..=(bh as i32 + 12) {
+            for ix in 0..=(bw as i32 + 12) {
+                let lx = bx - 6.0 + ix as f32;
+                let ly = by - 6.0 + iy as f32;
+                assert!(immersive_topbar_client_at(lx, ly, cw), "back({lx},{ly})");
+            }
+        }
+        let (qx, qy, qw, qh) = search_rect(cw, true);
+        for iy in 0..=(qh as i32 + 12) {
+            for ix in 0..=(qw as i32 + 12) {
+                let lx = qx - 6.0 + ix as f32;
+                let ly = qy - 6.0 + iy as f32;
+                assert!(immersive_topbar_client_at(lx, ly, cw), "search({lx},{ly})");
+            }
+        }
+        // 顶栏空白拖动区仍归标题栏；非沉浸布局不扩展排除区。
+        assert!(!immersive_topbar_client_at(qx + qw + 40.0, 30.0, cw));
+        set_immersive_layout(false);
+        assert!(!immersive_topbar_client_at(bx + 20.0, by + 10.0, cw));
     }
 }
 

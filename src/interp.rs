@@ -1643,8 +1643,11 @@ impl Interp {
         cb[10] = envf("RUSTDY_SYN_SHARP_POW", 2.5);   // p2.z
         cb[11] = envf("RUSTDY_SYN_WARP_MODE", 0.0);   // p2.w (0=Catmull-Rom, 1=bilinear)
         cb[12] = envf("RUSTDY_SYN_CDIFF_K", 0.90);    // p3.x 轨迹一致性回退强度 k（v1.1.5 配合 Load 端点采样定稿 0.90）
-        cb[13] = envf("RUSTDY_SYN_STATIC_LO", 0.012); // p3.y
-        cb[14] = envf("RUSTDY_SYN_STATIC_HI", 0.045); // p3.z
+        cb[13] = envf("RUSTDY_SYN_STATIC_LO", 0.03);  // p3.y 静态覆盖层原位/邻域差低阈值
+        cb[14] = envf("RUSTDY_SYN_STATIC_HI", 0.10);  // p3.z 静态覆盖层原位/邻域差高阈值
+        // p4.x/p4.y（cb[16]/cb[17]）：静态覆盖层的光流端点解释残差阈值（双线性采样，默认 0.06~0.16）
+        cb[16] = envf("RUSTDY_SYN_OVL_LO", 0.06);     // p4.x
+        cb[17] = envf("RUSTDY_SYN_OVL_HI", 0.16);     // p4.y
         // p3.w（cb[15]）：抗重采样模糊的光滑相位聚拢系数（默认 0.07，0 关闭相位聚拢；clamp 上限 0.15 保证严格单调不折叠）
         cb[15] = envf("RUSTDY_SYN_PHASE_A", 0.07);
         self.update_cb(ctx, cb)?;
