@@ -13822,8 +13822,10 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 self.fill_rr(tx, ty, 28.0, 16.0, 8.0, &track);
                 let kx = if on { tx + 20.0 } else { tx + 8.0 };
                 self.fill_circle(kx, ty + 8.0, 5.6, &self.pal.text);
-                // 1.0.25: 22px clipped the right side of 2-char CJK labels (连播/清屏); give 28px.
-                self.text(label, 13.0, 400, 0, 1, false, rx + 34.0, l.bar_y, 28.0, CTRL_H, col);
+                // 1.0.25: 22px clipped the right side of 2-char CJK labels (连播/清屏); 字号放大档位下固定宽度仍会裁切，
+                // 改为按当前 font_scale 实测文本宽度自适应（1.32 档 2 字约 34.3px）。
+                let label_w = est_text_w(label, 13.0) + 6.0;
+                self.text(label, 13.0, 400, 0, 1, false, rx + 31.0, l.bar_y, label_w, CTRL_H, col);
             };
             draw_toggle(l.auto.0, model.auto_next, "连播", if model.auto_next { &self.pal.text } else { &self.pal.sub });
             draw_toggle(l.clear.0, model.clear_screen, "清屏", if model.clear_screen { &self.pal.text } else { &self.pal.sub });
