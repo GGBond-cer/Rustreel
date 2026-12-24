@@ -8548,6 +8548,18 @@ impl Ui {
         let _ = self.ctx.FillRectangle(&r, b);
     }
 
+    /// 底部平滑渐变压暗：复用主舞台的三停靠线性渐变（0 → 0.18 → 0.72），
+    /// 单次填充即可得到连续过渡，避免多层半透明矩形叠色留下阶梯硬边（波浪形蒙版）。
+    unsafe fn fill_bottom_scrim(&self, x: f32, w: f32, top: f32, bottom: f32) {
+        if w <= 0.0 || bottom <= top + 1.0 {
+            return;
+        }
+        self.pal.scrim.SetStartPoint(d2dc::D2D_POINT_2F { x, y: top });
+        self.pal.scrim.SetEndPoint(d2dc::D2D_POINT_2F { x, y: bottom });
+        let r = d2dc::D2D_RECT_F { left: x, top, right: x + w, bottom };
+        let _ = self.ctx.FillRectangle(&r, &self.pal.scrim);
+    }
+
     unsafe fn fill_rr(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, b: &d2d::ID2D1SolidColorBrush) {
         if w <= 0.0 || h <= 0.0 {
             return;
@@ -9153,11 +9165,8 @@ impl Ui {
         if fp.active && !fp.media_loading && fp.live_preview {
             // P1-2：直播预览卡——9:16 直播画面（底层渲染）+ 左下直播信息 + 居中进直播间胶囊 + 精简控制条。
             let ll = follow_live_ctrl_layout(cw, ch, theater);
-            let bar_top = ll.bar.1 - 112.0;
-            for (i, a) in [0.06f32, 0.12, 0.20, 0.30, 0.42, 0.50].iter().enumerate() {
-                let bh = 132.0 / 6.0;
-                self.fill_r(px, bar_top + i as f32 * bh, pw, bh + 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, *a));
-            }
+            // 底部平滑渐变压暗（单次线性渐变，无分层硬边）
+            self.fill_bottom_scrim(px, pw, (py + ph - 180.0).max(py), py + ph);
             // 左下：直播中角标 + 主播名 + 直播文案
             let bx = px + 18.0;
             let badge_y = ll.bar.1 - 96.0;
@@ -9182,8 +9191,7 @@ impl Ui {
             }
             let et = fit_text("点击或按 B 进入直播间", er.2 - 46.0, 13.5);
             self.text(&et, 13.5, 500, 0, 1, false, er.0 + 38.0, er.1, er.2 - 46.0, er.3, &self.pal.text);
-            // 精简控制条背景
-            self.fill_r(ll.bar.0, ll.bar.1, ll.bar.2, ll.bar.3, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.32));
+            // 精简控制条（背景已由底部渐变承接，不再单独铺硬边底色）
             // 暂停 / 继续
             if in_r(ll.pause) {
                 self.fill_circle(ll.pause.0 + 17.0, ll.pause.1 + 17.0, 15.0, &self.pal.hover);
@@ -9231,14 +9239,8 @@ impl Ui {
             }
         }
         if fp.active && !fp.media_loading && !fp.live_preview {
-            // 底部渐变压暗（分层近似渐变）
-            let bar_top = l.bar.1 - 84.0;
-            let bb = solid(&self.ctx, 0.0, 0.0, 0.0, 1.0);
-            let _ = bb;
-            for (i, a) in [0.10f32, 0.16, 0.24, 0.34, 0.46].iter().enumerate() {
-                let bh = 96.0 / 5.0;
-                self.fill_r(px, bar_top + i as f32 * bh, pw, bh + 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, *a));
-            }
+            // 底部平滑渐变压暗（单次线性渐变，无分层硬边）
+            self.fill_bottom_scrim(px, pw, (py + ph - 180.0).max(py), py + ph);
             // 标题 + 作者（清屏时隐藏）
             if !model.clear_screen {
                 let tx = px + 18.0;
@@ -9264,8 +9266,7 @@ impl Ui {
             }
             let kx = gx + gw * frac;
             self.fill_circle(kx, gy + gh * 0.5, if hot_prog { 6.0 } else { 4.6 }, &self.pal.text);
-            // 底部控制条背景
-            self.fill_r(l.bar.0, l.bar.1, l.bar.2, l.bar.3, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.25));
+            // 底部控制条（背景已由底部渐变承接，不再单独铺硬边底色）
             // 播放/暂停
             if in_r(l.play) {
                 self.fill_circle(l.play.0 + 15.0, l.play.1 + 17.0, 14.0, &self.pal.hover);
