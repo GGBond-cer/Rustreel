@@ -5338,6 +5338,8 @@ struct Shell {
     last_ui_has_video: Option<bool>,
     /// 上一帧是否在画 Rustreel 启动页（用于启动页 ↔ 主界面切换时强制重建静态层缓存）。
     last_splash: Option<bool>,
+    /// 启动页是否已结束：启动页只属于冷启动，运行期切页/退出直播间/加载视频时不得再次显示。
+    splash_done: bool,
 }
 
 fn now_ms() -> u64 {
@@ -23048,10 +23050,17 @@ unsafe fn submit_search(&mut self) {
             || self.mine.open
             || self.browse_page_kind() != ui::BROWSE_NONE;
         let splash_loading = self.s.is_none() && self.current.is_none() && self.feed_error.is_none() && !static_page_ctx;
-        let splash_now = (splash_hold || splash_loading)
+        // 启动页只允许在冷启动阶段出现；一旦离开启动页就永久标记 splash_done。
+        // 否则运行期离开直播间 / 直播广场切回推荐 / 退出浏览页时，新旧播放会话交替空窗
+        // （s 与 current 短暂同时为 None）会误命中 splash_loading，闪回启动页艺术字。
+        let splash_now = !self.splash_done
+            && (splash_hold || splash_loading)
             && !self.settings_open
             && !self.help_open
             && !self.login_ui.modal;
+        if !splash_now {
+            self.splash_done = true;
+        }
         // P0：「我的」页资料头 + 过滤排序后的网格数据 + 加载状态机
         let mine_indices: Vec<usize> = if self.mine.open { self.mine_filtered_indices() } else { Vec::new() };
         let mine_view_items: Vec<ui::MineItemUi> = mine_indices
@@ -27929,6 +27938,7 @@ pub fn cmd_shell(
             live_return: None,
             last_ui_has_video: None,
             last_splash: None,
+            splash_done: false,
         };
         if kv.contains_key("--volume") {
             shell.volume = shell.opts.volume;
