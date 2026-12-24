@@ -2043,7 +2043,12 @@ impl VideoItem {
             live_room_id: v.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             live_online: v.get("live_online").and_then(|x| x.as_u64()).unwrap_or(0),
             live_quality_name: v.get("live_quality_name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            live_quality_id: v.get("live_quality_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            live_quality_id: v
+                .get("live_quality_id")
+                .or_else(|| v.get("live_quality"))
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .to_string(),
             live_tiers: v
                 .get("live_tiers")
                 .and_then(|x| x.as_array())
@@ -4217,6 +4222,8 @@ struct FollowPageState {
 struct LiveChatLine {
     user: String,
     text: String,
+    /// true = 「昵称 来了」进场消息（可在侧栏底部开关一键屏蔽）
+    enter: bool,
 }
 
 /// D19：直播间全宽沉浸页状态（弹幕 WS 子线程 + 在线观众榜单 + 输入/面板）。
@@ -4891,6 +4898,8 @@ struct Shell {
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏）当前是否显示：
     /// 对齐官方「无操作约 6 秒淡出、移动鼠标重现」，由 tick_anims 按 last_activity 维护。
     live_ctl_show: bool,
+    /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（持久化到 prefs）。
+    live_hide_enter: bool,
     /// v1.0.72 U07g：从「我的关注」未开播用户进入的主页目标。
     profile_user: Option<ProfileUser>,
     /// v1.0.72 U08：搜索「用户」页签结果与分页状态。
@@ -8272,8 +8281,12 @@ fn request_feed_more(&mut self, force: bool) {
         let prev_idx = self.current;
         let mut preserved_old: Option<HeldFrame> = None;
         let mut reap_frames: Vec<Vp> = Vec::new();
+        // 直播（含广场预览 / 关注页预览 / 清晰度切换）不走 300ms 滑动转场：直播 FLV 首帧 PTS 常
+        // 超过 500ms，starting_slide 不会触发 → slide_prev_held 永不清除 → 音频一直被保持暂停
+        // （表现为进入直播间有画面但没声音）。直播切换直接丢弃旧帧并立即恢复音频。
+        let live_switch = self.videos.get(pend.idx).map(|v| v.is_live).unwrap_or(false);
         if let Some(h) = self.held.take() {
-            if pend.kind == OpenKind::Switch && !h.snap && !h.frm.is_null() {
+            if pend.kind == OpenKind::Switch && !live_switch && !h.snap && !h.frm.is_null() {
                 preserved_old = Some(h);
             } else if !h.snap && !h.frm.is_null() {
                 reap_frames.push(h.frm);
@@ -16807,8 +16820,25 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             a.set_paused(true);
         }
         self.paused = true;
+        let need_detail = item.as_ref().map(|v| v.default_play_url.is_empty() || v.live_tiers.len() < 2).unwrap_or(true);
         match item.filter(|v| !v.default_play_url.is_empty()) {
-            Some(it) => self.open_live_item(it),
+            Some(it) => {
+                self.open_live_item(it);
+                // 直播广场卡片 / 推荐卡片的房间流只有「流畅 360P/240P」预览单档，先播预览，
+                // 再后台补拉一次完整房间详情拿到全部清晰度档位；回包后 poll_live_room 会覆盖槽位并切到最高画质。
+                if need_detail && !room_id_for_state.is_empty() {
+                    let (tx, rx) = mpsc::channel();
+                    if self
+                        .cmd_tx
+                        .send(FeedCmd::FetchLiveRoom { room_id: room_id_for_state.clone(), reply: tx })
+                        .is_ok()
+                    {
+                        if let Some(l) = self.live_room.as_mut() {
+                            l.room_rx = Some(rx);
+                        }
+                    }
+                }
+            }
             None => {
                 if room_id_for_state.is_empty() {
                     if let Some(l) = self.live_room.as_mut() {
@@ -16847,7 +16877,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
         let idx = match self.videos.iter().position(|v| v.aweme_id == aid) {
-            Some(p) => p,
+            Some(p) => {
+                // 直播间每次进入（或详情刷新）都用最新房间流覆盖旧槽位：一是不沿用上次手动选的
+                // 清晰度（确保默认回到最高画质「原画」），二是避免复用已过期的拉流地址。
+                self.videos[p] = item;
+                p
+            }
             None => {
                 self.videos.push(item);
                 self.seen.insert(aid);
@@ -17048,7 +17083,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.open_live_item(item);
                     } else if let Some(l) = self.live_room.as_mut() {
                         l.loading = false;
-                        l.error = Some("直播间暂无可用视频流".into());
+                        // 已经在播预览流（广场卡片秒开）时，详情回包异常不遮错误页，保持当前播放。
+                        if self.current.is_none() {
+                            l.error = Some("直播间暂无可用视频流".into());
+                        }
                     }
                 }
                 Err(e) => {
@@ -17056,7 +17094,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     crate::logln!("[live] room detail failed: {}", trunc);
                     if let Some(l) = self.live_room.as_mut() {
                         l.loading = false;
-                        l.error = Some(format!("直播间加载失败：{}", e.chars().take(40).collect::<String>()));
+                        if self.current.is_none() {
+                            l.error = Some(format!("直播间加载失败：{}", e.chars().take(40).collect::<String>()));
+                        }
                     }
                 }
             }
@@ -17162,7 +17202,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     Ok(_) => {
                         ok = true;
                         if !text.is_empty() {
-                            l.chats.push_back(LiveChatLine { user: "我".into(), text: text.clone() });
+                            l.chats.push_back(LiveChatLine { user: "我".into(), text: text.clone(), enter: false });
                             while l.chats.len() > 40 {
                                 l.chats.pop_front();
                             }
@@ -17236,6 +17276,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         let mut dirty = false;
         let mut chat_n = 0usize;
+        let hide_enter = self.live_hide_enter;
         if let Some(l) = self.live_room.as_mut() {
             for ev in events {
                 match ev {
@@ -17244,7 +17285,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             continue;
                         }
                         chat_n += 1;
-                        l.chats.push_back(LiveChatLine { user: if user.is_empty() { "观众".into() } else { user }, text });
+                        l.chats.push_back(LiveChatLine { user: if user.is_empty() { "观众".into() } else { user }, text, enter: false });
                         while l.chats.len() > 40 {
                             l.chats.pop_front();
                         }
@@ -17256,12 +17297,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             l.online = count;
                             dirty = true;
                         }
-                        // 对齐官方：观众进场在消息流里显示「昵称 来了」（连续同一人只保留一条）
+                        // 对齐官方：观众进场在消息流里显示「昵称 来了」（连续同一人只保留一条）。
+                        // 开启「屏蔽『来了』」后不再把进场消息写入聊天流，避免占满 40 条上限挤掉真实评论。
                         let u = user.trim().to_string();
-                        if !u.is_empty() {
+                        if !hide_enter && !u.is_empty() {
                             let dup = l.chats.back().map(|c| c.user == u && c.text == "来了").unwrap_or(false);
                             if !dup {
-                                l.chats.push_back(LiveChatLine { user: u, text: "来了".into() });
+                                l.chats.push_back(LiveChatLine { user: u, text: "来了".into(), enter: true });
                                 while l.chats.len() > 40 {
                                     l.chats.pop_front();
                                 }
@@ -20640,6 +20682,14 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"live_panel_tab\",\"tab\":{}", self.live_room.as_ref().map(|l| l.panel_tab).unwrap_or(0)));
                         }
+                        ui::UiHit::LiveHideEnter => {
+                            self.live_hide_enter = !self.live_hide_enter;
+                            self.ui_dirty = true;
+                            self.save_prefs();
+                            let on = self.live_hide_enter;
+                            self.toast_msg(if on { "已屏蔽「来了」进场消息" } else { "已恢复显示进场消息" });
+                            self.log_ctl(&format!("\"ev\":\"live_hide_enter\",\"on\":{}", on));
+                        }
                         ui::UiHit::LiveInput => {
                             if let Some(l) = self.live_room.as_mut() {
                                 l.input_focus = true;
@@ -22575,10 +22625,17 @@ unsafe fn submit_search(&mut self) {
             live_nick: follow_live_nick_owned.as_str(),
             live_desc: follow_live_desc_owned.as_str(),
         };
+        let hide_enter = self.live_hide_enter;
         let live_chats_ui: Vec<ui::LiveChatUi> = self
             .live_room
             .as_ref()
-            .map(|l| l.chats.iter().map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() }).collect())
+            .map(|l| {
+                l.chats
+                    .iter()
+                    .filter(|c| !(hide_enter && c.enter))
+                    .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
+                    .collect()
+            })
             .unwrap_or_default();
         // v1.0.85 U07f：按当前 Tab 组织榜单行——
         //   全部：贡献榜 ranks（WS 推送，含财富等级）
@@ -22730,6 +22787,7 @@ unsafe fn submit_search(&mut self) {
                 share_qr: lr.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
                 share_url: live_share_url_owned.as_str(),
                 ctl_show: self.live_ctl_show,
+                hide_enter: self.live_hide_enter,
             }
         } else {
             ui::LiveRoomUi {
@@ -22766,6 +22824,7 @@ unsafe fn submit_search(&mut self) {
                 share_qr: None,
                 share_url: "",
                 ctl_show: true,
+                hide_enter: false,
             }
         };
         let settings_cap_choice = crate::prefs::cache_cap_choice(self.cache_cap_mb);
@@ -23459,6 +23518,7 @@ unsafe fn submit_search(&mut self) {
                 .min((updater::ACCEL_PROXIES.len() - 1) as u8),
             update_last_check: self.upd_last_check,
             last_run_version: updater::current_version().text(),
+            live_hide_enter: self.live_hide_enter,
         }
     }
 
@@ -27353,6 +27413,7 @@ pub fn cmd_shell(
         comment_mentions: Vec::new(),
         live_quality_menu_open: false,
         live_ctl_show: true,
+        live_hide_enter: prefs0.live_hide_enter,
         profile_user: None,
         search_users: Vec::new(),
         search_users_offset: 0,

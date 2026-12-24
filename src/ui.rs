@@ -13,6 +13,9 @@ thread_local! {
     /// true = official immersive layout (secondary video-detail page / full-height top-left search),
     /// false = legacy main layout (left nav + centered top search) and other browse pages.
     static IMMERSIVE_LAYOUT: Cell<bool> = const { Cell::new(false) };
+    /// 直播间顶栏状态位：bit0=直播间打开、bit1=右侧侧栏展开、bit2=已关注。
+    /// WM_NCHITTEST 用它判断顶栏哪些区域是控件、必须留在客户区（否则会被 HTCAPTION 吞掉点击）。
+    static LIVE_CHROME: Cell<u8> = const { Cell::new(0) };
 }
 
 /// 1.0.36: select legacy main layout vs immersive secondary-page layout for geometry helpers.
@@ -22,6 +25,21 @@ pub fn set_immersive_layout(v: bool) {
 
 pub fn immersive_layout_ctx() -> bool {
     IMMERSIVE_LAYOUT.with(|c| c.get())
+}
+
+/// 同步直播间顶栏状态位（hit_test / draw 每帧写入，WM_NCHITTEST 同线程读取）。
+pub fn set_live_chrome(open: bool, panel_open: bool, followed: bool) {
+    let mut v = 0u8;
+    if open {
+        v |= 1;
+    }
+    if panel_open {
+        v |= 2;
+    }
+    if followed {
+        v |= 4;
+    }
+    LIVE_CHROME.with(|c| c.set(v));
 }
 
 static UI_PROF_STATIC_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -443,6 +461,8 @@ pub struct LiveRoomUi<'a> {
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏、右侧切换直播胶囊）是否显示：
     /// 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」，顶栏与侧栏常驻。
     pub ctl_show: bool,
+    /// 侧栏底部「屏蔽『来了』进场消息」开关是否开启
+    pub hide_enter: bool,
 }
 
 pub struct UiModel<'a> {
@@ -1055,6 +1075,8 @@ pub enum UiHit {
     LiveMore,
     LivePanelToggle,
     LivePanelTab(usize),
+    /// 直播间侧栏底部：屏蔽「昵称 来了」进场消息开关
+    LiveHideEnter,
     LiveInput,
     LiveSend,
     LiveUp,
@@ -5138,19 +5160,23 @@ pub fn live_video_right(cw: f32) -> f32 {
 pub fn live_right_limit(cw: f32, panel_open: bool) -> f32 {
     live_video_right_ex(cw, panel_open)
 }
+/// 左上返回键（2560 宽设计稿）：24..76。
 pub fn live_back_rect(cw: f32) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     (24.0 * k, 18.0 * k, 52.0 * k, 52.0 * k)
 }
+/// 主播信息玻璃胶囊基准 x（2560 宽设计稿）：返回键右缘 76 之后留 12px 玻璃间隔，
+/// 胶囊从 88 起；头像圆左缘 102，与返回键净距 26px，不再贴在一起。
+pub const LIVE_ANCHOR_X: f32 = 88.0;
 /// 左上主播信息玻璃胶囊（头像 + 昵称/点赞 + 加粉丝团 + 加会员 + 「…」）。
 pub fn live_anchor_capsule_rect(cw: f32) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
-    (62.0 * k, 14.0 * k, 412.0 * k, 58.0 * k)
+    (LIVE_ANCHOR_X * k, 14.0 * k, 412.0 * k, 58.0 * k)
 }
 /// 「…」更多（分享）：已关注时排在「加粉丝团 + 加会员」右侧；未关注时紧挨「关注」按钮。
 pub fn live_more_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
-    let x = if followed { 438.0 } else { 334.0 } * k;
+    let x = if followed { LIVE_ANCHOR_X + 376.0 } else { LIVE_ANCHOR_X + 272.0 } * k;
     (x, 25.0 * k, 36.0 * k, 36.0 * k)
 }
 pub fn live_more_rect(cw: f32) -> (f32, f32, f32, f32) {
@@ -5159,26 +5185,32 @@ pub fn live_more_rect(cw: f32) -> (f32, f32, f32, f32) {
 /// 「加会员」棕金胶囊（仅已关注时展示）。
 pub fn live_member_pill_rect(cw: f32) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
-    (348.0 * k, 24.0 * k, 88.0 * k, 38.0 * k)
+    ((LIVE_ANCHOR_X + 286.0) * k, 24.0 * k, 88.0 * k, 38.0 * k)
 }
 /// 主播昵称右侧的关注胶囊：未关注 = 粉色「关注 +」；已关注 = 金色「加粉丝团」。
 pub fn live_follow_pill_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     if followed {
-        (224.0 * k, 24.0 * k, 118.0 * k, 38.0 * k)
+        ((LIVE_ANCHOR_X + 162.0) * k, 24.0 * k, 118.0 * k, 38.0 * k)
     } else {
-        (224.0 * k, 25.0 * k, 98.0 * k, 36.0 * k)
+        ((LIVE_ANCHOR_X + 162.0) * k, 25.0 * k, 98.0 * k, 36.0 * k)
     }
 }
 /// 兼容旧签名（默认已关注态胶囊）。
 pub fn live_follow_pill_rect(cw: f32, _nickname: &str) -> (f32, f32, f32, f32) {
     live_follow_pill_rect_ex(cw, true)
 }
-/// 侧栏展开态：标题行最左的「折叠侧栏」按钮命中区。
+/// 侧栏展开态：标题行最左的「折叠侧栏」按钮命中区（36×36，图标≡+→，标题从 px+56 起）。
 pub fn live_panel_toggle_rect(cw: f32) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     let (px, _, _, _) = live_panel_rect(cw, 100.0);
-    (px + 12.0 * k, 10.0 * k, 46.0 * k, 36.0 * k)
+    (px + 12.0 * k, 10.0 * k, 36.0 * k, 36.0 * k)
+}
+/// 侧栏展开态标题文字起始 x（在折叠按钮右缘 px+48 后留 8px 间距，图标右缘 px+38.5）。
+pub fn live_panel_head_x(cw: f32) -> f32 {
+    let k = live_k(cw);
+    let (px, _, _, _) = live_panel_rect(cw, 100.0);
+    px + 56.0 * k
 }
 /// 侧栏折叠态：右上角「展开侧栏 + Top3 头像 + 在线人数」胶囊（让出右上角窗口按钮）。
 pub fn live_panel_expand_rect(cw: f32) -> (f32, f32, f32, f32) {
@@ -5190,6 +5222,34 @@ pub fn live_panel_expand_rect(cw: f32) -> (f32, f32, f32, f32) {
 pub fn live_panel_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let w = live_panel_w(cw);
     ((cw - w).max(0.0), 0.0, w, ch)
+}
+/// 直播间顶栏交互控件命中判定（含 6px 外扩）。供 render.rs 的 WM_NCHITTEST 排除标题栏拖动区：
+/// 直播间左上「返回 + 主播胶囊」与右上「侧栏折叠按钮 / 折叠态展开胶囊」都落在 y<TOP_H 内，
+/// 若不排除会被系统当成 HTCAPTION 拖窗吞掉真实鼠标点击（表现为悬停正常但点击无响应）。
+pub fn live_room_topbar_client_at(lx: f32, ly: f32, cw: f32) -> bool {
+    let st = LIVE_CHROME.with(|c| c.get());
+    if st & 1 == 0 {
+        return false;
+    }
+    let pad = 6.0;
+    let hit = |r: (f32, f32, f32, f32)| {
+        lx >= r.0 - pad && lx <= r.0 + r.2 + pad && ly >= r.1 - pad && ly <= r.1 + r.3 + pad
+    };
+    // 左上：返回键 + 主播信息胶囊（关注/粉丝团/会员/更多）
+    if hit(live_back_rect(cw)) || hit(live_anchor_capsule_rect(cw)) {
+        return true;
+    }
+    if st & 2 != 0 {
+        // 展开态：侧栏标题行整行（折叠按钮、在线观众标题）都留在客户区
+        let (px, _, _, _) = live_panel_rect(cw, 100.0);
+        if lx >= px - pad {
+            return true;
+        }
+    } else if hit(live_panel_expand_rect(cw)) {
+        // 折叠态：右上角展开胶囊
+        return true;
+    }
+    false
 }
 /// 侧栏顶部浅色圆角块高度（在线观众标题 + 三 Tab + Top3 席位）。
 pub const LIVE_TOP_BLOCK_H: f32 = 295.0;
@@ -5215,6 +5275,13 @@ pub fn live_rank_seat_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     let (px, _, pw, _) = live_panel_rect(cw, 100.0);
     (px + 8.0 * k, 118.0 * k + i as f32 * 59.5 * k, pw - 16.0 * k, 59.5 * k)
+}
+/// 侧栏底部「屏蔽『来了』进场消息」开关行（紧贴输入框上方）。
+pub fn live_hide_enter_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let (px, _, pw, _) = live_panel_rect(cw, ch);
+    let (_, iy, _, _) = live_input_rect(cw, ch);
+    (px + 10.0 * k, (iy - 38.0 * k).max(0.0), (pw - 20.0 * k).max(80.0), 32.0 * k)
 }
 /// 侧栏底部输入框「与大家互动一下…」。
 pub fn live_input_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
@@ -5267,7 +5334,8 @@ pub fn live_ctl_row(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> LiveCtlRo
     let vol = (pip.0 - step, y, sz, sz);
     let gift = (vol.0 - step, y, sz, sz);
     let dm = (gift.0 - step, y, sz, sz);
-    let qw = (est_text_w(qtxt, 16.0 * k) + 36.0 * k).max(56.0 * k);
+    // 清晰度胶囊：文案 + 右侧下拉箭头（12k），左右各留 12k 内边距；无多档时箭头不画但宽度不变。
+    let qw = (est_text_w(qtxt, 16.0 * k) + 48.0 * k).max(68.0 * k);
     let qual = (dm.0 - 4.0 * k - qw, y, qw, sz);
     LiveCtlRow { qual, dm, gift, vol, pip, webfs, fs }
 }
@@ -5448,7 +5516,8 @@ fn live_room_sub_text(lr: &LiveRoomUi) -> String {
 /// 清晰度下拉：锚定在右下「原画」按钮上方展开。
 pub fn live_quality_menu_rect(cw: f32, pill: (f32, f32, f32, f32), count: usize, panel_open: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
-    let w = pill.2.max(128.0 * k);
+    // 菜单至少 172k 宽，保证「蓝光 1080P60」「超清 720P60」等最长档位名完整展示不省略。
+    let w = pill.2.max(172.0 * k);
     let h = count as f32 * 40.0 * k + 8.0 * k;
     let x = pill.0.min((live_video_right_ex(cw, panel_open) - w - 8.0 * k).max(8.0));
     (x, (pill.1 - 6.0 * k - h).max(8.0), w, h)
@@ -5565,6 +5634,9 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
                 if in_r(live_tab_rect(cw, i)) {
                     return UiHit::LivePanelTab(i);
                 }
+            }
+            if in_r(live_hide_enter_rect(cw, ch)) {
+                return UiHit::LiveHideEnter;
             }
             if in_r(live_input_rect(cw, ch)) {
                 if in_r(live_send_rect(cw, ch)) {
@@ -6215,6 +6287,7 @@ pub fn comment_hit_ctx<'a>(model: &'a UiModel<'a>) -> CommentHitCtx<'a> {
 pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     // Geometry helpers that only receive `fullscreen` read the active layout mode from TLS.
     set_immersive_layout(model.immersive);
+    set_live_chrome(model.live_room_open, model.live_panel_open, model.live_followed);
     let in_r = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
     let sp = model.browse_page == BROWSE_SEARCH;
     // 左导航布局唯一判据：隐藏状态下不响应导航命中，也不弹「关注直播」浮层。
@@ -8421,6 +8494,7 @@ impl Ui {
 
     pub unsafe fn draw(&mut self, model: &UiModel, cw: f32, ch: f32, redraw_cache: bool) {
         set_immersive_layout(model.immersive);
+        set_live_chrome(model.live_room.open, model.live_room.panel_open, model.live_room.followed);
         if self.comp_bmp.is_none() || self.comp_srv.is_none() {
             return;
         }
@@ -9538,7 +9612,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx - chw * 0.55, y: bcy }, d2dc::D2D_POINT_2F { x: bcx + chw * 0.45, y: bcy + chw }, &self.pal.text, 2.4 * k, &st);
         let cap = live_anchor_capsule_rect(cw);
         self.fill_rr(cap.0, cap.1, cap.2, cap.3, cap.3 * 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.30));
-        let acx = 100.0 * k;
+        let acx = (LIVE_ANCHOR_X + 38.0) * k;
         let acy = 43.0 * k;
         self.fill_circle(acx, acy, 24.0 * k, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.34));
         if !(lr.avatar.is_empty() || self.draw_avatar_url(lr.avatar, acx, acy, 22.0 * k)) {
@@ -9546,9 +9620,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
         self.stroke_circle(acx, acy, 23.2 * k, 2.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.90));
         let nk = fit_text(lr.nickname, 96.0 * k, 19.0 * k);
-        self.text(&nk, 19.0 * k, 600, 0, 1, false, 132.0 * k, 16.0 * k, 96.0 * k, 28.0 * k, &self.pal.text);
+        self.text(&nk, 19.0 * k, 600, 0, 1, false, (LIVE_ANCHOR_X + 70.0) * k, 16.0 * k, 96.0 * k, 28.0 * k, &self.pal.text);
         let sub = fit_text(&live_room_sub_text(lr), 98.0 * k, 13.0 * k);
-        self.text(&sub, 13.0 * k, 400, 0, 1, false, 132.0 * k, 44.0 * k, 98.0 * k, 20.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.60));
+        self.text(&sub, 13.0 * k, 400, 0, 1, false, (LIVE_ANCHOR_X + 70.0) * k, 44.0 * k, 98.0 * k, 20.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.60));
         // 关注胶囊：未关注 = 粉色「关注 +」；已关注 = 金色「加粉丝团」+「加会员」（对齐官方两态）
         let fpr = live_follow_pill_rect_ex(cw, lr.followed);
         let f_hot = in_r(fpr);
@@ -9656,9 +9730,22 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             if q_hot {
                 self.fill_rr(row.qual.0 + 2.0 * k, row.qual.1 + 5.0 * k, row.qual.2 - 4.0 * k, row.qual.3 - 10.0 * k, 10.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.16));
             }
-            let qf = fit_text(&qtxt, row.qual.2 - 16.0 * k, 16.0 * k);
-            self.text(&qf, 16.0 * k, 600, 1, 1, false, row.qual.0, row.qual.1, row.qual.2, row.qual.3, &self.pal.text);
-            // 清晰度下拉（锚定在「原画」按钮上方）
+            // 清晰度文案 + 右侧下拉小箭头（多档可选时显示；菜单展开时箭头朝上，参考 dy-live 清晰度按钮）
+            let q_multi = lr.quality_opts.len() > 1;
+            let qf = fit_text(&qtxt, row.qual.2 - (if q_multi { 32.0 } else { 20.0 }) * k, 16.0 * k);
+            let qtw = est_text_w(&qf, 16.0 * k);
+            let q_cw = qtw + if q_multi { 14.0 * k } else { 0.0 };
+            let q_x0 = row.qual.0 + ((row.qual.2 - q_cw) * 0.5).max(0.0);
+            self.text(&qf, 16.0 * k, 600, 0, 1, false, q_x0, row.qual.1, qtw + 4.0 * k, row.qual.3, &self.pal.text);
+            if q_multi {
+                let ax = q_x0 + qtw + 4.5 * k;
+                let acy = row.qual.1 + row.qual.3 * 0.5;
+                let acol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.86);
+                let (dy0, dy1) = if lr.quality_menu_open { (1.8 * k, -1.8 * k) } else { (-1.8 * k, 1.8 * k) };
+                let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ax, y: acy + dy0 }, d2dc::D2D_POINT_2F { x: ax + 4.5 * k, y: acy + dy1 }, &acol, 1.8 * k, &st);
+                let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ax + 4.5 * k, y: acy + dy1 }, d2dc::D2D_POINT_2F { x: ax + 9.0 * k, y: acy + dy0 }, &acol, 1.8 * k, &st);
+            }
+            // 清晰度下拉（锚定在右下清晰度胶囊上方；当前档高亮 + 红字）
             if lr.quality_opts.len() > 1 && lr.quality_menu_open {
                 let n = lr.quality_opts.len();
                 let mrq = live_quality_menu_rect(cw, row.qual, n, panel_open);
@@ -9780,7 +9867,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.fill_r(px, 0.0, 1.0, ph, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.035));
             // 顶部浅色块（底部圆角）
             self.fill_rr(px, -18.0 * k, pw, tbh + 18.0 * k, 18.0 * k, &solid(&self.ctx, 0.200, 0.204, 0.247, 1.0));
-            // 标题行：折叠侧栏图标（← + ≡）+ 在线观众 · N + ? + 右上筛选
+            // 标题行：折叠侧栏图标（≡ + →，箭头向右表示把侧栏收到右边）+ 在线观众 · N + ?
             let tg = live_panel_toggle_rect(cw);
             let tg_hot = in_r(tg);
             if tg_hot {
@@ -9791,37 +9878,23 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let tcy = tg.1 + tg.3 * 0.5;
                 let tcol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.86);
                 let pt = |a: f32, b: f32| d2dc::D2D_POINT_2F { x: tcx + a * k, y: tcy + b * k };
-                // 左箭头
-                let _ = self.ctx.DrawLine(pt(1.0, 0.0), pt(-8.0, 0.0), &tcol, 1.8 * k, &st);
-                let _ = self.ctx.DrawLine(pt(-4.4, -3.8), pt(-8.2, 0.0), &tcol, 1.8 * k, &st);
-                let _ = self.ctx.DrawLine(pt(-4.4, 3.8), pt(-8.2, 0.0), &tcol, 1.8 * k, &st);
-                // 三条横线
+                // 三条横线在左（≡）
                 for (j, lw) in [11.0f32, 8.0, 11.0].iter().enumerate() {
-                    self.fill_rr(tcx + 1.0 * k, tcy - 6.6 * k + j as f32 * 5.0 * k, lw * k, 2.2 * k, 1.1 * k, &tcol);
+                    self.fill_rr(tcx - 12.0 * k, tcy - 6.6 * k + j as f32 * 5.0 * k, lw * k, 2.2 * k, 1.1 * k, &tcol);
                 }
+                // 右箭头（折叠 = 侧栏向右收起）
+                let _ = self.ctx.DrawLine(pt(-0.6, 0.0), pt(8.0, 0.0), &tcol, 1.8 * k, &st);
+                let _ = self.ctx.DrawLine(pt(4.4, -3.8), pt(8.2, 0.0), &tcol, 1.8 * k, &st);
+                let _ = self.ctx.DrawLine(pt(4.4, 3.8), pt(8.2, 0.0), &tcol, 1.8 * k, &st);
             }
             let head = if lr.online > 0 { format!("在线观众 · {}", lr.online) } else { "在线观众".to_string() };
-            let hx = px + 51.0 * k;
-            self.text(&head, 19.0 * k, 500, 0, 1, false, hx, 14.0 * k, (pw - 51.0 * k - 66.0 * k).max(60.0 * k), 36.0 * k, &self.pal.text);
+            let hx = live_panel_head_x(cw);
+            self.text(&head, 19.0 * k, 500, 0, 1, false, hx, 14.0 * k, (pw - 56.0 * k - 66.0 * k).max(60.0 * k), 36.0 * k, &self.pal.text);
             let hw = est_text_w(&head, 19.0 * k);
             let qx = hx + hw + 17.0 * k;
             if qx + 10.0 * k < px + pw - 62.0 * k {
                 self.stroke_circle(qx, 32.0 * k, 9.2 * k, 1.2 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.42));
                 self.text("?", 12.0 * k, 600, 1, 1, false, qx - 9.0 * k, 24.0 * k, 18.0 * k, 16.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.55));
-            }
-            {
-                // 筛选漏斗图标：让出右上角窗口按钮（最小化/最大化/关闭）区域
-                let fx = px + 386.0 * k;
-                let fy = 20.0 * k;
-                let fc = solid(&self.ctx, 1.0, 1.0, 1.0, 0.56);
-                let lw = 1.9 * k;
-                let pt = |a: f32, b: f32| d2dc::D2D_POINT_2F { x: fx + a * k, y: fy + b * k };
-                let _ = self.ctx.DrawLine(pt(0.0, 0.0), pt(24.0, 0.0), &fc, lw, &st);
-                let _ = self.ctx.DrawLine(pt(24.0, 0.0), pt(14.5, 11.0), &fc, lw, &st);
-                let _ = self.ctx.DrawLine(pt(14.5, 11.0), pt(13.0, 22.0), &fc, lw, &st);
-                let _ = self.ctx.DrawLine(pt(13.0, 22.0), pt(10.0, 22.0), &fc, lw, &st);
-                let _ = self.ctx.DrawLine(pt(10.0, 22.0), pt(9.5, 11.0), &fc, lw, &st);
-                let _ = self.ctx.DrawLine(pt(9.5, 11.0), pt(0.0, 0.0), &fc, lw, &st);
             }
             // 三个 Tab
             let tab1 = match lr.rank_counts[0] {
@@ -9863,10 +9936,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             // 消息 / 分榜列表区
             let ir = live_input_rect(cw, ch);
+            let hr = live_hide_enter_rect(cw, ch);
             let list_x = px + 22.0 * k;
             let list_w = (pw - 44.0 * k).max(60.0);
             let list_top = tbh + 10.0 * k;
-            let list_bot = (ir.1 - 12.0 * k).max(list_top + 30.0 * k);
+            let list_bot = (hr.1 - 6.0 * k).max(list_top + 30.0 * k);
             if lr.panel_tab == 0 {
                 let line_h = 34.0 * k;
                 let max_lines = (((list_bot - list_top) / line_h).floor() as usize).max(1);
@@ -9953,6 +10027,31 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         self.draw_live_roster_row(k, rx, ry, rw, row_h, roster[i]);
                     }
                 }
+            }
+            // 底部开关：屏蔽「昵称 来了」进场消息（位于输入框上方，开启后评论流不显示进场消息）
+            {
+                let h_hot = in_r(hr);
+                if h_hot || lr.hide_enter {
+                    self.fill_rr(hr.0, hr.1, hr.2, hr.3, 8.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, if h_hot { 0.09 } else { 0.05 }));
+                }
+                let sw_w = 32.0 * k;
+                let sw_h = 18.0 * k;
+                let sw_x = hr.0 + 8.0 * k;
+                let sw_y = hr.1 + (hr.3 - sw_h) * 0.5;
+                let track = if lr.hide_enter {
+                    solid(&self.ctx, 0.996, 0.173, 0.333, 1.0)
+                } else {
+                    solid(&self.ctx, 1.0, 1.0, 1.0, 0.22)
+                };
+                self.fill_rr(sw_x, sw_y, sw_w, sw_h, sw_h * 0.5, &track);
+                let knob_cx = if lr.hide_enter { sw_x + sw_w - 9.0 * k } else { sw_x + 9.0 * k };
+                self.fill_circle(knob_cx, sw_y + sw_h * 0.5, 6.5 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.96));
+                let lcol = if lr.hide_enter {
+                    solid(&self.ctx, 1.0, 1.0, 1.0, 0.92)
+                } else {
+                    solid(&self.ctx, 1.0, 1.0, 1.0, 0.66)
+                };
+                self.text("屏蔽「来了」进场消息", 14.0 * k, 500, 0, 1, false, hr.0 + 50.0 * k, hr.1, (hr.2 - 58.0 * k).max(40.0), hr.3, &lcol);
             }
             // 输入框（与大家互动一下... + 表情 + 发送）
             let in_hot = in_r(ir);
@@ -18634,6 +18733,72 @@ mod nav_layout_tests {
         let (rx, _, rw, _) = follow_live_row_rect(1280.0, 720.0, 3, 0, NavLayout::Drawer);
         assert!((rx - (d.0 + 6.0)).abs() < 0.01);
         assert!((rw - (d.2 - 12.0)).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod live_room_chrome_tests {
+    use super::*;
+
+    #[test]
+    fn live_back_and_anchor_capsule_keep_clear_gap() {
+        for &cw in &[1280.0f32, 1920.0, 2560.0] {
+            let k = live_k(cw);
+            let b = live_back_rect(cw);
+            let cap = live_anchor_capsule_rect(cw);
+            assert!(b.0 + b.2 < cap.0, "返回键必须在胶囊左侧留出间隙 cw={cw}");
+            // 头像圆左缘（LIVE_ANCHOR_X+38-24）与返回键右缘净距 ≥ 20k（修复前是 0，几乎贴脸）
+            let avatar_left = (LIVE_ANCHOR_X + 38.0 - 24.0) * k;
+            assert!(avatar_left - (b.0 + b.2) >= 20.0 * k - 0.01);
+            // 胶囊内控件都在胶囊范围内，且按顺序互不重叠
+            let fp = live_follow_pill_rect_ex(cw, false);
+            let more = live_more_rect_ex(cw, false);
+            assert!(fp.0 > cap.0 && fp.0 + fp.2 < cap.0 + cap.2);
+            assert!(more.0 >= fp.0 + fp.2);
+            assert!(more.0 + more.2 <= cap.0 + cap.2 + 0.01);
+            let fp2 = live_follow_pill_rect_ex(cw, true);
+            let mem = live_member_pill_rect(cw);
+            let more2 = live_more_rect_ex(cw, true);
+            assert!(mem.0 >= fp2.0 + fp2.2);
+            assert!(more2.0 >= mem.0 + mem.2);
+            assert!(more2.0 + more2.2 <= cap.0 + cap.2 + 0.01);
+        }
+    }
+
+    #[test]
+    fn live_panel_toggle_stays_in_client_area_and_clears_title() {
+        let cw = 2560.0;
+        let k = live_k(cw);
+        let (px, _, pw, _) = live_panel_rect(cw, 1440.0);
+        let tg = live_panel_toggle_rect(cw);
+        let hx = live_panel_head_x(cw);
+        assert!(tg.0 >= px && tg.0 + tg.2 <= hx, "折叠按钮不能压到标题文字");
+        assert!(hx - (tg.0 + tg.2) >= 8.0 * k - 0.01);
+        assert!(hx + 140.0 * k < px + pw - 66.0 * k);
+        // WM_NCHITTEST 辅助：展开态折叠按钮/返回键/主播胶囊必须留在客户区
+        set_live_chrome(true, true, false);
+        assert!(live_room_topbar_client_at(tg.0 + tg.2 * 0.5, tg.1 + tg.3 * 0.5, cw));
+        assert!(live_room_topbar_client_at(40.0, 40.0, cw));
+        let cap = live_anchor_capsule_rect(cw);
+        assert!(live_room_topbar_client_at(cap.0 + 10.0, cap.1 + 10.0, cw));
+        assert!(!live_room_topbar_client_at(cw * 0.5, 30.0, cw), "视频区顶部空白仍应可拖动窗口");
+        // 折叠态：右上角展开胶囊留在客户区，原折叠按钮位置不再拦截
+        set_live_chrome(true, false, false);
+        let er = live_panel_expand_rect(cw);
+        assert!(live_room_topbar_client_at(er.0 + er.2 * 0.5, er.1 + er.3 * 0.5, cw));
+        assert!(!live_room_topbar_client_at(tg.0 + 5.0, 30.0, cw));
+        // 离开直播间后不再拦截任何顶栏区域
+        set_live_chrome(false, false, false);
+        assert!(!live_room_topbar_client_at(tg.0 + 5.0, 30.0, cw));
+    }
+
+    #[test]
+    fn live_quality_pill_reserves_chevron_space() {
+        let row = live_ctl_row(2560.0, 1440.0, "原画 20M", true);
+        let w_long = row.qual.2;
+        let w_empty = live_ctl_row(2560.0, 1440.0, "", true).qual.2;
+        assert!(w_long > w_empty, "长档位名必须撑开胶囊，给下拉箭头留位");
+        assert!(row.qual.0 + row.qual.2 <= row.dm.0, "清晰度胶囊不能压到弹幕按钮");
     }
 }
 

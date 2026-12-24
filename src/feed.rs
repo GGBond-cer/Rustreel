@@ -5472,6 +5472,7 @@ pub fn live_room_to_item(d: &Value) -> Option<Value> {
         "live_room": true,
         "live_room_id": id,
         "live_quality": chosen.id.clone(),
+        "live_quality_id": chosen.id.clone(),
         "live_quality_name": chosen.name.clone(),
         "live_online": d.get("user_count").and_then(|x| x.as_u64()).unwrap_or(0),
         // v1.0.72（U07d）：带 url 供播放页就地切清晰度（start_color_* 之外的字段保持原样）。

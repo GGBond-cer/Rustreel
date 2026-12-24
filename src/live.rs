@@ -36,8 +36,6 @@ pub const MAX_TEXT: usize = 200;
 
 // ───────────────────────────── FLV 分档解析（移植 api.py parse_stream） ─────────────────────────────
 
-/// 超过该码率的高码率档不参与自动挑选（dy-live `MAX_BITRATE = 8_500_000`）。
-pub const MAX_BITRATE: u64 = 8_500_000;
 /// 档位排序：原画 → 蓝光 → 超清 → 高清 → 标清 → 流畅。
 pub const TIER_ORDER: [&str; 6] = ["origin", "uhd", "hd", "sd", "ld", "md"];
 const TIER_NAMES: [(&str, &str); 6] = [
@@ -250,19 +248,32 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
     out
 }
 
-/// 选档（dy-live `pick_quality`）：指定 wanted（档位 id）优先 → 最大且 ≤ MAX_BITRATE 的档
-/// → 最小码率（0 码率视为极大排最后）。
+/// 选档：指定 wanted（档位 id 或展示名）优先；未指定时默认最高画质——按 TIER_ORDER
+/// （原画 → 蓝光 → 超清 → 高清 → 标清 → 流畅）取最靠前档位，同档/未知档取码率更高者。
+/// 注意：这里不再沿用 dy-live 的 8.5M 码率上限（那是 mpegts.js 的限制）；Rustreel 原生
+/// 播放管线直接拉最高档「原画」，保证进入直播间默认就是最高画质。
 pub fn pick_live_quality<'a>(qs: &'a [LiveQuality], wanted: &str) -> Option<&'a LiveQuality> {
     if !wanted.is_empty() {
         if let Some(q) = qs.iter().find(|q| q.id == wanted || q.name == wanted) {
             return Some(q);
         }
     }
-    let fit: Vec<&LiveQuality> = qs.iter().filter(|q| q.bitrate > 0 && q.bitrate <= MAX_BITRATE).collect();
-    if !fit.is_empty() {
-        return fit.into_iter().max_by_key(|q| q.bitrate);
+    let rank = |q: &LiveQuality| TIER_ORDER.iter().position(|t| *t == q.id).unwrap_or(TIER_ORDER.len());
+    let mut best: Option<&LiveQuality> = None;
+    for q in qs {
+        best = match best {
+            None => Some(q),
+            Some(b) => {
+                let (rb, rq) = (rank(b), rank(q));
+                if rq < rb || (rq == rb && q.bitrate > b.bitrate) {
+                    Some(q)
+                } else {
+                    Some(b)
+                }
+            }
+        };
     }
-    qs.iter().min_by_key(|q| if q.bitrate == 0 { u64::MAX } else { q.bitrate })
+    best
 }
 
 fn push_backup(u: &str, primary: &str, backups: &mut Vec<String>) {
@@ -343,6 +354,7 @@ pub fn live_item_from_room(room: &Value, nickname: &str, avatar: &str, uid: &str
         // —— D19 附加字段（VideoItem::from_value 忽略未知键，直播间 UI/调试用） ——
         "live_room_id": room_id,
         "live_quality": chosen.id.clone(),
+        "live_quality_id": chosen.id.clone(),
         "live_quality_name": chosen.name.clone(),
         "live_online": online,
         // v1.0.72（U07d）：补 url 供播放页实时切换清晰度。
@@ -1317,6 +1329,37 @@ mod tests {
         let ids: Vec<&str> = qs2.iter().map(|q| q.id.as_str()).collect();
         assert_eq!(ids, vec!["uhd", "hd", "ld", "md"]);
         assert_eq!(qs2[0].name, "蓝光");
+    }
+
+    #[test]
+    fn default_quality_is_highest_tier_without_old_bitrate_cap() {
+        let mk = |id: &str, name: &str, bitrate: u64| LiveQuality {
+            id: id.into(),
+            name: name.into(),
+            url: format!("https://pull.example.com/{}.flv", id),
+            bitrate,
+            codec: "h264".into(),
+            width: 0,
+            height: 0,
+            fps: 0,
+        };
+        // 实测房间 7722754763816831779 的六档：原画 20M 超过 dy-live 的 8.5M 上限，仍应默认原画。
+        let qs = vec![
+            mk("uhd", "蓝光 1080P60", 8_000_000),
+            mk("md", "流畅 360P", 800_000),
+            mk("origin", "原画 20M", 20_239_000),
+            mk("hd", "超清 720P60", 6_000_000),
+        ];
+        assert_eq!(pick_live_quality(&qs, "").unwrap().id, "origin");
+        assert_eq!(pick_live_quality(&qs, "md").unwrap().id, "md");
+        assert_eq!(pick_live_quality(&qs, "流畅 360P").unwrap().id, "md");
+        assert_eq!(pick_live_quality(&qs, "not-exist").unwrap().id, "origin");
+        // 没有原画时按档位顺序取蓝光；未知档位按码率更高者。
+        let qs2 = vec![mk("md", "流畅 360P", 800_000), mk("uhd", "蓝光 1080P60", 8_000_000), mk("hd", "超清 720P60", 6_000_000)];
+        assert_eq!(pick_live_quality(&qs2, "").unwrap().id, "uhd");
+        let qs3 = vec![mk("x1", "未知A", 1_000_000), mk("x2", "未知B", 3_000_000)];
+        assert_eq!(pick_live_quality(&qs3, "").unwrap().id, "x2");
+        assert!(pick_live_quality(&[], "").is_none());
     }
 
     #[test]

@@ -472,7 +472,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // 上半部落在 TOP_H=64 的标题栏拖动区；旧代码只排除搜索页返回钮，沉浸返回钮
                     // y<64 的部分会被 HTCAPTION 吞掉（表现为悬停正常但点击无响应/变成拖窗）。
                     let on_immersive = crate::ui::immersive_topbar_client_at(lx, ly, cwl);
-                    if !on_search && !on_back && !on_immersive && lx < cwl - 350.0 {
+                    // 直播间左上返回/主播胶囊与右上侧栏折叠按钮同样位于 y<TOP_H，需留在客户区，
+                    // 否则真实鼠标点击会被 HTCAPTION 吞掉（侧栏折叠图标表现为点不动）。
+                    let on_live = crate::ui::live_room_topbar_client_at(lx, ly, cwl);
+                    if !on_search && !on_back && !on_immersive && !on_live && lx < cwl - 350.0 {
                         return LRESULT(HTCAPTION as isize);
                     }
                     return LRESULT(HTCLIENT as isize);

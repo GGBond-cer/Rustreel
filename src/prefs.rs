@@ -139,6 +139,8 @@ pub struct Prefs {
     pub update_last_check: u64,
     /// 上次运行时的版本号（用于「更新后显示更新内容」判断）
     pub last_run_version: String,
+    /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（默认关闭，开启后评论区不显示进场消息）
+    pub live_hide_enter: bool,
 }
 
 impl Default for Prefs {
@@ -193,6 +195,7 @@ impl Default for Prefs {
             update_proxy: 0,
             update_last_check: 0,
             last_run_version: String::new(),
+            live_hide_enter: false,
         }
     }
 }
