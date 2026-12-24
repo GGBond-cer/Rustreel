@@ -394,12 +394,15 @@ pub fn drain_keys() -> Vec<KeyEv> {
     std::mem::take(&mut *q)
 }
 
-/// WM_CHAR text input queue (for search box / comment input; IME-composed text arrives here too).
-static CHARQ: Mutex<Vec<char>> = Mutex::new(Vec::new());
+/// WM_CHAR 文本输入队列（搜索框 / 评论 / 弹幕输入；IME 组词上屏也走这里）。
+/// 保存 UTF-16 码元而不是单个 char：中文 IME / emoji / 生僻字可能把代理对拆成两条 WM_CHAR
+/// （高代理 + 低代理），逐条 char::from_u32 会把两条都丢掉；先攒原始 u16 再统一 decode。
+static CHARQ: Mutex<Vec<u16>> = Mutex::new(Vec::new());
 
 pub fn drain_chars() -> Vec<char> {
     let mut q = CHARQ.lock().unwrap();
-    std::mem::take(&mut *q)
+    let units: Vec<u16> = std::mem::take(&mut *q);
+    char::decode_utf16(units.into_iter()).filter_map(|r| r.ok()).collect()
 }
 
 /// Key-up events (physical release, for long-press handling).
@@ -501,11 +504,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_CHAR => {
-            if let Some(ch) = char::from_u32(wparam.0 as u32) {
-                if !ch.is_control() {
-                    if let Ok(mut q) = CHARQ.lock() {
-                        q.push(ch);
-                    }
+            let u = wparam.0 as u32;
+            // BMP 普通字符过滤控制码；代理对（0xD800..=0xDFFF）原样入队，交给 drain_chars 合并解码。
+            let keep = if (0xD800..=0xDFFF).contains(&u) {
+                true
+            } else {
+                char::from_u32(u).map(|c| !c.is_control()).unwrap_or(false)
+            };
+            if keep {
+                if let Ok(mut q) = CHARQ.lock() {
+                    q.push(u as u16);
                 }
             }
             LRESULT(0)

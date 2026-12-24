@@ -17996,11 +17996,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.search_filter_open = false;
-        if self.search_sort == sort {
+        let sort = sort.min(2);
+        if self.search_sort == sort && self.search_tab == 1 {
             self.ui_dirty = true;
             return;
         }
+        // 排序（最多点赞 / 最新发布）属于视频搜索；在「综合」页签选筛选时切到「视频」页签。
         self.search_sort = sort;
+        self.search_tab = 1;
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"search_sort\",\"sort\":{}", sort));
         self.switch_feed_source(feed::FeedSource::Search(kw, sort), "search_sort");
@@ -18205,7 +18208,7 @@ unsafe fn submit_search(&mut self) {
         self.search_users_loading = false;
         self.nav_sel = 99;
         self.log_ctl("\"ev\":\"search_submit\"");
-        self.switch_feed_source(feed::FeedSource::Search(kw, 0), "search");
+        self.switch_feed_source(feed::FeedSource::Search(kw, feed::SEARCH_GENERAL_MODE), "search");
         // 若提交瞬间当前词的联想还没回来（sugs_kw != kw），立刻为当前词异步拉取一次联想刷新胶囊。
         if self.search_chips.len() <= 1 {
             let kw2 = self.search_kw_last.clone();
@@ -20328,6 +20331,7 @@ unsafe fn submit_search(&mut self) {
                         && !matches!(
                             hit,
                             ui::UiHit::Search
+                                | ui::UiHit::SearchSubmit
                                 | ui::UiHit::SearchClear
                                 | ui::UiHit::SearchSug(_)
                                 | ui::UiHit::SearchHist(_)
@@ -20836,6 +20840,18 @@ unsafe fn submit_search(&mut self) {
                         }
                         },
                         ui::UiHit::Search => self.focus_search(),
+                        ui::UiHit::SearchSubmit => {
+                            if self.search_text.trim().is_empty() {
+                                self.focus_search();
+                            } else {
+                                if let Some(i) = self.search_sug_sel {
+                                    if let Some(s) = self.search_sugs.get(i).cloned() {
+                                        self.search_text = s;
+                                    }
+                                }
+                                self.submit_search();
+                            }
+                        }
                         ui::UiHit::SearchClear => {
                             self.search_text.clear();
                             self.clear_suggest();
@@ -21014,9 +21030,21 @@ unsafe fn submit_search(&mut self) {
                             self.search_tab = t;
                             self.search_filter_open = false;
                             self.browse_scroll = 0.0;
-                            // v1.0.72 U08：切到「用户」页签按当前关键词拉取用户结果
+                            // 综合(0) 走 general 搜索；视频(1) 走视频搜索（按当前排序）；用户(2) 拉用户搜索。
                             if t == 2 {
                                 self.ensure_user_search(false);
+                            } else if t <= 1 {
+                                let kw = self.search_kw_last.trim().to_string();
+                                if !kw.is_empty() {
+                                    let want = if t == 0 { feed::SEARCH_GENERAL_MODE } else { self.search_sort.min(2) };
+                                    let cur_mode = match &self.feed_source {
+                                        feed::FeedSource::Search(_, m) => Some(*m),
+                                        _ => None,
+                                    };
+                                    if cur_mode != Some(want) {
+                                        self.switch_feed_source(feed::FeedSource::Search(kw, want), "search_tab");
+                                    }
+                                }
                             }
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"search_tab\",\"tab\":{}", t));
@@ -22879,12 +22907,12 @@ unsafe fn submit_search(&mut self) {
         // （避免冷启动秒开时一闪而过），或 feed 尚未就绪（加载期间兜底）；设置/帮助/登录弹窗
         // 打开时让位（--open-tab / verify-settings 等验证场景不受影响）。
         let splash_hold = self.t_start.elapsed() < std::time::Duration::from_millis(SPLASH_MIN_MS);
-        // 直播广场 / 直播间 / 关注页 / 我的页为静态浏览页（无需视频会话）：从直播间返回广场时 s 与 current 均为空，
-        // 不得回落到启动页。
+        // 搜索 / 精选 / 直播广场 / 直播间 / 关注页 / 我的页为静态浏览页（无需视频会话）：从直播间返回广场、
+        // 或搜索页尚未起播任何视频时 s 与 current 均为空，不得回落到启动页。
         let static_page_ctx = self.live_room.is_some()
             || self.follow_page.open
             || self.mine.open
-            || self.browse_page_kind() == ui::BROWSE_LIVE;
+            || self.browse_page_kind() != ui::BROWSE_NONE;
         let splash_loading = self.s.is_none() && self.current.is_none() && self.feed_error.is_none() && !static_page_ctx;
         let splash_now = (splash_hold || splash_loading)
             && !self.settings_open

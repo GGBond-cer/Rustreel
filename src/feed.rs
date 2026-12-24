@@ -929,6 +929,10 @@ pub fn add_abogus(query: &str) -> String {
     format!("{}&a_bogus={}", query, query_escape(&sig))
 }
 
+/// 搜索数据源模式：`FeedSource::Search(kw, mode)` 的第二个字段。
+/// 0/1/2 = 视频搜索（对应 sort_type 综合/最多点赞/最新发布）；3 = 综合搜索（general）。
+pub const SEARCH_GENERAL_MODE: u8 = 3;
+
 /// Which content stream the main stage is showing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FeedSource {
@@ -952,7 +956,13 @@ impl FeedSource {
             FeedSource::Mine => "mine".into(),
             FeedSource::Author(s) => format!("author:{}", s),
             FeedSource::Search(k, sort) => {
-                if *sort == 0 { format!("search:{}", k) } else { format!("search:{}:s{}", k, sort) }
+                if *sort >= SEARCH_GENERAL_MODE {
+                    format!("search:{}:general", k)
+                } else if *sort == 0 {
+                    format!("search:{}", k)
+                } else {
+                    format!("search:{}:s{}", k, sort)
+                }
             }
             FeedSource::Live => "live".into(),
         }
@@ -1359,6 +1369,8 @@ pub struct FeedState {
     guard: Option<crate::guard::GuardSigner>,
     /// 搜索翻页上下文：首屏响应里的 log_pb.impr_id，作为后续翻页请求的 search_id。
     search_sid: String,
+    /// search_sid 对应的关键词：切页签/换关键词时避免把旧 search_id 串用到新搜索。
+    search_sid_kw: String,
     log: Vec<String>,
     /// v1.0.69 项1：CSRF token 缓存（会话内复用，避免每次 POST 前重复 HEAD 取 token）。
     csrf_cache: Option<CsrfCache>,
@@ -1485,6 +1497,7 @@ impl FeedState {
             self_sec_uid: String::new(),
             guard: None,
             search_sid: String::new(),
+            search_sid_kw: String::new(),
             log: Vec::new(),
             csrf_cache: None,
             im_net_tx: None,
@@ -3495,16 +3508,22 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
     }
 
 fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<RawFeedPage, String> {
+        if sort_type >= SEARCH_GENERAL_MODE {
+            return self.fetch_general_search(keyword, offset);
+        }
         // 关键：先从共享 cookie jar 同步 uifid 到内存字段，再判断 variants（否则首次判断永远为空导致首发去掉 uifid 触发 2483）。
         self.sync_from_jar();
+        // 视频页签：对齐官方网页 tab 搜索请求（tab_search / aweme_video_web / is_filter_search=1）。
         let base = format!(
-            "search_channel=aweme_video_web&keyword={}&search_source=normal_search&query_correct_type=1&is_filter_search=0&sort_type={}",
+            "search_channel=aweme_video_web&keyword={}&search_source=tab_search&query_correct_type=1&is_filter_search=1&from_group_id=&need_filter_settings=1&list_type=single&publish_time=0&sort_type={}",
             query_escape(keyword), sort_type.min(2)
         );
+        // 视频页签首屏（跨页签切换）沿用同一关键词综合搜索返回的 search_id：官方网页切 tab 会带上它。
+        let sid0 = if self.search_sid_kw == keyword { query_escape(&self.search_sid) } else { String::new() };
         let extra = if offset == 0 {
-            format!("{}&offset=0&count=20&search_id=", base)
+            format!("{}&offset=0&count=20&search_id={}", base, sid0)
         } else {
-            format!("{}&offset={}&count=10&search_id={}", base, offset, query_escape(&self.search_sid))
+            format!("{}&offset={}&count=20&search_id={}", base, offset, query_escape(&self.search_sid))
         };
         let referer = format!("https://www.douyin.com/search/{}", query_escape(keyword));
         let variants = Self::search_uifid_variants(!self.uifid.is_empty());
@@ -3516,6 +3535,7 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
                     let items = parse_search_items(&v);
                     // parse_list_json 已确保 status_code==0；此时空列表就是真实「无结果」，走正常空态不报错。
                     if offset == 0 {
+                        self.search_sid_kw = keyword.to_string();
                         self.search_sid = v
                             .get("log_pb")
                             .and_then(|e| e.get("impr_id"))
@@ -3535,6 +3555,51 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
                 }
                 Err(e) => {
                     last_err = format!("search attempt {} (uifid={}): {}", attempt + 1, with_uifid, e);
+                }
+            }
+        }
+        Err(last_err)
+    }
+
+    /// 综合页签搜索：`/aweme/v1/web/general/search/single/` + `search_channel=aweme_general`。
+    /// 与视频搜索 `/search/item/` 不同，综合搜索不会对无匹配关键词返回视频兜底流；
+    /// `data` 是混合卡片（视频 aweme_info / 用户 user_list / 相关词等），这里只取视频项。
+    fn fetch_general_search(&mut self, keyword: &str, offset: u64) -> Result<RawFeedPage, String> {
+        self.sync_from_jar();
+        let search_id = if offset == 0 { String::new() } else { query_escape(&self.search_sid) };
+        let extra = format!(
+            "keyword={}&search_channel=aweme_general&search_source=normal_search&query_correct_type=1&is_filter_search=0&from_group_id=&offset={}&count=10&need_filter_settings=1&list_type=single&search_id={}",
+            query_escape(keyword), offset, search_id
+        );
+        let referer = format!("https://www.douyin.com/search/{}", query_escape(keyword));
+        let variants = Self::search_uifid_variants(!self.uifid.is_empty());
+        let mut last_err = String::new();
+        for (attempt, with_uifid) in variants.into_iter().enumerate() {
+            let res = self.get_json_signed_search("/aweme/v1/web/general/search/single/", &extra, &referer, with_uifid);
+            match res {
+                Ok(v) => {
+                    let items = parse_search_items(&v);
+                    if offset == 0 {
+                        self.search_sid_kw = keyword.to_string();
+                        self.search_sid = v
+                            .get("log_pb")
+                            .and_then(|e| e.get("impr_id"))
+                            .and_then(|x| x.as_str())
+                            .or_else(|| v.get("extra").and_then(|e| e.get("logid")).and_then(|x| x.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                    }
+                    let n = items.len() as i64;
+                    if items.is_empty() {
+                        return Ok(RawFeedPage { items, has_more: false, next_cursor: 0 });
+                    }
+                    let api_cursor = v.get("cursor").and_then(|x| x.as_i64()).filter(|c| *c > offset as i64);
+                    let next_cursor = api_cursor.unwrap_or(offset as i64 + n);
+                    let more = v.get("has_more").and_then(|x| x.as_i64()).map(|x| x != 0).unwrap_or(false);
+                    return Ok(RawFeedPage { items, has_more: more, next_cursor });
+                }
+                Err(e) => {
+                    last_err = format!("general search attempt {} (uifid={}): {}", attempt + 1, with_uifid, e);
                 }
             }
         }
@@ -5931,7 +5996,11 @@ pub fn cmd_searchprobe(pos: &[String], kv: &std::collections::HashMap<String, St
         st.set_login_cookie(sess.cookie_header());
         st.set_login_uid(sess.uid.clone());
     }
-    let src = FeedSource::Search(keyword.clone(), sort.clamp(0, 2) as u8);
+    let src = FeedSource::Search(keyword.clone(), sort.clamp(0, 3) as u8);
+    // 诊断用：先走一次综合搜索拿到同关键词 search_id，再验证视频页签（--warm）。
+    if kv.contains_key("--warm") && sort != SEARCH_GENERAL_MODE as i32 {
+        let _ = st.fetch_search_page(&keyword, 0, SEARCH_GENERAL_MODE);
+    }
     let mut videos: Vec<Value> = Vec::new();
     let mut cursor = 0i64;
     let mut has_more = true;

@@ -986,6 +986,8 @@ pub enum UiHit {
     CommentPanel,
     Nav(usize),
     Search,
+    /// 搜索框右侧「搜索」按钮：有内容时直接提交搜索（不再只聚焦输入框）。
+    SearchSubmit,
     SearchSug(usize),
     SearchClear,
     SearchSwallow,
@@ -6595,8 +6597,15 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         if model.search_focus && model.search_has_text && in_r(search_clear_rect(cw, model.logged_in, sp)) {
             return UiHit::SearchClear;
         }
-        if (!model.immersive || !model.nav_drawer_open) && in_r(search_rect_ex(cw, model.logged_in, sp)) {
-            return UiHit::Search;
+        if (!model.immersive || !model.nav_drawer_open) {
+            let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, sp);
+            // 右侧 88px 是独立「搜索」按钮区域：有输入时点击立即检索，空输入时才回落到聚焦。
+            if in_r((qx, qy, qw, qh)) && in_r((qx + qw - 88.0, qy, 88.0, qh)) {
+                return UiHit::SearchSubmit;
+            }
+            if in_r((qx, qy, qw, qh)) {
+                return UiHit::Search;
+            }
         }
     }
     // Search dropdown sits under the top bar; hit-test before panels below it.
@@ -12007,6 +12016,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 (e.to_string(), &self.pal.sub)
             } else if model.browse_loading {
                 ("正在搜索…".to_string(), &self.pal.sub)
+            } else if model.search_tab == 0 {
+                ("没有找到相关结果，试试切换「视频」或「用户」页签".to_string(), &self.pal.weak)
             } else {
                 ("没有找到相关视频".to_string(), &self.pal.weak)
             };
