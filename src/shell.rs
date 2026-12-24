@@ -4843,6 +4843,8 @@ struct Shell {
     comments_anim_t: f32,
     /// 1.0.70: 评论区左缘拖拽拉伸状态（Some(鼠标相对面板左缘的偏移)）。
     comment_resize_drag: Option<f32>,
+    /// 直播间右侧评论侧栏左缘拖拽拉伸状态（Some(鼠标相对侧栏左缘的偏移)）。
+    live_panel_resize_drag: Option<f32>,
     replies_rx: Option<(usize, u64, u64, Receiver<Result<CommentsPage, String>>)>, // (idx, cursor, started_ms, rx)
     // 1.0.20: 同源 Profile 静默刷新 ticket-guard 凭证 + 回复请求单次重试
     guard_refresh: Option<crate::weblogin::GuardRefresh>,
@@ -10335,6 +10337,14 @@ fn request_feed_more(&mut self, force: bool) {
             let s = ui::ui_scale();
             let (x, y, w, h) = ui::follow_player_rect(cw, ch, self.follow_page.theater);
             return (x * s, y * s, w * s, h * s);
+        }
+        // 直播间：右侧评论侧栏展开时视频舞台收缩到侧栏左缘（与主页评论面板一致：画面等比居中自适应，
+        // 不再铺满整窗被侧栏盖住）；全屏/小窗同样生效。
+        if self.live_room.is_some() {
+            let s = ui::ui_scale();
+            let open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+            let w = ui::live_video_right_ex(cw, open);
+            return (0.0, 0.0, w * s, ch * s);
         }
         let (sx, sy, sw, sh) = if self.stage_full() {
             ui::stage_rect(cw, ch, true, self.comments_open)
@@ -19882,6 +19892,21 @@ unsafe fn submit_search(&mut self) {
                             continue;
                         }
                     }
+                    // 直播间右侧评论侧栏左缘拉伸（优先于侧栏内点击/输入；与主页评论面板同款交互）
+                    if self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false)
+                        && ui::live_panel_resize_hit(cw, ch, x as f32, y as f32)
+                    {
+                        let (px, _, _, _) = ui::live_panel_rect(cw, ch);
+                        self.live_panel_resize_drag = Some((x as f32 - px).clamp(-6.0, 6.0));
+                        let _ = SetCapture(self.hwnd);
+                        self.ui_dirty = true;
+                        crate::logln!(
+                            "[live] panel resize start w={:.0} offset={:.1}",
+                            ui::live_panel_w(cw),
+                            self.live_panel_resize_drag.unwrap_or(0.0)
+                        );
+                        continue;
+                    }
                     // comment panel interactions (1.0.12 two-tab drawer: 评论 / TA的作品)
                     if self.comments_open {
                         let fx = x as f32;
@@ -21403,6 +21428,13 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         continue;
                     }
+                    // 直播间侧栏左缘拖拽：实时调整宽度（[440k,760k] 且给视频区留够空间，到限位夹住）
+                    if let Some(off) = self.live_panel_resize_drag {
+                        let desired = cw - (x as f32 - off);
+                        let _ = ui::set_live_panel_width_drag(cw, desired);
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 1.0.70: 拖动评论面板左缘实时调整宽度（按 300..=640 与窗口自适应夹取）
                     if let Some(off) = self.comment_resize_drag {
                         let desired = cw - (x as f32 - off);
@@ -21505,6 +21537,16 @@ unsafe fn submit_search(&mut self) {
                     self.ui_dirty = true;
                 }
                 MouseEv::LUp(x, _y) => {
+                    // 直播间侧栏拉伸结束，保存宽度偏好
+                    if self.live_panel_resize_drag.take().is_some() {
+                        let _ = ReleaseCapture();
+                        self.ui_dirty = true;
+                        self.save_prefs();
+                        let w = ui::live_panel_w(cw);
+                        crate::logln!("[live] panel resize done w={:.0}", w);
+                        self.log_ctl(&format!("\"ev\":\"live_panel_resize\",\"w\":{:.0}", w));
+                        continue;
+                    }
                     // 1.0.70: 评论面板拉伸结束，保存宽度偏好
                     if self.comment_resize_drag.take().is_some() {
                         let _ = ReleaseCapture();
@@ -23088,6 +23130,7 @@ unsafe fn submit_search(&mut self) {
             follow_live_open: !self.follow_live.is_empty() && self.follow_live_hover_open(),
             follow_live_scroll: self.follow_live_scroll,
             comment_tab: self.comment_tab,
+            live_panel_resizing: self.live_panel_resize_drag.is_some(),
             comment_resizing: self.comment_resize_drag.is_some(),
             comment_sel: self.comment_sel.and_then(|s| {
                 let (a, b) = s.range();
@@ -23269,9 +23312,11 @@ unsafe fn submit_search(&mut self) {
         let (params, _, _) = color_params(h.cs, h.cr, h.fh);
         let (hm, hw, hf) = hdr_meta_for(h.cs, h.cr, h.trc, h.prim);
         let live_crop = self.live_cover_crop();
+        // 直播间没有右侧操作栏，舞台收缩后画面应在整个舞台内居中铺满，不再预留 RAIL_SAFE 的空白带。
+        let rail_safe = if self.live_room.is_some() { 0.0 } else { ui::RAIL_SAFE * ui::ui_scale() };
         if let Some(rr) = self.rend.as_mut() {
             rr.set_hdr_meta(hm, hw, hf);
-            if let Err(e) = rr.draw_stage(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx, sy, sw, sh, ui::RAIL_SAFE * ui::ui_scale(), true, live_crop) {
+            if let Err(e) = rr.draw_stage(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx, sy, sw, sh, rail_safe, true, live_crop) {
                 self.errs += 1;
                 if self.errs < 10 {
                     crate::logln!("[play] draw_stage: {}", e);
@@ -23519,6 +23564,7 @@ unsafe fn submit_search(&mut self) {
             update_last_check: self.upd_last_check,
             last_run_version: updater::current_version().text(),
             live_hide_enter: self.live_hide_enter,
+            live_panel_w: crate::ui::live_panel_width_setting(),
         }
     }
 
@@ -25445,11 +25491,12 @@ unsafe fn submit_search(&mut self) {
                 }
                 if !interp_owns_present {
                     let live_crop = self.live_cover_crop();
+                    let rail_safe = if self.live_room.is_some() { 0.0 } else { ui::RAIL_SAFE * ui::ui_scale() };
                     if let Some(rr) = self.rend.as_mut() {
                         // v1.0.39：非插帧路径同样先等 waitable 帧延迟对象，避免在途帧被覆盖。
                         rr.wait_frame_latency(2);
                         rr.set_hdr_meta(hm, hw, hf);
-                        match rr.draw_stage(data0, slice, qf.fw, qf.fh, tex_w, tex_h, &params, sx, sy, sw, sh, ui::RAIL_SAFE * ui::ui_scale(), true, live_crop) {
+                        match rr.draw_stage(data0, slice, qf.fw, qf.fh, tex_w, tex_h, &params, sx, sy, sw, sh, rail_safe, true, live_crop) {
                             Ok(_) => {}
                             Err(e) => {
                                 self.errs += 1;
@@ -27056,6 +27103,7 @@ pub fn cmd_shell(
         let prefs0 = crate::prefs::load_from(&opts.state_dir);
         // 1.0.70: 恢复上次保存的评论区宽度（窗口尺寸约束在 comment_width_for 中实时计算）。
         ui::set_comment_width(prefs0.comment_w);
+        ui::set_live_panel_width(prefs0.live_panel_w);
         let search_history0 = load_search_history();
         let (cmd_tx, msg_rx, im_net_tx, im_net_rx) = spawn_feed_worker(opts.state_dir.clone(), jar.clone());
         let cmt_tx = spawn_comments_worker(opts.state_dir.clone(), jar.clone());
@@ -27379,6 +27427,7 @@ pub fn cmd_shell(
             comments_scroll_target: 0.0,
             comments_anim_t: 0.0,
             comment_resize_drag: None,
+            live_panel_resize_drag: None,
             replies_rx: None,
             guard_refresh: None,
             image_view: None,

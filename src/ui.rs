@@ -51,6 +51,8 @@ static UI_PROF_DYN_NS: AtomicU64 = AtomicU64::new(0);
 static UI_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F800000); // 1.0f32
 static COMMENT_T_BITS: AtomicU32 = AtomicU32::new(0x3F800000); // 0..1 slide-in progress
 static COMMENT_W_BITS: AtomicU32 = AtomicU32::new(0x43B40000); // 360.0f32 default panel width
+/// 直播间右侧评论侧栏宽度偏好（逻辑像素）：0 = 自动（随窗口缩放，默认 538×k）；>0 = 用户拖拽后的宽度。
+static LIVE_PANEL_W_BITS: AtomicU32 = AtomicU32::new(0);
 
 /// Rustreel 艺术字透明底定版 `icons/rustreel-wordmark-transparent.png`：白字透明底，1472×382，
 /// 已裁掉黑底原图的大黑边（黑底 `rustreel-wordmark.png` 仅作存档，界面不直接用）。
@@ -118,6 +120,68 @@ pub fn set_comment_width_drag(cw: f32, desired: f32) -> f32 {
     let eff = clamp_comment_width_for(desired, cw);
     COMMENT_W_BITS.store(eff.to_bits(), Ordering::Relaxed);
     eff
+}
+
+/// 直播间侧栏宽度偏好（0 = 自动；>0 为用户保存的逻辑像素宽度）。
+/// 注意：这里只做绝对上限保护（≤ LIVE_PANEL_MAX_W），下限必须留给 clamp_live_panel_w_for 按 live_k(cw)
+/// 实时计算——否则小窗拖到 440×k 后被这里再抬回 440 会卡死在下限上方（曾导致 1597 宽拖拽最小只能到 440）。
+pub fn live_panel_width_setting() -> f32 {
+    let w = f32::from_bits(LIVE_PANEL_W_BITS.load(Ordering::Relaxed));
+    if w.is_finite() && w > 0.0 {
+        w.min(LIVE_PANEL_MAX_W)
+    } else {
+        0.0
+    }
+}
+/// 写入直播间侧栏宽度偏好：<=0 / 非有限值 = 恢复自动。
+pub fn set_live_panel_width(w: f32) {
+    if w.is_finite() && w > 0.0 {
+        LIVE_PANEL_W_BITS.store(w.min(LIVE_PANEL_MAX_W).to_bits(), Ordering::Relaxed);
+    } else {
+        LIVE_PANEL_W_BITS.store(0, Ordering::Relaxed);
+    }
+}
+/// 按当前窗口宽度夹取直播间侧栏宽度：
+/// - 默认自动 = 538×k，随窗口等比缩放（k 下限 0.85，小窗不再缩成看不清的细条）；
+/// - 用户拖拽值在 [440×k, 760×k] 内；
+/// - 同时给视频区至少留 520×k（且不低于窗口 55% / 120px 兜底），保证画面与控制行不被侧栏挤没。
+fn clamp_live_panel_w_for(w: f32, cw: f32) -> f32 {
+    let k = live_k(cw);
+    // 自动宽度 = 538×k，但不超过窗口宽的 36%（小窗默认关闭态不要把画面挤到一半以下；
+    // 如 960 宽时 538×0.85=457 会占 47%，被压到 374 下限 ≈ 39%；1597 宽时仍是 457 ≈ 28.6%）。
+    let auto = if cw.is_finite() && cw > 1.0 {
+        (LIVE_PANEL_BASE_W * k).min(cw * 0.36)
+    } else {
+        LIVE_PANEL_BASE_W * k
+    };
+    let raw = if w.is_finite() && w > 0.0 {
+        w.clamp(LIVE_PANEL_MIN_W * k, LIVE_PANEL_MAX_W * k)
+    } else {
+        auto
+    };
+    if !cw.is_finite() || cw <= 1.0 {
+        return raw;
+    }
+    let min_video = (520.0 * k).min(cw * 0.55).max(120.0);
+    let max_win = (cw - min_video).max(80.0);
+    let max_w = (LIVE_PANEL_MAX_W * k).min(max_win).max(80.0);
+    let min_w = (LIVE_PANEL_MIN_W * k).min(max_w).max(80.0);
+    raw.clamp(min_w, max_w)
+}
+/// 当前窗口下直播间侧栏生效宽度（布局 / 命中 / 舞台收缩统一使用）。
+pub fn live_panel_width_for(cw: f32) -> f32 {
+    clamp_live_panel_w_for(live_panel_width_setting(), cw)
+}
+/// 拖拽时写入并返回当前窗口下生效的侧栏宽度（到达限位时返回夹取后的值）。
+pub fn set_live_panel_width_drag(cw: f32, desired: f32) -> f32 {
+    let eff = clamp_live_panel_w_for(desired, cw);
+    LIVE_PANEL_W_BITS.store(eff.to_bits(), Ordering::Relaxed);
+    eff
+}
+/// 直播间侧栏左缘拉伸手柄命中区（±7px，贯穿整个窗口高度）。
+pub fn live_panel_resize_hit(cw: f32, ch: f32, mx: f32, my: f32) -> bool {
+    let (px, _, _, _) = live_panel_rect(cw, ch);
+    my >= 0.0 && my <= ch && (mx - px).abs() <= 7.0
 }
 use windows::core::{w, Interface};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -625,6 +689,8 @@ pub struct UiModel<'a> {
     pub comment_tab: u8,
     /// 评论区左缘正在被拖拽拉伸（用于手柄高亮与左右拉伸光标）。
     pub comment_resizing: bool,
+    /// 直播间右侧评论侧栏左缘正在被拖拽拉伸（用于手柄高亮与左右拉伸光标）。
+    pub live_panel_resizing: bool,
     /// 1.0.27: 评论区文字选中态（评论下标 + 字符区间 [start,end)）
     pub comment_sel: Option<CommentSelUi>,
     /// 1.0.27: 选中文字后右键弹出的「复制」浮层位置
@@ -5133,17 +5199,20 @@ pub fn follow_grid_max_scroll(cw: f32, ch: f32, n: usize) -> f32 {
 }
 
 /// 直播间 UI 缩放系数：以 2560 宽参考稿（官方直播页 2560×1229，右侧栏 538px）为 1.0 设计基准，
-/// 随窗口宽度等比缩放并夹在 [0.50, 1.0]（对齐官方客户端：1316 宽窗口侧栏≈269，2560 宽≈538）。
+/// 随窗口宽度等比缩放并夹在 [0.85, 1.0]。
+/// 下限不能太低：之前 0.50 让 1280~1600 宽小窗的底栏图标缩到 22px、文字 8px 几乎看不清；
+/// 0.85 保证小窗底栏按钮仍有 ~37px、正文 ~13.6px，同时窗口 ≥2176 宽后继续平滑放大到 1.0。
 pub fn live_k(cw: f32) -> f32 {
-    (cw / 2560.0).clamp(0.50, 1.0)
+    (cw / 2560.0).clamp(0.85, 1.0)
 }
-/// 直播间右侧观众/互动侧栏宽度：参考稿 538/2560 ≈ 21%。
+/// 直播间右侧观众/互动侧栏默认宽度：参考稿 538/2560 ≈ 21%。
 pub const LIVE_PANEL_BASE_W: f32 = 538.0;
-pub const LIVE_PANEL_MIN_W: f32 = 288.0;
-pub const LIVE_PANEL_MAX_W: f32 = 400.0;
+/// 用户拖拽侧栏的宽度限位（乘 live_k；随窗口缩放保持与 UI 比例协调）。
+pub const LIVE_PANEL_MIN_W: f32 = 440.0;
+pub const LIVE_PANEL_MAX_W: f32 = 760.0;
 pub const LIVE_PANEL_W_RATIO: f32 = 0.211;
 pub fn live_panel_w(cw: f32) -> f32 {
-    LIVE_PANEL_BASE_W * live_k(cw)
+    live_panel_width_for(cw)
 }
 /// 视频区右边界：侧栏展开时让出侧栏宽度；折叠（或网页全屏）时视频铺满整窗。
 pub fn live_video_right_ex(cw: f32, panel_open: bool) -> f32 {
@@ -5335,7 +5404,11 @@ pub fn live_ctl_row(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> LiveCtlRo
     let gift = (vol.0 - step, y, sz, sz);
     let dm = (gift.0 - step, y, sz, sz);
     // 清晰度胶囊：文案 + 右侧下拉箭头（12k），左右各留 12k 内边距；无多档时箭头不画但宽度不变。
-    let qw = (est_text_w(qtxt, 16.0 * k) + 48.0 * k).max(68.0 * k);
+    // 窄窗口/侧栏拉宽时视频区会变窄：胶囊最大宽度受「左下暂停/刷新按钮右侧热区 + 8k 间隙」约束，
+    // 太窄就压缩胶囊（绘制时 fit_text 省略），避免清晰度胶囊压到左下按钮或伸出视频区。
+    let left_reserve = 126.0 * k;
+    let avail_q = (vr - 300.0 * k - left_reserve).max(68.0 * k);
+    let qw = (est_text_w(qtxt, 16.0 * k) + 48.0 * k).max(68.0 * k).min(avail_q);
     let qual = (dm.0 - 4.0 * k - qw, y, qw, sz);
     LiveCtlRow { qual, dm, gift, vol, pip, webfs, fs }
 }
@@ -8515,7 +8588,10 @@ impl Ui {
                 let edge_hover = model.comments_open
                     && comment_t() >= 0.85
                     && comment_resize_hit(cw, ch, model.fullscreen, mx, my);
-                let resize_cursor = edge_hover || model.comment_resizing;
+                let live_edge_hover = model.live_room.open
+                    && model.live_room.panel_open
+                    && live_panel_resize_hit(cw, ch, mx, my);
+                let resize_cursor = edge_hover || model.comment_resizing || live_edge_hover || model.live_panel_resizing;
                 crate::render::set_hand_cursor(clickable && !resize_cursor);
                 crate::render::set_resize_cursor(resize_cursor);
                 if self.hov_hit != hit {
@@ -8536,7 +8612,7 @@ impl Ui {
                 self.hov_target = 0.0;
                 self.hov_hit = UiHit::None;
                 crate::render::set_hand_cursor(false);
-                crate::render::set_resize_cursor(model.comment_resizing);
+                crate::render::set_resize_cursor(model.comment_resizing || model.live_panel_resizing);
             }
         }
         if redraw_cache || self.overlay_bmp.is_none() {
@@ -8884,6 +8960,63 @@ impl Ui {
             self.fill_rr(px - 78.0, cy - 13.0, 64.0, 26.0, 8.0, &solid(&self.ctx, 0.04, 0.05, 0.07, 0.90));
             self.fill_r(px - 78.0, cy - 13.0, 64.0, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
             self.text(&label, 12.0, 500, 1, 1, false, px - 78.0, cy - 13.0, 64.0, 26.0, &self.pal.text);
+        }
+    }
+
+    /// 直播间评论侧栏左缘拉伸手柄：与评论面板同款白色胶囊握把，悬停/拖拽高亮并提示当前宽度。
+    unsafe fn draw_live_resize_handle(&self, model: &UiModel, cw: f32, ch: f32, px: f32, pw: f32, ph: f32) {
+        if px < -2.0 || px > cw + 2.0 {
+            return;
+        }
+        let k = live_k(cw);
+        let hot = model
+            .mouse
+            .map(|(mx, my)| live_panel_resize_hit(cw, ch, mx, my))
+            .unwrap_or(false);
+        let active = model.live_panel_resizing;
+        if active || hot {
+            let a = if active { 0.42 } else { 0.26 };
+            self.fill_r(px - 1.0, 0.0, 2.0, ph, &solid(&self.ctx, 1.0, 1.0, 1.0, a));
+            self.fill_r(px - 1.0, 0.0, 1.0, ph, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.30));
+        }
+        let cy = ph * 0.5;
+        let (gw, gh, alpha) = if active {
+            (4.4 * k, 66.0 * k, 0.90)
+        } else if hot {
+            (4.4 * k, 56.0 * k, 0.74)
+        } else {
+            (3.4 * k, 40.0 * k, 0.32)
+        };
+        self.fill_rr(
+            px - gw * 0.5 - 1.0,
+            cy - gh * 0.5 - 1.0,
+            gw + 2.0,
+            gh + 2.0,
+            (gw + 2.0) * 0.5,
+            &solid(&self.ctx, 0.0, 0.0, 0.0, if active || hot { 0.34 } else { 0.18 }),
+        );
+        self.fill_rr(
+            px - gw * 0.5,
+            cy - gh * 0.5,
+            gw,
+            gh,
+            gw * 0.5,
+            &solid(&self.ctx, 1.0, 1.0, 1.0, alpha),
+        );
+        if active || hot {
+            let dot_a = if active { 0.55 } else { 0.40 };
+            let dot = solid(&self.ctx, 0.08, 0.08, 0.10, dot_a);
+            for i in -1..=1 {
+                let dy = i as f32 * 7.0 * k;
+                self.fill_circle(px, cy + dy, 0.9 * k, &dot);
+            }
+        }
+        if active {
+            let label = format!("{:.0} px", pw);
+            let (bw, bh) = (72.0, 28.0);
+            self.fill_rr(px - bw - 12.0, cy - bh * 0.5, bw, bh, 8.0, &solid(&self.ctx, 0.04, 0.05, 0.07, 0.90));
+            self.fill_r(px - bw - 12.0, cy - bh * 0.5, bw, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+            self.text(&label, 12.5, 500, 1, 1, false, px - bw - 12.0, cy - bh * 0.5, bw, bh, &self.pal.text);
         }
     }
 
@@ -10109,6 +10242,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.fill_rr(scx - 1.2 * k, scy - 6.8 * k, 2.4 * k, 12.4 * k, 1.2 * k, &self.pal.text);
             let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: scx - 5.2 * k, y: scy - 1.6 * k }, d2dc::D2D_POINT_2F { x: scx, y: scy - 6.6 * k }, &self.pal.text, 2.1 * k, &st);
             let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: scx + 5.2 * k, y: scy - 1.6 * k }, d2dc::D2D_POINT_2F { x: scx, y: scy - 6.6 * k }, &self.pal.text, 2.1 * k, &st);
+            // 侧栏左缘拉伸手柄（悬停/拖拽高亮，拖拽时显示当前宽度）
+            self.draw_live_resize_handle(model, cw, ch, px, pw, ph);
         } else {
             // ── 侧栏折叠态：右上角胶囊「展开侧栏图标 + Top3 头像 + 在线人数」（对齐官方）──
             let er = live_panel_expand_rect(cw);
@@ -18799,6 +18934,77 @@ mod live_room_chrome_tests {
         let w_empty = live_ctl_row(2560.0, 1440.0, "", true).qual.2;
         assert!(w_long > w_empty, "长档位名必须撑开胶囊，给下拉箭头留位");
         assert!(row.qual.0 + row.qual.2 <= row.dm.0, "清晰度胶囊不能压到弹幕按钮");
+    }
+
+    #[test]
+    fn live_k_floor_keeps_small_window_controls_legible() {
+        for &cw in &[960.0f32, 1280.0, 1597.0, 1920.0, 2048.0, 2560.0] {
+            let k = live_k(cw);
+            assert!(k >= 0.85 - 0.001, "小窗缩放系数不应低于 0.85 cw={cw} k={k}");
+            // 底部控制行图标至少 37px，文字相应可读
+            let row = live_ctl_row(cw, 900.0, "蓝光 1080P60", true);
+            assert!(row.fs.2 >= 44.0 * 0.85 - 0.01);
+            // 长清晰度档位在窄视频区自动压缩，不压到左下刷新按钮
+            let rr = live_refresh_rect(cw, 900.0);
+            assert!(
+                row.qual.0 >= rr.0 + rr.2 + 8.0 * k - 0.01,
+                "清晰度胶囊压到左下按钮 cw={cw} qual={:?} refresh={:?}",
+                row.qual,
+                rr
+            );
+            assert!(row.fs.0 + row.fs.2 <= live_video_right_ex(cw, true) + 0.01);
+            // 自动侧栏宽度下，左上主播胶囊不与侧栏重叠
+            let cap = live_anchor_capsule_rect(cw);
+            let (px, _, _, _) = live_panel_rect(cw, 900.0);
+            assert!(cap.0 + cap.2 <= px + 0.01, "主播胶囊被侧栏遮挡 cw={cw}");
+        }
+    }
+
+    #[test]
+    fn live_panel_width_auto_limits_and_persists() {
+        let old = live_panel_width_setting();
+        set_live_panel_width(0.0);
+        // 自动模式：538 × live_k（下限 0.85 后 1269~2176 宽统一约 457，2560 宽回到 538）；
+        // 960/1280 等小窗默认宽度不超过窗口 36%（960 宽触底到 440×0.85=374 ≈ 39%）。
+        assert!((live_panel_w(960.0) - LIVE_PANEL_MIN_W * 0.85).abs() < 0.01);
+        assert!((live_panel_w(1280.0) - 538.0 * 0.85).abs() < 0.01);
+        assert!((live_panel_w(1597.0) - 538.0 * 0.85).abs() < 0.01);
+        assert!((live_panel_w(2560.0) - 538.0).abs() < 0.01);
+        assert!(live_panel_w(960.0) <= 960.0 * 0.40);
+        // 侧栏展开时视频区右边界 = 窗口宽 - 侧栏宽（画面不再被盖住）
+        for &cw in &[960.0f32, 1280.0, 1597.0, 2560.0] {
+            let pw = live_panel_w(cw);
+            assert!((live_video_right_ex(cw, true) - (cw - pw)).abs() < 0.01);
+            assert_eq!(live_video_right_ex(cw, false), cw);
+        }
+        // 拖拽到超大：夹在最大限位且给视频区留 ≥ 520k
+        let cw = 1597.0;
+        let k = live_k(cw);
+        let eff_max = set_live_panel_width_drag(cw, 9999.0);
+        assert!((eff_max - LIVE_PANEL_MAX_W * k).abs() < 0.01);
+        assert!(eff_max <= cw - 520.0 * k + 0.01);
+        assert!((live_panel_w(cw) - eff_max).abs() < 0.01);
+        // 拖拽到超小：夹在最小限位（且读回后不会被绝对常量抬回 440）
+        let eff_min = set_live_panel_width_drag(cw, 10.0);
+        assert!((eff_min - LIVE_PANEL_MIN_W * k).abs() < 0.01);
+        assert!((live_panel_w(cw) - eff_min).abs() < 0.01, "最小限位读回不一致: {} vs {}", live_panel_w(cw), eff_min);
+        // 960 宽窄窗拖到极限：视频区仍容得下主播胶囊与底部控制行
+        let eff_960 = set_live_panel_width_drag(960.0, 9999.0);
+        assert!(960.0 - eff_960 >= 520.0 * 0.85 - 0.01);
+        let cap = live_anchor_capsule_rect(960.0);
+        assert!(cap.0 + cap.2 <= 960.0 - eff_960 + 0.01);
+        let row = live_ctl_row(960.0, 900.0, "蓝光 1080P60", true);
+        let rr = live_refresh_rect(960.0, 900.0);
+        assert!(row.qual.0 >= rr.0 + rr.2 + 8.0 * live_k(960.0) - 0.01);
+        // 命中区：侧栏左缘 ±7px 可拖拽，内部区域不劫持
+        let (px, _, _, _) = live_panel_rect(960.0, 900.0);
+        assert!(live_panel_resize_hit(960.0, 900.0, px + 4.0, 400.0));
+        assert!(live_panel_resize_hit(960.0, 900.0, px - 4.0, 400.0));
+        assert!(!live_panel_resize_hit(960.0, 900.0, px + 24.0, 400.0));
+        // 恢复自动：偏好归零，宽度随窗口恢复
+        set_live_panel_width(0.0);
+        assert_eq!(live_panel_width_setting(), 0.0);
+        set_live_panel_width(old);
     }
 }
 

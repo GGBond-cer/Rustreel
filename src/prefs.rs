@@ -141,6 +141,8 @@ pub struct Prefs {
     pub last_run_version: String,
     /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（默认关闭，开启后评论区不显示进场消息）
     pub live_hide_enter: bool,
+    /// 直播间右侧评论侧栏宽度（逻辑像素；0=自动随窗口缩放，默认自动；>0 为用户拖拽后的宽度）
+    pub live_panel_w: f32,
 }
 
 impl Default for Prefs {
@@ -196,6 +198,7 @@ impl Default for Prefs {
             update_last_check: 0,
             last_run_version: String::new(),
             live_hide_enter: false,
+            live_panel_w: 0.0,
         }
     }
 }
@@ -255,6 +258,10 @@ pub fn load_from(dir: &Path) -> Prefs {
     p.font_detail = p.font_detail.min(2);
     p.comment_avatar_level = p.comment_avatar_level.min(2);
     p.rail_item_level = p.rail_item_level.min(2);
+    if !p.live_panel_w.is_finite() || p.live_panel_w < 0.0 {
+        p.live_panel_w = 0.0;
+    }
+    p.live_panel_w = p.live_panel_w.min(crate::ui::LIVE_PANEL_MAX_W);
     p
 }
 
