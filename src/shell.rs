@@ -4311,6 +4311,27 @@ impl LiveRoomState {
     }
 }
 
+/// 直播间进入前的来路上下文：退出直播间时回到原界面并恢复原播放状态。
+/// 直播广场属于“浏览页进直播间”，返回时只清空当前槽位回到网格，不恢复悬停预览画面；
+/// 主推荐/朋友流、关注页、搜索/精选网格则恢复进入前的 current/paused，并移除为直播临时追加的槽位。
+struct LiveReturnCtx {
+    prev_current: Option<usize>,
+    prev_paused: bool,
+    restore_prev: bool,
+    prev_browse_detail: bool,
+    /// 直播间为复用主播放器而追加到 videos 的临时条目标识（退出时清理，避免污染来源页队列/网格）。
+    appended_aweme_ids: Vec<String>,
+}
+
+/// 直播间房间号：优先 live_room_id；旧数据缺失时从 live_<room_id> 形式的 aweme_id 兜底。
+fn live_room_key_of(item: &VideoItem) -> String {
+    let id = item.live_room_id.trim().trim_start_matches("live_");
+    if !id.is_empty() {
+        return id.to_string();
+    }
+    item.aweme_id.trim().trim_start_matches("live_").to_string()
+}
+
 /// D19：弹幕 WS 子线程（独立重连；事件经 channel 回主线程，只传解析后的 LiveEvent）。
 fn spawn_danmaku_worker(room_id: String, ttwid: String, tx: Sender<Result<crate::live::LiveEvent, String>>, stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
     let _ = std::thread::Builder::new().name("live-danmaku".into()).spawn(move || {
@@ -5313,6 +5334,7 @@ struct Shell {
     mine: MineState,
     follow_page: FollowPageState,
     live_room: Option<LiveRoomState>,
+    live_return: Option<LiveReturnCtx>,
     last_ui_has_video: Option<bool>,
     /// 上一帧是否在画 Rustreel 启动页（用于启动页 ↔ 主界面切换时强制重建静态层缓存）。
     last_splash: Option<bool>,
@@ -13718,6 +13740,21 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             match rx.try_recv() {
                 Ok(Ok(val)) => {
                     if let Some(item) = VideoItem::from_value(&val) {
+                        if item.is_live {
+                            // 通知/我的列表打开到的若是直播条目，同样直接进直播间。
+                            let rid = live_room_key_of(&item);
+                            let nickname = if !item.author.is_empty() { item.author.clone() } else { "抖音主播".to_string() };
+                            let avatar = item.author_avatar.clone();
+                            self.side_panel = ui::PANEL_NONE;
+                            self.panel_scroll = 0.0;
+                            self.pending_advance = false;
+                            self.feed_error = None;
+                            self.log_ctl("\"ev\":\"open_notice_live\",\"phase\":\"ok\"");
+                            self.toast_msg("正在进入直播间");
+                            self.enter_live_room(usize::MAX, rid, nickname, avatar, Some(item));
+                            self.ui_dirty = true;
+                            return;
+                        }
                         let aid = item.aweme_id.clone();
                         let idx = if let Some(cur) = self.current {
                             if self.seen.insert(aid.clone()) {
@@ -14900,6 +14937,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     unsafe fn play_embedded_item(&mut self, item: VideoItem, reason: &str) {
+        // 兜底：任何嵌入打开路径拿到直播条目，一律走直播间沉浸页。
+        if item.is_live {
+            let rid = live_room_key_of(&item);
+            let nickname = if !item.author.is_empty() { item.author.clone() } else { "抖音主播".to_string() };
+            let avatar = item.author_avatar.clone();
+            self.log_ctl(&format!("\"ev\":\"live_enter_from\",\"src\":\"{}\",\"idx\":0", reason));
+            self.enter_live_room(usize::MAX, rid, nickname, avatar, Some(item));
+            return;
+        }
         let aid = item.aweme_id.clone();
         let idx = if let Some(cur) = self.current {
             if self.seen.insert(aid.clone()) {
@@ -15008,11 +15054,39 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
     }
 
+    /// 左侧导航「关注直播」浮层 / 关注页直播条目：直接进入直播间全宽沉浸页，
+    /// 不再把直播流插进主推荐 feed 当作普通视频播放。
     unsafe fn play_follow_live(&mut self, idx: usize) {
-        if let Some(item) = self.follow_live_items.get(idx).cloned() {
-            self.log_ctl(&format!("\"ev\":\"follow_live_play\",\"idx\":{}", idx));
-            self.play_embedded_item(item, "follow_live");
+        let Some(item) = self.follow_live_items.get(idx).cloned() else { return };
+        let rid = live_room_key_of(&item);
+        let nickname = self
+            .follow_live
+            .get(idx)
+            .map(|l| l.nickname.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.author.clone());
+        let avatar = self
+            .follow_live
+            .get(idx)
+            .map(|l| l.avatar.clone())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| item.author_avatar.clone());
+        self.log_ctl(&format!("\"ev\":\"follow_live_enter\",\"idx\":{}", idx));
+        self.enter_live_room(idx, rid, nickname, avatar, Some(item));
+    }
+
+    /// 任意界面里点到带直播标记的 VideoItem（搜索/精选卡片、通知打开等）：统一进直播间，不走普通视频播放器。
+    unsafe fn enter_live_room_from_video_idx(&mut self, idx: usize, src: &str) -> bool {
+        let Some(item) = self.videos.get(idx).cloned() else { return false };
+        if !item.is_live {
+            return false;
         }
+        let rid = live_room_key_of(&item);
+        let nickname = if !item.author.is_empty() { item.author.clone() } else { "抖音主播".to_string() };
+        let avatar = item.author_avatar.clone();
+        self.log_ctl(&format!("\"ev\":\"live_enter_from\",\"src\":\"{}\",\"idx\":{}", src, idx));
+        self.enter_live_room(usize::MAX, rid, nickname, avatar, Some(item));
+        true
     }
 
     /// P1-2：把关注页「正在直播」条目同步进播放队列，供关注流中的直播预览卡直接播放。
@@ -15047,12 +15121,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         let Some(cur) = self.current.and_then(|i| self.videos.get(i)).cloned() else { return };
-        let rid = cur.live_room_id.clone();
+        let rid = live_room_key_of(&cur);
         let idx = self
             .follow_live_items
             .iter()
-            .position(|v| v.live_room_id == rid)
-            .unwrap_or(0);
+            .position(|v| live_room_key_of(v) == rid)
+            .unwrap_or(usize::MAX);
         let nickname = self
             .follow_live
             .get(idx)
@@ -15066,7 +15140,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| cur.author_avatar.clone());
         self.log_ctl(&format!("\"ev\":\"follow_preview_enter\",\"idx\":{}", idx));
-        self.enter_live_room(idx, rid, nickname, avatar, None);
+        // 预览卡可能来自 follow_live_items 过期后的同步槽位；fallback 直接带 cur，避免房间号错配。
+        self.enter_live_room(idx, rid, nickname, avatar, Some(cur));
     }
 
     /// P1-2：直播预览精简控制条「重播/刷新」——重新打开当前直播流。
@@ -16806,6 +16881,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// D19：进入直播间全宽沉浸页。来源：关注页「正在直播」/「我的关注」中在播用户。
     unsafe fn enter_live_room(&mut self, live_idx: usize, room_id: String, nickname: String, avatar: String, fallback_item: Option<VideoItem>) {
+        // 首次进入直播间（非直播间内上下切换）时记录来路：退出后回到原界面。
+        if self.live_room.is_none() {
+            // 直播广场属于浏览网格：退出只清空画面回到广场，不恢复悬停预览的 current。
+            let from_plaza = self.browse_page_visible() == ui::BROWSE_LIVE;
+            self.live_return = Some(LiveReturnCtx {
+                prev_current: self.current,
+                prev_paused: self.paused,
+                restore_prev: !from_plaza,
+                prev_browse_detail: self.browse_detail,
+                appended_aweme_ids: Vec::new(),
+            });
+        }
         self.stop_live_worker();
         self.share_open = false;
         self.context_menu = None;
@@ -16894,6 +16981,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 p
             }
             None => {
+                if let Some(ctx) = self.live_return.as_mut() {
+                    if !ctx.appended_aweme_ids.iter().any(|x| x == &aid) {
+                        ctx.appended_aweme_ids.push(aid.clone());
+                    }
+                }
                 self.videos.push(item);
                 self.seen.insert(aid);
                 self.videos.len() - 1
@@ -16987,6 +17079,40 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 crate::logln!("[live] reaper unavailable on leave");
             }
         }
+        // 回到来路界面：清理直播间临时追加到主队列/网格的槽位，并按快照恢复原播放状态。
+        // 直播广场只回到网格（current 保持 None）；主推荐/朋友流、关注页、搜索/精选网格恢复原位。
+        let ret = self.live_return.take();
+        if let Some(ctx) = ret {
+            for aid in &ctx.appended_aweme_ids {
+                if let Some(pos) = self.videos.iter().position(|v| &v.aweme_id == aid) {
+                    self.videos.remove(pos);
+                }
+                self.seen.remove(aid);
+            }
+            if reason != "to_follow_page" {
+                self.browse_detail = ctx.prev_browse_detail;
+                if ctx.restore_prev {
+                    if let Some(cur) = ctx.prev_current {
+                        let restorable = self.videos.get(cur).map(|v| !v.is_live || self.follow_page.open).unwrap_or(false);
+                        if restorable {
+                            self.begin_switch(cur, "live_return");
+                            self.paused = ctx.prev_paused;
+                            if let Some(a) = &self.audio {
+                                a.set_paused(ctx.prev_paused);
+                            }
+                            crate::logln!("[live] return restore cur={} paused={}", cur, ctx.prev_paused);
+                        }
+                    } else if self.browse_page_kind() == ui::BROWSE_NONE && !self.follow_page.open && !self.videos.is_empty() {
+                        self.begin_switch(0, "live_return_start");
+                        self.paused = false;
+                        if let Some(a) = &self.audio {
+                            a.set_paused(false);
+                        }
+                        crate::logln!("[live] return start first item");
+                    }
+                }
+            }
+        }
         self.ui_dirty = true;
         crate::logln!("[live] leave reason={}", reason);
         self.log_ctl(&format!("\"ev\":\"live_leave\",\"reason\":\"{}\"", reason));
@@ -17007,7 +17133,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let mut found = false;
         for _ in 0..n {
             next = if dir >= 0 { (next + 1) % n } else { (next + n - 1) % n };
-            let has_room = self.follow_live_items.get(next).map(|v| !v.live_room_id.is_empty()).unwrap_or(false);
+            let has_room = self.follow_live_items.get(next).map(|v| !live_room_key_of(v).is_empty()).unwrap_or(false);
             if has_room {
                 found = true;
                 break;
@@ -17019,7 +17145,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         crate::logln!("[live] switch dir={} {} -> {} reason={}", dir, cur_idx, next, reason);
         let nickname = self.follow_live.get(next).map(|x| x.nickname.clone()).unwrap_or_default();
         let avatar = self.follow_live.get(next).map(|x| x.avatar.clone()).unwrap_or_default();
-        let room_id = self.follow_live_items.get(next).map(|v| v.live_room_id.clone()).unwrap_or_default();
+        let room_id = self.follow_live_items.get(next).map(live_room_key_of).unwrap_or_default();
         self.enter_live_room(next, room_id, nickname, avatar, None);
     }
 
@@ -20965,17 +21091,25 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::BrowseCard(idx) => {
                             if idx < self.videos.len() {
-                                self.browse_detail = true;
-                                self.author_works_entry = false;
-                                self.comments_open = false;
-                                self.search_filter_open = false;
-                                self.paused = false;
-                                if let Some(a) = &self.audio {
-                                    a.set_paused(false);
+                                // 搜索/精选等网格里若出现直播卡片，直接进直播间，避免把直播流当普通作品放进二级播放页。
+                                if self.videos[idx].is_live {
+                                    self.author_works_entry = false;
+                                    self.search_filter_open = false;
+                                    self.enter_live_room_from_video_idx(idx, "browse_card");
+                                    self.ui_dirty = true;
+                                } else {
+                                    self.browse_detail = true;
+                                    self.author_works_entry = false;
+                                    self.comments_open = false;
+                                    self.search_filter_open = false;
+                                    self.paused = false;
+                                    if let Some(a) = &self.audio {
+                                        a.set_paused(false);
+                                    }
+                                    self.begin_switch(idx, "browse_card");
+                                    self.log_ctl(&format!("\"ev\":\"browse_open\",\"idx\":{}", idx));
+                                    self.ui_dirty = true;
                                 }
-                                self.begin_switch(idx, "browse_card");
-                                self.log_ctl(&format!("\"ev\":\"browse_open\",\"idx\":{}", idx));
-                                self.ui_dirty = true;
                             }
                         }
                         // 直播广场：顶部频道 tab / 「更多直播」子标签 / 点卡进直播间 / 「我的关注」头像进直播间
@@ -27792,6 +27926,7 @@ pub fn cmd_shell(
             mine: MineState::default(),
             follow_page: FollowPageState::default(),
             live_room: None,
+            live_return: None,
             last_ui_has_video: None,
             last_splash: None,
         };
