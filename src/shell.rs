@@ -5037,6 +5037,8 @@ struct Shell {
     cas_level: u8,
     /// FSR1 EASU 超分开关（设置 → 播放与画质，默认开；仅放大场景生效）
     fsr_easu: bool,
+    /// 音量均衡开关（设置 → 播放与画质 → 声音，默认开；自动均衡不同视频/直播响度）
+    volume_normalize: bool,
     /// 1.0.79 deband 去色带档位：0=关 1=低（默认）2=中（prefs 持久化）
     deband: u8,
     /// 1.0.62 双向流遮挡平滑开关（默认开；关闭回退旧硬回退路径）
@@ -7618,6 +7620,7 @@ fn request_feed_more(&mut self, force: bool) {
             match AudioEngine::start(rate) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.set_normalize(self.volume_normalize);
                     e.set_paused(false);
                     self.audio = Some(e);
                     self.audio_settle_until = Some(Instant::now() + Duration::from_millis(250));
@@ -7631,6 +7634,7 @@ fn request_feed_more(&mut self, force: bool) {
         } else if let Some(a) = &self.audio {
             a.reset();
             a.set_volume(self.eff_volume());
+            a.set_normalize(self.volume_normalize);
             a.set_paused(self.paused || self.ended);
             self.audio_settle_until = Some(Instant::now() + Duration::from_millis(250));
         }
@@ -8624,7 +8628,24 @@ fn request_feed_more(&mut self, force: bool) {
         if let Some(a) = &self.audio {
             let v = self.eff_volume();
             a.set_volume(v);
+            a.set_normalize(self.volume_normalize);
         }
+    }
+
+    /// 切换音量均衡：立即应用到当前音频引擎，并持久化偏好。
+    fn toggle_volume_normalize(&mut self) {
+        self.volume_normalize = !self.volume_normalize;
+        if let Some(a) = &self.audio {
+            a.set_normalize(self.volume_normalize);
+        }
+        self.save_prefs();
+        self.ui_dirty = true;
+        self.toast_msg(if self.volume_normalize {
+            "已开启音量均衡（自动均衡不同视频的响度）"
+        } else {
+            "已关闭音量均衡（按原始响度播放）"
+        });
+        self.log_ctl(&format!("\"ev\":\"volume_normalize\",\"on\":{}", self.volume_normalize));
     }
 
     unsafe fn toggle_mute(&mut self) {
@@ -9818,6 +9839,7 @@ fn request_feed_more(&mut self, force: bool) {
             match AudioEngine::start(rate as u32) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.set_normalize(self.volume_normalize);
                     e.set_paused(false);
                     self.audio = Some(e);
                     self.audio_settle_until = Some(Instant::now() + Duration::from_millis(250));
@@ -9831,6 +9853,7 @@ fn request_feed_more(&mut self, force: bool) {
         } else if let Some(a) = &self.audio {
             a.reset();
             a.set_volume(self.eff_volume());
+            a.set_normalize(self.volume_normalize);
             a.set_paused(false);
             self.audio_settle_until = Some(Instant::now() + Duration::from_millis(250));
         }
@@ -9864,6 +9887,7 @@ fn request_feed_more(&mut self, force: bool) {
             match AudioEngine::start(rate as u32) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.set_normalize(self.volume_normalize);
                     let apaused = self.paused || self.ended || self.slide.is_some();
                     e.set_paused(apaused);
                     let salvaged_frames = salvaged.len() / 2;
@@ -10356,19 +10380,21 @@ fn request_feed_more(&mut self, force: bool) {
                 return (pv.rect.0 * s, pv.rect.1 * s, pv.rect.2 * s, pv.rect.3 * s);
             }
         }
-        // P0：关注页站内播放流——主视频直接渲染进中栏播放器（theater 时全窗）。
-        if self.follow_page.open {
-            let s = ui::ui_scale();
-            let (x, y, w, h) = ui::follow_player_rect(cw, ch, self.follow_page.theater);
-            return (x * s, y * s, w * s, h * s);
-        }
         // 直播间：右侧评论侧栏展开时视频舞台收缩到侧栏左缘（与主页评论面板一致：画面等比居中自适应，
         // 不再铺满整窗被侧栏盖住）；全屏/小窗同样生效。
+        // 必须先于关注页判断：从关注页/直播预览进入直播间时 follow_page.open 仍为 true，
+        // 若先进关注页分支会把直播画面画进中栏小舞台（全屏时也只占中栏），而不是直播间整窗舞台。
         if self.live_room.is_some() {
             let s = ui::ui_scale();
             let open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
             let w = ui::live_video_right_ex(cw, open);
             return (0.0, 0.0, w * s, ch * s);
+        }
+        // P0：关注页站内播放流——主视频直接渲染进中栏播放器（theater 时全窗；直播预览 theater 无右侧互动栏，直接整窗）。
+        if self.follow_page.open {
+            let s = ui::ui_scale();
+            let (x, y, w, h) = ui::follow_player_rect_ex(cw, ch, self.follow_page.theater, self.follow_live_preview_active());
+            return (x * s, y * s, w * s, h * s);
         }
         let (sx, sy, sw, sh) = if self.stage_full() {
             ui::stage_rect(cw, ch, true, self.comments_open)
@@ -12298,9 +12324,10 @@ fn request_feed_more(&mut self, force: bool) {
         self.plaza_preview.is_some() && self.browse_page_visible() == ui::BROWSE_LIVE
     }
 
-    /// 直播画面是否走“封面裁切铺满”路径（关注页站内预览 或 直播广场悬停预览）。
+    /// 直播画面是否走「9:16 居中裁切 + 模糊边」路径（关注页非全屏预览 或 直播广场悬停预览）。
+    /// 关注页直播预览的 theater 全窗模式要求画面完整并尽量铺满，走正常等比适配 + 模糊底。
     fn live_cover_crop(&self) -> bool {
-        self.follow_live_preview_active() || self.plaza_preview_active()
+        (self.follow_live_preview_active() && !self.follow_page.theater) || self.plaza_preview_active()
     }
 
     /// 生效音量：悬停预览期间强制静音（0），不修改用户的 muted/volume 偏好。
@@ -19373,7 +19400,7 @@ unsafe fn submit_search(&mut self) {
                 }
                 continue;
             }
-            // D19：直播间键盘（Esc 关分享/退出；↑↓/W S 切换直播间）
+            // D19：直播间键盘（Esc 关分享/退出全屏/退出；F11/H 全屏；Y 同网页全屏按钮折叠侧栏；↑↓/W S 切换直播间）
             if self.live_room.is_some() {
                 match k {
                     render::VK_ESCAPE => {
@@ -19384,9 +19411,21 @@ unsafe fn submit_search(&mut self) {
                             }
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"live_share\",\"open\":false");
+                        } else if self.fullscreen {
+                            // 先退出全屏回到直播间窗口态，再按 Esc 才离开直播间
+                            self.toggle_fullscreen_shell();
                         } else {
                             self.leave_live_room("key_esc");
                         }
+                    }
+                    0x48 | render::VK_F11 => self.toggle_fullscreen_shell(),
+                    // 与直播间右下「网页全屏」按钮一致：折叠/展开评论区侧栏
+                    0x59 => {
+                        if let Some(l) = self.live_room.as_mut() {
+                            l.panel_open = !l.panel_open;
+                        }
+                        self.ui_dirty = true;
+                        self.log_ctl(&format!("\"ev\":\"live_webfull\",\"on\":{}", self.live_room.as_ref().map(|l| !l.panel_open).unwrap_or(false)));
                     }
                     render::VK_UP | 0x57 => self.switch_live(-1, "key_up"),
                     render::VK_DOWN | 0x53 => self.switch_live(1, "key_down"),
@@ -20734,7 +20773,13 @@ unsafe fn submit_search(&mut self) {
                             self.switch_feed_source(feed::FeedSource::Recommend, "follow_back");
                         }
                         ui::UiHit::FollowSwallow => {}
-                        ui::UiHit::LiveBack => self.leave_live_room("back"),
+                        ui::UiHit::LiveBack => {
+                            // 全屏态点返回：连同窗口全屏一起退出，回到来路界面保持窗口态
+                            if self.fullscreen {
+                                self.toggle_fullscreen_shell();
+                            }
+                            self.leave_live_room("back");
+                        }
                         // v1.0.72 U07d：直播间清晰度菜单（点击胶囊展开/收起，选项切换档位重新打开流）
                         ui::UiHit::LiveQuality => {
                             let has = self.current.and_then(|i| self.videos.get(i)).map(|v| v.is_live && v.live_tiers.len() > 1).unwrap_or(false);
@@ -23220,6 +23265,7 @@ unsafe fn submit_search(&mut self) {
                 cas_level: self.cas_level.min(3),
                 deband: self.deband.min(2),
                 fsr_easu: self.fsr_easu,
+                volume_normalize: self.volume_normalize,
                 download_quality: self.download_quality.min(2),
                 perf_hud: self.perf_hud_on,
                 target_choice: self.interp_target_choice.min(3),
@@ -23700,6 +23746,7 @@ unsafe fn submit_search(&mut self) {
             download_quality: self.download_quality.min(2),
             interp_occlusion: self.interp_occlusion,
             fsr_easu: self.fsr_easu,
+            volume_normalize: self.volume_normalize,
             remember_settings: self.remember_settings,
             save_login_info: self.save_login_info,
             play_speed: self.play_speed,
@@ -24076,6 +24123,7 @@ unsafe fn submit_search(&mut self) {
             cas_level: self.cas_level.min(3),
             deband: self.deband.min(2),
             fsr_easu: self.fsr_easu,
+            volume_normalize: self.volume_normalize,
             download_quality: self.download_quality.min(2),
             perf_hud: self.perf_hud_on,
             target_choice: self.interp_target_choice.min(3),
@@ -24615,6 +24663,7 @@ unsafe fn submit_search(&mut self) {
                     });
                     self.log_ctl(&format!("\"ev\":\"fsr_easu\",\"on\":{}", self.fsr_easu));
                 }
+                ui::ST_TOGGLE_VOL_NORM => self.toggle_volume_normalize(),
                 ui::ST_TOGGLE_OCCLUSION => {
                     if self.interp_on {
                         self.interp_occlusion = !self.interp_occlusion;
@@ -24775,6 +24824,7 @@ unsafe fn submit_search(&mut self) {
             H::SettingsRow(id) => match id {
                 ui::ST_ROW_STORAGE => self.set_settings_tab(2),
                 ui::ST_ROW_KEYS => self.set_settings_tab(3),
+                ui::ST_ROW_VOL_NORM => self.toggle_volume_normalize(),
                 _ => {}
             },
             H::SettingsButton(id) => self.settings_button_action(id),
@@ -27729,6 +27779,7 @@ pub fn cmd_shell(
             cas_level: prefs0.cas_level.min(3),
             deband: prefs0.deband.min(2),
             fsr_easu: prefs0.fsr_easu,
+            volume_normalize: prefs0.volume_normalize,
             interp_occlusion: prefs0.interp_occlusion,
             interp_occl_scale: 1.0,
             interp_occl_base_ms: 0.0,

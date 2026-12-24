@@ -42,6 +42,14 @@ pub fn set_live_chrome(open: bool, panel_open: bool, followed: bool) {
     LIVE_CHROME.with(|c| c.set(v));
 }
 
+/// 直播间全屏（含网页全屏）时窗口按钮隐藏，右上角展开胶囊贴右缘，WM_NCHITTEST 需同步该状态位。
+pub fn set_live_chrome_full(full: bool) {
+    LIVE_CHROME.with(|c| {
+        let v = c.get();
+        c.set(if full { v | 8 } else { v & !8 });
+    });
+}
+
 static UI_PROF_STATIC_CALLS: AtomicU64 = AtomicU64::new(0);
 static UI_PROF_STATIC_NS: AtomicU64 = AtomicU64::new(0);
 static UI_PROF_DRAW_CALLS: AtomicU64 = AtomicU64::new(0);
@@ -1592,6 +1600,8 @@ pub const ST_TOGGLE_UPDATE_NOTIFY: u8 = 9;
 pub const ST_TOGGLE_WHATS_NEW: u8 = 10;
 /// FSR 超分开关（设置 → 播放与画质 → 画质增强）
 pub const ST_TOGGLE_FSR: u8 = 11;
+/// 音量均衡开关（设置 → 播放与画质 → 声音）
+pub const ST_TOGGLE_VOL_NORM: u8 = 12;
 
 /// 按钮 id。
 pub const ST_BTN_CLEAR_ALL: u8 = 1;
@@ -1630,6 +1640,7 @@ pub const ST_FONT_ROWS: [(&str, &str); 5] = [
 /// 整行可点的行 id。
 pub const ST_ROW_STORAGE: u8 = 1; // 基本设置 → 存储与缓存
 pub const ST_ROW_KEYS: u8 = 2; // 关于 → 快捷键
+pub const ST_ROW_VOL_NORM: u8 = 3; // 播放与画质 → 声音 → 音量均衡（整行可点切换 + 悬停 Tooltip）
 
 pub const ST_BASIC_ROWS: [(&str, &str); 3] = [
     ("关闭时最小化到托盘", "点击窗口关闭按钮时最小化到系统托盘，不退出进程"),
@@ -1659,6 +1670,13 @@ pub const ST_DEBAND_ROW: (&str, &str) = (
     "去色带",
     "暗部/天空渐变去色阶断层（f3kdb 系），默认低档；关闭/低/中即时生效",
 );
+/// 音量均衡（设置 → 播放与画质 → 声音）：默认开，悬停整行弹出 Tooltip 说明。
+pub const ST_VOLNORM_ROW: (&str, &str) = (
+    "音量均衡",
+    "自动均衡不同视频的响度，刷视频时不再忽大忽小",
+);
+pub const ST_VOLNORM_TIP_TITLE: &str = "什么是音量均衡？";
+pub const ST_VOLNORM_TIP_BODY: &str = "自动均衡不同视频的播放响度：偏响的视频会适当压低、偏轻的会适当提升，刷视频时不用反复调音量。只影响当前播放的声音，不会改变系统音量或音量滑块。";
 pub const ST_OCCL_ROW: (&str, &str) = (
     "遮挡平滑",
     "显式遮挡 mask + 加权平滑混合；关闭回退旧版硬回退逻辑",
@@ -1839,6 +1857,8 @@ pub struct SettingsUi<'a> {
     pub deband: u8,
     /// FSR1 EASU 超分开关（默认开；仅放大场景生效）
     pub fsr_easu: bool,
+    /// 音量均衡开关（默认开；自动均衡不同视频/直播的播放响度）
+    pub volume_normalize: bool,
     /// 下载画质模式：0=跟随当前播放 1=最高画质 2=最低画质
     pub download_quality: u8,
     pub target_opts: &'a [String],
@@ -2105,6 +2125,15 @@ content_h = y;
             st_push_dd!(lay.elems, ST_DD_CAS, y, ST_ROW_H);
             y += ST_ROW_H;
             st_push_dd!(lay.elems, ST_DD_DEBAND, y, ST_ROW_H);
+            y += ST_ROW_H;
+            y += ST_SEC_H;
+            // 声音 → 音量均衡（整行可点；悬停出 Tooltip）
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Row(ST_ROW_VOL_NORM),
+                (bx, body_top + y - scroll, bw, ST_ROW_H)
+            );
+            st_push_toggle!(lay.elems, ST_TOGGLE_VOL_NORM, y, ST_ROW_H);
             y += ST_ROW_H;
             y += ST_SEC_H;
             st_push_dd!(lay.elems, ST_DD_DOWNLOAD, y, ST_ROW_H);
@@ -3971,8 +4000,12 @@ pub fn follow_content_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f
 }
 
 /// 中栏播放器区域（视频 + 模糊边都以该矩形为舞台等比适配）。
-pub fn follow_player_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f32) {
+/// 直播预览在 theater（全窗）下不画右侧互动栏，舞台直接铺满整窗，不再预留 FOLLOW_RAIL_W 的空白带。
+pub fn follow_player_rect_ex(cw: f32, ch: f32, theater: bool, live_preview: bool) -> (f32, f32, f32, f32) {
     if theater {
+        if live_preview {
+            return (0.0, 0.0, cw.max(1.0), ch.max(1.0));
+        }
         let w = (cw - FOLLOW_RAIL_W - 10.0).max(1.0);
         (0.0, 0.0, w, ch.max(1.0))
     } else {
@@ -3980,6 +4013,9 @@ pub fn follow_player_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f3
         let pad = 16.0;
         (cx + pad, cy + pad, (cw0 - FOLLOW_RAIL_W - pad * 2.0).max(1.0), (ch0 - pad * 2.0).max(1.0))
     }
+}
+pub fn follow_player_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f32) {
+    follow_player_rect_ex(cw, ch, theater, false)
 }
 
 pub struct FollowControlsLayout {
@@ -4048,7 +4084,7 @@ pub struct FollowLiveCtrlLayout {
 }
 
 pub fn follow_live_ctrl_layout(cw: f32, ch: f32, theater: bool) -> FollowLiveCtrlLayout {
-    let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
+    let (px, py, pw, ph) = follow_player_rect_ex(cw, ch, theater, true);
     let bar_y = py + ph - FOLLOW_CTRL_BAR_H;
     let by = bar_y + 6.0;
     let bh = 34.0;
@@ -5283,12 +5319,16 @@ pub fn live_panel_head_x(cw: f32) -> f32 {
     let (px, _, _, _) = live_panel_rect(cw, 100.0);
     px + 56.0 * k
 }
-/// 侧栏折叠态：右上角「展开侧栏 + Top3 头像 + 在线人数」胶囊（让出右上角窗口按钮）。
-pub fn live_panel_expand_rect(cw: f32) -> (f32, f32, f32, f32) {
+/// 侧栏折叠态：右上角「展开侧栏 + Top3 头像 + 在线人数」胶囊（窗口态让出右上角窗口按钮；
+/// 全屏/网页全屏没有窗口按钮，胶囊直接贴右缘，保留评论区展开入口）。
+pub fn live_panel_expand_rect_ex(cw: f32, fullscreen: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     let w = 172.0 * k;
-    let right = cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - 14.0;
+    let right = if fullscreen { cw - 14.0 } else { cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - 14.0 };
     ((right - w).max(8.0), 9.0 * k, w, 44.0 * k)
+}
+pub fn live_panel_expand_rect(cw: f32) -> (f32, f32, f32, f32) {
+    live_panel_expand_rect_ex(cw, false)
 }
 pub fn live_panel_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let w = live_panel_w(cw);
@@ -5316,8 +5356,8 @@ pub fn live_room_topbar_client_at(lx: f32, ly: f32, cw: f32) -> bool {
         if lx >= px - pad {
             return true;
         }
-    } else if hit(live_panel_expand_rect(cw)) {
-        // 折叠态：右上角展开胶囊
+    } else if hit(live_panel_expand_rect_ex(cw, st & 8 != 0)) {
+        // 折叠态：右上角展开胶囊（全屏时贴右缘）
         return true;
     }
     false
@@ -5520,7 +5560,7 @@ fn follow_page_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
         if in_r(ll.more) {
             return UiHit::FollowLiveCtrl(4);
         }
-        let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
+        let (px, py, pw, ph) = follow_player_rect_ex(cw, ch, theater, true);
         if mx >= px && mx <= px + pw && my >= py && my <= py + ph {
             return UiHit::FollowVideo;
         }
@@ -5721,7 +5761,7 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             }
             return UiHit::LiveSwallow;
         }
-    } else if in_r(live_panel_expand_rect(cw)) {
+    } else if in_r(live_panel_expand_rect_ex(cw, m.fullscreen && !m.mini)) {
         return UiHit::LivePanelToggle;
     }
     if m.live_ctl_show {
@@ -6363,6 +6403,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     // Geometry helpers that only receive `fullscreen` read the active layout mode from TLS.
     set_immersive_layout(model.immersive);
     set_live_chrome(model.live_room_open, model.live_panel_open, model.live_followed);
+    set_live_chrome_full(model.fullscreen && !model.mini);
     let in_r = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
     let sp = model.browse_page == BROWSE_SEARCH;
     // 左导航布局唯一判据：隐藏状态下不响应导航命中，也不弹「关注直播」浮层。
@@ -6503,7 +6544,16 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         return UiHit::ShareDismiss;
     }
     // D19：关注页三栏 / 直播间沉浸页优先接管（位于共享面板/登录弹窗/右键菜单之上）。
-    if !model.fullscreen && model.live_room_open {
+    // 直播间全屏同样走直播间自绘布局与命中（仅小窗保持原通用播放器界面）。
+    if model.live_room_open && !model.mini {
+        // 全屏顶部居中圆形 × 按钮在直播间全屏时同样优先命中（避免被直播间 LiveSwallow 吞掉）。
+        if model.fullscreen
+            && !model.live_share_open
+            && my <= FULLSCREEN_EXIT_ZONE_H
+            && in_r(fullscreen_exit_button_rect(cw))
+        {
+            return UiHit::Fullscreen;
+        }
         return live_room_hit(cw, ch, model, mx, my);
     }
     if !model.fullscreen && model.follow_open {
@@ -8577,6 +8627,7 @@ impl Ui {
     pub unsafe fn draw(&mut self, model: &UiModel, cw: f32, ch: f32, redraw_cache: bool) {
         set_immersive_layout(model.immersive);
         set_live_chrome(model.live_room.open, model.live_room.panel_open, model.live_room.followed);
+        set_live_chrome_full(model.fullscreen && !model.mini);
         if self.comp_bmp.is_none() || self.comp_srv.is_none() {
             return;
         }
@@ -8905,6 +8956,7 @@ impl Ui {
             && !model.help_open
             && !model.report_open
             && !model.share_open
+            && !model.live_room.share_open
             && model.ctx_menu.is_none()
             && model.comment_sel_menu.is_none()
         {
@@ -9073,7 +9125,7 @@ impl Ui {
             // 完全空态由静态层绘制（下面仍绘制占位）
         }
         let theater = fp.theater;
-        let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
+        let (px, py, pw, ph) = follow_player_rect_ex(cw, ch, theater, fp.live_preview);
         let l = follow_controls_layout(cw, ch, theater);
         let in_r = |r: (f32, f32, f32, f32)| model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false);
         let _ = self.ctx.PushAxisAlignedClip(
@@ -9470,7 +9522,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.PopAxisAlignedClip();
         } // !theater
         /***** P0：中栏播放器 + 右侧互动栏 *****/
-        let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
+        let (px, py, pw, ph) = follow_player_rect_ex(cw, ch, theater, fp.live_preview);
         let (cx0, cy0, cw0, ch0) = follow_content_rect(cw, ch, theater);
         let content_bg = solid(&self.ctx, 0.060, 0.066, 0.086, 1.0);
         // 只填充播放器四周，播放器区域留给底层视频（模糊边 + 等比画面）
@@ -9975,7 +10027,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             if in_r(f) {
                 self.fill_circle(fcx, fcy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
             }
-            self.icon(&self.icons.fs_enter, fcx - 12.0 * k, fcy - 12.0 * k, 24.0 * k, &self.pal.text, 1.8);
+            let fs_icon = if model.fullscreen && !model.mini { &self.icons.fs_exit } else { &self.icons.fs_enter };
+            self.icon(fs_icon, fcx - 12.0 * k, fcy - 12.0 * k, 24.0 * k, &self.pal.text, 1.8);
         }
         // 切换直播胶囊
         if lr.total > 1 {
@@ -10254,8 +10307,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             // 侧栏左缘拉伸手柄（悬停/拖拽高亮，拖拽时显示当前宽度）
             self.draw_live_resize_handle(model, cw, ch, px, pw, ph);
         } else {
-            // ── 侧栏折叠态：右上角胶囊「展开侧栏图标 + Top3 头像 + 在线人数」（对齐官方）──
-            let er = live_panel_expand_rect(cw);
+            // ── 侧栏折叠态：右上角胶囊「展开侧栏图标 + Top3 头像 + 在线人数」（对齐官方；全屏时贴右缘）──
+            let er = live_panel_expand_rect_ex(cw, model.fullscreen && !model.mini);
             let ehot = in_r(er);
             self.fill_rr(er.0, er.1, er.2, er.3, er.3 * 0.5, &solid(&self.ctx, 0.05, 0.055, 0.08, if ehot { 0.88 } else { 0.70 }));
             let iy = er.1 + er.3 * 0.5;
@@ -10346,8 +10399,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.text(label, 13.0, 600, 1, 1, false, r.0, r.1, r.2, r.3, &self.pal.text);
             }
         }
-        // 窗口按钮（最小化/最大化/关闭）保持在最上层：直播间同样可关窗/最大化。
-        self.draw_window_buttons(model, cw);
+        // 窗口按钮（最小化/最大化/关闭）保持在最上层：直播间同样可关窗/最大化；全屏态没有窗口按钮。
+        if !(model.fullscreen && !model.mini) {
+            self.draw_window_buttons(model, cw);
+        }
         if let Some(t) = model.toast {
             let tw = est_text_w(t, 14.0) + 36.0;
             let tx = (cw - tw) * 0.5;
@@ -13703,6 +13758,46 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 }
                 y = g2 + 3.0 * ST_ROW_H;
 
+                // 声音：音量均衡（悬停整行弹 Tooltip 说明，见本函数 6.5 节）
+                sec(y, "声音");
+                let gv = y + ST_SEC_H;
+                group(gv, ST_ROW_H, &[ST_ROW_H]);
+                let vol_row_hot = find(SettingsHit::Row(ST_ROW_VOL_NORM))
+                    .map(|r| hover(model.mouse, r))
+                    .unwrap_or(false);
+                if vol_row_hot {
+                    self.fill_rr(
+                        bx + 1.0,
+                        sy(gv) + 1.0,
+                        bw - 2.0,
+                        ST_ROW_H - 2.0,
+                        11.0,
+                        &solid(&self.ctx, 1.0, 1.0, 1.0, 0.035),
+                    );
+                }
+                row_text(gv, ST_ROW_H, ST_VOLNORM_ROW.0, ST_VOLNORM_ROW.1, 84.0, false, false);
+                let vn_info_x = bx + 16.0 + est_text_w(ST_VOLNORM_ROW.0, 13.6) + 7.0;
+                self.icon(
+                    &self.icons.info,
+                    vn_info_x,
+                    sy(gv) + 12.0,
+                    14.0,
+                    if vol_row_hot { &t0 } else { &t2 },
+                    1.3,
+                );
+                if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_VOL_NORM)) {
+                    draw_toggle(r, s.volume_normalize, true);
+                } else {
+                    let tr = (
+                        right - 16.0 - ST_TOG_HIT_W,
+                        sy(gv) + (ST_ROW_H - ST_TOG_HIT_H) * 0.5,
+                        ST_TOG_HIT_W,
+                        ST_TOG_HIT_H,
+                    );
+                    draw_toggle(tr, s.volume_normalize, false);
+                }
+                y = gv + ST_ROW_H;
+
                 // 视频下载
                 sec(y, "视频下载");
                 let g3 = y + ST_SEC_H;
@@ -14231,6 +14326,82 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let t = (scroll / lay.max_scroll).clamp(0.0, 1.0);
             let ty = by + (bh - thumb_h) * t;
             self.fill_rr(track_x, ty, 6.0, thumb_h, 3.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+        }
+
+        // 6.5) 音量均衡 Tooltip：悬停整行（含 i 图标与开关）时在行下方弹出说明气泡
+        if tab == 1 && s.dropdown == 0 && s.confirm.is_none() && !s.update.notes_open {
+            if let (Some((mpx, mpy)), Some(row)) = (model.mouse, find(SettingsHit::Row(ST_ROW_VOL_NORM))) {
+                let in_row = mpx >= row.0 && mpx <= row.0 + row.2 && mpy >= row.1 && mpy <= row.1 + row.3;
+                let in_body = mpx >= bx && mpx <= right && mpy >= by && mpy <= by + bh;
+                if in_row && in_body {
+                    let tip_w = 360.0f32.min(mw - 24.0);
+                    let pad = 14.0f32;
+                    let body_w = tip_w - pad * 2.0;
+                    // 用 DWrite 实际折行后的高度排版，避免估算少算标点避头尾导致行距被压缩
+                    let body_h = {
+                        let mut measured = 0.0f32;
+                        if let Some(l) = self.cached_layout(ST_VOLNORM_TIP_BODY, 11.5, 400, 0, 0, true, body_w, 1000.0) {
+                            let mut m = dw::DWRITE_TEXT_METRICS::default();
+                            if l.GetMetrics(&mut m).is_ok() && m.height > 1.0 {
+                                measured = m.height;
+                            }
+                        }
+                        if measured > 0.0 {
+                            measured + 2.0
+                        } else {
+                            (wrap_lines(ST_VOLNORM_TIP_BODY, 11.5, body_w).max(1) + 1) as f32 * 17.5 + 2.0
+                        }
+                    };
+                    let tip_h = pad + 21.0 + body_h + pad - 4.0;
+                    let tx = (mpx - 56.0).clamp(mx + 12.0, mx + mw - tip_w - 12.0);
+                    let below = row.1 + row.3 + 8.0;
+                    let ty = if below + tip_h <= my + mh - 12.0 {
+                        below
+                    } else {
+                        (row.1 - 8.0 - tip_h).max(my + 12.0)
+                    };
+                    // 阴影 + 底板 + 描边（保持与浮层菜单一致的深色玻璃质感）
+                    self.fill_rr(tx, ty + 5.0, tip_w, tip_h, 10.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.42));
+                    self.fill_rr(tx, ty, tip_w, tip_h, 10.0, &solid(&self.ctx, 30.0 / 255.0, 32.0 / 255.0, 44.0 / 255.0, 0.985));
+                    stroke_rr(
+                        tx + 0.5,
+                        ty + 0.5,
+                        tip_w - 1.0,
+                        tip_h - 1.0,
+                        10.0,
+                        &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14),
+                        1.0,
+                    );
+                    // 左侧红色小竖条 + 标题
+                    self.fill_rr(tx + pad, ty + pad + 2.0, 3.0, 14.0, 1.5, &red);
+                    self.text(
+                        ST_VOLNORM_TIP_TITLE,
+                        12.5,
+                        600,
+                        0,
+                        1,
+                        false,
+                        tx + pad + 10.0,
+                        ty + pad - 1.0,
+                        body_w - 10.0,
+                        19.0,
+                        &t0,
+                    );
+                    self.text(
+                        ST_VOLNORM_TIP_BODY,
+                        11.5,
+                        400,
+                        0,
+                        0,
+                        true,
+                        tx + pad,
+                        ty + pad + 21.0,
+                        body_w,
+                        body_h,
+                        &t1,
+                    );
+                }
+            }
         }
 
         // 7) 下拉菜单（浮在内容之上）
@@ -15772,7 +15943,8 @@ if model.splash {
         let _fg_ui = font_scope(model.font_ui_level);
         let full = model.fullscreen;
         // D19：直播间全宽沉浸页 / 关注页三栏为整页自绘布局，接管正文绘制（共享浮层仍由 draw_dynamic 绘制）。
-        if model.live_room.open && !full {
+        // 直播间全屏同样沿用直播间布局（视频铺满舞台、无右侧操作栏、保留评论区折叠/展开入口）；小窗除外。
+        if model.live_room.open && !model.mini {
             self.draw_live_room(model, cw, ch);
             return;
         }
@@ -18939,6 +19111,34 @@ mod live_room_chrome_tests {
     }
 
     #[test]
+    fn live_fullscreen_expand_pill_and_follow_live_theater_use_full_window() {
+        // 全屏无窗口按钮：折叠态评论展开胶囊贴右缘；窗口态仍让出右上角窗口按钮。
+        let cw = 2560.0;
+        let k = live_k(cw);
+        let win = live_panel_expand_rect_ex(cw, false);
+        let full = live_panel_expand_rect_ex(cw, true);
+        assert!((win.0 + win.2 - (cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - 14.0)).abs() < 0.01);
+        assert!((full.0 + full.2 - (cw - 14.0)).abs() < 0.01);
+        assert!(full.0 > win.0, "全屏评论展开胶囊应贴右缘，不被窗口按钮占位推左");
+        assert_eq!(full.2, 172.0 * k);
+        assert!((full.1 - 9.0 * k).abs() < 0.01);
+        assert!(full.0 >= 8.0 && full.0 + full.2 <= cw);
+        // 关注页直播预览 theater：舞台铺满整窗（不预留右侧互动栏空带），精简控制条同样整窗宽；
+        // 普通作品 theater 仍保留右侧互动栏宽度；非 theater 直播预览布局不变。
+        let (ch, cw2) = (1080.0, 1920.0);
+        assert_eq!(follow_player_rect_ex(cw2, ch, true, true), (0.0, 0.0, cw2, ch));
+        let vid = follow_player_rect_ex(cw2, ch, true, false);
+        assert!((vid.2 - (cw2 - FOLLOW_RAIL_W - 10.0)).abs() < 0.01);
+        let ll = follow_live_ctrl_layout(cw2, ch, true);
+        assert!(ll.bar.0.abs() < 0.01 && (ll.bar.2 - cw2).abs() < 0.01);
+        assert_eq!(
+            follow_player_rect_ex(1600.0, 900.0, false, true),
+            follow_player_rect_ex(1600.0, 900.0, false, false)
+        );
+        let _ = k;
+    }
+
+    #[test]
     fn live_quality_pill_reserves_chevron_space() {
         let row = live_ctl_row(2560.0, 1440.0, "原画 20M", true);
         let w_long = row.qual.2;
@@ -19371,7 +19571,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 2,
             interp_runtime_quality: 2, interp_occlusion: false, perf_hud: false, target_choice: 3,
-            cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0, target_opts: &opts, interp_out_text: "",
+            cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0, target_opts: &opts, interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
             update: SettingsUpdateUi::default(),
@@ -19389,6 +19589,22 @@ mod comment_layout_tests {
             assert!(has, "缺少第 {} 个下拉选项命中元素（如 45 fps 被截断）", i);
         }
         assert!(!lay.elems.iter().any(|e| e.hit == SettingsHit::DropdownOption(ST_DD_TARGET, 4)));
+
+        // 声音 → 音量均衡：开关 + 整行热区（供 Tooltip 悬停），说明文案要讲清“是什么”
+        let row = lay
+            .elems
+            .iter()
+            .find(|e| e.hit == SettingsHit::Row(ST_ROW_VOL_NORM))
+            .expect("播放页必须包含音量均衡整行热区");
+        let tog = lay
+            .elems
+            .iter()
+            .find(|e| e.hit == SettingsHit::Toggle(ST_TOGGLE_VOL_NORM))
+            .expect("播放页必须包含音量均衡开关命中区");
+        assert!(tog.rect.0 >= row.rect.0 && tog.rect.0 + tog.rect.2 <= row.rect.0 + row.rect.2, "开关应位于整行热区内");
+        assert!(tog.rect.1 >= row.rect.1 && tog.rect.1 + tog.rect.3 <= row.rect.1 + row.rect.3, "开关应位于整行热区内");
+        assert_eq!(ST_VOLNORM_ROW.0, "音量均衡");
+        assert!(ST_VOLNORM_TIP_BODY.contains("响度") && ST_VOLNORM_TIP_BODY.contains("系统音量"), "Tooltip 需说明音量均衡是什么且不影响系统音量");
     }
 
     #[test]
@@ -19403,7 +19619,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
-            cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0, target_opts: &[], interp_out_text: "",
+            cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0, target_opts: &[], interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
             comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
@@ -19443,7 +19659,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 1,
             interp_runtime_quality: 1, interp_occlusion: true, perf_hud: false,
-            target_choice: 0, cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0,
+            target_choice: 0, cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0,
             target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
             font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
             font_group_collapsed: true, comment_avatar: 1, rail_item: 1,
@@ -19529,7 +19745,7 @@ mod comment_layout_tests {
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
-            cas_level: 0, deband: 0, fsr_easu: false, download_quality: 0, target_opts: &[], interp_out_text: "",
+            cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0, target_opts: &[], interp_out_text: "",
             version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
             comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),

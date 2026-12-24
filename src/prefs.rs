@@ -83,6 +83,8 @@ pub struct Prefs {
     pub deband: u8,
     /// FSR1 EASU 超分开关（设置 → 播放与画质）：默认开；仅放大场景生效，下采样仍走 bicubic
     pub fsr_easu: bool,
+    /// 音量均衡（设置 → 播放与画质 → 声音）：默认开；自动均衡不同视频/直播的播放响度
+    pub volume_normalize: bool,
     /// 1.0.62 双向流显式遮挡 mask 平滑混合（默认开启；关闭回退 v1.0.60 硬回退路径）
     pub interp_occlusion: bool,
     /// 1.0.64「记住这些设置」：记住播放/音量/清晰度/连播/清屏/弹幕与性能监测小窗位置
@@ -162,6 +164,7 @@ impl Default for Prefs {
             cas_level: DEFAULT_CAS_LEVEL,
             deband: 1,
             fsr_easu: true,
+            volume_normalize: true,
             interp_occlusion: true,
             remember_settings: true,
             play_speed: 1.0,
@@ -358,6 +361,20 @@ mod tests {
         assert!(!p.reply_hint_seen);
         assert_eq!(p.download_quality, DEFAULT_DOWNLOAD_QUALITY);
         assert!(p.fsr_easu, "FSR 超分默认开启");
+        assert!(p.volume_normalize, "音量均衡默认开启");
+    }
+
+    #[test]
+    fn volume_normalize_prefs_roundtrip() {
+        let off: Prefs = serde_json::from_str(r#"{"volume_normalize":false}"#).unwrap();
+        assert!(!off.volume_normalize);
+        let dir = std::env::temp_dir().join(format!("rust-dy-prefs-volnorm-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        save_to(&dir, &off);
+        assert!(!load_from(&dir).volume_normalize, "关闭状态需持久化");
+        save_to(&dir, &Prefs::default());
+        assert!(load_from(&dir).volume_normalize, "默认开启需持久化");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

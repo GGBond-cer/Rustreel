@@ -75,6 +75,8 @@ pub struct AudioShared {
     /// One-shot request from the presenter to start a re-buffer (see `request_rebuffer`).
     rebuffer_req: AtomicBool,
     volume: AtomicU32, // f32 bits
+    /// 音量均衡（响度归一）开关：默认关，由 Shell 按用户偏好打开
+    normalize: AtomicBool,
     speed: AtomicU32,  // playback rate (f32 bits), clock slope = speed
     stop: AtomicBool,
     // diagnostics
@@ -116,6 +118,7 @@ impl AudioEngine {
             rebuffering: AtomicBool::new(false),
             rebuffer_req: AtomicBool::new(false),
             volume: AtomicU32::new(1.0f32.to_bits()),
+            normalize: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             stop: AtomicBool::new(false),
             stream_rate,
@@ -241,6 +244,11 @@ impl AudioEngine {
         self.shared.volume.store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 
+    /// 音量均衡（响度归一）开关：即时生效；关闭时引擎会把已应用的增益平滑退回 1.0。
+    pub fn set_normalize(&self, on: bool) {
+        self.shared.normalize.store(on, Ordering::Relaxed);
+    }
+
     /// Playback rate for clock slope (audio samples are resampled by the caller before push).
     pub fn set_speed(&self, s: f32) {
         self.shared.speed.store(s.clamp(0.5, 4.0).to_bits(), Ordering::Relaxed);
@@ -309,6 +317,140 @@ impl AudioEngine {
 impl Drop for AudioEngine {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+// ------------------------------------------------------------------ 音量均衡（响度归一）
+// 面向短视频连续刷流的响度均衡：音频线程出队前从环头向未来看一个 400ms 窗口（当前待播 +
+// 环内预读），只统计有效帧（帧峰值 >= -54 dBFS）避免停顿/静音稀释 RMS；目标增益把窗口 RMS
+// 拉到 -18 dBFS，同时受 ±增益上限与 0.95 峰值天花板约束。增益按单极点平滑（压低 40ms 快攻，
+// 回升 350ms 慢放，避免呼吸感）；换视频/seek（gen 变化）时 reset，随后首个有效窗口直接置
+// 初始增益，让新视频第一帧起就接近目标响度。纯 CPU 前视扫描仅 ~数万样本/10ms，开销可忽略。
+const NORM_TARGET_RMS: f32 = 0.125; // -18.06 dBFS
+const NORM_MIN_GAIN: f32 = 0.25; // -12 dB
+const NORM_MAX_GAIN: f32 = 3.162_277_7; // +10 dB
+const NORM_CEILING: f32 = 0.95; // -0.45 dBFS，防削波
+const NORM_WINDOW_MS: u32 = 400;
+const NORM_ACTIVE_PEAK: f32 = 0.002; // 约 -54 dBFS
+const NORM_ATTACK_MS: f32 = 40.0;
+const NORM_RELEASE_MS: f32 = 350.0;
+const NORM_OFF_RELEASE_MS: f32 = 120.0;
+
+/// 扫描交织立体声窗口：返回 (有效帧 RMS, 窗口峰值, 有效帧数)。
+pub(crate) fn analyze_window<F: Fn(usize) -> f32>(frames: usize, sample: F) -> (f32, f32, usize) {
+    let mut sum_sq = 0.0f64;
+    let mut peak = 0.0f32;
+    let mut active = 0usize;
+    for i in 0..frames {
+        let l = sample(i * 2).abs();
+        let r = sample(i * 2 + 1).abs();
+        let p = l.max(r);
+        if p > peak {
+            peak = p;
+        }
+        if p >= NORM_ACTIVE_PEAK {
+            let lf = l as f64;
+            let rf = r as f64;
+            sum_sq += lf * lf + rf * rf;
+            active += 1;
+        }
+    }
+    let rms = if active > 0 {
+        (sum_sq / (active as f64 * 2.0)).sqrt() as f32
+    } else {
+        0.0
+    };
+    (rms, peak, active)
+}
+
+/// 由窗口 RMS / 峰值求目标归一增益；窗口内无有效声音返回 None（保持当前增益）。
+pub(crate) fn norm_gain_for(rms: f32, peak: f32) -> Option<f32> {
+    if !rms.is_finite() || rms < 1e-5 || !peak.is_finite() || peak <= 0.0 {
+        return None;
+    }
+    let mut g = (NORM_TARGET_RMS / rms).clamp(NORM_MIN_GAIN, NORM_MAX_GAIN);
+    let peak_gain = NORM_CEILING / peak;
+    if g > peak_gain {
+        g = peak_gain;
+    }
+    Some(g.max(0.01))
+}
+
+pub(crate) struct LoudnessNormalizer {
+    gain: f32,
+    primed: bool,
+    attack: f32,
+    release: f32,
+    off_release: f32,
+}
+
+impl LoudnessNormalizer {
+    pub fn new(sr: u32) -> Self {
+        let sr = sr.max(8000) as f32;
+        let coef = |ms: f32| (-1.0 / (ms / 1000.0 * sr)).exp();
+        Self {
+            gain: 1.0,
+            primed: false,
+            attack: coef(NORM_ATTACK_MS),
+            release: coef(NORM_RELEASE_MS),
+            off_release: coef(NORM_OFF_RELEASE_MS),
+        }
+    }
+
+    pub fn gain(&self) -> f32 {
+        self.gain
+    }
+
+    pub fn reset(&mut self) {
+        self.gain = 1.0;
+        self.primed = false;
+    }
+
+    /// 对一段出队 PCM（交织立体声 f32）应用响度增益与用户音量。`target` 是出队前对环前视窗口
+    /// 算出的目标归一增益；`None` 表示窗口内没有有效声音（维持当前增益，不抬底噪）。
+    pub fn process(&mut self, out: &mut [f32], target: Option<f32>, enabled: bool, vol: f32) {
+        if !enabled {
+            if (self.gain - 1.0).abs() < 1e-4 {
+                self.gain = 1.0;
+                if (vol - 1.0).abs() > 1e-6 {
+                    for s in out.iter_mut() {
+                        *s *= vol;
+                    }
+                }
+                return;
+            }
+            // 关闭开关时平滑回到 1.0，避免切换瞬间响度跳变
+            for pair in out.chunks_exact_mut(2) {
+                self.gain += (1.0 - self.gain) * self.off_release;
+                let v = self.gain * vol;
+                pair[0] = (pair[0] * v).clamp(-NORM_CEILING, NORM_CEILING);
+                pair[1] = (pair[1] * v).clamp(-NORM_CEILING, NORM_CEILING);
+            }
+            return;
+        }
+        if let Some(t) = target {
+            if !self.primed {
+                self.gain = t;
+                self.primed = true;
+            }
+        }
+        let goal = target.unwrap_or(self.gain);
+        for pair in out.chunks_exact_mut(2) {
+            let c = if goal < self.gain {
+                self.attack
+            } else if goal > self.gain {
+                self.release
+            } else {
+                0.0
+            };
+            self.gain += (goal - self.gain) * c;
+            let v = self.gain * vol;
+            pair[0] = (pair[0] * v).clamp(-NORM_CEILING, NORM_CEILING);
+            pair[1] = (pair[1] * v).clamp(-NORM_CEILING, NORM_CEILING);
+        }
+        if (self.gain - goal).abs() < 1e-5 {
+            self.gain = goal;
+        }
     }
 }
 
@@ -612,6 +754,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
     let mut endpoint_rebuild_failed_logged = false;
     let silence_target_frames = (sh.stream_rate / 50).max(2); // 20 ms cushion
 
+    let mut normalizer = LoudnessNormalizer::new(sh.stream_rate);
     let trace = atrace_on();
     let mut last_trace = std::time::Instant::now();
     loop {
@@ -764,6 +907,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             started = false;
             anchored = false;
             in_underrun = false;
+            normalizer.reset();
             rebuffer_frozen = NO_CLOCK;
             sh.rebuffering.store(false, Ordering::Release);
             sh.rebuffer_req.store(false, Ordering::Release);
@@ -900,19 +1044,31 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             let avail = e.buf_frames.saturating_sub(padding);
             if avail > 0 {
                 let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
+                let norm_on = sh.normalize.load(Ordering::Relaxed);
                 // copy out of ring while holding the lock, then release it before ReleaseBuffer
                 let mut tmp: Vec<f32> = Vec::new();
                 let mut take: u32 = 0;
+                let mut norm_target: Option<f32> = None;
                 {
                     let mut r = sh.ring.lock().unwrap();
                     if r.gen == gen {
                         let ring_frames = r.buf.len() / 2;
                         take = (avail as usize).min(ring_frames) as u32;
                         if take > 0 {
-                            tmp.reserve(take as usize * 2);
-                            for s in r.buf.drain(..take as usize * 2) {
-                                tmp.push(s * vol);
+                            // 音量均衡：从环头向未来看一个窗口（当前待播 + 环内预读）再出队，
+                            // 增益变化有前瞻，避免等大声已经播出去才事后压限。
+                            if norm_on {
+                                let win_frames =
+                                    ((sh.stream_rate as usize * NORM_WINDOW_MS as usize) / 1000).max(1);
+                                let scan = ring_frames.min(win_frames);
+                                let (rms, peak, active) = analyze_window(scan, |i| r.buf[i]);
+                                let min_active = (sh.stream_rate as usize / 200).max(1); // 5ms 有效帧
+                                if active >= min_active {
+                                    norm_target = norm_gain_for(rms, peak);
+                                }
                             }
+                            tmp.reserve(take as usize * 2);
+                            tmp.extend(r.buf.drain(..take as usize * 2));
                             // Advance the head PTS of the ring by the frames consumed.
                             let adv = take as i64 * 1_000_000 / sh.stream_rate.max(1) as i64;
                             if let Some(h) = r.head_pts_us.as_mut() {
@@ -922,6 +1078,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     }
                 }
                 if take > 0 {
+                    normalizer.process(&mut tmp, norm_target, norm_on, vol);
                     in_underrun = false;
                     match e.render.GetBuffer(take) {
                         Ok(ptr) => {
@@ -1362,5 +1519,113 @@ mod stretch_tests {
             println!("speed={} frames={} expect={} ratio={:.4}", speed, out_frames, expect, ratio);
             assert!((ratio - 1.0).abs() < 0.03, "speed {} ratio {} frames {}", speed, ratio, out_frames);
         }
+    }
+}
+
+#[cfg(test)]
+mod norm_tests {
+    use super::*;
+
+    const SR: u32 = 48000;
+
+    fn sine_stereo(frames: usize, freq: f32, amp: f32) -> Vec<f32> {
+        let mut v = Vec::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (std::f32::consts::TAU * freq * i as f32 / SR as f32).sin() * amp;
+            v.push(s);
+            v.push(s);
+        }
+        v
+    }
+
+    fn rms_of(samples: &[f32]) -> f32 {
+        if samples.is_empty() {
+            return 0.0;
+        }
+        let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
+        (sum / samples.len() as f64).sqrt() as f32
+    }
+
+    /// 模拟音频线程的出队循环：每块出队前从当前位置向未来看 400ms 窗口，再对块应用归一。
+    fn simulate(signal: &[f32], chunk: usize, enabled: bool, vol: f32) -> Vec<f32> {
+        let total = signal.len() / 2;
+        let win_frames = SR as usize * NORM_WINDOW_MS as usize / 1000;
+        let min_active = (SR as usize / 200).max(1);
+        let mut norm = LoudnessNormalizer::new(SR);
+        let mut out = Vec::with_capacity(signal.len());
+        let mut pos = 0usize;
+        while pos < total {
+            let end = (pos + chunk).min(total);
+            let scan_end = (pos + win_frames).min(total);
+            let (rms, peak, active) = analyze_window(scan_end - pos, |i| signal[pos * 2 + i]);
+            let target = if active >= min_active { norm_gain_for(rms, peak) } else { None };
+            let mut block = signal[pos * 2..end * 2].to_vec();
+            norm.process(&mut block, target, enabled, vol);
+            out.extend_from_slice(&block);
+            pos = end;
+        }
+        out
+    }
+
+    #[test]
+    fn normalizer_equalizes_loud_and_quiet_tracks() {
+        let loud = sine_stereo(SR as usize, 440.0, 0.5); // RMS ≈ 0.354
+        let quiet = sine_stereo(SR as usize, 440.0, 0.08); // RMS ≈ 0.057
+        let out_l = simulate(&loud, 480, true, 1.0);
+        let out_q = simulate(&quiet, 480, true, 1.0);
+        // 跳过开头 0.25s（启动阶段窗口尚短），稳态应都贴近目标 RMS -18 dBFS
+        let tail = (SR as usize / 4) * 2;
+        let rl = rms_of(&out_l[tail..]);
+        let rq = rms_of(&out_q[tail..]);
+        println!("loud_norm rms={:.4} quiet_norm rms={:.4}", rl, rq);
+        assert!((rl - NORM_TARGET_RMS).abs() < 0.012, "loud out rms {}", rl);
+        assert!((rq - NORM_TARGET_RMS).abs() < 0.012, "quiet out rms {}", rq);
+        let db_diff = 20.0 * (rl / rq).log10();
+        assert!(db_diff.abs() < 1.0, "两段素材归一后响度差应 <1dB，实际 {:.2}dB", db_diff);
+    }
+
+    #[test]
+    fn normalizer_caps_quiet_boost() {
+        let very_quiet = sine_stereo(SR as usize, 440.0, 0.006); // 目标增益会超过 +10dB 上限
+        let out = simulate(&very_quiet, 480, true, 1.0);
+        let r = rms_of(&out);
+        assert!(r < 0.02, "极小声素材不应被无上限放大，rms={}", r);
+        let gain = r / (0.006 / std::f32::consts::SQRT_2);
+        assert!(gain <= NORM_MAX_GAIN + 0.02, "增益超过上限: {}", gain);
+    }
+
+    #[test]
+    fn normalizer_limits_peak_to_ceiling() {
+        // 低 RMS 但带一个接近满幅的瞬态：前视窗口应把增益压低，输出峰值不得越过天花板
+        let mut sig = sine_stereo(SR as usize, 220.0, 0.04);
+        let at = (SR as usize / 2) * 2;
+        sig[at] = 0.99;
+        sig[at + 1] = 0.99;
+        let out = simulate(&sig, 480, true, 1.0);
+        let peak = out.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+        assert!(peak <= NORM_CEILING + 1e-4, "输出峰值 {} 超过天花板 {}", peak, NORM_CEILING);
+    }
+
+    #[test]
+    fn normalizer_disabled_is_bit_exact_and_respects_volume() {
+        let sig = sine_stereo(4800, 440.0, 0.3);
+        let out = simulate(&sig, 480, false, 1.0);
+        assert_eq!(out, sig, "关闭时输出必须与原 PCM 完全一致");
+        let out_half = simulate(&sig, 480, false, 0.5);
+        for (a, b) in sig.iter().zip(out_half.iter()) {
+            assert!((a * 0.5 - b).abs() < 1e-6, "关闭时仅应用用户音量");
+        }
+    }
+
+    #[test]
+    fn normalizer_holds_gain_in_silence() {
+        let mut norm = LoudnessNormalizer::new(SR);
+        let mut block = sine_stereo(4800, 440.0, 0.08);
+        norm.process(&mut block, Some(2.0), true, 1.0);
+        let before = norm.gain();
+        let mut silence = vec![0.0f32; 4800 * 2];
+        norm.process(&mut silence, None, true, 1.0);
+        assert!((norm.gain() - before).abs() < 1e-6, "静音窗口不得改动增益");
+        assert!(silence.iter().all(|&s| s == 0.0));
     }
 }
