@@ -1558,11 +1558,60 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
   return "1";
 })()"##;
 
+/// IM 二进制 POST（imapi protobuf）：经官方首页的 Chrome 网络上下文发送，
+/// 请求/响应 body 以 base64 经 window.__rustdyPageFetch 回传，避免 text() 破坏二进制。
+const PAGE_IM_BINARY_JS: &str = r##"(function () {
+  const url = __RUSTDY_URL__;
+  const token = __RUSTDY_TOKEN__;
+  const b64 = __RUSTDY_B64__;
+  const out = { token: token, done: false, http: 0, binary: true, text: "", body_b64: "", verify: false, passport: "", error: "", attempts: 1 };
+  window.__rustdyPageFetch = out;
+  try {
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    (async () => {
+      try {
+        const r = await fetch(url, {
+          method: "POST",
+          credentials: "include",
+          mode: "cors",
+          cache: "no-store",
+          headers: {
+            "Content-Type": "application/x-protobuf",
+            "Accept": "application/x-protobuf"
+          },
+          body: bytes,
+          referrer: "https://www.douyin.com/",
+          referrerPolicy: "strict-origin-when-cross-origin"
+        });
+        const buf = new Uint8Array(await r.arrayBuffer());
+        let s = "";
+        const chunk = 0x8000;
+        for (let i = 0; i < buf.length; i += chunk) {
+          s += String.fromCharCode.apply(null, buf.subarray(i, i + chunk));
+        }
+        out.http = r.status;
+        out.body_b64 = btoa(s);
+        out.passport = r.headers.get("x-tt-verify-passport-decision") || "";
+        out.done = true;
+      } catch (e) {
+        out.error = String((e && e.message) || e);
+        out.done = true;
+      }
+    })();
+  } catch (e) {
+    out.error = String((e && e.message) || e);
+    out.done = true;
+  }
+  return "1";
+})()"##;
+
 const PAGE_FETCH_STATE_JS: &str = r##"(function () {
 try {
   const o = window.__rustdyPageFetch;
   if (!o) return JSON.stringify(null);
-  return JSON.stringify({ token: o.token || 0, done: !!o.done, http: o.http || 0, text: o.text || "", verify: !!o.verify, passport: o.passport || "", error: o.error || "", attempts: o.attempts || 0 });
+  return JSON.stringify({ token: o.token || 0, done: !!o.done, http: o.http || 0, text: o.text || "", verify: !!o.verify, passport: o.passport || "", error: o.error || "", attempts: o.attempts || 0, binary: !!o.binary, body_b64: o.body_b64 || "" });
 } catch (err) {
   return JSON.stringify({ error: String((err && err.message) || err) });
 }
@@ -1716,6 +1765,10 @@ struct PageFetchState {
     error: String,
     #[serde(default)]
     attempts: u32,
+    #[serde(default)]
+    binary: bool,
+    #[serde(default)]
+    body_b64: String,
 }
 
 /// 包装 wry 回调返回：可能是 JSON 字符串字面量，也可能已是 JSON 对象文本。
@@ -1749,6 +1802,8 @@ fn parse_page_fetch_raw(raw: &str) -> Result<Option<PageFetchState>, String> {
 pub enum PageFetchPoll {
     Pending,
     Done(String),
+    /// IM 二进制 POST 完成：HTTP 状态 + 原始响应字节。
+    Binary { status: u16, body: Vec<u8> },
     Failed(String),
     /// 网关返回 x-tt-verify-passport-decision（account_flow=verify），
     /// 载荷为原始决策 JSON，需要在可见官方页里完成身份验证后重发。
@@ -1764,6 +1819,8 @@ enum PageReqKind {
     Fetch,
     Write,
     Follow { uid: String, on: bool },
+    /// IM 二进制 protobuf POST（imapi）。
+    ImBinary,
 }
 
 /// 官方页内身份验证（x-tt-verify-passport-decision）轮询状态。
@@ -1964,6 +2021,12 @@ impl GuardPageFetch {
         self.begin_request(url, "POST", content_type, body, PageReqKind::Fetch, 3, true)
     }
 
+    /// 复用隐藏官方页，经 Chrome 网络上下文发送 IM 二进制 protobuf POST。
+    /// body_b64 为原始请求体的 base64；响应以 bytes 形式经 PageFetchPoll::Binary 返回。
+    pub fn begin_im_post(&mut self, url: String, body_b64: String) -> Result<(), String> {
+        self.begin_request(url, "POST", "application/x-protobuf", &body_b64, PageReqKind::ImBinary, 1, false)
+    }
+
     /// 交互写接口统一入口（点赞/收藏/评论赞/评论发布/弹幕/稍后再看等）：
     /// 页面内 fetch + 页内重试（tries 次），retry_biz 控制是否重试非零 status_code。
     pub fn begin_write(&mut self, url: String, content_type: &str, body: &str, tries: u32, retry_biz: bool) -> Result<(), String> {
@@ -2160,6 +2223,10 @@ impl GuardPageFetch {
                 .replace("__RUSTDY_UID__", &serde_json::to_string(uid).unwrap_or_else(|_| "\"\"".into()))
                 .replace("__RUSTDY_TYPE__", if *on { "1" } else { "0" })
                 .replace("__RUSTDY_TOKEN__", &self.fetch_token.to_string()),
+            PageReqKind::ImBinary => PAGE_IM_BINARY_JS
+                .replace("__RUSTDY_URL__", &serde_json::to_string(&self.url).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_B64__", &serde_json::to_string(&self.req_body).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_TOKEN__", &self.fetch_token.to_string()),
         };
         if let Some(wv) = self.webview.as_ref() {
             wv.evaluate_script(&js)
@@ -2305,6 +2372,22 @@ impl GuardPageFetch {
                             return PageFetchPoll::Passport(st.passport);
                         }
                         return PageFetchPoll::Failed("抖音拒绝了操作（账号安全验证未通过）".into());
+                    }
+                    if st.binary || matches!(self.req_kind, PageReqKind::ImBinary) {
+                        if st.http != 200 {
+                            crate::logln!("[reply-page] binary fetch HTTP {} after {:.0}ms attempts={}", st.http, took, st.attempts);
+                            return PageFetchPoll::Failed(format!("page fetch HTTP {}", st.http));
+                        }
+                        use base64::Engine as _;
+                        let raw = match base64::engine::general_purpose::STANDARD.decode(st.body_b64.as_bytes()) {
+                            Ok(b) => b,
+                            Err(e) => return PageFetchPoll::Failed(format!("binary decode failed: {}", e)),
+                        };
+                        if raw.is_empty() {
+                            return PageFetchPoll::Failed("抖音拒绝了操作（HTTP 200 空响应）".into());
+                        }
+                        crate::logln!("[reply-page] binary fetch ok status={} bytes={} after {:.0}ms", st.http, raw.len(), took);
+                        return PageFetchPoll::Binary { status: st.http, body: raw };
                     }
                     if st.http != 200 {
                         crate::logln!("[reply-page] fetch HTTP {} after {:.0}ms attempts={}", st.http, took, st.attempts);

@@ -349,6 +349,32 @@ fn rand_string(rng: &mut Rng, n: usize, set: &[u8]) -> String {
     s
 }
 
+/// RFC 4122 v4 UUID（IM 发送的 client_msg_id 需要标准带连字符格式）。
+fn uuid_v4(rng: &mut Rng) -> String {
+    let a = rng.next_u64();
+    let b = rng.next_u64();
+    let mut bytes = [0u8; 16];
+    bytes[..8].copy_from_slice(&a.to_le_bytes());
+    bytes[8..].copy_from_slice(&b.to_le_bytes());
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex = |bs: &[u8]| -> String {
+        let mut s = String::with_capacity(bs.len() * 2);
+        for x in bs {
+            s.push_str(&format!("{:02x}", x));
+        }
+        s
+    };
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&bytes[0..4]),
+        hex(&bytes[4..6]),
+        hex(&bytes[6..8]),
+        hex(&bytes[8..10]),
+        hex(&bytes[10..16])
+    )
+}
+
 /// Go's url.QueryEscape for our alphabet: keep unreserved [A-Za-z0-9-_.~], space -> '+', else %XX.
 pub(crate) fn query_escape(s: &str) -> String {
     let mut out = String::new();
@@ -987,10 +1013,96 @@ pub struct NoticeEntry {
 #[derive(Clone, Debug, Default)]
 pub struct ChatEntry {
     pub id: String,
+    pub short_id: i64,
+    pub conv_type: i32,
+    pub ticket: String,
     pub name: String,
     pub avatar: String,
     pub preview: String,
+    pub last_sender_sec: String,
     pub time: i64,
+    pub unread: u32,
+    pub participants: u32,
+    pub muted: bool,
+    pub pinned: bool,
+    pub notice: String,
+    pub desc: String,
+    pub is_ai: bool,
+    pub peer_uid: i64,
+    pub peer_sec: String,
+    /// 群主（ParticipantsPage 中 role == 1 的成员），用于群聊里给群主消息加「群主」标签。
+    pub owner_uid: i64,
+    pub owner_sec: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImMsgKind {
+    Text,
+    Image,
+    VideoCard,
+    LiveCard,
+    Emoji,
+    Notice,
+    Hidden,
+    Other,
+}
+
+impl Default for ImMsgKind {
+    fn default() -> Self { ImMsgKind::Hidden }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImMsg {
+    pub id: i64,
+    pub idx: i64,
+    pub sender_uid: i64,
+    pub sender_sec: String,
+    pub mtype: i32,
+    pub time_ms: i64,
+    pub kind: ImMsgKind,
+    pub text: String,
+    pub title: String,
+    pub author: String,
+    pub cover: String,
+    pub item_id: String,
+    pub room_id: String,
+    pub image_url: String,
+    pub width: f32,
+    pub height: f32,
+    pub is_self: bool,
+    pub sender_name: String,
+    pub sender_avatar: String,
+    pub author_avatar: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImEmoji {
+    pub name: String,
+    pub uri: String,
+    pub url: String,
+}
+
+/// 一条经隐藏官方页发出的 IM 二进制请求（由 UI 线程在 Chrome 网络上下文里执行）。
+pub struct ImNetJob {
+    pub url: String,
+    pub body: Vec<u8>,
+    pub reply: std::sync::mpsc::Sender<Result<(u16, Vec<u8>), String>>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImHistoryPage {
+    pub msgs: Vec<ImMsg>,
+    pub next_cursor: i64,
+    pub has_more: bool,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ImMember {
+    pub uid: i64,
+    pub sec_uid: String,
+    pub role: i32,
+    pub name: String,
+    pub avatar: String,
 }
 
 /// 精选 categories as Douyin's 精选 page lists them (tab_id, label).
@@ -1250,6 +1362,8 @@ pub struct FeedState {
     log: Vec<String>,
     /// v1.0.69 项1：CSRF token 缓存（会话内复用，避免每次 POST 前重复 HEAD 取 token）。
     csrf_cache: Option<CsrfCache>,
+    /// IM 二进制请求桥：由 shell 的隐藏官方页（Chrome TLS + 同源 Cookie）代发。
+    im_net_tx: Option<std::sync::mpsc::Sender<ImNetJob>>,
 }
 
 impl FeedState {
@@ -1296,6 +1410,10 @@ impl FeedState {
 
     pub fn set_login_uid(&mut self, uid: String) {
         self.login_uid = uid;
+    }
+
+    pub fn set_im_net_tx(&mut self, tx: std::sync::mpsc::Sender<ImNetJob>) {
+        self.im_net_tx = Some(tx);
     }
 
     pub fn has_login(&self) -> bool {
@@ -1369,6 +1487,7 @@ impl FeedState {
             search_sid: String::new(),
             log: Vec::new(),
             csrf_cache: None,
+            im_net_tx: None,
         };
         st.reload_guard();
         st.webid = ensure_wid(&st.state_dir, "webid", &mut st.rng);
@@ -2302,7 +2421,10 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
         Ok(parse_notices(&v))
     }
 
-    fn im_call(&mut self, path: &str, cmd: u64, body: &[u8]) -> Result<Vec<u8>, String> {
+    /// 发送 IM protobuf 请求并返回 HTTP 状态与原始响应体（只读探针与正式 IM 通道共用）。
+    /// 优先交给 shell 的隐藏官方页在真实 Chrome 网络上下文（TLS 指纹 + 同源 Cookie/CORS）中代发；
+    /// 隐藏页不可用或超时则回退原生 ureq（探针 CLI 与无登录态场景仍走这里）。
+    fn im_post_raw(&mut self, path: &str, cmd: u64, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
         self.sync_from_jar();
         let mut inner = Vec::new();
         pb_bytes(&mut inner, cmd, body);
@@ -2318,6 +2440,7 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
         pb_str(&mut req, 9, "0");
         pb_str(&mut req, 11, "douyin_pc");
         pb_str(&mut req, 14, "360000");
+        let browser_version = UA.strip_prefix("Mozilla/").unwrap_or(UA);
         for (k, v) in [
             ("session_aid", "6383"),
             ("session_did", "0"),
@@ -2327,6 +2450,15 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
             ("cookie_enabled", "true"),
             ("browser_language", "zh-CN"),
             ("browser_platform", "Win32"),
+            ("browser_name", "Mozilla"),
+            ("browser_version", browser_version),
+            ("browser_online", "true"),
+            ("screen_width", "1920"),
+            ("screen_height", "1080"),
+            ("referer", "https://www.douyin.com/"),
+            ("timezone_name", "Asia/Shanghai"),
+            ("deviceId", "0"),
+            ("is-retry", "0"),
         ] {
             let mut kv = Vec::new();
             pb_str(&mut kv, 1, k);
@@ -2337,35 +2469,62 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
         pb_str(&mut req, 21, "douyin_web");
         pb_str(&mut req, 22, "web_sdk");
         let url = format!("https://imapi.douyin.com{}", path);
+        if let Some(tx) = self.im_net_tx.clone() {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if tx.send(ImNetJob { url: url.clone(), body: req.clone(), reply: reply_tx }).is_ok() {
+                match reply_rx.recv_timeout(Duration::from_secs(14)) {
+                    Ok(Ok((status, bytes))) => {
+                        crate::logln!("[im-net] page post ok path={} http={} bytes={}", path, status, bytes.len());
+                        return Ok((status, bytes));
+                    }
+                    Ok(Err(e)) => {
+                        crate::logln!("[im-net] page post failed path={} err={}; fallback native", path, e.chars().take(100).collect::<String>());
+                    }
+                    Err(_) => {
+                        crate::logln!("[im-net] page post timeout path={}; fallback native", path);
+                    }
+                }
+            }
+        }
         let cookie = self.cookie_header();
         let headers = [
             ("Content-Type", "application/x-protobuf"),
             ("Accept", "application/x-protobuf"),
             ("User-Agent", UA),
             ("Referer", "https://www.douyin.com/"),
+            ("Origin", "https://www.douyin.com"),
+            ("Accept-Language", "zh-CN,zh;q=0.9"),
             ("Cookie", cookie.as_str()),
         ];
         let (status, resp) = self.http.post_bytes(&url, &headers, &req)?;
+        let mut bytes = Vec::new();
+        resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("{} read: {}", path, e))?;
+        Ok((status, bytes))
+    }
+
+    /// 从 imapi 响应信封中取出 cmd 对应的 body 原始字节。
+    fn im_unwrap_response(cmd: u64, status: u16, bytes: &[u8], path: &str) -> Result<Vec<u8>, String> {
         if status == 401 {
             return Err("请先登录".into());
         }
-        let mut bytes = Vec::new();
-        resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("{} read: {}", path, e))?;
         if status != 200 {
             return Err(format!("{} HTTP {}", path, status));
         }
-        let fs = pb_fields(&bytes)?;
+        let fs = pb_fields(bytes)?;
+        let mut env_cmd = 0u64;
         let mut status_code = 0u64;
         let mut status_msg = String::new();
+        let mut inner_found: Option<Vec<u8>> = None;
         for f in &fs {
             match f.n {
+                1 => env_cmd = f.v,
                 3 => status_code = f.v,
                 4 => status_msg = String::from_utf8_lossy(&f.raw).to_string(),
                 6 => {
                     if let Ok(inner) = pb_fields(&f.raw) {
                         for g in inner {
                             if g.n == cmd {
-                                return Ok(g.raw);
+                                inner_found = Some(g.raw);
                             }
                         }
                     }
@@ -2373,7 +2532,21 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
                 _ => {}
             }
         }
+        if status_code != 0 {
+            return Err(format!("{} status {} {}", path, status_code, status_msg));
+        }
+        if let Some(b) = inner_found {
+            return Ok(b);
+        }
+        if env_cmd > 0 && (status_msg.is_empty() || status_msg.eq_ignore_ascii_case("OK")) {
+            return Ok(Vec::new());
+        }
         Err(format!("{} status {} {}", path, status_code, status_msg))
+    }
+
+    fn im_call(&mut self, path: &str, cmd: u64, body: &[u8]) -> Result<Vec<u8>, String> {
+        let (status, bytes) = self.im_post_raw(path, cmd, body)?;
+        Self::im_unwrap_response(cmd, status, &bytes, path)
     }
 
     fn im_users(&mut self, sec_uids: &[String]) -> std::collections::HashMap<String, (String, String)> {
@@ -2930,33 +3103,245 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
         if !self.has_login() {
             return Err("请先登录".into());
         }
-        let me = self.self_sec_uid().unwrap_or_default();
-        let b = self.im_call("/v1/message/get_message_by_init", 2043, &[])?;
+        let my_uid: i64 = self.login_uid.trim().parse().unwrap_or(0);
+        let mut init_body = Vec::new();
+        let now_us = (now_ms() as u64).saturating_mul(1000);
+        pb_uint(&mut init_body, 1, now_us);
+        pb_uint(&mut init_body, 2, 1);
+        let b = self.im_call("/v1/message/get_message_by_init", 2043, &init_body)?;
         let fs = pb_fields(&b)?;
-        let mut raw_chats: Vec<(ChatEntry, String)> = Vec::new();
+        let mut raw_chats: Vec<ChatEntry> = Vec::new();
         for f in fs.iter().filter(|f| f.n == 1) {
-            if let Some(ch) = parse_chat_raw(&f.raw, &me) {
+            if let Some(ch) = parse_chat_entry(&f.raw, my_uid) {
                 raw_chats.push(ch);
             }
         }
-        let ids: Vec<String> = raw_chats.iter().map(|(_, s)| s.clone()).filter(|s| !s.is_empty()).collect();
+        let ids: Vec<String> = raw_chats.iter().filter_map(|c| {
+            if c.conv_type == 1 && !c.peer_sec.is_empty() { Some(c.peer_sec.clone()) }
+            else if c.conv_type == 2 && !c.last_sender_sec.is_empty() { Some(c.last_sender_sec.clone()) }
+            else { None }
+        }).collect();
         let users = self.im_users(&ids);
-        let mut chats: Vec<ChatEntry> = Vec::new();
-        for (mut ch, peer) in raw_chats {
-            if let Some((name, avatar)) = users.get(&peer) {
-                if !name.is_empty() {
-                    ch.name = name.clone();
+        for ch in raw_chats.iter_mut() {
+            if ch.conv_type == 2 && !ch.last_sender_sec.is_empty() && ch.last_sender_sec != self.self_sec_uid.clone() {
+                if let Some((name, _)) = users.get(&ch.last_sender_sec) {
+                    if !name.is_empty() && !ch.preview.is_empty() && !ch.preview.starts_with('[') {
+                        ch.preview = format!("{}: {}", name, ch.preview);
+                    }
                 }
-                ch.avatar = avatar.clone();
             }
-            if ch.name.is_empty() {
-                ch.name = "私信会话".into();
+            if ch.conv_type == 1 {
+                if let Some((name, avatar)) = users.get(&ch.peer_sec) {
+                    if !name.is_empty() {
+                        ch.name = name.clone();
+                    }
+                    if !avatar.is_empty() {
+                        ch.avatar = avatar.clone();
+                    }
+                }
+                if ch.name.is_empty() {
+                    ch.name = "私信会话".into();
+                }
+            } else if ch.name.is_empty() {
+                ch.name = "群聊".into();
             }
-            chats.push(ch);
         }
-        chats.sort_by(|a, b| b.time.cmp(&a.time));
-        chats.truncate(30);
-        Ok(chats)
+        // 置顶优先，其次按最近消息时间倒序。
+        raw_chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.time.cmp(&a.time)));
+        raw_chats.truncate(50);
+        Ok(raw_chats)
+    }
+
+    /// 群成员 / 参与者列表（只读，cmd=605）。
+    pub fn fetch_members(&mut self, conv_id: &str, conv_type: i32, short_id: i64, limit: i32, my_uid: i64) -> Result<Vec<ImMember>, String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        let mut body = Vec::new();
+        pb_str(&mut body, 1, conv_id);
+        pb_uint(&mut body, 2, short_id.max(0) as u64);
+        pb_uint(&mut body, 3, conv_type.max(0) as u64);
+        pb_uint(&mut body, 4, 0);
+        pb_uint(&mut body, 5, limit.clamp(1, 200) as u64);
+        let resp = self.im_call("/v1/conversation/participants_list", 605, &body)?;
+        let mut out: Vec<ImMember> = Vec::new();
+        if let Ok(fs) = pb_fields(&resp) {
+            for f in fs.iter().filter(|f| f.n == 1 && !f.raw.is_empty()) {
+                let mut got = false;
+                if let Ok(inner) = pb_fields(&f.raw) {
+                    for g in inner.iter().filter(|g| g.n == 1 && !g.raw.is_empty()) {
+                        if let Some(m) = parse_member(&g.raw) {
+                            out.push(m);
+                            got = true;
+                        }
+                    }
+                }
+                if !got {
+                    if let Some(m) = parse_member(&f.raw) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+        let mut seen = std::collections::HashSet::new();
+        out.retain(|m| !m.sec_uid.is_empty() && seen.insert(m.sec_uid.clone()));
+        let secs: Vec<String> = out.iter().map(|m| m.sec_uid.clone()).collect();
+        let users = self.im_users(&secs);
+        for m in out.iter_mut() {
+            if let Some((name, avatar)) = users.get(&m.sec_uid) {
+                m.name = name.clone();
+                m.avatar = avatar.clone();
+            }
+            if m.name.is_empty() {
+                m.name = if m.uid == my_uid { "我".into() } else { "群成员".into() };
+            }
+        }
+        out.sort_by(|a, b| b.role.cmp(&a.role));
+        Ok(out)
+    }
+
+    /// 会话历史消息（只读，cmd=301）。direction: 3=最新一页，1=向前翻页（anchor=next_cursor）。
+    pub fn fetch_history(&mut self, conv_id: &str, conv_type: i32, short_id: i64, direction: i32, anchor: i64, limit: i32, my_uid: i64) -> Result<ImHistoryPage, String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        let mut body = Vec::new();
+        pb_str(&mut body, 1, conv_id);
+        pb_uint(&mut body, 2, conv_type.max(0) as u64);
+        pb_uint(&mut body, 3, short_id.max(0) as u64);
+        pb_uint(&mut body, 4, direction.max(0) as u64);
+        if anchor > 0 {
+            pb_uint(&mut body, 5, anchor as u64);
+        }
+        pb_uint(&mut body, 6, limit.clamp(1, 50) as u64);
+        let resp = self.im_call("/v1/message/get_by_conversation", 301, &body)?;
+        let fs = pb_fields(&resp)?;
+        let mut page = ImHistoryPage::default();
+        let mut msgs: Vec<ImMsg> = Vec::new();
+        for f in &fs {
+            match f.n {
+                1 if !f.raw.is_empty() => {
+                    if let Some(m) = parse_msg_body(&f.raw, my_uid) {
+                        if m.kind != ImMsgKind::Hidden {
+                            msgs.push(m);
+                        }
+                    }
+                }
+                2 => page.next_cursor = f.v as i64,
+                3 => page.has_more = f.v != 0,
+                _ => {}
+            }
+        }
+        msgs.sort_by(|a, b| a.idx.cmp(&b.idx));
+        let secs: Vec<String> = msgs.iter().filter(|m| !m.is_self && !m.sender_sec.is_empty()).map(|m| m.sender_sec.clone()).collect();
+        let mut uniq: Vec<String> = Vec::new();
+        for s in secs {
+            if !uniq.contains(&s) {
+                uniq.push(s);
+            }
+        }
+        let users = self.im_users(&uniq);
+        for m in msgs.iter_mut() {
+            if m.is_self {
+                continue;
+            }
+            if let Some((name, avatar)) = users.get(&m.sender_sec) {
+                m.sender_name = name.clone();
+                m.sender_avatar = avatar.clone();
+            }
+            if m.sender_name.is_empty() {
+                m.sender_name = "用户".into();
+            }
+        }
+        page.msgs = msgs;
+        Ok(page)
+    }
+
+    /// 发送文本消息（cmd=100）。仅在用户主动点击发送时调用。
+    pub fn send_text(&mut self, conv_id: &str, conv_type: i32, short_id: i64, ticket: &str, text: &str, my_uid: i64) -> Result<ImMsg, String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        let txt = text.trim();
+        if txt.is_empty() {
+            return Err("消息为空".into());
+        }
+        let content = serde_json::json!({
+            "mention_users": [],
+            "aweType": 700,
+            "richTextInfos": [],
+            "text": txt
+        })
+        .to_string();
+        let now = now_ms();
+        let cmid = uuid_v4(&mut self.rng);
+        let stime = now.to_string();
+        let mut body = Vec::new();
+        pb_str(&mut body, 1, conv_id);
+        pb_uint(&mut body, 2, conv_type.max(0) as u64);
+        pb_uint(&mut body, 3, short_id.max(0) as u64);
+        pb_str(&mut body, 4, &content);
+        for (k, v) in [
+            ("s:client_message_id", cmid.as_str()),
+            ("s:stime", stime.as_str()),
+            ("s:mentioned_users", ""),
+        ] {
+            let mut ext = Vec::new();
+            pb_str(&mut ext, 1, k);
+            pb_str(&mut ext, 2, v);
+            pb_bytes(&mut body, 5, &ext);
+        }
+        pb_uint(&mut body, 6, 7);
+        if !ticket.is_empty() {
+            pb_str(&mut body, 7, ticket);
+        }
+        pb_str(&mut body, 8, &cmid);
+        let resp = self.im_call("/v1/message/send", 100, &body)?;
+        let mut status = 0i64;
+        let mut msg = String::new();
+        let mut sid = 0i64;
+        if let Ok(fs) = pb_fields(&resp) {
+            for f in fs {
+                match f.n {
+                    1 => sid = f.v as i64,
+                    3 => status = f.v as i64,
+                    6 => msg = String::from_utf8_lossy(&f.raw).to_string(),
+                    _ => {}
+                }
+            }
+        }
+        if status != 0 {
+            return Err(if msg.is_empty() { format!("发送失败（{}）", status) } else { msg });
+        }
+        Ok(ImMsg {
+            id: sid,
+            sender_uid: my_uid,
+            sender_sec: String::new(),
+            mtype: 7,
+            time_ms: now,
+            kind: ImMsgKind::Text,
+            text: txt.to_string(),
+            is_self: true,
+            ..Default::default()
+        })
+    }
+
+    /// 拉取官方表情列表（只读；GET /aweme/v1/web/emoji/list，过滤 hide!=0）。
+    pub fn fetch_im_emojis(&mut self) -> Result<Vec<ImEmoji>, String> {
+        let extra = "publish_video_strategy_type=2&need_all=true&update_version_code=170400&version_code=170400&version_name=17.4.0";
+        let (status, body, _ws) = self.signed_get_raw("/aweme/v1/web/emoji/list", extra, "https://www.douyin.com/")?;
+        if status != 200 {
+            return Err(format!("表情接口 HTTP {}", status));
+        }
+        let v: Value = serde_json::from_str(&body).map_err(|e| format!("表情响应解析失败：{}", e))?;
+        let list = parse_im_emojis(&v);
+        crate::logln!(
+            "[im] emoji list http={} status_code={} visible={}",
+            status,
+            v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(-1),
+            list.len()
+        );
+        Ok(list)
     }
 
     fn fetch_recommend(&mut self, refresh_index: u64) -> Result<RawFeedPage, String> {
@@ -3675,122 +4060,441 @@ pub(crate) fn pb_fields(b: &[u8]) -> Result<Vec<PbField>, String> {
     Ok(out)
 }
 
-fn parse_chat_raw(conv: &[u8], me: &str) -> Option<(ChatEntry, String)> {
-    let parts = pb_fields(conv).ok()?;
-    let mut ch = ChatEntry::default();
-    let mut is_group = false;
-    let mut group_name = String::new();
-    let mut peer = String::new();
-    for p in &parts {
-        if p.n != 1 {
+
+fn pb_sub(f: &PbField) -> Option<Vec<PbField>> {
+    if f.raw.is_empty() { return None; }
+    pb_fields(&f.raw).ok()
+}
+
+fn pb_text(f: &PbField) -> String {
+    String::from_utf8_lossy(&f.raw).to_string()
+}
+
+fn urls_first(v: Option<&Value>) -> String {
+    v.and_then(|u| u.get("url_list")).and_then(|l| l.as_array()).and_then(|a| a.iter().find_map(|x| x.as_str())).unwrap_or("").to_string()
+}
+
+fn json_str(v: &Value, keys: &[&str]) -> String {
+    for k in keys {
+        if let Some(s) = v.get(*k).and_then(|x| x.as_str()) {
+            if !s.trim().is_empty() {
+                return s.trim().to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn json_i64(v: &Value, keys: &[&str]) -> i64 {
+    for k in keys {
+        if let Some(x) = v.get(*k) {
+            if let Some(n) = x.as_i64() { return n; }
+            if let Some(n) = x.as_f64() { return n as i64; }
+            if let Some(s) = x.as_str().and_then(|s| s.parse::<i64>().ok()) { return s; }
+        }
+    }
+    0
+}
+
+fn parse_participant(raw: &[u8]) -> Option<(i64, i32, String)> {
+    let fs = pb_fields(raw).ok()?;
+    let mut uid = 0i64;
+    let mut role = 0i32;
+    let mut sec = String::new();
+    for f in fs {
+        match f.n {
+            1 => uid = f.v as i64,
+            3 => role = f.v as i32,
+            5 => sec = pb_text(&f),
+            _ => {}
+        }
+    }
+    if uid == 0 && sec.is_empty() { return None; }
+    Some((uid, role, sec))
+}
+
+fn parse_member(raw: &[u8]) -> Option<ImMember> {
+    let (uid, role, sec) = parse_participant(raw)?;
+    Some(ImMember { uid, sec_uid: sec, role, ..Default::default() })
+}
+
+/// 解析 2043 init 响应里的单条会话条目：字段 1=ConversationInfoV2，字段 2=重复 MessageBody（最近若干条）。
+fn parse_im_emojis(v: &Value) -> Vec<ImEmoji> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let Some(list) = v.get("emoji_list").and_then(|x| x.as_array()) else {
+        return out;
+    };
+    for e in list {
+        if e.get("hide").and_then(|x| x.as_i64()).unwrap_or(0) != 0 {
             continue;
         }
-        let info = pb_fields(&p.raw).ok()?;
-        for x in &info {
-            match x.n {
-                1 => ch.id = String::from_utf8_lossy(&x.raw).to_string(),
-                2 => {}
-                3 => is_group = x.v == 2,
-                6 => {
-                    if let Ok(people) = pb_fields(&x.raw) {
-                        for who in people.iter().filter(|w| w.n == 1) {
-                            if let Ok(ws) = pb_fields(&who.raw) {
-                                let mut sec = String::new();
-                                for w in ws {
-                                    if w.n == 5 {
-                                        sec = String::from_utf8_lossy(&w.raw).to_string();
+        let name = e.get("display_name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if name.is_empty() || !seen.insert(name.clone()) {
+            continue;
+        }
+        let eu = e.get("emoji_url");
+        let url = urls_first(eu);
+        if url.is_empty() {
+            continue;
+        }
+        let uri = eu.and_then(|x| x.get("uri")).and_then(|x| x.as_str()).unwrap_or("").to_string();
+        out.push(ImEmoji { name, uri, url });
+    }
+    out
+}
+
+fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
+    let parts = pb_fields(entry).ok()?;
+    let mut ch = ChatEntry::default();
+    let mut my_uid = my_uid;
+    let mut parts_page_uid = 0i64;
+    let mut parts_page_sec = String::new();
+    let mut info_raw: Vec<u8> = Vec::new();
+    let mut msg_raws: Vec<Vec<u8>> = Vec::new();
+    for p in parts {
+        if p.n == 1 && !p.raw.is_empty() {
+            info_raw = p.raw;
+        } else if p.n == 2 && !p.raw.is_empty() {
+            msg_raws.push(p.raw);
+        }
+    }
+    if info_raw.is_empty() {
+        return None;
+    }
+    let info = pb_fields(&info_raw).ok()?;
+    let mut raw_icon = String::new();
+    for x in &info {
+        match x.n {
+            1 => ch.id = pb_text(x),
+            2 => ch.short_id = x.v as i64,
+            3 => ch.conv_type = x.v as i32,
+            4 => ch.ticket = pb_text(x),
+            6 => {
+                if let Some(people) = pb_sub(x) {
+                    for who in people.iter().filter(|w| w.n == 1) {
+                        if let Some((uid, role, sec)) = parse_participant(&who.raw) {
+                            if role == 1 && uid != 0 {
+                                ch.owner_uid = uid;
+                                ch.owner_sec = sec.clone();
+                            }
+                            if uid == my_uid && my_uid != 0 {
+                                // 自己
+                            } else if parts_page_uid == 0 && uid != 0 || (parts_page_uid == 0 && !sec.is_empty()) {
+                                parts_page_uid = uid;
+                                parts_page_sec = sec;
+                            }
+                        }
+                    }
+                }
+            }
+            7 => ch.participants = x.v as u32,
+            10 => ch.unread = x.v as u32,
+            20 => {
+                // 当前用户在会话里的身份，可用作 my_uid 的兜底
+                if let Some((uid, _, _)) = parse_participant(&x.raw) {
+                    if my_uid == 0 {
+                        my_uid = uid;
+                    }
+                }
+            }
+            50 => {
+                if let Some(core) = pb_sub(x) {
+                    for y in core {
+                        match y.n {
+                            5 if !y.raw.is_empty() => {
+                                let nm = pb_text(&y);
+                                if !nm.is_empty() && std::str::from_utf8(&y.raw).is_ok() {
+                                    ch.name = nm;
+                                }
+                            }
+                            6 if !y.raw.is_empty() => {
+                                if let Ok(s) = std::str::from_utf8(&y.raw) {
+                                    ch.desc = s.to_string();
+                                }
+                            }
+                            7 if !y.raw.is_empty() => {
+                                raw_icon = pb_text(&y);
+                            }
+                            8 if !y.raw.is_empty() => {
+                                if let Ok(s) = std::str::from_utf8(&y.raw) {
+                                    let t = s.trim();
+                                    if !t.is_empty() && !t.chars().any(|c| c.is_control()) {
+                                        ch.notice = t.to_string();
                                     }
                                 }
-                                if !sec.is_empty() && sec != me {
-                                    peer = sec.clone();
+                            }
+                            _ => {
+                                // 扩展 map: {1: key, 2: value}
+                                if !y.raw.is_empty() {
+                                    if let Some(kv) = pb_fields(&y.raw).ok() {
+                                        let mut k = String::new();
+                                        let mut v = String::new();
+                                        for z in kv {
+                                            if z.n == 1 { k = pb_text(&z); }
+                                            if z.n == 2 { v = pb_text(&z); }
+                                        }
+                                        if k.contains("ai") && (v == "1" || v == "true") {
+                                            ch.is_ai = true;
+                                        }
+                                    }
                                 }
                             }
                         }
                     }
                 }
-                50 => {
-                    if let Ok(core) = pb_fields(&x.raw) {
-                        for y in core {
-                            if y.n == 5 {
-                                let nm = String::from_utf8_lossy(&y.raw).to_string();
-                                if !nm.is_empty() {
-                                    group_name = nm;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            51 => {
+                if let Some(st) = pb_sub(x) {
+                    for y in st {
+                        match y.n {
+                            6 => ch.muted = y.v != 0,
+                            7 => ch.pinned = y.v != 0,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if ch.id.is_empty() {
         return None;
     }
-    let mut best_ms: i64 = 0;
-    let mut preview = String::new();
-    for p in &parts {
-        if p.n != 2 {
-            continue;
+    if ch.conv_type == 0 {
+        // cid 形如 0:<type>:<uid1>:<uid2>
+        let seg: Vec<&str> = ch.id.split(':').collect();
+        if seg.len() >= 2 {
+            ch.conv_type = seg[1].parse().unwrap_or(0);
         }
-        let m = match pb_fields(&p.raw) {
-            Ok(m) => m,
-            Err(_) => continue,
+    }
+    if !raw_icon.is_empty() && std::str::from_utf8(raw_icon.as_bytes()).is_ok() {
+        ch.avatar = raw_icon;
+    }
+    if ch.conv_type == 1 {
+        ch.peer_uid = parts_page_uid;
+        ch.peer_sec = parts_page_sec;
+        if ch.peer_uid == 0 || (my_uid != 0 && ch.peer_uid == my_uid) {
+            let seg: Vec<&str> = ch.id.split(':').collect();
+            if seg.len() >= 4 {
+                let a = seg[2].parse::<i64>().unwrap_or(0);
+                let b = seg[3].parse::<i64>().unwrap_or(0);
+                if a != 0 && a != my_uid { ch.peer_uid = a; }
+                else if b != 0 && b != my_uid { ch.peer_uid = b; }
+            }
+        }
+    } else {
+        ch.peer_sec.clear();
+        ch.peer_uid = 0;
+    }
+    let mut msgs: Vec<ImMsg> = msg_raws.iter().filter_map(|r| parse_msg_body(r, my_uid)).collect();
+    msgs.sort_by(|a, b| a.time_ms.cmp(&b.time_ms));
+    let mut latest: Option<ImMsg> = None;
+    for m in msgs.into_iter() {
+        if m.kind == ImMsgKind::Hidden { continue; }
+        if latest.as_ref().map(|l| m.time_ms >= l.time_ms).unwrap_or(true) {
+            latest = Some(m);
+        }
+    }
+    if let Some(m) = latest {
+        ch.time = m.time_ms / 1000;
+        ch.last_sender_sec = if m.is_self { String::new() } else { m.sender_sec.clone() };
+        ch.preview = match m.kind {
+            ImMsgKind::Text => {
+                let t = m.text.trim();
+                if t.is_empty() { "[消息]".into() } else { t.chars().take(60).collect() }
+            }
+            ImMsgKind::Image => "[图片]".into(),
+            ImMsgKind::VideoCard => "[视频]".into(),
+            ImMsgKind::LiveCard => "[直播]".into(),
+            ImMsgKind::Emoji => if m.text.trim().is_empty() { "[表情]".into() } else { m.text.trim().to_string() },
+            ImMsgKind::Notice => String::new(),
+            _ => "[消息]".into(),
         };
-        let mut kind = 0u64;
-        let mut content = Vec::new();
-        let mut t = 0i64;
-        for x in &m {
-            match x.n {
-                6 => kind = x.v,
-                8 => content = x.raw.clone(),
-                10 => t = x.v as i64,
-                _ => {}
+    }
+    Some(ch)
+}
+
+/// 解析单条 MessageBody（MessageBody 字段见探明笔记）。
+pub(crate) fn parse_msg_body(raw: &[u8], my_uid: i64) -> Option<ImMsg> {
+    let fs = pb_fields(raw).ok()?;
+    let mut m = ImMsg::default();
+    let mut content_raw: Vec<u8> = Vec::new();
+    for f in fs {
+        match f.n {
+            3 => m.id = f.v as i64,
+            4 => m.idx = f.v as i64,
+            6 => m.mtype = f.v as i32,
+            7 => m.sender_uid = f.v as i64,
+            8 if !f.raw.is_empty() => content_raw = f.raw,
+            10 => m.time_ms = f.v as i64,
+            14 if !f.raw.is_empty() => m.sender_sec = pb_text(&f),
+            _ => {}
+        }
+    }
+    m.is_self = my_uid != 0 && m.sender_uid == my_uid;
+    parse_msg_content(&mut m, &content_raw);
+    Some(m)
+}
+
+fn parse_msg_content(m: &mut ImMsg, raw: &[u8]) {
+    let v: Value = if raw.is_empty() { Value::Null } else { serde_json::from_slice(raw).unwrap_or(Value::Null) };
+    let awe = json_i64(&v, &["aweType", "awe_type"]);
+    let text = json_str(&v, &["text"]);
+    let item_id = json_str(&v, &["itemId", "item_id", "aweme_id"]);
+    let room_id = json_str(&v, &["room_id", "roomId"]);
+    // 居中系统提示
+    if m.mtype == 1001 || awe == 100149 || v.get("locale_resources").is_some() {
+        let mut t = String::new();
+        if let Some(arr) = v.get("locale_resources").and_then(|x| x.as_array()) {
+            for it in arr {
+                let s = json_str(it, &["text", "template"]);
+                if !s.is_empty() { t = s; break; }
             }
         }
-        let mut text = String::new();
-        if !content.is_empty() {
-            if let Ok(v) = serde_json::from_slice::<Value>(&content) {
-                text = v.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                if text.is_empty() {
-                    if kind == 27 {
-                        text = "[图片]".into();
-                    } else if kind == 30 {
-                        text = "[视频]".into();
-                    } else if kind == 150 {
-                        let nm = v.get("name").and_then(|x| x.as_str()).unwrap_or("");
-                        text = format!("[文件] {}", nm);
-                    } else if kind == 5 || kind == 51 || v.get("aweType").and_then(|x| x.as_i64()).is_some() {
-                        text = "[表情]".into();
-                    } else if v.get("itemId").and_then(|x| x.as_str()).is_some()
-                        || v.get("item_id").and_then(|x| x.as_str()).is_some()
-                    {
-                        let title = v.get("content_title").and_then(|x| x.as_str()).unwrap_or("").trim();
-                        text = if title.is_empty() { "[视频]".into() } else { format!("[视频] {}", title) };
-                    } else if kind != 1 {
-                        text = "[分享或卡片]".into();
-                    }
-                }
+        if t.is_empty() {
+            t = json_str(&v, &["active_notice", "tips", "template"]);
+        }
+        if let Some(ext) = v.get("content_ext") {
+            if t.is_empty() { t = json_str(ext, &["active_notice", "notice", "text"]); }
+        }
+        if t.is_empty() { t = text.clone(); }
+        if t.is_empty() {
+            m.kind = ImMsgKind::Hidden;
+        } else {
+            m.kind = ImMsgKind::Notice;
+            m.text = t;
+        }
+        return;
+    }
+    // 图片
+    if m.mtype == 27 || v.get("resource_url").is_some() {
+        let ru = v.get("resource_url");
+        let mut u = urls_first(ru.and_then(|r| r.get("large_url_list")));
+        if u.is_empty() { u = urls_first(ru.and_then(|r| r.get("medium_url_list"))); }
+        if u.is_empty() { u = urls_first(ru.and_then(|r| r.get("url_list"))); }
+        let ru2 = ru.and_then(|r| r.get("origin_url_list")).unwrap_or(&Value::Null);
+        if u.is_empty() { u = urls_first(Some(ru2)); }
+        m.kind = ImMsgKind::Image;
+        m.image_url = u;
+        m.width = json_i64(&v, &["cover_width", "width", "w"]) as f32;
+        m.height = json_i64(&v, &["cover_height", "height", "h"]) as f32;
+        if m.width <= 1.0 || m.height <= 1.0 {
+            if let Some(r) = ru {
+                let w = json_i64(r, &["width"]) as f32;
+                let h = json_i64(r, &["height"]) as f32;
+                if w > 1.0 && h > 1.0 { m.width = w; m.height = h; }
             }
         }
-        if kind == 1 && text.is_empty() {
-            continue;
+        m.text = "[图片]".into();
+        return;
+    }
+    // 表情
+    if m.mtype == 5 || (awe == 510 && v.get("url").is_some()) {
+        let u = urls_first(v.get("url"));
+        m.kind = ImMsgKind::Emoji;
+        m.image_url = u;
+        m.width = json_i64(&v, &["width"]) as f32;
+        m.height = json_i64(&v, &["height"]) as f32;
+        m.text = text.clone();
+        if m.text.is_empty() { m.text = "[表情]".into(); }
+        return;
+    }
+    // 直播卡
+    if m.mtype == 21 || awe == 2106 || !room_id.is_empty() {
+        let cover = urls_first(v.get("cover_url"));
+        let mut t = json_str(&v, &["push_detail", "room_description", "title", "content_title"]);
+        if t.is_empty() { t = "直播未开始".into(); }
+        let author = json_str(&v, &["room_owner_name", "nickname", "author_name"]);
+        let avatar = urls_first(v.get("room_owner_avatar"));
+        m.kind = ImMsgKind::LiveCard;
+        m.title = t;
+        m.author = author;
+        m.author_avatar = avatar;
+        m.cover = cover;
+        m.room_id = room_id;
+        m.image_url = urls_first(v.get("room_owner_avatar"));
+        return;
+    }
+    // 视频 / 图集分享卡
+    if !item_id.is_empty() || m.mtype == 8 || m.mtype == 77 || m.mtype == 105 || m.mtype == 110 {
+        let cover = urls_first(v.get("cover_url"));
+        let mut title = json_str(&v, &["content_title", "title", "desc"]);
+        let author = json_str(&v, &["content_name", "author_name", "nickname"]);
+        if title.is_empty() { title = if m.mtype == 77 { "图集".into() } else { "视频".into() }; }
+        let avatar = urls_first(v.get("content_thumb"));
+        m.kind = ImMsgKind::VideoCard;
+        m.title = title;
+        m.author = author;
+        m.cover = cover;
+        m.item_id = item_id;
+        m.author_avatar = avatar;
+        return;
+    }
+    // 文本 / 系统提示 / 隐藏占位
+    let tips = json_str(&v, &["tips", "template"]);
+    if m.mtype == 7 {
+        if awe == 256 || (!tips.is_empty() && text.is_empty()) {
+            m.kind = ImMsgKind::Notice;
+            m.text = if !text.is_empty() { text } else { tips };
+            return;
         }
         if text.is_empty() {
-            text = "[消息]".into();
+            m.kind = ImMsgKind::Hidden;
+            return;
         }
-        if t >= best_ms {
-            best_ms = t;
-            preview = text;
+        m.kind = ImMsgKind::Text;
+        m.text = text;
+        return;
+    }
+    if m.mtype == 1 {
+        if awe == 248 || text.is_empty() || text.contains("Recall Content Hided") || text.contains("撤回了一条消息") && text.contains("Hided") {
+            if !tips.is_empty() {
+                m.kind = ImMsgKind::Notice;
+                m.text = tips;
+            } else {
+                m.kind = ImMsgKind::Hidden;
+            }
+            return;
         }
+        if !tips.is_empty() && text.is_empty() {
+            m.kind = ImMsgKind::Notice;
+            m.text = tips;
+            return;
+        }
+        if !tips.is_empty() && awe == 0 && m.mtype == 1 && v.get("text").and_then(|x| x.as_str()).map(|s| s.chars().count() <= 1).unwrap_or(false) {
+            m.kind = ImMsgKind::Notice;
+            m.text = tips;
+            return;
+        }
+        m.kind = ImMsgKind::Text;
+        m.text = text;
+        return;
     }
-    ch.preview = if preview.is_empty() { "暂无消息".into() } else { preview };
-    ch.time = best_ms / 1000;
-    if is_group {
-        ch.name = if group_name.is_empty() { "群聊".into() } else { group_name };
-        peer.clear();
+    if !text.is_empty() {
+        m.kind = ImMsgKind::Text;
+        m.text = text;
+    } else if !tips.is_empty() {
+        m.kind = ImMsgKind::Notice;
+        m.text = tips;
+    } else {
+        m.kind = ImMsgKind::Hidden;
     }
-    Some((ch, peer))
+}
+
+/// 聊天列表里的预览文案（与截图一致：文本/[视频]/[表情]/[图片]）。
+pub fn msg_preview(m: &ImMsg) -> String {
+    match m.kind {
+        ImMsgKind::Text => {
+            let t = m.text.trim();
+            if t.is_empty() { "[消息]".into() } else { t.chars().take(60).collect() }
+        }
+        ImMsgKind::Image => "[图片]".into(),
+        ImMsgKind::VideoCard => "[视频]".into(),
+        ImMsgKind::LiveCard => "[直播]".into(),
+        ImMsgKind::Emoji => if m.text.trim().is_empty() { "[表情]".into() } else { m.text.trim().to_string() },
+        _ => String::new(),
+    }
 }
 
 fn find_play_url_in(urls: &[String]) -> String {
@@ -4737,9 +5441,15 @@ pub fn live_room_to_item(d: &Value) -> Option<Value> {
     // 老结构里单独的 hls_pull_url 也保留为最末兜底备流（主源已改为 FLV 分档）。
     push_backup(live_url_from_str(d, "/stream_url/hls_pull_url"), &mut backups);
     let desc = if title.is_empty() { format!("{} 正在直播", author) } else { format!("直播中 · {}", title) };
+    // 直播广场封面：优先房间封面（横版），其次竖版封面 / 旧字段，最后兜底主播头像。
+    let cover = ["/cover/url_list/0", "/room_cover/url_list/0", "/cover_vertical/url_list/0", "/owner/avatar_thumb/url_list/0"]
+        .iter()
+        .find_map(|p| d.pointer(p).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(|s| s.to_string()))
+        .unwrap_or_default();
     Some(json!({
         "aweme_id": format!("live_{}", id),
         "desc": desc,
+        "cover": cover,
         "author": author.clone(),
         "author_avatar": avatar,
         "author_sec_uid": sec,
@@ -5080,6 +5790,10 @@ pub fn cmd_liveprobe(_pos: &[String], kv: &std::collections::HashMap<String, Str
     let state_dir = kv.get("--state").map(PathBuf::from).unwrap_or_else(default_state_dir);
     let mut st = FeedState::new(state_dir, false)?;
     let v = st.fetch_live_feed("0")?;
+    if let Some(out) = kv.get("--raw-out") {
+        fs::write(out, serde_json::to_string(&v).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+        println!("[liveprobe] wrote raw -> {}", out);
+    }
     let rooms = parse_live_rooms(&v);
     if let Some(out) = kv.get("--out") {
         if let Some(parent) = Path::new(out).parent() {
@@ -5421,6 +6135,163 @@ pub fn cmd_websignprobe(pos: &[String], kv: &std::collections::HashMap<String, S
 /// 仅打印 HTTP 状态 / status_code / 顶层字段与数组长度，不打印用户内容（脱敏口径）。
 /// 用法：Rustreel rawprobe --state DIR (--get PATH | --live PATH | --post PATH | --post-plain PATH)
 ///        [--extra "k=v&..." --body "k=v&..." --referer URL --base URL --out FILE --show N]
+// ---------------------------------------------------------------- improbe
+/// 只读 IM 探针（`improbe --op init|convlist|history|members`）。
+/// 只发送读类 command（2043/2006/301/605），不包含任何写入口；原始响应只保存到 `--out` 指定的本地临时路径。
+fn pb_printable(raw: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(raw).ok()?;
+    if s.is_empty() {
+        return None;
+    }
+    if s.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\r' | '\t')) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+fn pb_dump_into(data: &[u8], depth: usize, out: &mut String, full: bool) {
+    let pad = "  ".repeat(depth);
+    let fs = match pb_fields(data) {
+        Ok(f) => f,
+        Err(_) => {
+            out.push_str(&format!("{}<unparsed len={}>\n", pad, data.len()));
+            return;
+        }
+    };
+    for f in fs {
+        if f.v != 0 || f.raw.is_empty() {
+            // 纯 varint（或空 bytes 字段）
+            if f.raw.is_empty() {
+                out.push_str(&format!("{}{}: varint {}\n", pad, f.n, f.v));
+            }
+        } else if let Some(s) = pb_printable(&f.raw) {
+            let preview = if full {
+                s.chars().take(240).collect::<String>()
+            } else if s.starts_with('{') || s.starts_with('[') {
+                match serde_json::from_str::<Value>(&s) {
+                    Ok(v) => {
+                        if let Some(o) = v.as_object() {
+                            let keys: Vec<String> = o.keys().take(24).cloned().collect();
+                            format!("json keys=[{}]", keys.join(","))
+                        } else if let Some(a) = v.as_array() {
+                            format!("json array len={}", a.len())
+                        } else {
+                            format!("str len={}", s.chars().count())
+                        }
+                    }
+                    Err(_) => format!("str len={}", s.chars().count()),
+                }
+            } else {
+                format!("str len={} {}", s.chars().count(), s.chars().take(18).collect::<String>())
+            };
+            out.push_str(&format!("{}{}: {}\n", pad, f.n, preview));
+            if depth < 5 {
+                pb_dump_into(&f.raw, depth + 1, out, full);
+            }
+        } else if depth < 6 {
+            out.push_str(&format!("{}{}: msg len={}\n", pad, f.n, f.raw.len()));
+            pb_dump_into(&f.raw, depth + 1, out, full);
+        } else {
+            out.push_str(&format!("{}{}: bytes len={}\n", pad, f.n, f.raw.len()));
+        }
+    }
+}
+
+pub fn cmd_improbe(_pos: &[String], kv: &std::collections::HashMap<String, String>, _fl: &std::collections::HashSet<String>) -> Result<(), String> {
+    let state_dir = kv.get("--state").map(PathBuf::from).unwrap_or_else(default_state_dir);
+    let mut st = FeedState::new(state_dir.clone(), false)?;
+    if let Some(sess) = crate::login::load_session(&state_dir) {
+        st.set_login_cookie(sess.cookie_header());
+        st.set_login_uid(sess.uid.clone());
+    }
+    if !st.has_login() {
+        return Err("improbe: not logged in".into());
+    }
+    let num = |k: &str, d: u64| kv.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
+    let op = kv.get("--op").cloned().unwrap_or_else(|| "init".into());
+    let (cmd, path, body): (u64, &str, Vec<u8>) = match op.as_str() {
+        "init" => (2043, "/v1/message/get_message_by_init", Vec::new()),
+        "convlist" => {
+            let mut b = Vec::new();
+            pb_uint(&mut b, 1, num("--sort", 0));
+            pb_uint(&mut b, 2, num("--cursor", 0));
+            pb_uint(&mut b, 3, num("--con-type", 0));
+            pb_uint(&mut b, 4, num("--limit", 50));
+            if let Some(v) = kv.get("--include-role") { pb_uint(&mut b, 5, v.parse().unwrap_or(0)); }
+            if let Some(v) = kv.get("--exclude-role") { pb_uint(&mut b, 6, v.parse().unwrap_or(0)); }
+            if kv.get("--cold").map(|s| s == "1").unwrap_or(false) { pb_uint(&mut b, 8, 1); }
+            if let Some(v) = kv.get("--push-status") { pb_uint(&mut b, 10, v.parse().unwrap_or(0)); }
+            (2006, "/v1/conversation/list", b)
+        }
+        "history" => {
+            let id = kv.get("--conv").cloned().ok_or("history 需要 --conv")?;
+            let mut b = Vec::new();
+            pb_str(&mut b, 1, &id);
+            pb_uint(&mut b, 2, num("--conv-type", 1));
+            if num("--short", 0) != 0 { pb_uint(&mut b, 3, num("--short", 0)); }
+            pb_uint(&mut b, 4, num("--dir", 3));
+            pb_uint(&mut b, 5, num("--anchor", 0));
+            pb_uint(&mut b, 6, num("--limit", 20));
+            (301, "/v1/message/get_by_conversation", b)
+        }
+        "members" => {
+            let id = kv.get("--conv").cloned().ok_or("members 需要 --conv")?;
+            let mut b = Vec::new();
+            pb_str(&mut b, 1, &id);
+            pb_uint(&mut b, 2, num("--short", 0));
+            pb_uint(&mut b, 3, num("--conv-type", 2));
+            pb_uint(&mut b, 4, num("--cursor", 0));
+            pb_uint(&mut b, 5, num("--limit", 50));
+            (605, "/v1/conversation/participants_list", b)
+        }
+        other => return Err(format!("improbe: unknown op {}", other)),
+    };
+    let (status, bytes) = st.im_post_raw(path, cmd, &body)?;
+    let envelope = pb_fields(&bytes).map_err(|e| format!("envelope parse: {}", e))?;
+    let mut summary = String::new();
+    let mut status_code = 0u64;
+    let mut status_msg = String::new();
+    for f in &envelope {
+        if f.n == 3 { status_code = f.v; }
+        if f.n == 4 { status_msg = String::from_utf8_lossy(&f.raw).to_string(); }
+        if f.raw.is_empty() {
+            summary.push_str(&format!("field {} varint={}\n", f.n, f.v));
+        } else {
+            summary.push_str(&format!("field {} bytes len={}\n", f.n, f.raw.len()));
+        }
+    }
+    println!("[improbe] op={} cmd={} http={} envelope_len={} status_code={} msg_len={}", op, cmd, status, bytes.len(), status_code, status_msg.chars().count());
+    print!("{}", summary);
+    if let Some(out) = kv.get("--raw") {
+        std::fs::write(out, &bytes).map_err(|e| e.to_string())?;
+    }
+    let full = kv.get("--full").map(|s| s == "1").unwrap_or(false);
+    match FeedState::im_unwrap_response(cmd, status, &bytes, path) {
+        Ok(payload) => {
+            println!("[improbe] body_len={}", payload.len());
+            let mut tree = String::new();
+            pb_dump_into(&payload, 0, &mut tree, full);
+            if let Some(out) = kv.get("--out") {
+                std::fs::write(out, &tree).map_err(|e| e.to_string())?;
+                println!("[improbe] tree saved {}", out);
+            } else {
+                print!("{}", tree);
+            }
+        }
+        Err(e) => {
+            println!("[improbe] unwrap failed: {}", e);
+            let mut tree = String::new();
+            pb_dump_into(&bytes, 0, &mut tree, full);
+            if let Some(out) = kv.get("--out") {
+                std::fs::write(out, &tree).map_err(|e| e.to_string())?;
+                println!("[improbe] envelope tree saved {}", out);
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn cmd_rawprobe(pos: &[String], kv: &std::collections::HashMap<String, String>, fl: &std::collections::HashSet<String>) -> Result<(), String> {
     let state_dir = kv.get("--state").map(PathBuf::from).unwrap_or_else(default_state_dir);
     let mut st = FeedState::new(state_dir.clone(), false)?;

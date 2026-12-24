@@ -135,7 +135,7 @@ pub const TOP_ICON_SIZE: f32 = 36.0;
 pub const AVATAR_D: f32 = 38.0;
 /// Gap between the top-right avatar and caption buttons reserved for the pin + separator.
 pub const PIN_SLOT: f32 = 36.0;
-pub const SIDE_PANEL_W: f32 = 380.0;
+pub const SIDE_PANEL_W: f32 = 424.0;
 pub const PANEL_NONE: u8 = 0;
 pub const PANEL_NOTIFY: u8 = 1;
 pub const PANEL_MESSAGES: u8 = 2;
@@ -284,6 +284,21 @@ pub struct BrowseCardUi {
 pub const BROWSE_NONE: u8 = 0;
 pub const BROWSE_PICKS: u8 = 1;
 pub const BROWSE_SEARCH: u8 = 2;
+/// 「直播」tab：官方 PC 客户端式直播广场（频道 tabs + 精选大卡/我的关注/3 小卡 + 更多直播 5 列网格）。
+pub const BROWSE_LIVE: u8 = 3;
+
+/// 直播广场卡片数据（对应 `VideoItem` 里的一个在播房间）。
+#[derive(Clone, Debug, Default)]
+pub struct LiveCardUi {
+    /// 直播标题（已去掉「直播中 · 」前缀；无标题时为空串，UI 兜底显示「正在直播」）。
+    pub title: String,
+    pub author: String,
+    pub avatar: String,
+    pub cover: String,
+    pub online: u64,
+    /// 已关注主播（网格卡左上角「你的关注」角标）。
+    pub followed: bool,
+}
 
 /// 1:1 复刻（2026-12-20）：图文作品播放页数据（D17）。
 /// 图文模式：整页模糊底 + 居中竖图 + 精简控制条（顺序连播/清屏/画中画/音量/全屏），无进度条与弹幕。
@@ -291,6 +306,14 @@ pub const BROWSE_SEARCH: u8 = 2;
 pub struct ImagePostUi<'a> {
     pub url: &'a str,
     pub search_title: &'a str,
+    /// D17+：翻页横向滑动过渡中的旧图 URL（过渡结束/未过渡时为空）。
+    pub from_url: &'a str,
+    /// D17+：+1 下一张（内容向左滑出、新图从右滑入）/ -1 上一张（反向）/ 0 无过渡。
+    pub slide_dir: i8,
+    /// D17+：滑动进度 0..1（已 ease-out）。
+    pub slide_p: f32,
+    /// D17+：当前图文作品的图片总数（> 1 才显示左右翻页圆钮）。
+    pub count: usize,
 }
 
 /// v1.0.87 U12：作者主页「合集」条目（封面 + 名称 + 集数）。
@@ -389,6 +412,8 @@ pub struct LiveRoomUi<'a> {
     pub ranks: &'a [LiveRankUi<'a>],
     pub panel_open: bool,
     pub panel_tab: u8,
+    /// 礼物特效开关（右下「礼」按钮亮/灭，仅界面状态）
+    pub gift_fx: bool,
     pub input: &'a str,
     pub input_focus: bool,
     pub loading: bool,
@@ -415,6 +440,9 @@ pub struct LiveRoomUi<'a> {
     /// v1.0.85 U07e：直播间分享二维码（本地 QR 矩阵）与链接
     pub share_qr: Option<(usize, &'a [bool])>,
     pub share_url: &'a str,
+    /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏、右侧切换直播胶囊）是否显示：
+    /// 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」，顶栏与侧栏常驻。
+    pub ctl_show: bool,
 }
 
 pub struct UiModel<'a> {
@@ -651,6 +679,17 @@ pub struct UiModel<'a> {
     pub browse_single: bool,
     pub browse_loading: bool,
     pub browse_error: Option<&'a str>,
+    /// 直播广场：顶部频道 tab / 「更多直播」子标签（0=全部）
+    pub live_chan: usize,
+    pub live_sub: usize,
+    /// 直播广场：精选区（频道过滤后，最多画前 4 个：0=大卡，1..=3=小卡）
+    pub live_cards: &'a [LiveCardUi],
+    /// 直播广场：「更多直播」5 列网格（频道+子标签过滤后，排除精选区已用的房间）
+    pub live_grid: &'a [LiveCardUi],
+    /// 直播广场原始房间池大小（用于区分「加载中/暂无直播」与「该分类暂无直播」）
+    pub live_pool_len: usize,
+    /// 直播广场悬停预览：Some((被悬停卡片 hit 下标, (x, y, w, h) 逻辑坐标))，该矩形留空露出底层直播画面。
+    pub live_preview: Option<(usize, (f32, f32, f32, f32))>,
     pub search_tab: u8,
     pub search_filter_open: bool,
     pub search_chips: &'a [String],
@@ -671,6 +710,36 @@ pub struct UiModel<'a> {
     pub follow_page: FollowPageUi<'a>,
     /// D19：直播间全宽沉浸页。
     pub live_room: LiveRoomUi<'a>,
+    /// U06 私信聊天页状态。
+    pub im: ImUi<'a>,
+}
+
+/// U06 私信聊天：会话列表 / 单聊·群聊页 / 群设置页所需的只读视图快照。
+#[derive(Clone, Copy)]
+pub struct ImUi<'a> {
+    pub view: u8,
+    pub tab: u8,
+    pub cur: Option<&'a crate::feed::ChatEntry>,
+    pub msgs: &'a [crate::feed::ImMsg],
+    pub members: &'a [crate::feed::ImMember],
+    pub loading: bool,
+    pub loading_more: bool,
+    pub has_more: bool,
+    pub error: Option<&'a str>,
+    pub scroll: f32,
+    pub input: &'a str,
+    pub input_focus: bool,
+    pub sending: bool,
+    pub search: &'a str,
+    pub search_focus: bool,
+    pub muted: bool,
+    pub pinned: bool,
+    pub setting_scroll: f32,
+    pub emojis: &'a [crate::feed::ImEmoji],
+    pub emoji_open: bool,
+    pub emoji_loading: bool,
+    pub emoji_error: Option<&'a str>,
+    pub emoji_scroll: f32,
 }
 
 /// Live playback telemetry snapshot shown by the in-app performance monitor
@@ -812,6 +881,9 @@ pub fn fullscreen_exit_top_hover(mouse: Option<(f32, f32)>) -> bool {
 pub enum UiHit {
     None,
     Video,
+    /// D17+：图文作品左右翻页圆钮（上一张 / 下一张，仅多图显示）。
+    ImgPrev,
+    ImgNext,
     Progress,
     PlayPause,
     Speed,
@@ -885,6 +957,29 @@ pub enum UiHit {
     HelpSave,
     HelpSwallow,
     PanelRow(usize),
+    // ---- U06 私信聊天交互 ----
+    ImBack,
+    ImTab(u8),
+    ImPopout,
+    ImMore,
+    ImSearch,
+    ImPlus,
+    ImInput,
+    ImSend,
+    ImAttach,
+    ImEmoji,
+    ImEmojiCell(usize),
+    ImEmojiPanel,
+    ImRetry,
+    ImRow(usize),
+    ImVideo(usize),
+    ImMemberInvite,
+    ImShareGroup,
+    ImMembersMore,
+    ImMuteToggle,
+    ImPinToggle,
+    ImReport,
+    ImLeave,
     // M8
     More,
     RailPrev,
@@ -970,6 +1065,11 @@ pub enum UiHit {
     /// v1.0.85 U07a：直播间点赞按钮；U07b：直播间关注按钮
     LiveLike,
     LiveFollow,
+    /// 直播间改版：左下刷新 / 左上「加会员」/ 右下礼物特效开关 / 网页全屏
+    LiveRefresh,
+    LiveMember,
+    LiveGiftFx,
+    LiveWebFull,
     /// v1.0.72 U07d：直播间清晰度胶囊 / 下拉选项
     LiveQuality,
     LiveQualityPick(usize),
@@ -982,6 +1082,12 @@ pub enum UiHit {
     BrowseChip(usize),
     BrowseRelated(usize),
     BrowseSwallow,
+    /// 直播广场：顶部频道 tab / 「更多直播」子标签 / 卡片（0..4=精选大卡+3小卡，4+=网格）/ 「我的关注」头像
+    LiveChan(usize),
+    LiveSub(usize),
+    LiveCard(usize),
+    LivePlazaFollow(usize),
+    LivePlazaSwallow,
     /// v1.0.72 U08：搜索「用户」页签第 i 行（进入该用户主页）
     SearchUser(usize),
     /// v1.0.72 U09：合集面板第 i 集
@@ -2389,6 +2495,589 @@ pub fn panel_login_btn_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     (px + (pw - 120.0) * 0.5, py + 164.0, 120.0, 36.0)
 }
 
+// ===================== U06 私信聊天：几何与布局（绘制与命中测试共用） =====================
+pub const IM_ROW_H: f32 = 84.0;
+pub const IM_LIST_TOP_OFF: f32 = 134.0;
+pub const IM_HEADER_H: f32 = 58.0;
+pub const IM_TABS_H: f32 = 55.0;
+pub const IM_INPUT_AREA_H: f32 = 73.0;
+/// 聊天区左右留白 / 头像半径 / 间距（按参考截图 1:1 量测）。
+pub const IM_PAD_L: f32 = 10.0;
+pub const IM_AVATAR_R: f32 = 20.0;
+pub const IM_AVATAR_GAP: f32 = 10.0;
+pub const IM_PAD_R: f32 = 22.0;
+pub const IM_SELF_GAP: f32 = 11.0;
+/// 对方内容左缘相对面板：10 + 40 + 10 = 60。
+pub const IM_CONTENT_L: f32 = IM_PAD_L + IM_AVATAR_R * 2.0 + IM_AVATAR_GAP;
+/// 自己内容右缘留白：22 + 40 + 11 = 73。
+pub const IM_CONTENT_R_PAD: f32 = IM_PAD_R + IM_AVATAR_R * 2.0 + IM_SELF_GAP;
+/// 群聊发送者昵称行高。
+pub const IM_NAME_ROW_H: f32 = 22.0;
+
+pub fn im_list_search_rect(px: f32, py: f32, pw: f32) -> (f32, f32, f32, f32) {
+    (px + 20.0, py + 76.0, (pw - 97.0).max(60.0), 41.0)
+}
+
+pub fn im_list_plus_rect(px: f32, py: f32, pw: f32) -> (f32, f32, f32, f32) {
+    (px + pw - 44.0 - 18.0, py + 76.0, 36.0, 41.0)
+}
+
+pub fn im_header_back_rect(px: f32, py: f32) -> (f32, f32, f32, f32) {
+    (px + 6.0, py + 10.0, 40.0, 38.0)
+}
+
+/// 单聊头部「•••」更多按钮（群聊头部没有此按钮）。
+pub fn im_header_more_rect(px: f32, py: f32, pw: f32) -> (f32, f32, f32, f32) {
+    (px + pw - 126.0 - 17.0, py + 13.0, 34.0, 34.0)
+}
+
+pub fn im_header_popout_rect(px: f32, py: f32, pw: f32) -> (f32, f32, f32, f32) {
+    (px + pw - 16.0 - 32.0 - 40.0, py + 13.0, 34.0, 34.0)
+}
+
+pub fn im_tab_rects(px: f32, py: f32, pw: f32) -> [(f32, f32, f32, f32); 4] {
+    let tw = ((pw - 40.0) / 4.0).max(40.0);
+    let y = py + IM_HEADER_H;
+    [
+        (px + 20.0, y, tw, IM_TABS_H),
+        (px + 20.0 + tw, y, tw, IM_TABS_H),
+        (px + 20.0 + tw * 2.0, y, tw, IM_TABS_H),
+        (px + 20.0 + tw * 3.0, y, tw, IM_TABS_H),
+    ]
+}
+
+pub fn im_input_rect(px: f32, py: f32, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    (px + 20.0, py + ph - 71.0, pw - 40.0, 55.0)
+}
+
+pub fn im_send_rect(px: f32, py: f32, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    let b = im_input_rect(px, py, pw, ph);
+    (b.0 + b.2 - 7.0 - 36.0, b.1 + 9.5, 36.0, 36.0)
+}
+
+pub fn im_emoji_rect(px: f32, py: f32, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    let s = im_send_rect(px, py, pw, ph);
+    (s.0 - 2.0 - 32.0, s.1 + 2.0, 32.0, 32.0)
+}
+
+pub fn im_attach_rect(px: f32, py: f32, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    let e = im_emoji_rect(px, py, pw, ph);
+    (e.0 - 2.0 - 32.0, e.1, 32.0, 32.0)
+}
+
+// ---- U06 表情面板几何 ----
+pub const IM_EMOJI_PANEL_H: f32 = 320.0;
+pub const IM_EMOJI_COLS: usize = 8;
+const IM_EMOJI_CELL_H: f32 = 45.0;
+const IM_EMOJI_PAD_X: f32 = 10.0;
+const IM_EMOJI_PAD_Y: f32 = 8.0;
+const IM_EMOJI_FOOTER_H: f32 = 30.0;
+
+/// 输入栏上方的表情浮层（贴输入栏上沿，高度不足时向上收窄）。
+pub fn im_emoji_panel_rect(px: f32, py: f32, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    let ib = im_input_rect(px, py, pw, ph);
+    let min_top = py + IM_HEADER_H + 8.0;
+    let x = px + 20.0;
+    let w = (pw - 40.0).max(200.0);
+    let max_h = (ib.1 - 8.0 - min_top).max(180.0);
+    let h = IM_EMOJI_PANEL_H.min(max_h);
+    let y = (ib.1 - 8.0 - h).max(min_top);
+    (x, y, w, h)
+}
+
+/// 浮层内可滚动的表情网格区域（不含底部说明栏）。
+pub fn im_emoji_grid_rect(px: f32, py: f32, pw: f32, ph: f32) -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = im_emoji_panel_rect(px, py, pw, ph);
+    let gx = x + IM_EMOJI_PAD_X;
+    let gy = y + IM_EMOJI_PAD_Y;
+    let gw = (w - IM_EMOJI_PAD_X * 2.0).max(1.0);
+    let gh = (h - IM_EMOJI_FOOTER_H - IM_EMOJI_PAD_Y).max(1.0);
+    (gx, gy, gw, gh)
+}
+
+pub fn im_emoji_max_scroll(count: usize, px: f32, py: f32, pw: f32, ph: f32) -> f32 {
+    if count == 0 {
+        return 0.0;
+    }
+    let rows = (count + IM_EMOJI_COLS - 1) / IM_EMOJI_COLS;
+    let total = rows as f32 * IM_EMOJI_CELL_H + IM_EMOJI_PAD_Y;
+    let (_, _, _, gh) = im_emoji_grid_rect(px, py, pw, ph);
+    (total - gh).max(0.0)
+}
+
+pub fn im_emoji_hit_index(im: &ImUi, px: f32, py: f32, pw: f32, ph: f32, mx: f32, my: f32) -> Option<usize> {
+    if im.emojis.is_empty() {
+        return None;
+    }
+    let (gx, gy, gw, gh) = im_emoji_grid_rect(px, py, pw, ph);
+    if mx < gx || mx > gx + gw || my < gy || my > gy + gh {
+        return None;
+    }
+    let cell_w = gw / IM_EMOJI_COLS as f32;
+    let scroll = im.emoji_scroll.clamp(0.0, im_emoji_max_scroll(im.emojis.len(), px, py, pw, ph));
+    let col = ((mx - gx) / cell_w).floor();
+    let row = ((my - gy + scroll) / IM_EMOJI_CELL_H).floor();
+    if col < 0.0 || row < 0.0 {
+        return None;
+    }
+    let idx = row as usize * IM_EMOJI_COLS + col as usize;
+    if idx < im.emojis.len() { Some(idx) } else { None }
+}
+
+/// 聊天内容区域（不含顶部栏/Tab 与底部输入栏）。
+pub fn im_chat_view(px: f32, py: f32, pw: f32, ph: f32, is_group: bool) -> (f32, f32, f32, f32) {
+    let top = py + IM_HEADER_H + if is_group { IM_TABS_H } else { 0.0 };
+    let bottom = py + ph - IM_INPUT_AREA_H;
+    (px, top, pw, (bottom - top).max(1.0))
+}
+
+/// 会话列表按搜索关键词过滤后的原始下标（保持 chats 顺序）。
+pub fn im_filtered_indices(chats: &[crate::feed::ChatEntry], q: &str) -> Vec<usize> {
+    let kw = q.trim().to_lowercase();
+    let mut out = Vec::new();
+    for (i, c) in chats.iter().enumerate() {
+        if kw.is_empty() || c.name.to_lowercase().contains(&kw) || c.preview.to_lowercase().contains(&kw) {
+            out.push(i);
+        }
+    }
+    out
+}
+
+fn im_civil(ts: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let z = ts + 8 * 3600;
+    let days = z.div_euclid(86400);
+    let sod = z.rem_euclid(86400);
+    let (y, m, d) = civil_from_days(days);
+    (y, m, d, sod / 3600, (sod % 3600) / 60, days)
+}
+
+const IM_WEEKDAYS: [&str; 7] = ["周一", "周二", "周三", "周四", "周五", "周六", "周日"];
+
+fn im_weekday(days: i64) -> &'static str {
+    IM_WEEKDAYS[((days + 3).rem_euclid(7)) as usize]
+}
+
+/// 会话列表右侧时间：今天 HH:MM，昨天 HH:MM，一周内 周X，更早 MM/DD。
+pub fn im_time_list(ts: i64, now: i64) -> String {
+    let mut t = ts;
+    if t > 1_000_000_000_000 { t /= 1000; }
+    if t <= 0 { return String::new(); }
+    let (_, _, _, h, mi, days) = im_civil(t);
+    let (_, _, _, _, _, today) = im_civil(now);
+    let diff = today - days;
+    if diff == 0 {
+        format!("{:02}:{:02}", h, mi)
+    } else if diff == 1 {
+        format!("昨天 {:02}:{:02}", h, mi)
+    } else if (1..7).contains(&diff) {
+        im_weekday(days).to_string()
+    } else {
+        let (_, mo, d, _, _, _) = im_civil(t);
+        format!("{:02}/{:02}", mo, d)
+    }
+}
+
+/// 聊天页居中时间分隔：今天 HH:MM，昨天 HH:MM，前天 HH:MM，一周内 周X HH:MM，更早 MM/DD HH:MM。
+pub fn im_time_chat(ts: i64, now: i64) -> String {
+    let mut t = ts;
+    if t > 1_000_000_000_000 { t /= 1000; }
+    if t <= 0 { return String::new(); }
+    let (_, mo, d, h, mi, days) = im_civil(t);
+    let (_, _, _, _, _, today) = im_civil(now);
+    let diff = today - days;
+    if diff == 0 {
+        format!("{:02}:{:02}", h, mi)
+    } else if diff == 1 {
+        format!("昨天 {:02}:{:02}", h, mi)
+    } else if diff == 2 {
+        "前天".to_string()
+    } else if (1..7).contains(&diff) {
+        format!("{} {:02}:{:02}", im_weekday(days), h, mi)
+    } else {
+        format!("{:02}/{:02} {:02}:{:02}", mo, d, h, mi)
+    }
+}
+
+fn im_char_w(c: char, size: f32) -> f32 {
+    if c.is_ascii() {
+        if c == ' ' { size * 0.30 } else if c.is_ascii_punctuation() { size * 0.42 } else { size * 0.62 }
+    } else if (c as u32) < 0x2000 {
+        size * 0.6
+    } else {
+        size
+    }
+}
+
+fn im_wrap(s: &str, size: f32, max_w: f32) -> (usize, f32) {
+    let mut lines = 1usize;
+    let mut cur = 0.0f32;
+    let mut maxw = 0.0f32;
+    for ch in s.chars() {
+        if ch == '\n' {
+            maxw = maxw.max(cur);
+            lines += 1;
+            cur = 0.0;
+            continue;
+        }
+        let w = im_char_w(ch, size);
+        if cur + w > max_w && cur > 0.0 {
+            maxw = maxw.max(cur);
+            lines += 1;
+            cur = w;
+        } else {
+            cur += w;
+        }
+    }
+    maxw = maxw.max(cur);
+    (lines.max(1), maxw)
+}
+
+/// 聊天页单行排版（y 为相对消息内容顶部的坐标）。
+#[derive(Clone, Default)]
+pub struct ImRow {
+    pub idx: usize,
+    pub y: f32,
+    pub h: f32,
+    pub time_label: String,
+    pub notice_label: String,
+    pub is_time: bool,
+    pub is_notice: bool,
+    pub show_avatar: bool,
+    pub show_name: bool,
+    pub bubble_w: f32,
+    pub bubble_h: f32,
+}
+
+fn im_card_w() -> f32 { 134.0 }
+
+const IM_BUBBLE_FONT: f32 = 19.5;
+const IM_BUBBLE_PAD_X: f32 = 13.0;
+const IM_BUBBLE_LINE_H: f32 = 27.0;
+
+/// 依据消息列表与面板宽度生成排版行；返回 (rows, total_height)。
+pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+    let is_group = im.cur.map(|c| c.conv_type == 2).unwrap_or(false);
+    let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
+    let mut rows: Vec<ImRow> = Vec::new();
+    let mut y = 4.0f32;
+    let mut prev_t = 0i64;
+    let mut prev_sender = i64::MIN;
+    for (i, m) in im.msgs.iter().enumerate() {
+        let ts = m.time_ms / 1000;
+        if prev_t == 0 || ts - prev_t > 300 || ts < prev_t {
+            let mut r = ImRow::default();
+            r.idx = i;
+            r.is_time = true;
+            r.y = y;
+            r.h = 36.0;
+            r.time_label = im_time_chat(ts, now);
+            rows.push(r);
+            y += 36.0;
+            prev_sender = i64::MIN;
+        }
+        prev_t = ts;
+        if m.kind == crate::feed::ImMsgKind::Notice {
+            let mut r = ImRow::default();
+            r.idx = i;
+            r.is_notice = true;
+            r.y = y;
+            r.h = 32.0;
+            r.notice_label = m.text.clone();
+            rows.push(r);
+            y += 32.0;
+            prev_sender = i64::MIN;
+            continue;
+        }
+        let run_start = m.sender_uid != prev_sender;
+        let show_avatar = run_start;
+        let show_name = run_start && is_group && !m.is_self;
+        let (bw, bh, _) = match m.kind {
+            crate::feed::ImMsgKind::Text => {
+                let (lines, maxw) = im_wrap(&m.text, IM_BUBBLE_FONT, max_bw - IM_BUBBLE_PAD_X * 2.0);
+                let w = (maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw);
+                (w, lines as f32 * IM_BUBBLE_LINE_H + 22.0, lines)
+            }
+            crate::feed::ImMsgKind::Image => {
+                let ratio = if m.height > 1.0 && m.width > 1.0 { (m.width / m.height).clamp(0.5, 1.8) } else { 0.82 };
+                let w = 148.0;
+                let h = (w / ratio).clamp(96.0, 220.0);
+                (w, h, 0)
+            }
+            crate::feed::ImMsgKind::VideoCard => (im_card_w(), 186.0, 0),
+            crate::feed::ImMsgKind::LiveCard => (im_card_w(), 180.0, 0),
+            crate::feed::ImMsgKind::Emoji => (64.0, 64.0, 0),
+            _ => {
+                let (lines, maxw) = im_wrap(if m.text.is_empty() { "[暂不支持的消息]" } else { &m.text }, IM_BUBBLE_FONT, max_bw - IM_BUBBLE_PAD_X * 2.0);
+                ((maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw), lines as f32 * IM_BUBBLE_LINE_H + 22.0, lines)
+            }
+        };
+        let mut r = ImRow::default();
+        r.idx = i;
+        r.show_avatar = show_avatar;
+        r.show_name = show_name;
+        r.bubble_w = bw;
+        r.bubble_h = bh;
+        let mut h = bh + if show_name { IM_NAME_ROW_H } else { 0.0 };
+        if show_avatar && h < 40.0 { h = 40.0; }
+        if !rows.is_empty() {
+            y += 12.0;
+        }
+        r.y = y;
+        r.h = h;
+        rows.push(r);
+        y += h;
+        prev_sender = m.sender_uid;
+    }
+    // 已读回执：单聊在最后一条自己发出的消息下方留出回执行（哪怕后面还有对方的消息）
+    if !is_group {
+        let last_self_row = rows.iter().rposition(|r| {
+            !r.is_time && !r.is_notice && im.msgs.get(r.idx).map(|m| m.is_self).unwrap_or(false)
+        });
+        if let Some(li) = last_self_row {
+            for r in rows.iter_mut().skip(li + 1) {
+                r.y += 22.0;
+            }
+            y += 22.0;
+        }
+    }
+    (rows, y + 6.0)
+}
+
+pub fn im_chat_max_scroll(im: &ImUi, pw: f32, ph: f32, is_group: bool) -> f32 {
+    let (_, total) = im_chat_rows(im, pw);
+    let (_, _, _, vh) = im_chat_view(0.0, 0.0, pw, ph, is_group);
+    (total - vh).max(0.0)
+}
+
+/// 群设置页卡片布局（坐标相对面板左侧与内容顶部）。
+pub struct ImSettingsLayout {
+    pub card1: (f32, f32, f32, f32),
+    pub title_h: f32,
+    pub member_cells: Vec<(f32, f32, f32, f32)>,
+    pub invite_cell: (f32, f32, f32, f32),
+    pub share_row: (f32, f32, f32, f32),
+    pub card2: (f32, f32, f32, f32),
+    pub mute_row: (f32, f32, f32, f32),
+    pub pin_row: (f32, f32, f32, f32),
+    pub report_row: (f32, f32, f32, f32),
+    pub leave_row: (f32, f32, f32, f32),
+    pub total_h: f32,
+}
+
+pub fn im_settings_layout(pw: f32, member_count: usize) -> ImSettingsLayout {
+    let x0 = 14.0f32;
+    let cw = (pw - 28.0).max(120.0);
+    let y0 = 8.0f32;
+    let title_h = 52.0f32;
+    let n_show = member_count.min(7);
+    let cells = n_show + 1;
+    let rows = (cells + 3) / 4;
+    let cell_w = cw / 4.0;
+    let cell_h = 86.0f32;
+    let grid_top = y0 + title_h;
+    let mut member_cells = Vec::new();
+    for i in 0..n_show {
+        let col = i % 4;
+        let row = i / 4;
+        member_cells.push((x0 + col as f32 * cell_w, grid_top + row as f32 * cell_h, cell_w, cell_h));
+    }
+    let icol = n_show % 4;
+    let irow = n_show / 4;
+    let invite_cell = (x0 + icol as f32 * cell_w, grid_top + irow as f32 * cell_h, cell_w, cell_h);
+    let after_grid = grid_top + rows as f32 * cell_h + 6.0;
+    let share_row = (x0, after_grid, cw, 48.0);
+    let c1_h = after_grid + 48.0 - y0;
+    let c2_y = y0 + c1_h + 10.0;
+    let card2 = (x0, c2_y, cw, 112.0);
+    let mute_row = (x0, c2_y, cw, 56.0);
+    let pin_row = (x0, c2_y + 56.0, cw, 56.0);
+    let c3_y = c2_y + 112.0 + 10.0;
+    let report_row = (x0, c3_y, cw, 54.0);
+    let c4_y = c3_y + 54.0 + 10.0;
+    let leave_row = (x0, c4_y, cw, 54.0);
+    let total_h = c4_y + 54.0 + 16.0;
+    ImSettingsLayout {
+        card1: (x0, y0, cw, c1_h),
+        title_h,
+        member_cells,
+        invite_cell,
+        share_row,
+        card2,
+        mute_row,
+        pin_row,
+        report_row,
+        leave_row,
+        total_h,
+    }
+}
+
+/// 群设置页滚动上限。
+pub fn im_settings_total_h(pw: f32, member_count: usize) -> f32 {
+    im_settings_layout(pw, member_count).total_h
+}
+
+fn im_panel_hit(im: &ImUi, chats: &[crate::feed::ChatEntry], px: f32, py: f32, pw: f32, ph: f32, mx: f32, my: f32) -> UiHit {
+    let inside = |x: f32, y: f32, w: f32, h: f32| mx >= x && mx <= x + w && my >= y && my <= y + h;
+    if im.view == 0 {
+        if inside(im_list_search_rect(px, py, pw).0, im_list_search_rect(px, py, pw).1, im_list_search_rect(px, py, pw).2, im_list_search_rect(px, py, pw).3) {
+            return UiHit::ImSearch;
+        }
+        let pr = im_list_plus_rect(px, py, pw);
+        if inside(pr.0, pr.1, pr.2, pr.3) {
+            return UiHit::ImPlus;
+        }
+        let y0 = py + IM_LIST_TOP_OFF;
+        if my >= y0 && my <= py + ph - 6.0 {
+            let raw = ((my - y0 + im.scroll.max(0.0)) / IM_ROW_H).floor() as usize;
+            let list = im_filtered_indices(chats, im.search);
+            if raw < list.len() {
+                return UiHit::ImRow(list[raw]);
+            }
+        }
+        return UiHit::SidePanel;
+    }
+    let Some(cur) = im.cur else { return UiHit::SidePanel; };
+    let is_group = cur.conv_type == 2;
+    if inside(im_header_back_rect(px, py).0, im_header_back_rect(px, py).1, im_header_back_rect(px, py).2, im_header_back_rect(px, py).3) {
+        return UiHit::ImBack;
+    }
+    let po = im_header_popout_rect(px, py, pw);
+    if inside(po.0, po.1, po.2, po.3) {
+        return UiHit::ImPopout;
+    }
+    if !is_group {
+        let mr = im_header_more_rect(px, py, pw);
+        if inside(mr.0, mr.1, mr.2, mr.3) {
+            return UiHit::ImMore;
+        }
+    }
+    if is_group {
+        for (i, r) in im_tab_rects(px, py, pw).iter().enumerate() {
+            if inside(r.0, r.1, r.2, r.3) {
+                return UiHit::ImTab(i as u8);
+            }
+        }
+    }
+    if is_group && im.tab == 3 {
+        let content_top = py + IM_HEADER_H + IM_TABS_H;
+        let content_h = (py + ph - content_top).max(1.0);
+        if my < content_top {
+            return UiHit::SidePanel;
+        }
+        let mc = im.members.len();
+        let total = im_settings_total_h(pw, mc);
+        let scroll = im.setting_scroll.clamp(0.0, (total - content_h).max(0.0));
+        let ry = my - content_top + scroll;
+        let lay = im_settings_layout(pw, mc);
+        let to_panel = |r: (f32, f32, f32, f32)| (px + r.0, content_top + r.1 - scroll, r.2, r.3);
+        let share = to_panel(lay.share_row);
+        let mute = to_panel(lay.mute_row);
+        let pin = to_panel(lay.pin_row);
+        let report = to_panel(lay.report_row);
+        let leave = to_panel(lay.leave_row);
+        let title = to_panel((lay.card1.0, lay.card1.1, lay.card1.2, lay.title_h));
+        if inside(share.0, share.1, share.2, share.3) {
+            return UiHit::ImShareGroup;
+        }
+        if inside(mute.0, mute.1, mute.2, mute.3) {
+            return UiHit::ImMuteToggle;
+        }
+        if inside(pin.0, pin.1, pin.2, pin.3) {
+            return UiHit::ImPinToggle;
+        }
+        if inside(report.0, report.1, report.2, report.3) {
+            return UiHit::ImReport;
+        }
+        if inside(leave.0, leave.1, leave.2, leave.3) {
+            return UiHit::ImLeave;
+        }
+        if inside(title.0, title.1, title.2, title.3) {
+            return UiHit::ImMembersMore;
+        }
+        let inv = to_panel(lay.invite_cell);
+        if inside(inv.0, inv.1, inv.2, inv.3) {
+            return UiHit::ImMemberInvite;
+        }
+        for c in &lay.member_cells {
+            let r = to_panel(*c);
+            if inside(r.0, r.1, r.2, r.3) {
+                return UiHit::ImMembersMore;
+            }
+        }
+        let _ = ry;
+        return UiHit::SidePanel;
+    }
+    if is_group && (im.tab == 1 || im.tab == 2) {
+        return UiHit::SidePanel;
+    }
+    if im.emoji_open && im.tab == 0 {
+        if let Some(idx) = im_emoji_hit_index(im, px, py, pw, ph, mx, my) {
+            return UiHit::ImEmojiCell(idx);
+        }
+        let ep = im_emoji_panel_rect(px, py, pw, ph);
+        if inside(ep.0, ep.1, ep.2, ep.3) {
+            return UiHit::ImEmojiPanel;
+        }
+    }
+    // 聊天页输入栏
+    let s = im_send_rect(px, py, pw, ph);
+    if inside(s.0, s.1, s.2, s.3) {
+        return UiHit::ImSend;
+    }
+    let e = im_emoji_rect(px, py, pw, ph);
+    if inside(e.0, e.1, e.2, e.3) {
+        return UiHit::ImEmoji;
+    }
+    let a = im_attach_rect(px, py, pw, ph);
+    if inside(a.0, a.1, a.2, a.3) {
+        return UiHit::ImAttach;
+    }
+    let ib = im_input_rect(px, py, pw, ph);
+    if inside(ib.0, ib.1, ib.2, ib.3) {
+        return UiHit::ImInput;
+    }
+    let (vx, vy, vw, vh) = im_chat_view(px, py, pw, ph, is_group);
+    if mx >= vx && mx <= vx + vw && my >= vy && my <= vy + vh {
+        if let Some(_e) = im.error {
+            if im.msgs.is_empty() {
+                return UiHit::ImRetry;
+            }
+        }
+        let (rows, total) = im_chat_rows(im, pw);
+        let max_scroll = (total - vh).max(0.0);
+        let offset = max_scroll - im.scroll.clamp(0.0, max_scroll);
+        for row in &rows {
+            if row.is_time || row.is_notice {
+                continue;
+            }
+            let Some(m) = im.msgs.get(row.idx) else { continue };
+            let ry = vy + row.y - offset;
+            if my < ry || my > ry + row.h {
+                continue;
+            }
+            let by = ry + if row.show_name { IM_NAME_ROW_H } else { 0.0 };
+            let (bx0, bx1) = if m.is_self {
+                let r = px + pw - IM_CONTENT_R_PAD;
+                (r - row.bubble_w, r)
+            } else {
+                let l = px + IM_CONTENT_L;
+                (l, l + row.bubble_w)
+            };
+            if mx >= bx0 - 4.0 && mx <= bx1 + 4.0 && my >= by && my <= by + row.bubble_h {
+                if m.kind == crate::feed::ImMsgKind::VideoCard && !m.item_id.is_empty() {
+                    return UiHit::ImVideo(row.idx);
+                }
+                if m.kind == crate::feed::ImMsgKind::LiveCard && !m.room_id.is_empty() {
+                    return UiHit::ImVideo(row.idx);
+                }
+                return UiHit::SidePanel;
+            }
+        }
+    }
+    UiHit::SidePanel
+}
+
 /// Compact native QR login panel: WebView2 stays hidden offscreen during normal QR scan.
 /// Only when Douyin's official page asks for captcha/second verification does the modal expand
 /// to 960 x 660 and show the official page body for the user to complete verification.
@@ -2888,6 +3577,29 @@ pub fn image_controls_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: 
     let slider_x1 = slider_x0 + 70.0;
     let slider_y = pop_y + 16.0;
     ImgControls { bar_y, cy, play, order, clear, pip, vol, fs, slider_x0, slider_x1, slider_y }
+}
+
+/// D17+：图文作品左右翻页圆钮几何（参考 2026-12-24 录屏：圆直径 36、位于舞台两侧中部）。
+/// 垂直：圆心 y = sy + (bar_y - sy) * 0.477（实测网页 908 宽舞台 cy≈392）；
+/// 水平：左圆心距舞台左缘 clamp(sw*0.089, 56, 132)；右圆心对称但额外避让舞台内右 rail（sw-56），
+/// 故右侧缩进至少 104px（圆 36 + 边距，圆心在 rail 左侧）。返回 (左, 右) 命中矩形：46×46（圆 + 5px 外扩）。
+pub const IMG_ARROW_R: f32 = 18.0;
+pub fn image_arrows_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let (sx, sy, sw, sh) = stage_rect_layout(cw, ch, fullscreen, comments_open);
+    let bar_y = sy + sh - CTRL_H;
+    let cy = sy + (bar_y - sy).max(1.0) * 0.477;
+    let inset_l = (sw * 0.089).clamp(56.0, 132.0);
+    let inset_r = (sw * 0.089).clamp(56.0, 132.0).max(104.0);
+    let lx = sx + inset_l;
+    let rx = sx + sw - inset_r;
+    let hs = 46.0;
+    ((lx - hs * 0.5, cy - hs * 0.5, hs, hs), (rx - hs * 0.5, cy - hs * 0.5, hs, hs))
+}
+
+/// D17+：翻页圆钮圆心（绘制与命中同源）。
+pub fn image_arrows_centers(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32), (f32, f32)) {
+    let (l, r) = image_arrows_rects(cw, ch, fullscreen, comments_open);
+    ((l.0 + l.2 * 0.5, l.1 + l.3 * 0.5), (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5))
 }
 
 /// Right gutter previous/next capsule hit rects: (up, down). Mirrors the drawing geometry.
@@ -4398,70 +5110,180 @@ pub fn follow_grid_max_scroll(cw: f32, ch: f32, n: usize) -> f32 {
     (total - gh).max(0.0)
 }
 
-pub const LIVE_PANEL_W: f32 = 272.0;
-pub fn live_back_rect() -> (f32, f32, f32, f32) {
-    (14.0, 14.0, 40.0, 40.0)
+/// 直播间 UI 缩放系数：以 2560 宽参考稿（官方直播页 2560×1229，右侧栏 538px）为 1.0 设计基准，
+/// 随窗口宽度等比缩放并夹在 [0.50, 1.0]（对齐官方客户端：1316 宽窗口侧栏≈269，2560 宽≈538）。
+pub fn live_k(cw: f32) -> f32 {
+    (cw / 2560.0).clamp(0.50, 1.0)
 }
-/// 直播间 chrome 右侧安全边界：面板打开时让出面板宽；面板关闭时让出窗口按钮区（最小化/最大化/关闭）。
-pub fn live_right_limit(cw: f32, panel_open: bool) -> f32 {
+/// 直播间右侧观众/互动侧栏宽度：参考稿 538/2560 ≈ 21%。
+pub const LIVE_PANEL_BASE_W: f32 = 538.0;
+pub const LIVE_PANEL_MIN_W: f32 = 288.0;
+pub const LIVE_PANEL_MAX_W: f32 = 400.0;
+pub const LIVE_PANEL_W_RATIO: f32 = 0.211;
+pub fn live_panel_w(cw: f32) -> f32 {
+    LIVE_PANEL_BASE_W * live_k(cw)
+}
+/// 视频区右边界：侧栏展开时让出侧栏宽度；折叠（或网页全屏）时视频铺满整窗。
+pub fn live_video_right_ex(cw: f32, panel_open: bool) -> f32 {
     if panel_open {
-        (cw - LIVE_PANEL_W).max(1.0)
+        (cw - live_panel_w(cw)).max(160.0)
     } else {
-        (cw - WIN_BTN_W * WIN_BTN_COUNT as f32 - 8.0).max(1.0)
+        cw
     }
 }
-pub fn live_more_rect(cw: f32, panel_open: bool) -> (f32, f32, f32, f32) {
-    (live_right_limit(cw, panel_open) - 56.0, 16.0, 40.0, 32.0)
+/// 视频区右边界（侧栏展开）。
+pub fn live_video_right(cw: f32) -> f32 {
+    live_video_right_ex(cw, true)
 }
-pub fn live_panel_toggle_rect(cw: f32, panel_open: bool) -> (f32, f32, f32, f32) {
-    (live_right_limit(cw, panel_open) - 192.0, 16.0, 126.0, 32.0)
+pub fn live_right_limit(cw: f32, panel_open: bool) -> f32 {
+    live_video_right_ex(cw, panel_open)
+}
+pub fn live_back_rect(cw: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    (24.0 * k, 18.0 * k, 52.0 * k, 52.0 * k)
+}
+/// 左上主播信息玻璃胶囊（头像 + 昵称/点赞 + 加粉丝团 + 加会员 + 「…」）。
+pub fn live_anchor_capsule_rect(cw: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    (62.0 * k, 14.0 * k, 412.0 * k, 58.0 * k)
+}
+/// 「…」更多（分享）：已关注时排在「加粉丝团 + 加会员」右侧；未关注时紧挨「关注」按钮。
+pub fn live_more_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let x = if followed { 438.0 } else { 334.0 } * k;
+    (x, 25.0 * k, 36.0 * k, 36.0 * k)
+}
+pub fn live_more_rect(cw: f32) -> (f32, f32, f32, f32) {
+    live_more_rect_ex(cw, true)
+}
+/// 「加会员」棕金胶囊（仅已关注时展示）。
+pub fn live_member_pill_rect(cw: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    (348.0 * k, 24.0 * k, 88.0 * k, 38.0 * k)
+}
+/// 主播昵称右侧的关注胶囊：未关注 = 粉色「关注 +」；已关注 = 金色「加粉丝团」。
+pub fn live_follow_pill_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    if followed {
+        (224.0 * k, 24.0 * k, 118.0 * k, 38.0 * k)
+    } else {
+        (224.0 * k, 25.0 * k, 98.0 * k, 36.0 * k)
+    }
+}
+/// 兼容旧签名（默认已关注态胶囊）。
+pub fn live_follow_pill_rect(cw: f32, _nickname: &str) -> (f32, f32, f32, f32) {
+    live_follow_pill_rect_ex(cw, true)
+}
+/// 侧栏展开态：标题行最左的「折叠侧栏」按钮命中区。
+pub fn live_panel_toggle_rect(cw: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let (px, _, _, _) = live_panel_rect(cw, 100.0);
+    (px + 12.0 * k, 10.0 * k, 46.0 * k, 36.0 * k)
+}
+/// 侧栏折叠态：右上角「展开侧栏 + Top3 头像 + 在线人数」胶囊（让出右上角窗口按钮）。
+pub fn live_panel_expand_rect(cw: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let w = 172.0 * k;
+    let right = cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - 14.0;
+    ((right - w).max(8.0), 9.0 * k, w, 44.0 * k)
 }
 pub fn live_panel_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
-    ((cw - LIVE_PANEL_W).max(0.0), 0.0, LIVE_PANEL_W, ch)
+    let w = live_panel_w(cw);
+    ((cw - w).max(0.0), 0.0, w, ch)
 }
-/// v1.0.85 U07f：三 Tab 宽度不同（「1000贡献用户(N)」更长），统一 10px 起始、8px 间距。
-pub fn live_tab_width(i: usize) -> f32 {
+/// 侧栏顶部浅色圆角块高度（在线观众标题 + 三 Tab + Top3 席位）。
+pub const LIVE_TOP_BLOCK_H: f32 = 295.0;
+pub fn live_tab_width(cw: f32, i: usize) -> f32 {
+    let k = live_k(cw);
     match i {
-        0 => 44.0,
-        1 => 104.0,
-        _ => 88.0,
+        0 => 62.0 * k,
+        1 => 178.0 * k,
+        _ => 132.0 * k,
     }
 }
 pub fn live_tab_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
     let (px, _, _, _) = live_panel_rect(cw, 100.0);
-    let mut x = px + 10.0;
-    for k in 0..i.min(2) {
-        x += live_tab_width(k) + 6.0;
+    let mut x = px + 22.0 * k;
+    for j in 0..i.min(2) {
+        x += live_tab_width(cw, j) + 10.0 * k;
     }
-    (x, 58.0, live_tab_width(i), 28.0)
+    (x, 58.0 * k, live_tab_width(cw, i), 36.0 * k)
 }
-pub fn live_rank_row_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
+/// 侧栏顶部 Top3 观众席位行（i = 0..3）。
+pub fn live_rank_seat_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
     let (px, _, pw, _) = live_panel_rect(cw, 100.0);
-    (px + 8.0, 96.0 + i as f32 * 52.0, pw - 16.0, 52.0)
+    (px + 8.0 * k, 118.0 * k + i as f32 * 59.5 * k, pw - 16.0 * k, 59.5 * k)
 }
-/// v1.0.85 U07a：直播间点赞按钮（视频区右下、输入条上方，44×44 圆形）。
-pub fn live_like_rect(cw: f32, ch: f32, panel_open: bool) -> (f32, f32, f32, f32) {
-    let right = if panel_open { (cw - LIVE_PANEL_W).max(120.0) } else { cw.max(120.0) };
-    (right - 76.0, (ch - 148.0).max(70.0), 44.0, 44.0)
+/// 侧栏底部输入框「与大家互动一下…」。
+pub fn live_input_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let (px, _, pw, _) = live_panel_rect(cw, ch);
+    (px + 10.0 * k, (ch - 79.0 * k).max(0.0), (pw - 20.0 * k).max(80.0), 58.0 * k)
 }
-/// v1.0.85 U07b：主播昵称右侧关注胶囊。
-pub fn live_follow_pill_rect(nickname: &str) -> (f32, f32, f32, f32) {
-    let nw = est_text_w(nickname, 15.0).min(150.0);
-    (102.0 + nw + 8.0, 14.0, 54.0, 22.0)
+pub fn live_send_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let (x, y, w, h) = live_input_rect(cw, ch);
+    (x + w - 48.0 * k, y + (h - 44.0 * k) * 0.5, 44.0 * k, 44.0 * k)
 }
-pub fn live_input_rect(cw: f32, ch: f32, panel_open: bool) -> (f32, f32, f32, f32) {
-    let right = if panel_open { cw - LIVE_PANEL_W } else { cw };
-    (16.0, (ch - 52.0).max(0.0), (right - 32.0).clamp(220.0, 420.0), 36.0)
+pub fn live_emoji_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let (x, y, w, h) = live_input_rect(cw, ch);
+    (x + w - 94.0 * k, y + (h - 44.0 * k) * 0.5, 44.0 * k, 44.0 * k)
 }
-pub fn live_send_rect(cw: f32, ch: f32, panel_open: bool) -> (f32, f32, f32, f32) {
-    let (x, y, w, h) = live_input_rect(cw, ch, panel_open);
-    (x + w - 58.0, y, 52.0, h)
+/// 视频区左下：暂停 / 刷新 圆钮 44×44。
+pub fn live_pause_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    (24.0 * k, (ch - 72.0 * k).max(4.0), 44.0 * k, 44.0 * k)
+}
+pub fn live_refresh_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    (74.0 * k, (ch - 72.0 * k).max(4.0), 44.0 * k, 44.0 * k)
+}
+/// 底部右侧控制文案（对齐官方：仅清晰度名，如「原画 / 蓝光 1080P」）。
+pub fn live_quality_label(lr: &LiveRoomUi) -> String {
+    lr.quality.to_string()
+}
+/// 视频区右下控制行（对齐官方：清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏）。
+pub struct LiveCtlRow {
+    pub qual: (f32, f32, f32, f32),
+    pub dm: (f32, f32, f32, f32),
+    pub gift: (f32, f32, f32, f32),
+    pub vol: (f32, f32, f32, f32),
+    pub pip: (f32, f32, f32, f32),
+    pub webfs: (f32, f32, f32, f32),
+    pub fs: (f32, f32, f32, f32),
+}
+pub fn live_ctl_row(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> LiveCtlRow {
+    let k = live_k(cw);
+    let vr = live_video_right_ex(cw, panel_open);
+    let y = (ch - 72.0 * k).max(4.0);
+    let sz = 44.0 * k;
+    let step = 46.0 * k;
+    let fs = (vr - 22.0 * k - sz, y, sz, sz);
+    let webfs = (fs.0 - step, y, sz, sz);
+    let pip = (webfs.0 - step, y, sz, sz);
+    let vol = (pip.0 - step, y, sz, sz);
+    let gift = (vol.0 - step, y, sz, sz);
+    let dm = (gift.0 - step, y, sz, sz);
+    let qw = (est_text_w(qtxt, 16.0 * k) + 36.0 * k).max(56.0 * k);
+    let qual = (dm.0 - 4.0 * k - qw, y, qw, sz);
+    LiveCtlRow { qual, dm, gift, vol, pip, webfs, fs }
+}
+pub fn live_quality_rect_ex(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> (f32, f32, f32, f32) {
+    live_ctl_row(cw, ch, qtxt, panel_open).qual
+}
+pub fn live_quality_rect(cw: f32, ch: f32, qtxt: &str) -> (f32, f32, f32, f32) {
+    live_quality_rect_ex(cw, ch, qtxt, true)
 }
 pub fn live_nav_rects(cw: f32, ch: f32, panel_open: bool) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
-    let right = if panel_open { cw - LIVE_PANEL_W } else { cw };
-    let cx = (right - 34.0).max(24.0);
+    let k = live_k(cw);
+    let right = live_video_right_ex(cw, panel_open);
+    let cx = (right - 34.0 * k).max(24.0);
     let cy = ch * 0.5;
-    ((cx - 18.0, cy - 44.0, 36.0, 42.0), (cx - 18.0, cy + 2.0, 36.0, 42.0))
+    let (w, h) = (40.0 * k, 46.0 * k);
+    ((cx - w * 0.5, cy - h - 3.0 * k, w, h), (cx - w * 0.5, cy + 3.0 * k, w, h))
 }
 /// v1.0.85 U07e：直播间分享面板与视频分享面板同构（二维码 + 链接 + 复制链接 / 复制口令）。
 pub fn live_share_panel_rect(cw: f32) -> (f32, f32, f32, f32) {
@@ -4604,33 +5426,57 @@ fn follow_page_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     UiHit::FollowSwallow
 }
 
-/// v1.0.72 U07d：直播间顶部副标题文案（与绘制处保持同一口径，供清晰度胶囊定位）。
+/// 直播间主播昵称下方副标题文案（本场点赞 / 在线人数 / 直播中）。
+/// 本场点赞短文案（对齐官方胶囊「1631本场点赞」的紧凑单行；万级以上用「万/亿」避免被截断）。
 fn live_room_sub_text(lr: &LiveRoomUi) -> String {
     if lr.like_total > 0 {
-        format!("{} 本场点赞", lr.like_total)
+        let n = lr.like_total;
+        if n >= 100_000_000 {
+            format!("{:.1}亿本场点赞", n as f64 / 100_000_000.0)
+        } else if n >= 10_000 {
+            format!("{:.1}万本场点赞", n as f64 / 10_000.0)
+        } else {
+            format!("{}本场点赞", n)
+        }
     } else if lr.online > 0 {
-        format!("{} 人在线", lr.online)
+        format!("{}人在线", lr.online)
     } else {
         "直播中".to_string()
     }
 }
 
-pub fn live_quality_pill_rect(lr: &LiveRoomUi) -> (f32, f32, f32, f32) {
-    let sub = live_room_sub_text(lr);
-    let qtxt = if lr.total > 1 { format!("{} · {}/{}", lr.quality, lr.idx + 1, lr.total) } else { lr.quality.to_string() };
-    let qx = 102.0 + est_text_w(&sub, 11.5) + 10.0;
-    let qw = est_text_w(&qtxt, 11.0) + 16.0;
-    (qx, 18.0, qw, 20.0)
+/// 清晰度下拉：锚定在右下「原画」按钮上方展开。
+pub fn live_quality_menu_rect(cw: f32, pill: (f32, f32, f32, f32), count: usize, panel_open: bool) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let w = pill.2.max(128.0 * k);
+    let h = count as f32 * 40.0 * k + 8.0 * k;
+    let x = pill.0.min((live_video_right_ex(cw, panel_open) - w - 8.0 * k).max(8.0));
+    (x, (pill.1 - 6.0 * k - h).max(8.0), w, h)
 }
 
-pub fn live_quality_menu_rect(cw: f32, pill: (f32, f32, f32, f32), count: usize) -> (f32, f32, f32, f32) {
-    let w = pill.2.max(104.0);
-    let x = pill.0.min((cw - w - 8.0).max(8.0));
-    (x, pill.1 + pill.3 + 6.0, w, count as f32 * 32.0 + 8.0)
+pub fn live_quality_option_rect(cw: f32, menu: (f32, f32, f32, f32), i: usize) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    (menu.0 + 4.0 * k, menu.1 + 4.0 * k + i as f32 * 40.0 * k, menu.2 - 8.0 * k, 40.0 * k)
 }
 
-pub fn live_quality_option_rect(menu: (f32, f32, f32, f32), i: usize) -> (f32, f32, f32, f32) {
-    (menu.0 + 4.0, menu.1 + 4.0 + i as f32 * 32.0, menu.2 - 8.0, 32.0)
+/// 观众榜默认头像底色（按昵称稳定散列到 8 色盘，无头像图时使用）。
+fn live_avatar_rgb(name: &str) -> (f32, f32, f32) {
+    const PAL: [(f32, f32, f32); 8] = [
+        (0.36, 0.45, 0.78),
+        (0.62, 0.42, 0.72),
+        (0.78, 0.48, 0.40),
+        (0.34, 0.60, 0.60),
+        (0.72, 0.56, 0.32),
+        (0.48, 0.53, 0.76),
+        (0.70, 0.42, 0.56),
+        (0.42, 0.58, 0.44),
+    ];
+    let mut h: u32 = 2166136261;
+    for b in name.as_bytes() {
+        h ^= *b as u32;
+        h = h.wrapping_mul(16777619);
+    }
+    PAL[(h as usize) % PAL.len()]
 }
 
 /// D19 直播间全宽沉浸页命中测试。
@@ -4645,64 +5491,100 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
         return UiHit::LiveShareClose;
     }
-    // v1.0.72 U07d：清晰度下拉展开时优先命中选项；顶部清晰度胶囊可点。
-    if let Some(pill) = m.live_qual_pill {
-        if m.live_quality_menu_open && m.live_quality_count > 1 {
-            let mr = live_quality_menu_rect(cw, pill, m.live_quality_count);
-            if in_r(mr) {
-                for i in 0..m.live_quality_count {
-                    if in_r(live_quality_option_rect(mr, i)) {
-                        return UiHit::LiveQualityPick(i);
+    // 清晰度下拉展开时优先命中选项；右下「原画」按钮可点。控制行隐藏（无操作自动隐藏）时不响应。
+    let open = m.live_panel_open;
+    let row = live_ctl_row(cw, ch, "", open);
+    if m.live_ctl_show {
+        if let Some(pill) = m.live_qual_pill {
+            if m.live_quality_menu_open && m.live_quality_count > 1 {
+                let mr = live_quality_menu_rect(cw, pill, m.live_quality_count, open);
+                if in_r(mr) {
+                    for i in 0..m.live_quality_count {
+                        if in_r(live_quality_option_rect(cw, mr, i)) {
+                            return UiHit::LiveQualityPick(i);
+                        }
                     }
+                    return UiHit::LiveSwallow;
                 }
-                return UiHit::LiveSwallow;
+            }
+            if in_r(pill) {
+                return UiHit::LiveQuality;
             }
         }
-        if m.live_quality_count > 1 && in_r(pill) {
-            return UiHit::LiveQuality;
-        }
     }
-    if in_r(live_back_rect()) {
+    if in_r(live_back_rect(cw)) {
         return UiHit::LiveBack;
     }
-    // v1.0.85 U07b：顶部主播关注胶囊；U07a：右下点赞按钮
+    // 主播信息胶囊：关注/加粉丝团 / 加会员（仅已关注）/ 「…」分享
     if let Some(fp) = m.live_follow_pill {
         if in_r(fp) {
             return UiHit::LiveFollow;
         }
     }
-    if in_r(live_like_rect(cw, ch, m.live_panel_open)) {
-        return UiHit::LiveLike;
+    if m.live_followed && in_r(live_member_pill_rect(cw)) {
+        return UiHit::LiveMember;
     }
-    if in_r(live_more_rect(cw, m.live_panel_open)) {
+    if in_r(live_more_rect_ex(cw, m.live_followed)) {
         return UiHit::LiveMore;
     }
-    if in_r(live_panel_toggle_rect(cw, m.live_panel_open)) {
-        return UiHit::LivePanelToggle;
+    // 视频区左下：暂停 / 刷新；右下：清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏
+    if m.live_ctl_show {
+        if in_r(live_pause_rect(cw, ch)) {
+            return UiHit::PlayPause;
+        }
+        if in_r(live_refresh_rect(cw, ch)) {
+            return UiHit::LiveRefresh;
+        }
+        if in_r(row.dm) {
+            return UiHit::DanmakuToggle;
+        }
+        if in_r(row.gift) {
+            return UiHit::LiveGiftFx;
+        }
+        if in_r(row.vol) {
+            return UiHit::VolumeIcon;
+        }
+        if in_r(row.pip) {
+            return UiHit::Pip;
+        }
+        if in_r(row.webfs) {
+            return UiHit::LiveWebFull;
+        }
+        if in_r(row.fs) {
+            return UiHit::Fullscreen;
+        }
     }
-    if m.live_panel_open {
+    // 右侧侧栏：展开态可折叠 / 切 Tab / 输入；折叠态命中右上角展开胶囊
+    if open {
         let (px, _, pw, _) = live_panel_rect(cw, ch);
         if mx >= px && mx <= px + pw {
+            if in_r(live_panel_toggle_rect(cw)) {
+                return UiHit::LivePanelToggle;
+            }
             for i in 0..3 {
                 if in_r(live_tab_rect(cw, i)) {
                     return UiHit::LivePanelTab(i);
                 }
             }
+            if in_r(live_input_rect(cw, ch)) {
+                if in_r(live_send_rect(cw, ch)) {
+                    return UiHit::LiveSend;
+                }
+                return UiHit::LiveInput;
+            }
             return UiHit::LiveSwallow;
         }
+    } else if in_r(live_panel_expand_rect(cw)) {
+        return UiHit::LivePanelToggle;
     }
-    if in_r(live_input_rect(cw, ch, m.live_panel_open)) {
-        if in_r(live_send_rect(cw, ch, m.live_panel_open)) {
-            return UiHit::LiveSend;
+    if m.live_ctl_show {
+        let (up, down) = live_nav_rects(cw, ch, open);
+        if in_r(up) {
+            return UiHit::LiveUp;
         }
-        return UiHit::LiveInput;
-    }
-    let (up, down) = live_nav_rects(cw, ch, m.live_panel_open);
-    if in_r(up) {
-        return UiHit::LiveUp;
-    }
-    if in_r(down) {
-        return UiHit::LiveDown;
+        if in_r(down) {
+            return UiHit::LiveDown;
+        }
     }
     UiHit::LiveSwallow
 }
@@ -4718,6 +5600,9 @@ pub struct HitCtx<'a> {
     pub collection: &'a str,
     /// 1:1 复刻（2026-12-20）：图文作品播放页（D17）。
     pub image_post: bool,
+    /// D17+：图文作品图片总数（>1 才参与左右翻页圆钮命中）。
+    pub image_count: usize,
+    pub clear_screen: bool,
     pub rail_item_level: u8,
     pub mini: bool,
     pub logged_in: bool,
@@ -4780,6 +5665,12 @@ pub struct HitCtx<'a> {
     pub browse_single: bool,
     pub search_filter_open: bool,
     pub search_chips: &'a [String],
+    // 直播广场（BROWSE_LIVE）：频道 / 子标签 / 精选区卡片数（≤4）/ 网格卡片数 / 我的关注头像数
+    pub live_chan: usize,
+    pub live_sub: usize,
+    pub live_feat_len: usize,
+    pub live_grid_len: usize,
+    pub live_follows_len: usize,
     // D19：关注页三栏 / 直播间沉浸页命中上下文
     pub follow_open: bool,
     pub follow_live_rows: usize,
@@ -4792,11 +5683,15 @@ pub struct HitCtx<'a> {
     pub follow_live_preview: bool,
     pub live_room_open: bool,
     pub live_panel_open: bool,
+    /// 当前主播是否已关注（决定顶部胶囊：关注 / 加粉丝团 + 加会员）
+    pub live_followed: bool,
     pub live_share_open: bool,
     /// v1.0.72 U07d：清晰度胶囊命中区 / 可选档位数 / 下拉是否展开
     pub live_qual_pill: Option<(f32, f32, f32, f32)>,
     pub live_quality_count: usize,
     pub live_quality_menu_open: bool,
+    /// 直播间底部控制行是否可见（隐藏时不响应命中，点击落到 LiveSwallow 仅唤起控制行）
+    pub live_ctl_show: bool,
     /// v1.0.85 U07b：直播间顶部关注胶囊命中区（按主播昵称实测宽度定位）
     pub live_follow_pill: Option<(f32, f32, f32, f32)>,
     /// v1.0.72 U08：搜索「用户」页签行数 / 滚动偏移 / 当前搜索页签
@@ -4806,6 +5701,9 @@ pub struct HitCtx<'a> {
     /// v1.0.72 U09：合集面板是否展开 / 剧集行数
     pub mix_panel_open: bool,
     pub mix_rows_len: usize,
+    /// U06 私信聊天命中上下文。
+    pub im: ImUi<'a>,
+    pub im_chats: &'a [crate::feed::ChatEntry],
 }
 
 /// 精选页（浏览页）分类标签：只展示前 8 个主分类，单行排列，选中项红字+红色下划线。
@@ -4829,17 +5727,17 @@ pub fn pick_tab_rects(cw: f32, _ch: f32, fullscreen: bool, _comments_open: bool)
 
 /// 浏览页整块内容区域（不含顶栏）。
 pub fn browse_content_rect(cw: f32, ch: f32, page: u8) -> (f32, f32, f32, f32) {
-    if page == BROWSE_PICKS {
+    if page == BROWSE_PICKS || page == BROWSE_LIVE {
         (NAV_W, TOP_H, (cw - NAV_W).max(1.0), (ch - TOP_H).max(1.0))
     } else {
         (0.0, TOP_H, cw.max(1.0), (ch - TOP_H).max(1.0))
     }
 }
 
-/// 页面内左右留白后的内容宽度：picks 左对齐侧栏+20；search 居中、最大 1536。
+/// 页面内左右留白后的内容宽度：picks / 直播广场左对齐侧栏+22；search 居中、最大 1536。
 fn browse_inner(cw: f32, page: u8) -> ((f32, f32), (f32, f32)) {
     // 返回 ((x, w), (page_left, page_right))
-    if page == BROWSE_PICKS {
+    if page == BROWSE_PICKS || page == BROWSE_LIVE {
         let left = NAV_W + 22.0;
         let right = (cw - 22.0).max(left + 120.0);
         ((left, right - left), (NAV_W, cw))
@@ -5096,11 +5994,167 @@ pub fn picks_scroll_max(cw: f32, ch: f32, n: usize) -> f32 {
     (bottom - (ch - 16.0) + 8.0).max(0.0)
 }
 
+// ------------------------------------------------------------------ 直播广场（BROWSE_LIVE）几何
+pub const LIVE_CHAN_TABS: [&str; 9] = ["全部", "聊天", "音乐", "游戏", "二次元", "舞蹈", "文化", "生活", "运动"];
+pub const LIVE_SUB_TABS: [&str; 8] = ["全部", "舞蹈", "音乐", "王者荣耀", "和平精英", "无畏契约", "CSGO", "三角洲行动"];
+pub const LIVE_MAX_FOLLOWS: usize = 6;
+pub const LIVE_BIG_FOOT_H: f32 = 40.0;
+pub const LIVE_STRIP_H: f32 = 122.0;
+pub const LIVE_SMALL_TEXT_H: f32 = 66.0;
+pub const LIVE_MORE_H: f32 = 34.0;
+pub const LIVE_GRID_GAP: f32 = 16.0;
+pub const LIVE_HOVER_TEXT: &str = "点击进入直播间";
+
+/// 直播广场内容区（可滚动部分）顶部：固定的频道 tabs 行之下。
+pub fn live_plaza_top() -> f32 { TOP_H + 52.0 }
+
+/// 顶部频道 tabs（固定行，不随内容滚动）。
+pub fn live_plaza_chan_rects(cw: f32) -> Vec<(f32, f32, f32, f32)> {
+    let ((x0, _), _) = browse_inner(cw, BROWSE_LIVE);
+    let mut out = Vec::new();
+    let mut x = x0;
+    for label in LIVE_CHAN_TABS.iter() {
+        let w = est_text_w(label, 16.0) + 34.0;
+        out.push((x, TOP_H + 4.0, w, 44.0));
+        x += w + 2.0;
+    }
+    out
+}
+
+#[derive(Clone, Copy)]
+pub struct LivePlazaGeo {
+    pub x0: f32,
+    pub inner: f32,
+    /// 精选大卡（封面区；底部播放器条高度 = LIVE_BIG_FOOT_H）
+    pub big_x: f32,
+    pub big_y: f32,
+    pub big_w: f32,
+    pub big_h: f32,
+    /// 右列：我的关注 + 3 小卡
+    pub right_x: f32,
+    pub right_w: f32,
+    pub label_y: f32,
+    pub strip_y: f32,
+    pub strip_h: f32,
+    /// 3 张小卡封面矩形 (x, y, w, cover_h)
+    pub small: [(f32, f32, f32, f32); 3],
+    pub small_text_h: f32,
+    pub feat_bottom: f32,
+    /// 「更多直播」行 y 与网格起点
+    pub more_y: f32,
+    pub grid_top: f32,
+    pub col_w: f32,
+    pub card_h: f32,
+    pub col_gap: f32,
+}
+
+pub fn live_plaza_geo(cw: f32, _ch: f32) -> LivePlazaGeo {
+    let ((x0, inner), _) = browse_inner(cw, BROWSE_LIVE);
+    let gap = 16.0;
+    let y0 = live_plaza_top();
+    let total = (inner - gap).max(220.0);
+    let big_w = (total * 0.50).max(220.0);
+    let right_w = (total - big_w).max(180.0);
+    let right_x = x0 + big_w + gap;
+    let big_h = (big_w / 1.60).max(180.0);
+    let label_h = 28.0;
+    let strip_y = y0 + label_h + 6.0;
+    let small_w = ((right_w - 2.0 * gap) / 3.0).max(80.0);
+    let small_cover_h = (small_w * 1.38).max(120.0);
+    let small_y = strip_y + LIVE_STRIP_H + 12.0;
+    let right_bottom = small_y + small_cover_h + LIVE_SMALL_TEXT_H;
+    let left_bottom = y0 + big_h + LIVE_BIG_FOOT_H;
+    let feat_bottom = left_bottom.max(right_bottom);
+    let more_y = feat_bottom + 22.0;
+    let grid_top = more_y + LIVE_MORE_H + 12.0;
+    let col_gap = LIVE_GRID_GAP;
+    let col_w = ((inner - col_gap * 4.0) / 5.0).max(110.0);
+    let card_h = col_w * 1.47;
+    let mut small = [(0.0f32, 0.0f32, 0.0f32, 0.0f32); 3];
+    for k in 0..3 {
+        small[k] = (right_x + k as f32 * (small_w + gap), small_y, small_w, small_cover_h);
+    }
+    LivePlazaGeo {
+        x0, inner, big_x: x0, big_y: y0, big_w, big_h, right_x, right_w,
+        label_y: y0, strip_y, strip_h: LIVE_STRIP_H, small, small_text_h: LIVE_SMALL_TEXT_H,
+        feat_bottom, more_y, grid_top, col_w, card_h, col_gap,
+    }
+}
+
+/// 「更多直播」子标签矩形（内容坐标，随滚动）。
+pub fn live_plaza_sub_rects(cw: f32, ch: f32) -> Vec<(f32, f32, f32, f32)> {
+    let g = live_plaza_geo(cw, ch);
+    let mut x = g.x0 + est_text_w("更多直播", 17.0) + 30.0;
+    let mut out = Vec::new();
+    for label in LIVE_SUB_TABS.iter() {
+        let w = est_text_w(label, 14.5) + 26.0;
+        out.push((x, g.more_y + 1.0, w, LIVE_MORE_H - 2.0));
+        x += w;
+    }
+    out
+}
+
+/// 「我的关注」头像槽位（内容坐标，随滚动）。
+pub fn live_plaza_follow_rects(cw: f32, ch: f32, n: usize) -> Vec<(f32, f32, f32, f32)> {
+    let g = live_plaza_geo(cw, ch);
+    let n = n.min(LIVE_MAX_FOLLOWS);
+    let slot = ((g.right_w - 20.0) / LIVE_MAX_FOLLOWS as f32).clamp(56.0, 92.0);
+    let mut out = Vec::new();
+    for i in 0..n {
+        out.push((g.right_x + 12.0 + i as f32 * slot, g.strip_y + 2.0, slot, g.strip_h - 4.0));
+    }
+    out
+}
+
+/// 「更多直播」网格第 gi 张卡（内容坐标，随滚动）。
+pub fn live_plaza_grid_rect(cw: f32, ch: f32, gi: usize) -> (f32, f32, f32, f32) {
+    let g = live_plaza_geo(cw, ch);
+    let row = gi / 5;
+    let col = gi % 5;
+    (
+        g.x0 + col as f32 * (g.col_w + g.col_gap),
+        g.grid_top + row as f32 * (g.card_h + g.col_gap),
+        g.col_w,
+        g.card_h,
+    )
+}
+
+pub fn live_plaza_scroll_max(cw: f32, ch: f32, grid_len: usize) -> f32 {
+    let g = live_plaza_geo(cw, ch);
+    let mut bottom = g.feat_bottom;
+    if grid_len > 0 {
+        let rows = (grid_len + 4) / 5;
+        bottom = bottom.max(g.grid_top + rows as f32 * g.card_h + rows.saturating_sub(1) as f32 * g.col_gap);
+    }
+    (bottom - (ch - 16.0) + 8.0).max(0.0)
+}
+
+/// 直播广场可点击卡片矩形（内容坐标，未减 scroll）：(hit_idx, (x, y, w, h))。
+/// hit_idx：0 = 精选大卡（仅封面区）、1..=3 = 右侧小卡（封面区）、4+ = 网格卡（整卡）。
+pub fn live_plaza_card_rects(cw: f32, ch: f32, feat_len: usize, grid_len: usize) -> Vec<(usize, (f32, f32, f32, f32))> {
+    let g = live_plaza_geo(cw, ch);
+    let mut out = Vec::new();
+    if feat_len > 0 {
+        out.push((0usize, (g.big_x, g.big_y, g.big_w, g.big_h)));
+    }
+    for k in 0..3usize {
+        if 1 + k < feat_len {
+            out.push((1 + k, g.small[k]));
+        }
+    }
+    for gi in 0..grid_len {
+        out.push((4 + gi, live_plaza_grid_rect(cw, ch, gi)));
+    }
+    out
+}
+
 /// 任意浏览页当前最大可滚动距离。
+/// 注意：BROWSE_LIVE 的 `n` 传「更多直播」网格卡片数。
 pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String], single: bool) -> f32 {
     match page {
         BROWSE_PICKS => picks_scroll_max(cw, ch, n),
         BROWSE_SEARCH => search_grid_metrics(cw, ch, chips, n, single).scroll_h,
+        BROWSE_LIVE => live_plaza_scroll_max(cw, ch, n),
         _ => 0.0,
     }
 }
@@ -5108,8 +6162,12 @@ pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String],
 /// 滚动条滑块矩形（返回 None 表示内容无需滚动）。
 pub fn browse_scroll_thumb(cw: f32, ch: f32, page: u8, scroll: f32, max_scroll: f32) -> Option<(f32, f32, f32, f32)> {
     if max_scroll <= 1.0 { return None; }
-    let top = if page == BROWSE_PICKS { picks_top() } else { TOP_H + 92.0 };
-    let (_x0, x1) = if page == BROWSE_PICKS { (NAV_W + 8.0, cw - 8.0) } else { (8.0, cw - 8.0) };
+    let top = match page {
+        BROWSE_PICKS => picks_top(),
+        BROWSE_LIVE => live_plaza_top(),
+        _ => TOP_H + 92.0,
+    };
+    let (_x0, x1) = if page == BROWSE_PICKS || page == BROWSE_LIVE { (NAV_W + 8.0, cw - 8.0) } else { (8.0, cw - 8.0) };
     let track_y = top;
     let track_b = ch - 10.0;
     let track_h = (track_b - track_y).max(40.0);
@@ -5651,6 +6709,40 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::BrowseSwallow;
         }
     }
+    if !model.fullscreen && model.browse_page == BROWSE_LIVE && model.side_panel == PANEL_NONE {
+        // 顶部频道 tabs（固定行）
+        for (i, r) in live_plaza_chan_rects(cw).into_iter().enumerate() {
+            if in_r(r) {
+                return UiHit::LiveChan(i);
+            }
+        }
+        let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_LIVE);
+        if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+            let top = live_plaza_top();
+            if my >= top {
+                let sc = model.browse_scroll;
+                for (i, r) in live_plaza_sub_rects(cw, ch).into_iter().enumerate() {
+                    let rr = (r.0, r.1 - sc, r.2, r.3);
+                    if in_r(rr) {
+                        return UiHit::LiveSub(i);
+                    }
+                }
+                for (i, r) in live_plaza_follow_rects(cw, ch, model.live_follows_len).into_iter().enumerate() {
+                    let rr = (r.0, r.1 - sc, r.2, r.3);
+                    if in_r(rr) {
+                        return UiHit::LivePlazaFollow(i);
+                    }
+                }
+                for (idx, r) in live_plaza_card_rects(cw, ch, model.live_feat_len, model.live_grid_len) {
+                    let rr = (r.0, r.1 - sc, r.2, r.3);
+                    if in_r(rr) {
+                        return UiHit::LiveCard(idx);
+                    }
+                }
+            }
+            return UiHit::LivePlazaSwallow;
+        }
+    }
     if model.pick_active && !model.fullscreen {
         for (i, r) in pick_tab_rects(cw, ch, model.fullscreen, model.comments_open).into_iter().enumerate() {
             if in_r(r) {
@@ -5664,12 +6756,17 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
         let (px, py, pw, ph) = side_panel_rect(cw, ch);
         if mx >= px && mx <= px + pw && my >= py && my <= py + ph {
-            if !model.logged_in && in_r(panel_login_btn_rect(cw, ch)) {
-                return UiHit::PanelLogin;
+            if !model.logged_in {
+                if in_r(panel_login_btn_rect(cw, ch)) {
+                    return UiHit::PanelLogin;
+                }
+                return UiHit::SidePanel;
             }
-            if model.logged_in && model.panel_rows > 0 && my >= py + 57.0 && my <= py + ph - 6.0 {
-                let rowh: f32 = if model.side_panel == PANEL_NOTIFY { 82.0 } else { 74.0 };
-                let idx = ((my - (py + 57.0) + model.panel_scroll.max(0.0)) / rowh).floor() as usize;
+            if model.side_panel == PANEL_MESSAGES {
+                return im_panel_hit(&model.im, model.im_chats, px, py, pw, ph, mx, my);
+            }
+            if model.panel_rows > 0 && my >= py + 57.0 && my <= py + ph - 6.0 {
+                let idx = ((my - (py + 57.0) + model.panel_scroll.max(0.0)) / 82.0).floor() as usize;
                 if idx < model.panel_rows {
                     return UiHit::PanelRow(idx);
                 }
@@ -5958,6 +7055,18 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
     }
 
+    // D17+：图文作品左右翻页圆钮（多图才显示；清屏/小窗时跟随隐藏）。
+    // 位置在舞台中部，优先级在控制条之后、右 rail / 上下作品胶囊之前（与绘制层一致）。
+    if model.image_post && model.image_count > 1 && !model.clear_screen && !model.mini {
+        let (lp, rp) = image_arrows_rects(cw, ch, model.fullscreen, model.comments_open);
+        if in_r(lp) {
+            return UiHit::ImgPrev;
+        }
+        if in_r(rp) {
+            return UiHit::ImgNext;
+        }
+    }
+
     // Rail: avatar (+ follow), heart, comment, star, share.
     if model.has_video {
         let imode = model.image_post;
@@ -6098,6 +7207,13 @@ struct Icons {
     key: d2d::ID2D1PathGeometry,
     info: d2d::ID2D1PathGeometry,
     chev_right: d2d::ID2D1PathGeometry,
+    chev_left: d2d::ID2D1PathGeometry,
+    popout: d2d::ID2D1PathGeometry,
+    folder: d2d::ID2D1PathGeometry,
+    smile: d2d::ID2D1PathGeometry,
+    send_arrow: d2d::ID2D1PathGeometry,
+    bell_off: d2d::ID2D1PathGeometry,
+    exit_door: d2d::ID2D1PathGeometry,
     // 设置 → 更新页图标（下载 / 时钟 / 文档 / 地球 / 上下箭头）
     download: d2d::ID2D1PathGeometry,
     clock: d2d::ID2D1PathGeometry,
@@ -6616,6 +7732,39 @@ impl Icons {
             key: build_geom(&factory, S_KEY, false),
             info: build_geom(&factory, S_INFO, false),
             chev_right: build_geom(&factory, S_CHEV_RIGHT, false),
+            chev_left: build_geom(&factory, &[Seg::M(15.0, 5.0), Seg::L(8.0, 12.0), Seg::L(15.0, 19.0)], false),
+            popout: build_geom(&factory, &[
+                Seg::M(14.0, 4.0), Seg::L(20.0, 4.0), Seg::L(20.0, 10.0),
+                Seg::M(20.0, 4.0), Seg::L(11.0, 13.0),
+                Seg::M(9.5, 5.5), Seg::L(6.0, 5.5), Seg::C(4.3, 5.5, 3.0, 6.8, 3.0, 8.5),
+                Seg::L(3.0, 17.5), Seg::C(3.0, 19.2, 4.3, 20.5, 6.0, 20.5),
+                Seg::L(15.5, 20.5), Seg::C(17.2, 20.5, 18.5, 19.2, 18.5, 17.5), Seg::L(18.5, 14.5),
+            ], false),
+            folder: build_geom(&factory, &[
+                Seg::M(3.0, 7.0), Seg::C(3.0, 5.9, 3.9, 5.0, 5.0, 5.0), Seg::L(9.2, 5.0),
+                Seg::L(11.3, 7.4), Seg::L(19.0, 7.4), Seg::C(20.1, 7.4, 21.0, 8.3, 21.0, 9.4),
+                Seg::L(21.0, 17.6), Seg::C(21.0, 18.7, 20.1, 19.6, 19.0, 19.6), Seg::L(5.0, 19.6),
+                Seg::C(3.9, 19.6, 3.0, 18.7, 3.0, 17.6), Seg::Z,
+            ], false),
+            smile: build_geom(&factory, &[
+                Seg::M(20.5, 12.0), Seg::C(20.5, 16.7, 16.7, 20.5, 12.0, 20.5),
+                Seg::C(7.3, 20.5, 3.5, 16.7, 3.5, 12.0), Seg::C(3.5, 7.3, 7.3, 3.5, 12.0, 3.5),
+                Seg::C(16.7, 3.5, 20.5, 7.3, 20.5, 12.0), Seg::Z,
+                Seg::M(8.2, 14.0), Seg::C(9.2, 16.2, 14.8, 16.2, 15.8, 14.0),
+                Seg::M(8.8, 9.4), Seg::L(8.9, 9.4), Seg::M(15.1, 9.4), Seg::L(15.2, 9.4),
+            ], false),
+            send_arrow: build_geom(&factory, &[Seg::M(12.0, 19.0), Seg::L(12.0, 5.5), Seg::M(6.0, 11.5), Seg::L(12.0, 5.5), Seg::L(18.0, 11.5)], false),
+            bell_off: build_geom(&factory, &[
+                Seg::M(18.0, 15.0), Seg::L(18.0, 10.0), Seg::C(18.0, 6.7, 15.3, 4.0, 12.0, 4.0),
+                Seg::C(8.7, 4.0, 6.0, 6.7, 6.0, 10.0), Seg::L(6.0, 15.0), Seg::L(4.0, 17.0), Seg::L(20.0, 17.0), Seg::Z,
+                Seg::M(10.0, 20.0), Seg::C(10.6, 20.9, 13.4, 20.9, 14.0, 20.0),
+                Seg::M(4.0, 4.0), Seg::L(20.0, 20.0),
+            ], false),
+            exit_door: build_geom(&factory, &[
+                Seg::M(10.0, 4.0), Seg::L(5.5, 4.0), Seg::C(4.1, 4.0, 3.0, 5.1, 3.0, 6.5), Seg::L(3.0, 17.5),
+                Seg::C(3.0, 18.9, 4.1, 20.0, 5.5, 20.0), Seg::L(10.0, 20.0),
+                Seg::M(15.5, 8.0), Seg::L(19.5, 12.0), Seg::L(15.5, 16.0), Seg::M(19.5, 12.0), Seg::L(9.0, 12.0),
+            ], false),
             download: build_geom(&factory, S_DOWNLOAD, false),
             clock: build_geom(&factory, S_CLOCK, false),
             doc: build_geom(&factory, S_DOC, false),
@@ -7429,8 +8578,13 @@ impl Ui {
         if !model.follow_page.open {
             self.draw_danmaku(model, cw, ch, full, comments_open);
         }
+        // D17+：图文作品左右翻页圆钮（固定在动态层，不随卡片滑动）。
+        if model.image_post.is_some() && !model.follow_page.open {
+            self.draw_image_arrows(model, cw, ch, full, comments_open);
+        }
         // ---- progress bar + preview bubble (animated with controls)
-        if !model.follow_page.open && model.show_controls && model.controls_alpha > 0.005 && model.image_post.is_none() {
+        // 直播间全宽沉浸页不再画标准进度条/时间（layout 由 draw_live_room 自绘）。
+        if !model.follow_page.open && !model.live_room.open && model.show_controls && model.controls_alpha > 0.005 && model.image_post.is_none() {
             let mut pushed_layer = false;
             if model.controls_alpha < 0.995 {
                 let params = d2d::D2D1_LAYER_PARAMETERS1 {
@@ -7487,7 +8641,7 @@ impl Ui {
             }
         }
         // ---- control bar time text
-        if !model.follow_page.open && model.show_controls && model.controls_alpha > 0.005 && model.image_post.is_none() {
+        if !model.follow_page.open && !model.live_room.open && model.show_controls && model.controls_alpha > 0.005 && model.image_post.is_none() {
             let mut pushed_layer = false;
             if model.controls_alpha < 0.995 {
                 let params = d2d::D2D1_LAYER_PARAMETERS1 {
@@ -7533,7 +8687,8 @@ impl Ui {
             self.text(&ts, 11.5, 500, 0, 1, false, 42.0, cy + 13.0, 150.0, 26.0, &self.pal.text);
             self.text("U 还原", 11.0, 500, 2, 1, false, x1 - 58.0, cy + 13.0, 50.0, 26.0, &self.pal.text);
         }
-        if model.follow_page.open && !full {
+        // 直播间全宽沉浸页接管正文（含关注页进入时 follow_page.open 仍为 true 的情形），关注页浮层不得叠画。
+        if model.follow_page.open && !full && !model.live_room.open {
             self.draw_follow_overlay(model, cw, ch);
         }
         if model.mine_open && !full {
@@ -8237,170 +9392,374 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     /// D19 直播间全宽沉浸页 chrome：返回+主播信息+本场点赞 / 观众面板（真实榜单+弹幕）/ 弹幕浮层 / 输入条 / 切换直播 / 分享面板。
+/// 直播间侧栏观众席位行：名次（1/2 高亮，其余「-」）+ 圆形头像 + 昵称 + 等级胶囊（紧跟昵称）。
+    unsafe fn draw_live_seat(&self, k: f32, rx: f32, ry: f32, rw: f32, rh: f32, rk: &LiveRankUi) {
+        let rnum = if rk.rank == 1 || rk.rank == 2 { format!("{}", rk.rank) } else { "-".to_string() };
+        let rcol = match rk.rank {
+            1 => solid(&self.ctx, 1.0, 0.24, 0.33, 1.0),
+            2 => solid(&self.ctx, 1.0, 0.55, 0.24, 1.0),
+            _ => solid(&self.ctx, 1.0, 1.0, 1.0, 0.45),
+        };
+        self.text(&rnum, 19.0 * k, if rk.rank <= 2 { 700 } else { 500 }, 1, 1, false, rx + 4.0 * k, ry, 32.0 * k, rh, &rcol);
+        let acx = rx + 72.0 * k;
+        let acy = ry + rh * 0.5;
+        let ar = 23.0 * k;
+        let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
+        self.fill_circle(acx, acy, ar, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
+        let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        self.text(&initial, 18.0 * k, 600, 1, 1, false, acx - ar, acy - ar, ar * 2.0, ar * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+        let lbtxt = if rk.level > 0 { format!("{}", rk.level) } else { String::new() };
+        let lh = 20.0 * k;
+        let lw = if rk.level > 0 { 25.0 * k + est_text_w(&lbtxt, 12.5 * k) } else { 0.0 };
+        let nx = rx + 106.0 * k;
+        let nw = (rw - 106.0 * k - 4.0 * k - if lw > 0.0 { lw + 10.0 * k } else { 0.0 }).max(20.0);
+        let nm = fit_text(rk.nickname, nw, 16.0 * k);
+        self.text(&nm, 16.0 * k, 400, 0, 1, false, nx, ry, nw, rh, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.94));
+        if rk.level > 0 {
+            let tw = est_text_w(&nm, 16.0 * k).min(nw);
+            let lx = (nx + tw + 8.0 * k).min(rx + rw - lw);
+            let ly = ry + (rh - lh) * 0.5;
+            let (br, bg, bb) = if rk.level >= 25 { (0.47, 0.36, 0.93) } else if rk.level >= 15 { (0.36, 0.42, 0.90) } else { (0.29, 0.47, 0.87) };
+            self.fill_rr(lx, ly, lw, lh, lh * 0.5, &solid(&self.ctx, br, bg, bb, 0.96));
+            self.fill_circle(lx + 9.0 * k, ly + lh * 0.5, 2.4 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.92));
+            self.text(&lbtxt, 12.5 * k, 600, 0, 1, false, lx + 15.0 * k, ly, lw - 19.0 * k, lh, &self.pal.text);
+        }
+    }
+
+    /// 直播间右下「弹 / 礼」开关按钮（对齐官方：白色圆角方块贴纸 + 镂空字 + 右下角圆点；关闭变暗并加斜杠）。
+    unsafe fn draw_live_fx_btn(&self, k: f32, r: (f32, f32, f32, f32), glyph: &str, on: bool, hot: bool) {
+        let cx = r.0 + r.2 * 0.5;
+        let cy = r.1 + r.3 * 0.5;
+        if hot {
+            self.fill_circle(cx, cy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+        }
+        let sz = 25.0 * k;
+        let bx = cx - sz * 0.5 - 2.0 * k;
+        let by = cy - sz * 0.5;
+        let bg = if on { solid(&self.ctx, 1.0, 1.0, 1.0, 0.96) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.38) };
+        self.fill_rr(bx, by, sz, sz, 5.0 * k, &bg);
+        let hole = if on { solid(&self.ctx, 0.115, 0.113, 0.145, 1.0) } else { solid(&self.ctx, 0.115, 0.113, 0.145, 0.85) };
+        self.text(glyph, 18.5 * k, 700, 1, 1, false, bx, by, sz, sz, &hole);
+        // 右下角圆点（白环 + 深色圆心；关闭时画斜杠）
+        let dx = bx + sz - 1.0 * k;
+        let dy = by + sz - 1.0 * k;
+        if on {
+            self.fill_circle(dx, dy, 5.6 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.98));
+            self.fill_circle(dx, dy, 2.2 * k, &solid(&self.ctx, 0.115, 0.113, 0.145, 1.0));
+        } else {
+            let _ = self.ctx.DrawLine(
+                d2dc::D2D_POINT_2F { x: cx - 9.0 * k, y: cy + 10.0 * k },
+                d2dc::D2D_POINT_2F { x: cx + 9.0 * k, y: cy - 10.0 * k },
+                &solid(&self.ctx, 1.0, 1.0, 1.0, 0.62),
+                1.8 * k,
+                &self.icons.stroke,
+            );
+        }
+    }
+
+    /// 全部 Tab 列表区中的普通观众行（Top3 之后：序号「-」+ 小圆头像 + 昵称 + 等级胶囊）。
+    unsafe fn draw_live_roster_row(&self, k: f32, rx: f32, ry: f32, rw: f32, rh: f32, rk: &LiveRankUi) {
+        let rcol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.40);
+        let rnum = if rk.rank > 0 { format!("{}", rk.rank) } else { "-".to_string() };
+        self.text(&rnum, 14.0 * k, 400, 1, 1, false, rx, ry, 18.0 * k, rh, &rcol);
+        let acx = rx + 32.0 * k;
+        let acy = ry + rh * 0.5;
+        let ar = 12.5 * k;
+        let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
+        self.fill_circle(acx, acy, ar, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
+        let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        self.text(&initial, 10.5 * k, 600, 1, 1, false, acx - ar, acy - ar, ar * 2.0, ar * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+        let lbtxt = if rk.level > 0 { format!("{}", rk.level) } else { String::new() };
+        let lh = 15.0 * k;
+        let lw = if rk.level > 0 { 18.0 * k + est_text_w(&lbtxt, 10.5 * k) } else { 0.0 };
+        let nx = rx + 51.0 * k;
+        let nw = (rw - 51.0 * k - if lw > 0.0 { lw + 8.0 * k } else { 0.0 }).max(20.0);
+        let nm = fit_text(rk.nickname, nw, 15.0 * k);
+        self.text(&nm, 15.0 * k, 400, 0, 1, false, nx, ry, nw, rh, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.80));
+        if rk.level > 0 {
+            let tw = est_text_w(&nm, 15.0 * k).min(nw);
+            let lx = (nx + tw + 7.0 * k).min(rx + rw - lw);
+            let ly = ry + (rh - lh) * 0.5;
+            let (br, bg, bb) = if rk.level >= 25 { (0.47, 0.36, 0.93) } else if rk.level >= 15 { (0.36, 0.42, 0.90) } else { (0.29, 0.47, 0.87) };
+            self.fill_rr(lx, ly, lw, lh, lh * 0.5, &solid(&self.ctx, br, bg, bb, 0.96));
+            self.text(&lbtxt, 10.5 * k, 600, 0, 1, false, lx + 6.0 * k, ly, lw - 8.0 * k, lh, &self.pal.text);
+        }
+    }
+
     unsafe fn draw_live_room(&self, model: &UiModel, cw: f32, ch: f32) {
+        // 直播间按 2560 宽官方布局 1:1 复刻：几何与字号都用 live_k 基准，这里把全局 UI 字号档位归 1.0，
+        // 避免用户的「更大」字号档位把胶囊/标签/榜单文字撑出固定几何（danmaku 同款做法）。
+        let _fg_live = font_scale_guard(1.0);
         let lr = &model.live_room;
+        let k = live_k(cw);
         let in_r = |r: (f32, f32, f32, f32)| model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false);
         let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
         let panel_open = lr.panel_open;
-        let video_right = live_right_limit(cw, panel_open);
-        // 顶部暗底
-        self.fill_r(0.0, 0.0, video_right, 76.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.26));
-        // 返回
-        let br = live_back_rect();
-        self.fill_circle(br.0 + 20.0, br.1 + 20.0, 18.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.32));
-        if in_r(br) {
-            self.stroke_circle(br.0 + 20.0, br.1 + 20.0, 18.0, 1.2, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.35));
+        let video_right = live_video_right_ex(cw, panel_open);
+        let grad_rr = |x: f32,
+                       y: f32,
+                       w: f32,
+                       h: f32,
+                       rad: f32,
+                       stops: &[(f32, f32, f32, f32, f32)],
+                       p0: (f32, f32),
+                       p1: (f32, f32)| {
+            let gs: Vec<d2dc::D2D1_GRADIENT_STOP> = stops
+                .iter()
+                .map(|&(p, r, g, b, a)| d2dc::D2D1_GRADIENT_STOP {
+                    position: p,
+                    color: d2dc::D2D1_COLOR_F { r, g, b, a },
+                })
+                .collect();
+            let rt: &d2d::ID2D1RenderTarget = &self.ctx;
+            if let Ok(coll) = rt.CreateGradientStopCollection(&gs, d2d::D2D1_GAMMA_2_2, d2d::D2D1_EXTEND_MODE_CLAMP) {
+                let props = d2d::D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+                    startPoint: d2dc::D2D_POINT_2F { x: p0.0, y: p0.1 },
+                    endPoint: d2dc::D2D_POINT_2F { x: p1.0, y: p1.1 },
+                };
+                if let Ok(br) = rt.CreateLinearGradientBrush(&props, None, &coll) {
+                    let rr = d2d::D2D1_ROUNDED_RECT {
+                        rect: d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+                        radiusX: rad.min(w * 0.5).min(h * 0.5),
+                        radiusY: rad.min(w * 0.5).min(h * 0.5),
+                    };
+                    let _ = self.ctx.FillRoundedRectangle(&rr, &br);
+                }
+            }
+        };
+        // ── 左上：返回 + 主播信息玻璃胶囊（头像/昵称/本场点赞/加粉丝团/加会员/…）──
+        let br = live_back_rect(cw);
+        let b_hot = in_r(br);
+        self.fill_rr(br.0, br.1, br.2, br.3, 16.0 * k, &solid(&self.ctx, 0.0, 0.0, 0.0, if b_hot { 0.42 } else { 0.26 }));
+        let bcx = br.0 + br.2 * 0.5;
+        let bcy = br.1 + br.3 * 0.5;
+        let chw = 9.0 * k;
+        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx + chw * 0.45, y: bcy - chw }, d2dc::D2D_POINT_2F { x: bcx - chw * 0.55, y: bcy }, &self.pal.text, 2.4 * k, &st);
+        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx - chw * 0.55, y: bcy }, d2dc::D2D_POINT_2F { x: bcx + chw * 0.45, y: bcy + chw }, &self.pal.text, 2.4 * k, &st);
+        let cap = live_anchor_capsule_rect(cw);
+        self.fill_rr(cap.0, cap.1, cap.2, cap.3, cap.3 * 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.30));
+        let acx = 100.0 * k;
+        let acy = 43.0 * k;
+        self.fill_circle(acx, acy, 24.0 * k, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.34));
+        if !(lr.avatar.is_empty() || self.draw_avatar_url(lr.avatar, acx, acy, 22.0 * k)) {
+            self.icon(&self.icons.person, acx - 11.0 * k, acy - 11.0 * k, 22.0 * k, &self.pal.sub, 1.4);
         }
-        let bcx = br.0 + 20.0;
-        let bcy = br.1 + 20.0;
-        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx + 3.0, y: bcy - 6.0 }, d2dc::D2D_POINT_2F { x: bcx - 3.0, y: bcy }, &self.pal.text, 1.8, &st);
-        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx - 3.0, y: bcy }, d2dc::D2D_POINT_2F { x: bcx + 3.0, y: bcy + 6.0 }, &self.pal.text, 1.8, &st);
-        // 主播信息
-        let ax = 74.0f32;
-        let ay = 34.0f32;
-        self.fill_circle(ax, ay, 19.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.35));
-        if !(lr.avatar.is_empty() || self.draw_avatar_url(lr.avatar, ax, ay, 18.0)) {
-            self.icon(&self.icons.person, ax - 9.0, ay - 9.0, 18.0, &self.pal.sub, 1.5);
-        }
-        self.stroke_circle(ax, ay, 18.5, 1.2, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.5));
-        let nk = fit_text(lr.nickname, 150.0, 15.0);
-        self.text(&nk, 15.0, 600, 0, 1, false, 102.0, 14.0, 170.0, 22.0, &self.pal.text);
-        // v1.0.85 U07b：主播关注胶囊（+ 关注 / 已关注；请求在途 "…"）
-        let fpr = live_follow_pill_rect(lr.nickname);
+        self.stroke_circle(acx, acy, 23.2 * k, 2.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.90));
+        let nk = fit_text(lr.nickname, 96.0 * k, 19.0 * k);
+        self.text(&nk, 19.0 * k, 600, 0, 1, false, 132.0 * k, 16.0 * k, 96.0 * k, 28.0 * k, &self.pal.text);
+        let sub = fit_text(&live_room_sub_text(lr), 98.0 * k, 13.0 * k);
+        self.text(&sub, 13.0 * k, 400, 0, 1, false, 132.0 * k, 44.0 * k, 98.0 * k, 20.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.60));
+        // 关注胶囊：未关注 = 粉色「关注 +」；已关注 = 金色「加粉丝团」+「加会员」（对齐官方两态）
+        let fpr = live_follow_pill_rect_ex(cw, lr.followed);
         let f_hot = in_r(fpr);
-        let f_bg = if lr.followed {
-            solid(&self.ctx, 1.0, 1.0, 1.0, if f_hot { 0.24 } else { 0.16 })
-        } else if f_hot {
-            solid(&self.ctx, 0.996, 0.173, 0.333, 1.0)
+        let frad = fpr.3 * 0.5;
+        if lr.followed {
+            let hk: f32 = if f_hot { 0.08 } else { 0.0 };
+            grad_rr(
+                fpr.0,
+                fpr.1,
+                fpr.2,
+                fpr.3,
+                frad,
+                &[(0.0, 1.0, (0.77 + hk).min(1.0), (0.34 + hk).min(1.0), 1.0), (1.0, 1.0, (0.56 + hk).min(1.0), (0.16 + hk).min(1.0), 1.0)],
+                (fpr.0, fpr.1),
+                (fpr.0 + fpr.2, fpr.1 + fpr.3),
+            );
+            if lr.follow_pending {
+                self.text("…", 16.0 * k, 600, 1, 1, false, fpr.0, fpr.1, fpr.2, fpr.3, &self.pal.text);
+            } else {
+                self.icon_fill(&self.icons.heart, fpr.0 + 13.0 * k, fpr.1 + (fpr.3 - 18.0 * k) * 0.5, 18.0 * k, &self.pal.text);
+                self.text("加粉丝团", 15.5 * k, 600, 1, 1, false, fpr.0 + 30.0 * k, fpr.1, fpr.2 - 36.0 * k, fpr.3, &self.pal.text);
+            }
+            // 加会员（棕金胶囊）
+            let mpr = live_member_pill_rect(cw);
+            let m_hot = in_r(mpr);
+            let mk: f32 = if m_hot { 0.07 } else { 0.0 };
+            grad_rr(
+                mpr.0,
+                mpr.1,
+                mpr.2,
+                mpr.3,
+                mpr.3 * 0.5,
+                &[(0.0, 0.65 + mk, 0.46 + mk, 0.19 + mk, 1.0), (1.0, 0.66 + mk, 0.49 + mk, 0.28 + mk, 1.0)],
+                (mpr.0, mpr.1),
+                (mpr.0 + mpr.2, mpr.1),
+            );
+            self.text("+V", 13.5 * k, 800, 1, 1, false, mpr.0 + 7.0 * k, mpr.1, 24.0 * k, mpr.3, &solid(&self.ctx, 1.0, 0.88, 0.62, 1.0));
+            self.text("加会员", 14.5 * k, 600, 1, 1, false, mpr.0 + 29.0 * k, mpr.1, mpr.2 - 32.0 * k, mpr.3, &solid(&self.ctx, 1.0, 0.95, 0.86, 1.0));
         } else {
-            solid(&self.ctx, 0.996, 0.173, 0.333, 0.88)
-        };
-        self.fill_rr(fpr.0, fpr.1, fpr.2, fpr.3, 11.0, &f_bg);
-        let f_label = if lr.follow_pending { "…" } else if lr.followed { "已关注" } else { "+ 关注" };
-        self.text(f_label, 11.0, 600, 1, 1, false, fpr.0, fpr.1, fpr.2, fpr.3, &self.pal.text);
-        let sub = if lr.like_total > 0 {
-            format!("{} 本场点赞", lr.like_total)
-        } else if lr.online > 0 {
-            format!("{} 人在线", lr.online)
+            let hk: f32 = if f_hot { 0.06 } else { 0.0 };
+            grad_rr(
+                fpr.0,
+                fpr.1,
+                fpr.2,
+                fpr.3,
+                frad,
+                &[(0.0, (1.0), (0.25 + hk).min(1.0), (0.45 + hk).min(1.0), 1.0), (1.0, (1.0), (0.16 + hk).min(1.0), (0.36 + hk).min(1.0), 1.0)],
+                (fpr.0, fpr.1),
+                (fpr.0 + fpr.2, fpr.1 + fpr.3),
+            );
+            if lr.follow_pending {
+                self.text("…", 16.0 * k, 600, 1, 1, false, fpr.0, fpr.1, fpr.2, fpr.3, &self.pal.text);
+            } else {
+                self.text("关注", 15.5 * k, 600, 1, 1, false, fpr.0 + 10.0 * k, fpr.1, fpr.2 - 44.0 * k, fpr.3, &self.pal.text);
+                // 白底圆角小方块 + 粉色加号（官方「关注」按钮右侧的 + 徽标）
+                let pb = 20.0 * k;
+                let px0 = fpr.0 + fpr.2 - 10.0 * k - pb;
+                let py0 = fpr.1 + (fpr.3 - pb) * 0.5;
+                self.fill_rr(px0, py0, pb, pb, 6.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.96));
+                let pcx = px0 + pb * 0.5;
+                let pcy = py0 + pb * 0.5;
+                let pcol = solid(&self.ctx, 0.996, 0.173, 0.333, 1.0);
+                self.fill_rr(pcx - 5.0 * k, pcy - 1.3 * k, 10.0 * k, 2.6 * k, 1.3 * k, &pcol);
+                self.fill_rr(pcx - 1.3 * k, pcy - 5.0 * k, 2.6 * k, 10.0 * k, 1.3 * k, &pcol);
+            }
+        }
+        // 「…」更多（分享）
+        let mr = live_more_rect_ex(cw, lr.followed);
+        let m_hot2 = in_r(mr) || lr.share_open;
+        let mcx = mr.0 + mr.2 * 0.5;
+        let mcy = mr.1 + mr.3 * 0.5;
+        self.fill_circle(mcx, mcy, mr.2 * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, if m_hot2 { 0.26 } else { 0.16 }));
+        for j in -1..=1 {
+            self.fill_circle(mcx + j as f32 * 7.6 * k, mcy, 2.2 * k, &self.pal.text);
+        }
+        // 底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏、右侧切换直播胶囊）：
+        // 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」；顶栏与侧栏常驻（cf 由 shell 按空闲时长维护）。
+        let cf = lr.ctl_show;
+        if cf {
+        // ── 视频区左下：暂停 / 刷新 ──
+        let pr = live_pause_rect(cw, ch);
+        let pcx = pr.0 + pr.2 * 0.5;
+        let pcy = pr.1 + pr.3 * 0.5;
+        if in_r(pr) {
+            self.fill_circle(pcx, pcy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+        }
+        if model.paused {
+            self.icon_fill(&self.icons.play, pcx - 12.0 * k, pcy - 12.0 * k, 24.0 * k, &self.pal.text);
         } else {
-            "直播中".to_string()
-        };
-        self.text(&sub, 11.5, 400, 0, 1, false, 102.0, 36.0, 170.0, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.72));
+            self.fill_rr(pcx - 7.4 * k, pcy - 9.0 * k, 5.4 * k, 18.0 * k, 1.8 * k, &self.pal.text);
+            self.fill_rr(pcx + 2.0 * k, pcy - 9.0 * k, 5.4 * k, 18.0 * k, 1.8 * k, &self.pal.text);
+        }
+        let rr = live_refresh_rect(cw, ch);
+        let rcx = rr.0 + rr.2 * 0.5;
+        let rcy = rr.1 + rr.3 * 0.5;
+        if in_r(rr) {
+            self.fill_circle(rcx, rcy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+        }
+        self.icon(&self.icons.replay, rcx - 11.0 * k, rcy - 11.0 * k, 22.0 * k, &self.pal.text, 1.9);
+        // ── 视频区右下：清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏（对齐官方：纯白图标 + 悬停圆底）──
+        let qtxt = live_quality_label(lr);
+        let row = live_ctl_row(cw, ch, &qtxt, panel_open);
         if !lr.quality.is_empty() {
-            let qtxt = if lr.total > 1 { format!("{} · {}/{}", lr.quality, lr.idx + 1, lr.total) } else { lr.quality.to_string() };
-            let pill = live_quality_pill_rect(lr);
-            let can_switch = lr.quality_opts.len() > 1;
-            let q_bg = if can_switch && (lr.quality_menu_open || in_r(pill)) { solid(&self.ctx, 1.0, 1.0, 1.0, 0.26) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.12) };
-            self.fill_rr(pill.0, pill.1, pill.2, pill.3, 5.0, &q_bg);
-            self.text(&qtxt, 11.0, 500, 1, 1, false, pill.0, pill.1, pill.2, pill.3, &self.pal.text);
-            // v1.0.72 U07d：清晰度下拉
-            if can_switch && lr.quality_menu_open {
+            let q_hot = in_r(row.qual) || lr.quality_menu_open;
+            if q_hot {
+                self.fill_rr(row.qual.0 + 2.0 * k, row.qual.1 + 5.0 * k, row.qual.2 - 4.0 * k, row.qual.3 - 10.0 * k, 10.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.16));
+            }
+            let qf = fit_text(&qtxt, row.qual.2 - 16.0 * k, 16.0 * k);
+            self.text(&qf, 16.0 * k, 600, 1, 1, false, row.qual.0, row.qual.1, row.qual.2, row.qual.3, &self.pal.text);
+            // 清晰度下拉（锚定在「原画」按钮上方）
+            if lr.quality_opts.len() > 1 && lr.quality_menu_open {
                 let n = lr.quality_opts.len();
-                let mr = live_quality_menu_rect(cw, pill, n);
-                self.fill_rr(mr.0 - 1.0, mr.1 - 1.0, mr.2 + 2.0, mr.3 + 2.0, 9.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.4));
-                self.fill_rr(mr.0, mr.1, mr.2, mr.3, 8.0, &solid(&self.ctx, 0.10, 0.10, 0.14, 0.96));
+                let mrq = live_quality_menu_rect(cw, row.qual, n, panel_open);
+                self.fill_rr(mrq.0 - 1.0, mrq.1 - 1.0, mrq.2 + 2.0, mrq.3 + 2.0, 11.0 * k, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.42));
+                self.fill_rr(mrq.0, mrq.1, mrq.2, mrq.3, 10.0 * k, &solid(&self.ctx, 0.10, 0.105, 0.145, 0.97));
                 for i in 0..n {
-                    let r = live_quality_option_rect(mr, i);
+                    let r = live_quality_option_rect(cw, mrq, i);
                     let sel = lr.quality_opts[i] == lr.quality;
                     if sel || in_r(r) {
-                        self.fill_rr(r.0, r.1, r.2, r.3, 5.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+                        self.fill_rr(r.0, r.1, r.2, r.3, 7.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
                     }
-                    let label = fit_text(&lr.quality_opts[i], r.2 - 16.0, 11.5);
-                    self.text(&label, 11.5, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 8.0, r.1, r.2 - 12.0, r.3, if sel { &self.pal.red } else { &self.pal.text });
+                    let label = fit_text(&lr.quality_opts[i], r.2 - 20.0 * k, 15.0 * k);
+                    self.text(&label, 15.0 * k, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 10.0 * k, r.1, r.2 - 14.0 * k, r.3, if sel { &self.pal.red } else { &self.pal.text });
                 }
             }
         }
-        // 在线观众 pill（面板开关）
-        let tr = live_panel_toggle_rect(cw, panel_open);
-        let t_bg = if panel_open || in_r(tr) { solid(&self.ctx, 1.0, 1.0, 1.0, 0.18) } else { solid(&self.ctx, 0.0, 0.0, 0.0, 0.32) };
-        self.fill_rr(tr.0, tr.1, tr.2, tr.3, 16.0, &t_bg);
-        self.fill_circle(tr.0 + 16.0, tr.1 + 12.0, 4.0, &self.pal.text);
-        self.fill_rr(tr.0 + 10.0, tr.1 + 17.0, 12.0, 8.0, 4.0, &self.pal.text);
-        let label = if lr.online > 0 {
-            let ot = if lr.online >= 10000 { format!("{:.1}万", lr.online as f32 / 10000.0) } else { lr.online.to_string() };
-            format!("在线观众 {}", ot)
-        } else {
-            "在线观众".to_string()
-        };
-        self.text(&label, 12.5, 500, 0, 1, false, tr.0 + 28.0, tr.1, tr.2 - 32.0, tr.3, &self.pal.text);
-        // 「…」更多
-        let mr = live_more_rect(cw, panel_open);
-        let m_bg = if in_r(mr) || lr.share_open { solid(&self.ctx, 1.0, 1.0, 1.0, 0.14) } else { solid(&self.ctx, 0.0, 0.0, 0.0, 0.26) };
-        self.fill_rr(mr.0, mr.1, mr.2, mr.3, 10.0, &m_bg);
-        for k in -1..=1 {
-            self.fill_circle(mr.0 + 20.0 + k as f32 * 7.0, mr.1 + 16.0, 2.0, &self.pal.text);
-        }
-        // 弹幕浮层（左下）
-        let input_r = live_input_rect(cw, ch, panel_open);
-        let mut by = input_r.1 - 10.0;
-        let max_w = (video_right - 32.0).min(430.0);
-        if lr.chats.is_empty() {
-            self.text("欢迎来到直播间，文明发言", 12.5, 400, 0, 1, false, 24.0, input_r.1 - 30.0, max_w, 22.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.62));
-        } else {
-            let mut lines: Vec<String> = Vec::new();
-            for c in lr.chats.iter().rev().take(7) {
-                lines.push(format!("{}：{}", c.user, c.text));
+        // 弹幕开关（贴纸「弹」+ 圆点开 / 斜杠关）
+        self.draw_live_fx_btn(k, row.dm, "弹", model.danmaku_on, in_r(row.dm));
+        // 礼物特效开关（贴纸「礼」+ 圆点开 / 斜杠关；与官方控制行同款）
+        self.draw_live_fx_btn(k, row.gift, "礼", lr.gift_fx, in_r(row.gift));
+        // 音量（点击静音切换）
+        {
+            let v = row.vol;
+            let vcx = v.0 + v.2 * 0.5;
+            let vcy = v.1 + v.3 * 0.5;
+            if in_r(v) {
+                self.fill_circle(vcx, vcy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
             }
-            for text in lines {
-                let fit = fit_text(&text, max_w - 16.0, 12.5);
-                let tw = est_text_w(&fit, 12.5) + 16.0;
-                let th = 22.0;
-                by -= th + 4.0;
-                if by < 70.0 {
-                    break;
-                }
-                self.fill_rr(16.0, by, tw, th, 5.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.30));
-                self.text(&fit, 12.5, 400, 0, 1, false, 24.0, by, tw - 8.0, th, &self.pal.text);
+            // 喇叭本体 + 声波/静音叉（单用 volume_waves 只有两条弧线，参考稿是完整喇叭图标）
+            self.icon(&self.icons.volume, vcx - 13.0 * k, vcy - 13.0 * k, 26.0 * k, &self.pal.text, 1.9);
+            if model.muted || model.volume <= 0.001 {
+                self.icon(&self.icons.mute_x, vcx - 13.0 * k, vcy - 13.0 * k, 26.0 * k, &self.pal.text, 1.9);
+            } else if model.volume > 0.5 {
+                self.icon(&self.icons.volume_waves, vcx - 13.0 * k, vcy - 13.0 * k, 26.0 * k, &self.pal.text, 1.9);
             }
         }
-        // 输入条
-        self.fill_rr(input_r.0, input_r.1, input_r.2, input_r.3, 18.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.40));
-        if lr.input_focus {
-            let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.35);
-            let rr = d2d::D2D1_ROUNDED_RECT {
-                rect: d2dc::D2D_RECT_F { left: input_r.0 + 0.75, top: input_r.1 + 0.75, right: input_r.0 + input_r.2 - 0.75, bottom: input_r.1 + input_r.3 - 0.75 },
-                radiusX: 18.0,
-                radiusY: 18.0,
+        // 小窗（画中画）
+        {
+            let p = row.pip;
+            let pcx2 = p.0 + p.2 * 0.5;
+            let pcy2 = p.1 + p.3 * 0.5;
+            if in_r(p) {
+                self.fill_circle(pcx2, pcy2, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+            }
+            let ox = pcx2 - 12.0 * k;
+            let oy = pcy2 - 10.0 * k;
+            let orect = d2d::D2D1_ROUNDED_RECT {
+                rect: d2dc::D2D_RECT_F { left: ox + 0.9 * k, top: oy + 0.9 * k, right: ox + 23.1 * k, bottom: oy + 19.1 * k },
+                radiusX: 3.0 * k,
+                radiusY: 3.0 * k,
             };
-            let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.2, None);
+            let _ = self.ctx.DrawRoundedRectangle(&orect, &self.pal.text, 1.8 * k, None);
+            self.fill_rr(ox + 11.0 * k, oy + 9.4 * k, 9.6 * k, 7.2 * k, 1.4 * k, &self.pal.text);
         }
-        if lr.input.is_empty() && !lr.input_focus {
-            self.text("说点什么…", 13.0, 400, 0, 1, false, input_r.0 + 16.0, input_r.1, input_r.2 - 80.0, input_r.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.55));
-        } else {
-            let disp = fit_text(lr.input, input_r.2 - 86.0, 13.0);
-            self.text(&disp, 13.0, 400, 0, 1, false, input_r.0 + 16.0, input_r.1, input_r.2 - 80.0, input_r.3, &self.pal.text);
-            if lr.input_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
-                let cx = input_r.0 + 17.0 + est_text_w(&disp, 13.0).min(input_r.2 - 96.0);
-                self.fill_r(cx, input_r.1 + 9.0, 1.4, input_r.3 - 18.0, &self.pal.text);
+        // 网页全屏（圆角框 + 对角展开箭头；收起侧栏铺满整窗，折叠态高亮）
+        {
+            let wb = row.webfs;
+            let wcx = wb.0 + wb.2 * 0.5;
+            let wcy = wb.1 + wb.3 * 0.5;
+            if in_r(wb) {
+                self.fill_circle(wcx, wcy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
             }
+            let col = if !panel_open { solid(&self.ctx, 1.0, 0.35, 0.52, 0.98) } else { self.pal.text.clone() };
+            let ox = wcx - 12.0 * k;
+            let oy = wcy - 10.0 * k;
+            let orect = d2d::D2D1_ROUNDED_RECT {
+                rect: d2dc::D2D_RECT_F { left: ox + 0.9 * k, top: oy + 0.9 * k, right: ox + 23.1 * k, bottom: oy + 19.1 * k },
+                radiusX: 3.0 * k,
+                radiusY: 3.0 * k,
+            };
+            let _ = self.ctx.DrawRoundedRectangle(&orect, &col, 1.8 * k, None);
+            let pt = |a: f32, b: f32| d2dc::D2D_POINT_2F { x: ox + a * k, y: oy + b * k };
+            let _ = self.ctx.DrawLine(pt(5.0, 5.0), pt(10.5, 10.5), &col, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(pt(10.5, 10.5), pt(6.6, 10.5), &col, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(pt(10.5, 10.5), pt(10.5, 6.6), &col, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(pt(18.0, 14.0), pt(12.5, 8.5), &col, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(pt(12.5, 8.5), pt(16.4, 8.5), &col, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(pt(12.5, 8.5), pt(12.5, 12.4), &col, 1.8 * k, &st);
         }
-        let snd = live_send_rect(cw, ch, panel_open);
-        let s_col = if lr.input.trim().is_empty() { solid(&self.ctx, 0.98, 0.17, 0.33, 0.45) } else { self.pal.red.clone() };
-        self.fill_rr(snd.0, snd.1 + 3.0, snd.2, snd.3 - 6.0, (snd.3 - 6.0) * 0.5, &s_col);
-        self.text("发送", 12.5, 600, 1, 1, false, snd.0, snd.1, snd.2, snd.3, &self.pal.text);
-        // v1.0.85 U07a：直播间点赞按钮（44×44 圆形，真接口上报；请求在途红底高亮）
-        let lk = live_like_rect(cw, ch, panel_open);
-        let lk_cx = lk.0 + lk.2 * 0.5;
-        let lk_cy = lk.1 + lk.3 * 0.5;
-        let lk_hot = in_r(lk);
-        self.fill_circle(lk_cx, lk_cy, 22.0, &solid(&self.ctx, 0.0, 0.0, 0.0, if lk_hot { 0.48 } else { 0.34 }));
-        if lr.like_pending {
-            self.fill_circle(lk_cx, lk_cy, 22.0, &solid(&self.ctx, 0.996, 0.173, 0.333, 0.32));
+        // 全屏
+        {
+            let f = row.fs;
+            let fcx = f.0 + f.2 * 0.5;
+            let fcy = f.1 + f.3 * 0.5;
+            if in_r(f) {
+                self.fill_circle(fcx, fcy, 22.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+            }
+            self.icon(&self.icons.fs_enter, fcx - 12.0 * k, fcy - 12.0 * k, 24.0 * k, &self.pal.text, 1.8);
         }
-        self.stroke_circle(lk_cx, lk_cy, 22.0, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if lk_hot { 0.5 } else { 0.22 }));
-        let hcol = if lr.like_pending { solid(&self.ctx, 0.996, 0.173, 0.333, 1.0) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.95) };
-        self.icon_fill(&self.icons.heart, lk_cx - 11.0, lk_cy - 11.0, 22.0, &hcol);
         // 切换直播胶囊
         if lr.total > 1 {
             let (up, down) = live_nav_rects(cw, ch, panel_open);
-            let cx = up.0 + 18.0;
-            let cy = up.1 + 44.0;
-            self.fill_rr(cx - 18.0, cy - 46.0, 36.0, 92.0, 18.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.34));
+            let cx = up.0 + up.2 * 0.5;
+            let cy = up.1 + 46.0 * k;
+            self.fill_rr(cx - 20.0 * k, cy - 48.0 * k, 40.0 * k, 96.0 * k, 20.0 * k, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.34));
             let uh = in_r(up);
             let dh = in_r(down);
-            self.icon(&self.icons.chev_up, cx - 11.0, cy - 36.0, 22.0, if uh { &self.pal.text } else { &self.pal.sub }, 1.8);
-            self.icon(&self.icons.chev_down, cx - 11.0, cy + 14.0, 22.0, if dh { &self.pal.text } else { &self.pal.sub }, 1.8);
+            self.icon(&self.icons.chev_up, cx - 12.0 * k, cy - 38.0 * k, 24.0 * k, if uh { &self.pal.text } else { &self.pal.sub }, 2.0);
+            self.icon(&self.icons.chev_down, cx - 12.0 * k, cy + 14.0 * k, 24.0 * k, if dh { &self.pal.text } else { &self.pal.sub }, 2.0);
         }
+        } // cf
         // 加载/错误提示
         let tip = if lr.loading {
             Some("直播间加载中…".to_string())
@@ -8410,16 +9769,61 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             lr.player_error.map(|e| e.to_string())
         };
         if let Some(t) = tip {
-            let em = fit_text(&t, (video_right - 80.0).max(120.0), 13.0);
-            self.text(&em, 13.0, 400, 1, 1, false, 0.0, ch * 0.42, video_right, 30.0, &self.pal.text);
+            let em = fit_text(&t, (video_right - 80.0 * k).max(120.0), 17.0 * k);
+            self.text(&em, 17.0 * k, 400, 1, 1, false, 0.0, ch * 0.42, video_right, 36.0 * k, &self.pal.text);
         }
-        // 在线观众面板
+        // ── 右侧固定侧栏：在线观众 + Top3 席位 + 互动消息 + 输入框（可折叠）──
         if panel_open {
-            let (px, py, pw, ph) = live_panel_rect(cw, ch);
-            self.fill_r(px, py, pw, ph, &solid(&self.ctx, 0.075, 0.080, 0.105, 0.97));
-            self.fill_r(px, py, 1.0, ph, &self.pal.hairline);
+            let (px, _py, pw, ph) = live_panel_rect(cw, ch);
+            let tbh = LIVE_TOP_BLOCK_H * k;
+            self.fill_r(px, 0.0, pw, ph, &solid(&self.ctx, 0.145, 0.149, 0.196, 1.0));
+            self.fill_r(px, 0.0, 1.0, ph, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.035));
+            // 顶部浅色块（底部圆角）
+            self.fill_rr(px, -18.0 * k, pw, tbh + 18.0 * k, 18.0 * k, &solid(&self.ctx, 0.200, 0.204, 0.247, 1.0));
+            // 标题行：折叠侧栏图标（← + ≡）+ 在线观众 · N + ? + 右上筛选
+            let tg = live_panel_toggle_rect(cw);
+            let tg_hot = in_r(tg);
+            if tg_hot {
+                self.fill_rr(tg.0, tg.1, tg.2, tg.3, 8.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.12));
+            }
+            {
+                let tcx = tg.0 + tg.2 * 0.5;
+                let tcy = tg.1 + tg.3 * 0.5;
+                let tcol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.86);
+                let pt = |a: f32, b: f32| d2dc::D2D_POINT_2F { x: tcx + a * k, y: tcy + b * k };
+                // 左箭头
+                let _ = self.ctx.DrawLine(pt(1.0, 0.0), pt(-8.0, 0.0), &tcol, 1.8 * k, &st);
+                let _ = self.ctx.DrawLine(pt(-4.4, -3.8), pt(-8.2, 0.0), &tcol, 1.8 * k, &st);
+                let _ = self.ctx.DrawLine(pt(-4.4, 3.8), pt(-8.2, 0.0), &tcol, 1.8 * k, &st);
+                // 三条横线
+                for (j, lw) in [11.0f32, 8.0, 11.0].iter().enumerate() {
+                    self.fill_rr(tcx + 1.0 * k, tcy - 6.6 * k + j as f32 * 5.0 * k, lw * k, 2.2 * k, 1.1 * k, &tcol);
+                }
+            }
             let head = if lr.online > 0 { format!("在线观众 · {}", lr.online) } else { "在线观众".to_string() };
-            self.text(&head, 14.0, 600, 0, 1, false, px + 16.0, 16.0, pw - 160.0, 28.0, &self.pal.text);
+            let hx = px + 51.0 * k;
+            self.text(&head, 19.0 * k, 500, 0, 1, false, hx, 14.0 * k, (pw - 51.0 * k - 66.0 * k).max(60.0 * k), 36.0 * k, &self.pal.text);
+            let hw = est_text_w(&head, 19.0 * k);
+            let qx = hx + hw + 17.0 * k;
+            if qx + 10.0 * k < px + pw - 62.0 * k {
+                self.stroke_circle(qx, 32.0 * k, 9.2 * k, 1.2 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.42));
+                self.text("?", 12.0 * k, 600, 1, 1, false, qx - 9.0 * k, 24.0 * k, 18.0 * k, 16.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.55));
+            }
+            {
+                // 筛选漏斗图标：让出右上角窗口按钮（最小化/最大化/关闭）区域
+                let fx = px + 386.0 * k;
+                let fy = 20.0 * k;
+                let fc = solid(&self.ctx, 1.0, 1.0, 1.0, 0.56);
+                let lw = 1.9 * k;
+                let pt = |a: f32, b: f32| d2dc::D2D_POINT_2F { x: fx + a * k, y: fy + b * k };
+                let _ = self.ctx.DrawLine(pt(0.0, 0.0), pt(24.0, 0.0), &fc, lw, &st);
+                let _ = self.ctx.DrawLine(pt(24.0, 0.0), pt(14.5, 11.0), &fc, lw, &st);
+                let _ = self.ctx.DrawLine(pt(14.5, 11.0), pt(13.0, 22.0), &fc, lw, &st);
+                let _ = self.ctx.DrawLine(pt(13.0, 22.0), pt(10.0, 22.0), &fc, lw, &st);
+                let _ = self.ctx.DrawLine(pt(10.0, 22.0), pt(9.5, 11.0), &fc, lw, &st);
+                let _ = self.ctx.DrawLine(pt(9.5, 11.0), pt(0.0, 0.0), &fc, lw, &st);
+            }
+            // 三个 Tab
             let tab1 = match lr.rank_counts[0] {
                 Some(n) => format!("1000贡献用户({})", n),
                 None => "1000贡献用户(0)".to_string(),
@@ -8432,66 +9836,213 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             for (i, t) in tabs.iter().enumerate() {
                 let r = live_tab_rect(cw, i);
                 let sel = lr.panel_tab == i as u8;
-                if sel {
-                    self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.12));
-                }
-                let tcol = if sel { &self.pal.text } else { &self.pal.sub };
-                let tf = fit_text(t, r.2 - 4.0, if i == 0 { 12.5 } else { 10.5 });
-                self.text(&tf, if i == 0 { 13.0 } else { 10.5 }, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, tcol);
+                let hot = in_r(r);
+                let bg = if sel {
+                    solid(&self.ctx, 0.29, 0.294, 0.353, 1.0)
+                } else if hot {
+                    solid(&self.ctx, 0.265, 0.27, 0.325, 1.0)
+                } else {
+                    solid(&self.ctx, 0.235, 0.24, 0.295, 1.0)
+                };
+                self.fill_rr(r.0, r.1, r.2, r.3, 9.0 * k, &bg);
+                let tcol = if sel { self.pal.text.clone() } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.80) };
+                let tf = fit_text(t, r.2 - 12.0 * k, 14.5 * k);
+                self.text(&tf, 14.5 * k, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, &tcol);
             }
-            // v1.0.85 U07f：分榜状态（加载中/失败）优先展示；无状态文案时按行渲染当前 Tab 数据
-            if let Some(msg) = lr.rank_msg {
-                let fm = fit_text(msg, pw - 28.0, 12.0);
-                self.text(&fm, 12.0, 400, 1, 1, true, px + 14.0, 126.0, pw - 28.0, 48.0, &self.pal.weak);
-            } else if lr.ranks.is_empty() {
-                self.text("暂无观众榜单数据", 12.5, 400, 1, 1, false, px, 180.0, pw, 24.0, &self.pal.weak);
+            // Top3 席位
+            let seats: Vec<&LiveRankUi> = lr.ranks.iter().filter(|r| r.group.is_empty() && !r.nickname.is_empty()).collect();
+            if !seats.is_empty() {
+                for i in 0..3 {
+                    if let Some(rk) = seats.get(i) {
+                        let r = live_rank_seat_rect(cw, i);
+                        self.draw_live_seat(k, r.0, r.1, r.2, r.3, rk);
+                    }
+                }
+            } else if lr.rank_msg.is_none() {
+                self.text("暂无观众榜单数据", 16.0 * k, 400, 1, 1, false, px, 150.0 * k, pw, 32.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.42));
+            }
+            // 消息 / 分榜列表区
+            let ir = live_input_rect(cw, ch);
+            let list_x = px + 22.0 * k;
+            let list_w = (pw - 44.0 * k).max(60.0);
+            let list_top = tbh + 10.0 * k;
+            let list_bot = (ir.1 - 12.0 * k).max(list_top + 30.0 * k);
+            if lr.panel_tab == 0 {
+                let line_h = 34.0 * k;
+                let max_lines = (((list_bot - list_top) / line_h).floor() as usize).max(1);
+                // 对齐官方 PC 端：全部页消息区 = 聊天流（顶部对齐、新消息向下追加，超出可视区整体上滚）；
+                // 观众名单不在常驻流里，改为「悬停顶部『在线观众』标题行展开」（见下方浮层）。
+                if lr.chats.is_empty() {
+                    let hint = if lr.connected { "欢迎来到直播间，文明发言" } else { "弹幕连接中…" };
+                    self.text(hint, 16.0 * k, 400, 0, 1, false, list_x, list_top, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.40));
+                } else {
+                    let start = lr.chats.len().saturating_sub(max_lines);
+                    let mut y = list_top;
+                    for c in lr.chats[start..].iter() {
+                        let user = if c.user.is_empty() { "观众" } else { c.user };
+                        let ufit = fit_text(user, (list_w * 0.45).max(60.0 * k), 16.0 * k);
+                        let uw = est_text_w(&ufit, 16.0 * k) + 4.0 * k;
+                        let tfit = fit_text(c.text, (list_w - uw - 8.0 * k).max(30.0 * k), 16.0 * k);
+                        self.text(&ufit, 16.0 * k, 500, 0, 1, false, list_x, y, uw + 2.0 * k, line_h, &solid(&self.ctx, 0.44, 0.82, 1.0, 0.96));
+                        self.text(&tfit, 16.0 * k, 400, 0, 1, false, list_x + uw, y, list_w - uw, line_h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.93));
+                        y += line_h;
+                    }
+                }
+            } else if let Some(msg) = lr.rank_msg {
+                let fm = fit_text(msg, list_w, 16.0 * k);
+                self.text(&fm, 16.0 * k, 400, 1, 1, true, list_x, list_top + 30.0 * k, list_w, 60.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.45));
             } else {
-                // 动态行高：分档标题 30 / 用户行 48（与「互动消息」区留出边界）
-                let mut y = 96.0f32;
-                let bottom = (ph - 156.0).max(160.0);
+                // 分榜：Top3 已在上方浅色块展示，剩余席位及分组标题在列表区继续展示
+                let mut y = list_top;
+                let mut seat_idx = 0usize;
+                let mut any = false;
+                let grp_h = 40.0 * k;
+                let row_h = 56.0 * k;
                 for rk in lr.ranks.iter() {
                     if !rk.group.is_empty() {
-                        if y + 30.0 > bottom {
-                            break;
+                        if seat_idx >= 3 {
+                            if y + grp_h > list_bot {
+                                break;
+                            }
+                            self.fill_rr(list_x, y + 3.0 * k, list_w, grp_h - 6.0 * k, 8.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                            let g = fit_text(rk.group, list_w - 84.0 * k, 14.5 * k);
+                            self.text(&g, 14.5 * k, 600, 0, 1, false, list_x + 10.0 * k, y + 3.0 * k, list_w - 76.0 * k, grp_h - 6.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.72));
+                            let cnt = format!("{}人", rk.group_count);
+                            self.text(&cnt, 13.5 * k, 400, 2, 1, false, list_x + 4.0 * k, y + 3.0 * k, list_w - 14.0 * k, grp_h - 6.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.45));
+                            y += grp_h;
                         }
-                        self.fill_r(px + 8.0, y + 4.0, pw - 16.0, 22.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
-                        let g = fit_text(rk.group, pw - 80.0, 11.5);
-                        self.text(&g, 11.5, 600, 0, 1, false, px + 14.0, y + 4.0, pw - 74.0, 22.0, &self.pal.sub);
-                        let cnt = format!("{}人", rk.group_count);
-                        self.text(&cnt, 11.0, 400, 2, 1, false, px + 12.0, y + 4.0, pw - 24.0, 22.0, &self.pal.weak);
-                        y += 30.0;
                         continue;
                     }
-                    if y + 48.0 > bottom {
+                    if rk.nickname.is_empty() {
+                        continue;
+                    }
+                    if seat_idx < 3 {
+                        seat_idx += 1;
+                        continue;
+                    }
+                    seat_idx += 1;
+                    if y + row_h > list_bot {
                         break;
                     }
-                    let (rx, rw) = (px + 8.0, pw - 16.0);
-                    if rk.rank <= 3 {
-                        self.fill_rr(rx, y, rw, 44.0, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.04));
-                    }
-                    let nc = if rk.rank <= 3 { &self.pal.red } else { &self.pal.sub };
-                    self.text(&format!("{}", rk.rank), 13.0, 700, 1, 1, false, rx, y, 24.0, 44.0, nc);
-                    let acx = rx + 40.0;
-                    let acy = y + 22.0;
-                    self.fill_circle(acx, acy, 15.0, &self.pal.pill);
-                    let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
-                    self.text(&initial, 12.0, 600, 1, 1, false, acx - 15.0, acy - 15.0, 30.0, 30.0, &self.pal.sub);
-                    let extra_w = if rk.level > 0 { 36.0 } else { 0.0 };
-                    let nm = fit_text(rk.nickname, rw - 64.0 - extra_w, 13.0);
-                    self.text(&nm, 13.0, 400, 0, 1, false, rx + 62.0, y, rw - 66.0 - extra_w, 44.0, &self.pal.text);
-                    if rk.level > 0 {
-                        let lbtxt = format!("Lv{}", rk.level);
-                        let lw = est_text_w(&lbtxt, 10.0) + 10.0;
-                        let lx = rx + rw - lw - 4.0;
-                        self.fill_rr(lx, y + 13.0, lw, 18.0, 5.0, &solid(&self.ctx, 1.0, 0.78, 0.29, 0.18));
-                        self.text(&lbtxt, 10.0, 600, 1, 1, false, lx, y + 13.0, lw, 18.0, &solid(&self.ctx, 1.0, 0.78, 0.29, 1.0));
-                    }
-                    y += 48.0;
+                    self.draw_live_seat(k, list_x, y, list_w, row_h, rk);
+                    any = true;
+                    y += row_h;
+                }
+                if !any && seats.len() <= 3 {
+                    self.text("暂无更多榜单数据", 16.0 * k, 400, 1, 1, false, list_x, list_top + 30.0 * k, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.38));
                 }
             }
-            self.text("互动消息", 12.0, 600, 0, 1, false, px + 16.0, (ph - 150.0).max(160.0), pw - 32.0, 20.0, &self.pal.sub);
-            let hint = if lr.connected { "弹幕已连接 · 发言请用左下输入框" } else { "弹幕连接中…" };
-            self.text(hint, 11.0, 400, 0, 1, false, px + 16.0, (ph - 126.0).max(184.0), pw - 32.0, 20.0, &self.pal.weak);
+            // 悬停「在线观众」标题行 → 在 Top3 下方展开完整观众名单浮层（对齐官方 PC 端：第 4 名起「- 头像 昵称 等级」行，
+            // 行悬停高亮，鼠标移开即收起）；仅「全部」页生效（分榜页列表区本身就是名单）。
+            if lr.panel_tab == 0 && in_r((px + 6.0 * k, 8.0 * k, pw - 96.0 * k, 40.0 * k)) {
+                let roster: Vec<&LiveRankUi> = seats.iter().skip(3).copied().collect();
+                if !roster.is_empty() {
+                    let row_h = 34.0 * k;
+                    let cap = (((list_bot - tbh - 14.0 * k) / row_h).floor() as usize).max(1);
+                    let n = roster.len().min(cap);
+                    let oy = tbh + 4.0 * k;
+                    let oh = n as f32 * row_h + 10.0 * k;
+                    self.fill_rr(px + 8.0 * k, oy, pw - 16.0 * k, oh, 12.0 * k, &solid(&self.ctx, 0.170, 0.174, 0.220, 0.985));
+                    for i in 0..n {
+                        let ry = oy + 5.0 * k + i as f32 * row_h;
+                        let rx = px + 16.0 * k;
+                        let rw = pw - 32.0 * k;
+                        if in_r((rx, ry, rw, row_h)) {
+                            self.fill_rr(rx, ry + 1.0 * k, rw, row_h - 2.0 * k, 8.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.07));
+                        }
+                        self.draw_live_roster_row(k, rx, ry, rw, row_h, roster[i]);
+                    }
+                }
+            }
+            // 输入框（与大家互动一下... + 表情 + 发送）
+            let in_hot = in_r(ir);
+            let in_bg = if lr.input_focus {
+                solid(&self.ctx, 0.30, 0.305, 0.35, 1.0)
+            } else if in_hot {
+                solid(&self.ctx, 0.275, 0.28, 0.325, 1.0)
+            } else {
+                solid(&self.ctx, 0.255, 0.259, 0.298, 1.0)
+            };
+            self.fill_rr(ir.0, ir.1, ir.2, ir.3, 14.0 * k, &in_bg);
+            if lr.input_focus {
+                let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.45);
+                let rrb = d2d::D2D1_ROUNDED_RECT {
+                    rect: d2dc::D2D_RECT_F { left: ir.0 + 0.8 * k, top: ir.1 + 0.8 * k, right: ir.0 + ir.2 - 0.8 * k, bottom: ir.1 + ir.3 - 0.8 * k },
+                    radiusX: 14.0 * k,
+                    radiusY: 14.0 * k,
+                };
+                let _ = self.ctx.DrawRoundedRectangle(&rrb, &edge, 1.5 * k, None);
+            }
+            let tx = ir.0 + 16.0 * k;
+            let text_w = (ir.2 - 16.0 * k - 112.0 * k).max(30.0 * k);
+            if lr.input.is_empty() {
+                self.text("与大家互动一下...", 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &solid(&self.ctx, 0.58, 0.60, 0.64, 1.0));
+                if lr.input_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
+                    self.fill_r(tx, ir.1 + 12.0 * k, 1.8 * k, ir.3 - 24.0 * k, &self.pal.text);
+                }
+            } else {
+                let disp = fit_text(lr.input, text_w, 17.0 * k);
+                self.text(&disp, 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &self.pal.text);
+                if lr.input_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
+                    let cx = tx + 1.0 + est_text_w(&disp, 17.0 * k).min(text_w);
+                    self.fill_r(cx, ir.1 + 12.0 * k, 1.8 * k, ir.3 - 24.0 * k, &self.pal.text);
+                }
+            }
+            // 表情 icon
+            let er = live_emoji_rect(cw, ch);
+            let ecx = er.0 + er.2 * 0.5;
+            let ecy = er.1 + er.3 * 0.5;
+            if in_r(er) {
+                self.fill_circle(ecx, ecy, 20.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+            }
+            let ecol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.64);
+            self.stroke_circle(ecx, ecy, 13.5 * k, 1.8 * k, &ecol);
+            self.fill_circle(ecx - 4.6 * k, ecy - 3.2 * k, 1.9 * k, &ecol);
+            self.fill_circle(ecx + 4.6 * k, ecy - 3.2 * k, 1.9 * k, &ecol);
+            self.fill_rr(ecx - 5.0 * k, ecy + 3.4 * k, 10.0 * k, 2.2 * k, 1.1 * k, &ecol);
+            // 发送圆钮（↑）
+            let snd = live_send_rect(cw, ch);
+            let scx = snd.0 + snd.2 * 0.5;
+            let scy = snd.1 + snd.3 * 0.5;
+            let can_send = !lr.input.trim().is_empty();
+            let s_bg = if can_send { solid(&self.ctx, 0.996, 0.173, 0.333, 1.0) } else { solid(&self.ctx, 0.48, 0.485, 0.53, 1.0) };
+            self.fill_circle(scx, scy, 17.0 * k, &s_bg);
+            self.fill_rr(scx - 1.2 * k, scy - 6.8 * k, 2.4 * k, 12.4 * k, 1.2 * k, &self.pal.text);
+            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: scx - 5.2 * k, y: scy - 1.6 * k }, d2dc::D2D_POINT_2F { x: scx, y: scy - 6.6 * k }, &self.pal.text, 2.1 * k, &st);
+            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: scx + 5.2 * k, y: scy - 1.6 * k }, d2dc::D2D_POINT_2F { x: scx, y: scy - 6.6 * k }, &self.pal.text, 2.1 * k, &st);
+        } else {
+            // ── 侧栏折叠态：右上角胶囊「展开侧栏图标 + Top3 头像 + 在线人数」（对齐官方）──
+            let er = live_panel_expand_rect(cw);
+            let ehot = in_r(er);
+            self.fill_rr(er.0, er.1, er.2, er.3, er.3 * 0.5, &solid(&self.ctx, 0.05, 0.055, 0.08, if ehot { 0.88 } else { 0.70 }));
+            let iy = er.1 + er.3 * 0.5;
+            let ix = er.0 + 16.0 * k;
+            let ic = solid(&self.ctx, 1.0, 1.0, 1.0, 0.92);
+            let ipt = |a: f32, b: f32| d2dc::D2D_POINT_2F { x: ix + a * k, y: iy + b * k };
+            // 左箭头
+            let _ = self.ctx.DrawLine(ipt(0.0, 0.0), ipt(11.0, 0.0), &ic, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(ipt(4.6, -3.8), ipt(0.0, 0.0), &ic, 1.8 * k, &st);
+            let _ = self.ctx.DrawLine(ipt(4.6, 3.8), ipt(0.0, 0.0), &ic, 1.8 * k, &st);
+            // 三条横线
+            for j in 0..3 {
+                self.fill_rr(ix + 14.0 * k, iy - 6.6 * k + j as f32 * 5.0 * k, 11.0 * k, 2.2 * k, 1.1 * k, &ic);
+            }
+            // Top3 观众头像
+            let e_seats: Vec<&LiveRankUi> = lr.ranks.iter().filter(|r| r.group.is_empty() && !r.nickname.is_empty()).collect();
+            let mut ax = er.0 + 56.0 * k;
+            let acy = iy;
+            for rk in e_seats.iter().take(3) {
+                let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
+                self.stroke_circle(ax, acy, 14.2 * k, 1.4 * k, &solid(&self.ctx, 0.05, 0.055, 0.08, 1.0));
+                self.fill_circle(ax, acy, 13.2 * k, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
+                let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
+                self.text(&initial, 11.5 * k, 600, 1, 1, false, ax - 13.2 * k, acy - 13.2 * k, 26.4 * k, 26.4 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+                ax += 24.0 * k;
+            }
+            if lr.online > 0 {
+                let cnt = format!("{}", lr.online);
+                self.text(&cnt, 15.0 * k, 500, 2, 1, false, er.0 + 4.0 * k, er.1, er.2 - 16.0 * k, er.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.90));
+            }
         }
         // 分享面板（v1.0.85 U07e：与视频分享面板同构——二维码 + 链接 + 复制链接 / 复制口令）
         if lr.share_open {
@@ -8562,7 +10113,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.text(t, 14.0, 400, 1, 1, false, tx, ty, tw, 36.0, &self.pal.text);
         }
     }
-
     /// 1.0.13: 关注 nav hover popover — 紧凑版，最多显示 5 个主播，滚轮真实滚动。
     unsafe fn draw_follow_live_popover(&self, model: &UiModel, cw: f32, ch: f32, full: bool) {
         let nav_lay = nav_layout(model.fullscreen, model.browse_page == BROWSE_SEARCH, model.immersive, model.nav_drawer_open, model.search_drawer_open, model.search_drawer_x);
@@ -8576,6 +10126,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             || model.mine_open
             || model.settings_open
             || model.dm_menu_open
+            || model.live_room.open
             || !model.follow_live_open
             || model.follow_live.is_empty()
         {
@@ -9268,6 +10819,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             side_panel: model.side_panel,
             has_video: model.has_video,
             image_post: model.image_post.is_some(),
+            image_count: model.image_post.map(|p| p.count).unwrap_or(0),
+            clear_screen: model.clear_screen,
             show_controls: model.show_controls,
             quality: model.quality,
             speed: model.speed,
@@ -9328,24 +10881,34 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             follow_live_preview: model.follow_page.live_preview,
             live_room_open: model.live_room.open,
             live_panel_open: model.live_room.panel_open,
+            live_followed: model.live_room.followed,
             live_share_open: model.live_room.share_open,
             live_qual_pill: if model.live_room.open && !model.live_room.quality.is_empty() {
-                Some(live_quality_pill_rect(&model.live_room))
+                let qtxt = live_quality_label(&model.live_room);
+                Some(live_quality_rect_ex(cw, ch, &qtxt, model.live_room.panel_open))
             } else {
                 None
             },
             live_quality_count: model.live_room.quality_opts.len(),
             live_quality_menu_open: model.live_room.quality_menu_open,
+            live_ctl_show: model.live_room.ctl_show,
             live_follow_pill: if model.live_room.open {
-                Some(live_follow_pill_rect(model.live_room.nickname))
+                Some(live_follow_pill_rect_ex(cw, model.live_room.followed))
             } else {
                 None
             },
             search_users_len: model.search_users.len(),
             search_users_scroll: model.search_users_scroll,
             search_tab: model.search_tab,
+            live_chan: model.live_chan,
+            live_sub: model.live_sub,
+            live_feat_len: model.live_cards.len().min(4),
+            live_grid_len: model.live_grid.len(),
+            live_follows_len: model.follow_live.len().min(LIVE_MAX_FOLLOWS),
             mix_panel_open: model.mix_panel_open,
             mix_rows_len: model.mix_items.len(),
+            im: model.im,
+            im_chats: model.chats,
         };
         hit_test(cw, ch, &ctx, mx, my)
     }
@@ -9382,7 +10945,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             | UiHit::DmMenuSwallow
             | UiHit::SearchSwallow
             | UiHit::FollowLiveSwallow
+            | UiHit::LiveSwallow
             | UiHit::BrowseSwallow
+            | UiHit::LivePlazaSwallow
             | UiHit::LoginSwallow => false,
             _ => true,
         }
@@ -9411,6 +10976,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 | UiHit::More
                 | UiHit::AuthorHome
                 | UiHit::Follow
+                | UiHit::ImgPrev
+                | UiHit::ImgNext
                 | UiHit::RailPrev
                 | UiHit::RailNext
                 | UiHit::Settings
@@ -9428,6 +10995,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     /// no hover feedback at all: control bar, right rail, top bar buttons, nav items, pick chips.
     unsafe fn draw_hover_overlay(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
         if model.browse_page != 0 || model.browse_detail {
+            return;
+        }
+        // 直播间全宽沉浸页的悬停反馈在 draw_live_room 内按新布局坐标自绘，标准控制条悬停层不参与。
+        if model.live_room.open {
             return;
         }
         let t = self.hov_t.clamp(0.0, 1.0);
@@ -9587,6 +11158,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 UiHit::More => Some("更多".to_string()),
                 UiHit::AuthorHome => Some(if model.comments_open && model.comment_tab == 1 { "退出作者主页" } else { "进入作者主页" }.to_string()),
                 UiHit::Follow => Some(if model.followed { "已关注" } else { "关注" }.to_string()),
+                UiHit::ImgPrev => Some("上一张".to_string()),
+                UiHit::ImgNext => Some("下一张".to_string()),
                 UiHit::RailPrev => Some("上一个".to_string()),
                 UiHit::RailNext => Some("下一个".to_string()),
                 UiHit::Settings => Some("设置".to_string()),
@@ -10009,6 +11582,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         match model.browse_page {
             BROWSE_SEARCH => self.draw_browse_search(model, cw, ch),
             BROWSE_PICKS => self.draw_browse_picks(model, cw, ch),
+            BROWSE_LIVE => self.draw_browse_live(model, cw, ch),
             _ => {}
         }
     }
@@ -10431,6 +12005,335 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // 滚动条
         let max_s = picks_scroll_max(cw, ch, n);
         if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_PICKS, model.browse_scroll, max_s) {
+            self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
+        }
+    }
+
+    /// 直播广场 hover 居中胶囊：「≡ 点击进入直播间」。
+    unsafe fn draw_live_hover_pill(&self, cx: f32, cy: f32, h: f32, fs: f32) {
+        let tw = est_text_w(LIVE_HOVER_TEXT, fs);
+        let w = tw + fs * 0.72 + 54.0;
+        let x = cx - w * 0.5;
+        let y = cy - h * 0.5;
+        self.fill_rr(x, y, w, h, h * 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.62));
+        // 左侧三条竖条图标
+        let bx = x + 19.0;
+        let bh = fs * 0.88;
+        let bw = 2.6f32.max(fs * 0.18);
+        for k in 0..3 {
+            let kh = if k == 1 { bh * 0.62 } else { bh };
+            self.fill_rr(bx + k as f32 * (bw + 2.2), cy - kh * 0.5, bw * 0.86, kh, 1.2, &self.pal.text);
+        }
+        self.text(LIVE_HOVER_TEXT, fs, 500, 0, 1, false, bx + 3.0 * (bw + 2.2) + 7.0, y, tw + 8.0, h, &self.pal.text);
+    }
+
+    /// 粉红「直播 / 直播中」小标签。
+    unsafe fn draw_live_tag(&self, x: f32, y: f32, w: f32, h: f32, label: &str, fs: f32) {
+        let red = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
+        self.fill_rr(x, y, w, h, (h * 0.26).min(7.0), &red);
+        self.text(label, fs, 500, 1, 1, false, x, y, w, h, &self.pal.text);
+    }
+
+    /// 眼睛图标 + 在线人数（右边界 right，垂直中心 cy）。
+    unsafe fn draw_live_eye_metric(&self, right: f32, cy: f32, online: u64, brush: &d2d::ID2D1SolidColorBrush) {
+        let s = fmt_count(online);
+        let tw = est_text_w(&s, 12.5);
+        self.text(&s, 12.5, 500, 2, 1, false, right - tw - 2.0, cy - 10.0, tw + 4.0, 20.0, brush);
+        let ecx = right - tw - 17.0;
+        let el = d2d::D2D1_ELLIPSE { point: d2dc::D2D_POINT_2F { x: ecx, y: cy }, radiusX: 7.6, radiusY: 5.0 };
+        let _ = self.ctx.DrawEllipse(&el, brush, 1.4, Some(&self.icons.stroke));
+        self.fill_circle(ecx, cy, 2.2, brush);
+    }
+
+    /// 「直播」tab：官方 PC 客户端式直播广场（频道 tabs + 精选大卡 + 我的关注 + 3 小卡 + 更多直播 5 列网格）。
+    unsafe fn draw_browse_live(&self, model: &UiModel, cw: f32, ch: f32) {
+        let _fg = font_scale_guard(1.0);
+        let page_bg = solid(&self.ctx, 0.063, 0.071, 0.102, 1.0); // #10121a
+        let clip_top = live_plaza_top();
+        // 顶部频道行条带始终实心。
+        self.fill_r(NAV_W, TOP_H, (cw - NAV_W).max(0.0), (clip_top - TOP_H).max(0.0), &page_bg);
+        match model.live_preview {
+            Some((_, (hx, hy, hw, hh))) if hw > 1.0 && hh > 1.0 => {
+                // 悬停预览：内容区围绕预览矩形分 4 块填充，矩形内留空露出底层直播画面。
+                let y0 = hy.max(clip_top);
+                let y1 = (hy + hh).min(ch);
+                let x0 = hx.max(NAV_W);
+                let x1 = (hx + hw).min(cw);
+                if y1 > y0 && x1 > x0 {
+                    if y0 > clip_top {
+                        self.fill_r(NAV_W, clip_top, (cw - NAV_W).max(0.0), y0 - clip_top, &page_bg);
+                    }
+                    if ch > y1 {
+                        self.fill_r(NAV_W, y1, (cw - NAV_W).max(0.0), ch - y1, &page_bg);
+                    }
+                    if x0 > NAV_W {
+                        self.fill_r(NAV_W, y0, x0 - NAV_W, y1 - y0, &page_bg);
+                    }
+                    if cw > x1 {
+                        self.fill_r(x1, y0, cw - x1, y1 - y0, &page_bg);
+                    }
+                } else {
+                    self.fill_r(NAV_W, clip_top, (cw - NAV_W).max(0.0), (ch - clip_top).max(0.0), &page_bg);
+                }
+            }
+            _ => {
+                self.fill_r(NAV_W, clip_top, (cw - NAV_W).max(0.0), (ch - clip_top).max(0.0), &page_bg);
+            }
+        }
+        let pv_hit = model.live_preview.map(|(h, _)| h);
+        let in_r = |r: (f32, f32, f32, f32)| {
+            model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
+        };
+        // ---- 顶部频道 tabs（固定行，不随内容滚动）
+        for (i, r) in live_plaza_chan_rects(cw).into_iter().enumerate() {
+            let label = LIVE_CHAN_TABS.get(i).copied().unwrap_or("");
+            let sel = model.live_chan == i;
+            let hot = in_r(r);
+            if hot && !sel {
+                self.fill_rr(r.0 + 2.0, r.1 + 6.0, r.2 - 4.0, r.3 - 12.0, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+            }
+            let col = if sel || hot { &self.pal.text } else { &self.pal.sub };
+            self.text(label, 16.0, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3 - 6.0, col);
+            if sel {
+                let lw = est_text_w(label, 16.0).min(r.2 - 16.0);
+                self.fill_rr(r.0 + (r.2 - lw) * 0.5, r.1 + r.3 - 9.0, lw, 3.0, 1.5, &self.pal.red);
+            }
+        }
+        let clip_top = live_plaza_top();
+        let _ = self.ctx.PushAxisAlignedClip(
+            &d2dc::D2D_RECT_F { left: NAV_W, top: clip_top, right: cw, bottom: ch },
+            d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        let g = live_plaza_geo(cw, ch);
+        let sc = model.browse_scroll;
+        let nfeat = model.live_cards.len().min(4);
+        let ngrid = model.live_grid.len();
+        if nfeat == 0 && ngrid == 0 {
+            if model.browse_loading && model.browse_error.is_none() {
+                // 加载骨架：大卡 + 关注条 + 3 小卡 + 更多直播 + 2 行网格
+                let sk = solid(&self.ctx, 1.0, 1.0, 1.0, 0.055);
+                let sk2 = solid(&self.ctx, 1.0, 1.0, 1.0, 0.032);
+                self.fill_rr(g.big_x, g.big_y - sc, g.big_w, g.big_h + LIVE_BIG_FOOT_H, 12.0, &sk);
+                self.fill_rr(g.right_x, g.label_y - sc + 4.0, 72.0, 18.0, 5.0, &sk2);
+                self.fill_rr(g.right_x, g.strip_y - sc, g.right_w, g.strip_h, 10.0, &sk2);
+                for k in 0..3 {
+                    let (sx, sy, sw, sh) = g.small[k];
+                    self.fill_rr(sx, sy - sc, sw, sh, 10.0, &sk);
+                    self.fill_rr(sx, sy - sc + sh + 10.0, sw * 0.86, 14.0, 4.0, &sk2);
+                    self.fill_rr(sx, sy - sc + sh + 34.0, sw * 0.5, 12.0, 4.0, &sk2);
+                }
+                self.fill_rr(g.x0, g.more_y - sc + 6.0, 84.0, 18.0, 5.0, &sk2);
+                for gi in 0..10usize {
+                    let (gx, gy, gw, gh) = live_plaza_grid_rect(cw, ch, gi);
+                    let y = gy - sc;
+                    if y + gh < clip_top - 2.0 || y > ch + 2.0 { continue; }
+                    self.fill_rr(gx, y, gw, gh, 12.0, &sk);
+                }
+            } else if model.live_pool_len > 0 {
+                let label = LIVE_CHAN_TABS.get(model.live_chan).copied().unwrap_or("全部");
+                let sub = LIVE_SUB_TABS.get(model.live_sub).copied().unwrap_or("全部");
+                let cat = if sub != "全部" { sub } else { label };
+                let msg = format!("「{}」分类暂时没有直播", cat);
+                self.text(&msg, 16.0, 500, 1, 1, false, NAV_W, clip_top + 200.0, (cw - NAV_W).max(120.0), 30.0, &self.pal.sub);
+                if model.live_chan != 0 || model.live_sub != 0 {
+                    self.text("点击「全部」查看全部正在直播的主播", 13.0, 400, 1, 1, false, NAV_W, clip_top + 238.0, (cw - NAV_W).max(120.0), 24.0, &self.pal.weak);
+                }
+            } else {
+                let (msg, col) = if let Some(e) = model.browse_error {
+                    (e.to_string(), &self.pal.sub)
+                } else {
+                    ("暂无直播".to_string(), &self.pal.weak)
+                };
+                self.text(&msg, 14.0, 400, 1, 1, true, NAV_W + 20.0, clip_top + 180.0, (cw - NAV_W - 40.0).max(120.0), 40.0, col);
+            }
+        } else {
+            // ========== 精选区：左大卡 + 右（我的关注 / 3 小卡） ==========
+            let follow_n = model.follow_live.len().min(LIVE_MAX_FOLLOWS);
+            // ---- 左侧精选大卡 ----
+            let by = g.big_y - sc;
+            if nfeat >= 1 && by + g.big_h + LIVE_BIG_FOOT_H > clip_top - 2.0 && by < ch + 2.0 {
+                let c = &model.live_cards[0];
+                let big_pv = pv_hit == Some(0);
+                // 卡片底（含底部控制条）；悬停预览中封面区留空露出直播画面，只填底部控制条。
+                if big_pv {
+                    self.fill_r(g.big_x, by + g.big_h, g.big_w, LIVE_BIG_FOOT_H, &solid(&self.ctx, 0.078, 0.084, 0.112, 1.0));
+                } else {
+                    self.fill_rr(g.big_x, by, g.big_w, g.big_h + LIVE_BIG_FOOT_H, 12.0, &solid(&self.ctx, 0.078, 0.084, 0.112, 1.0));
+                }
+                if by + g.big_h > clip_top - 2.0 {
+                    if !big_pv {
+                        let _ = self.draw_image_cover(&c.cover, g.big_x, by, g.big_w, g.big_h);
+                    }
+                    // 底部渐变遮罩 + 「主播名正在直播」
+                    let gh = (g.big_h * 0.30).clamp(120.0, 260.0);
+                    self.pal.scrim.SetStartPoint(d2dc::D2D_POINT_2F { x: g.big_x, y: by + g.big_h - gh });
+                    self.pal.scrim.SetEndPoint(d2dc::D2D_POINT_2F { x: g.big_x, y: by + g.big_h });
+                    let gr = d2dc::D2D_RECT_F { left: g.big_x, top: by + g.big_h - gh, right: g.big_x + g.big_w, bottom: by + g.big_h };
+                    let _ = self.ctx.FillRectangle(&gr, &self.pal.scrim);
+                    let title = if c.author.is_empty() { "正在直播".to_string() } else { format!("{}正在直播", c.author) };
+                    let title = fit_text(&title, g.big_w - 220.0, 20.0);
+                    self.text_shadow(&title, 20.0, 600, 0, 1, false, g.big_x + 18.0, by + g.big_h - 48.0, g.big_w - 36.0, 34.0, &self.pal.text);
+                    // 左上粉红「直播」角标
+                    self.draw_live_tag(g.big_x + 14.0, by + 14.0, 58.0, 28.0, "直播", 13.5);
+                    // hover：微亮 + 居中胶囊（预览中胶囊隐藏，直播画面直出）
+                    if in_r((g.big_x, by, g.big_w, g.big_h)) && !big_pv {
+                        self.fill_rr(g.big_x, by, g.big_w, g.big_h, 12.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+                        self.draw_live_hover_pill(g.big_x + g.big_w * 0.5, by + g.big_h * 0.5, 46.0, 16.0);
+                    }
+                }
+                // 底部控制条：暂停 / 刷新（左） + 音量（右）
+                let fy = by + g.big_h;
+                if fy + LIVE_BIG_FOOT_H > clip_top && fy < ch {
+                    let icy = fy + LIVE_BIG_FOOT_H * 0.5;
+                    self.fill_rr(g.big_x + 18.0, icy - 8.0, 4.6, 16.0, 1.6, &self.pal.text);
+                    self.fill_rr(g.big_x + 26.0, icy - 8.0, 4.6, 16.0, 1.6, &self.pal.text);
+                    self.icon(&self.icons.replay, g.big_x + 50.0, icy - 9.0, 18.0, &self.pal.text, 1.8);
+                    let vx = g.big_x + g.big_w - 40.0;
+                    self.icon(&self.icons.volume, vx, icy - 10.0, 20.0, &self.pal.text, 1.8);
+                    if model.muted || model.volume <= 0.001 {
+                        self.icon(&self.icons.mute_x, vx, icy - 10.0, 20.0, &self.pal.text, 1.8);
+                    } else if model.volume > 0.5 {
+                        self.icon(&self.icons.volume_waves, vx, icy - 10.0, 20.0, &self.pal.text, 1.8);
+                    }
+                }
+            }
+            // ---- 右列：我的关注 ----
+            let ly = g.label_y - sc;
+            if g.right_x < g.x0 + g.inner - 20.0 && ly + 26.0 > clip_top - 2.0 && ly < ch + 2.0 {
+                self.text("我的关注", 16.0, 600, 0, 1, false, g.right_x, ly, 200.0, 26.0, &self.pal.text);
+                let sy = g.strip_y - sc;
+                self.fill_rr(g.right_x, sy, g.right_w, g.strip_h, 10.0, &solid(&self.ctx, 0.114, 0.120, 0.153, 1.0));
+                if follow_n == 0 {
+                    let msg = if model.logged_in { "关注的主播暂未开播" } else { "登录后查看关注的主播" };
+                    self.text(msg, 13.5, 400, 0, 1, false, g.right_x + 18.0, sy, g.right_w - 36.0, g.strip_h, &self.pal.weak);
+                } else {
+                    let red = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
+                    for (i, r) in live_plaza_follow_rects(cw, ch, follow_n).into_iter().enumerate() {
+                        let f = &model.follow_live[i];
+                        let cx = r.0 + r.2 * 0.5;
+                        let cy = sy + 46.0;
+                        if in_r((r.0, r.1 - sc, r.2, r.3)) {
+                            self.fill_rr(r.0 + 2.0, sy + 6.0, r.2 - 4.0, g.strip_h - 12.0, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                        }
+                        self.stroke_circle(cx, cy, 29.0, 2.4, &red);
+                        self.fill_circle(cx, cy, 26.0, &solid(&self.ctx, 0.114, 0.120, 0.153, 1.0));
+                        self.draw_avatar(&f.avatar, &f.nickname, cx, cy, 25.0);
+                        self.draw_live_tag(cx - 27.0, cy + 18.0, 54.0, 19.0, "直播中", 10.5);
+                        let nick = fit_text(&f.nickname, r.2 - 8.0, 12.5);
+                        self.text(&nick, 12.5, 400, 1, 1, false, r.0 + 2.0, cy + 44.0, r.2 - 4.0, 20.0, &self.pal.sub);
+                    }
+                }
+            }
+            // ---- 右列：3 张小卡 ----
+            for k in 0..3usize {
+                if 1 + k >= nfeat { break; }
+                let c = &model.live_cards[1 + k];
+                let (sx, sy0, sw, sh) = g.small[k];
+                let sy = sy0 - sc;
+                if sy + sh + g.small_text_h < clip_top - 2.0 || sy > ch + 2.0 { continue; }
+                if sy + sh > clip_top - 2.0 {
+                    let small_pv = pv_hit == Some(1 + k);
+                    if !small_pv {
+                        self.fill_rr(sx, sy, sw, sh, 10.0, &self.pal.input);
+                        let _ = self.draw_image_cover(&c.cover, sx, sy, sw, sh);
+                    }
+                    if in_r((sx, sy, sw, sh)) {
+                        if !small_pv {
+                            self.fill_rr(sx, sy, sw, sh, 10.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.32));
+                            self.draw_live_hover_pill(sx + sw * 0.5, sy + sh * 0.5, 38.0, 14.5);
+                        }
+                        self.draw_live_tag(sx + sw - 14.0 - 60.0, sy + 12.0, 60.0, 24.0, "直播中", 12.0);
+                    }
+                }
+                let ty = sy + sh + 9.0;
+                if ty + g.small_text_h > clip_top && ty < ch {
+                    let title = if c.title.is_empty() { format!("{} 正在直播", c.author) } else { c.title.clone() };
+                    let title = fit_text(&title, sw - 6.0, 15.0);
+                    self.text(&title, 15.0, 500, 0, 1, false, sx, ty, sw, 24.0, &self.pal.text);
+                    let meta = fit_text(&format!("@{}", c.author), sw - 78.0, 12.5);
+                    self.text(&meta, 12.5, 400, 0, 1, false, sx, ty + 26.0, sw - 78.0, 20.0, &self.pal.sub);
+                    self.draw_live_eye_metric(sx + sw, ty + 36.0, c.online, &self.pal.sub);
+                }
+            }
+            // ========== 「更多直播」行 ==========
+            let my = g.more_y - sc;
+            if my + LIVE_MORE_H > clip_top - 2.0 && my < ch + 2.0 {
+                let lw = est_text_w("更多直播", 17.0);
+                self.text("更多直播", 17.0, 600, 0, 1, false, g.x0, my, lw + 10.0, LIVE_MORE_H, &self.pal.text);
+                let dvx = g.x0 + lw + 16.0;
+                self.fill_r(dvx, my + 9.0, 1.0, LIVE_MORE_H - 18.0, &self.pal.track);
+                for (i, r) in live_plaza_sub_rects(cw, ch).into_iter().enumerate() {
+                    let rr = (r.0, r.1 - sc, r.2, r.3);
+                    let label = LIVE_SUB_TABS.get(i).copied().unwrap_or("");
+                    let sel = model.live_sub == i;
+                    let hot = in_r(rr);
+                    if hot && !sel {
+                        self.fill_rr(rr.0 + 2.0, rr.1 + 3.0, rr.2 - 4.0, rr.3 - 6.0, 7.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                    }
+                    let col = if sel || hot { &self.pal.text } else { &self.pal.sub };
+                    self.text(label, 14.5, if sel { 600 } else { 400 }, 1, 1, false, rr.0, rr.1, rr.2, rr.3, col);
+                }
+            }
+            // ========== 5 列竖版卡片网格 ==========
+            for gi in 0..ngrid {
+                let c = &model.live_grid[gi];
+                let (gx, gy0, gw, gh) = live_plaza_grid_rect(cw, ch, gi);
+                let y = gy0 - sc;
+                if y + gh < clip_top - 2.0 || y > ch + 2.0 { continue; }
+                let hot = in_r((gx, y, gw, gh));
+                let grid_pv = pv_hit == Some(4 + gi);
+                if !grid_pv {
+                    self.fill_rr(gx, y, gw, gh, 12.0, &self.pal.input);
+                    let _ = self.draw_image_cover(&c.cover, gx, y, gw, gh);
+                }
+                // 底部渐变遮罩
+                let gh2 = (gh * 0.30).clamp(110.0, 210.0);
+                self.pal.scrim.SetStartPoint(d2dc::D2D_POINT_2F { x: gx, y: y + gh - gh2 });
+                self.pal.scrim.SetEndPoint(d2dc::D2D_POINT_2F { x: gx, y: y + gh });
+                let gr = d2dc::D2D_RECT_F { left: gx, top: y + gh - gh2, right: gx + gw, bottom: y + gh };
+                let _ = self.ctx.FillRectangle(&gr, &self.pal.scrim);
+                // 标题（1 行） + @主播 + 在线人数
+                let title = if c.title.is_empty() { format!("{} 正在直播", c.author) } else { c.title.clone() };
+                let title = fit_text(&title, gw - 28.0, 15.5);
+                self.text_shadow(&title, 15.5, 600, 0, 1, false, gx + 14.0, y + gh - 62.0, gw - 28.0, 24.0, &self.pal.text);
+                let meta = fit_text(&format!("@{}", c.author), gw - 112.0, 13.0);
+                self.text(&meta, 13.0, 400, 0, 1, false, gx + 14.0, y + gh - 34.0, gw - 112.0, 20.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.82));
+                self.draw_live_eye_metric(gx + gw - 14.0, y + gh - 24.0, c.online, &self.pal.text);
+                // 左上「你的关注」角标
+                if c.followed {
+                    let white = solid(&self.ctx, 0.93, 0.94, 0.95, 0.94);
+                    let ink = solid(&self.ctx, 0.075, 0.078, 0.102, 1.0);
+                    self.fill_rr(gx + 12.0, y + 12.0, 68.0, 24.0, 6.0, &white);
+                    self.text("你的关注", 12.0, 500, 1, 1, false, gx + 12.0, y + 12.0, 68.0, 24.0, &ink);
+                }
+                // hover：居中胶囊 + 右上「直播中」（预览中胶囊隐藏，直播画面直出）
+                if hot {
+                    if !grid_pv {
+                        self.fill_rr(gx, y, gw, gh, 12.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.28));
+                        self.draw_live_hover_pill(gx + gw * 0.5, y + gh * 0.5, 40.0, 15.0);
+                    }
+                    self.draw_live_tag(gx + gw - 12.0 - 62.0, y + 12.0, 62.0, 24.0, "直播中", 12.0);
+                }
+            }
+            if ngrid == 0 && !model.browse_loading {
+                // 子标签/频道过滤后网格为空（但精选区仍有内容）：给出空态提示。
+                let sub = LIVE_SUB_TABS.get(model.live_sub).copied().unwrap_or("全部");
+                let msg = format!("「{}」分类暂时没有更多直播，点击「全部」查看其他直播", sub);
+                let my = g.grid_top - sc;
+                if my + 30.0 > clip_top && my < ch {
+                    self.text(&msg, 14.0, 400, 0, 1, false, g.x0, my + 4.0, g.inner, 28.0, &self.pal.sub);
+                }
+            }
+            if model.browse_loading {
+                let ty = ch - 22.0;
+                self.fill_r(NAV_W, ty, cw - NAV_W, 22.0, &page_bg);
+                self.text("正在加载更多…", 12.0, 400, 1, 1, false, NAV_W, ty, cw - NAV_W, 22.0, &self.pal.weak);
+            }
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+        // 滚动条
+        let max_s = live_plaza_scroll_max(cw, ch, ngrid);
+        if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_LIVE, sc, max_s) {
             self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
         }
     }
@@ -12428,11 +14331,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
 
     /// Right-side drawer for 通知 / 消息.
     unsafe fn draw_side_panel(&self, model: &UiModel, cw: f32, ch: f32) {
-        if model.fullscreen || model.side_panel == PANEL_NONE {
+        if model.fullscreen || model.side_panel == PANEL_NONE || model.live_room.open {
             return;
         }
         let notify = model.side_panel == PANEL_NOTIFY;
         let (px, py, pw, ph) = side_panel_rect(cw, ch);
+        if !notify {
+            self.draw_im_panel(model, cw, ch, px, py, pw, ph);
+            return;
+        }
         self.fill_r(px, py, pw, ph, &self.pal.panel);
         self.fill_r(px, py, 1.0, ph, &self.pal.hairline);
         let title = if notify { "通知" } else { "消息" };
@@ -12527,6 +14434,730 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     y += rowh;
                 }
                 let _ = self.ctx.PopAxisAlignedClip();
+            }
+        }
+    }
+
+// ===================== U06 私信聊天：绘制 =====================
+    unsafe fn draw_im_close_btn(&self, model: &UiModel, cw: f32, ch: f32) {
+        let cr = side_panel_close_rect(cw, ch);
+        if hover(model.mouse, cr) {
+            self.fill_circle(cr.0 + 16.0, cr.1 + 16.0, 16.0, &self.pal.hover);
+        }
+        self.icon(&self.icons.close, cr.0 + 8.0, cr.1 + 8.0, 16.0, &self.pal.sub, 1.5);
+    }
+
+    unsafe fn draw_im_popout_btn(&self, model: &UiModel, px: f32, py: f32, pw: f32) {
+        let r = im_header_popout_rect(px, py, pw);
+        if hover(model.mouse, r) {
+            self.fill_circle(r.0 + 17.0, r.1 + 17.0, 16.0, &self.pal.hover);
+        }
+        self.icon(&self.icons.popout, r.0 + 8.0, r.1 + 8.0, 18.0, &self.pal.sub, 1.5);
+    }
+
+    unsafe fn draw_im_scrollbar(&self, px: f32, pw: f32, vy: f32, vh: f32, total: f32, offset: f32, max_scroll: f32) {
+        if max_scroll <= 0.5 || total <= vh {
+            return;
+        }
+        let thumb_h = (vh * vh / total).clamp(24.0, vh - 8.0);
+        let frac = (offset / max_scroll).clamp(0.0, 1.0);
+        let ty = vy + 4.0 + (vh - thumb_h - 8.0) * frac;
+        let sb = solid(&self.ctx, 1.0, 1.0, 1.0, 0.16);
+        self.fill_rr(px + pw - 5.0, ty, 3.0, thumb_h, 1.5, &sb);
+    }
+
+    unsafe fn draw_im_panel(&self, model: &UiModel, cw: f32, ch: f32, px: f32, py: f32, pw: f32, ph: f32) {
+        self.fill_r(px, py, pw, ph, &self.pal.panel);
+        self.fill_r(px, py, 1.0, ph, &self.pal.hairline);
+        if !model.logged_in {
+            self.text("消息", 18.0, 600, 0, 1, false, px + 20.0, py, pw - 110.0, IM_HEADER_H, &self.pal.text);
+            self.draw_im_popout_btn(model, px, py, pw);
+            self.draw_im_close_btn(model, cw, ch);
+            let ccx = px + pw * 0.5;
+            let ccy = py + 172.0;
+            self.fill_circle(ccx, ccy, 28.0, &self.pal.pill);
+            self.icon(&self.icons.chat, ccx - 13.0, ccy - 13.0, 26.0, &self.pal.sub, 1.6);
+            self.text("登录后查看消息", 15.0, 500, 1, 1, false, px + 20.0, py + 214.0, pw - 40.0, 24.0, &self.pal.text);
+            self.text("扫码登录后即可同步你的通知和私信", 13.0, 400, 1, 1, false, px + 20.0, py + 240.0, pw - 40.0, 20.0, &self.pal.weak);
+            let br = panel_login_btn_rect(cw, ch);
+            if hover(model.mouse, br) {
+                let b2 = solid(&self.ctx, 0.8235, 0.1059, 0.2745, 1.0);
+                self.fill_rr(br.0, br.1, br.2, br.3, 18.0, &b2);
+            } else {
+                self.fill_rr(br.0, br.1, br.2, br.3, 18.0, &self.pal.red);
+            }
+            self.text("立即登录", 14.0, 600, 1, 1, false, br.0, br.1, br.2, br.3, &self.pal.text);
+            return;
+        }
+        let im = &model.im;
+        if im.view == 0 || im.cur.is_none() {
+            self.draw_im_list(model, cw, ch, px, py, pw, ph);
+        } else {
+            self.draw_im_detail(model, cw, ch, px, py, pw, ph);
+        }
+    }
+
+    unsafe fn draw_im_list(&self, model: &UiModel, cw: f32, ch: f32, px: f32, py: f32, pw: f32, ph: f32) {
+        let im = &model.im;
+        self.text("消息", 18.0, 600, 0, 1, false, px + 20.0, py, pw - 110.0, IM_HEADER_H, &self.pal.text);
+        self.draw_im_popout_btn(model, px, py, pw);
+        self.draw_im_close_btn(model, cw, ch);
+        self.fill_r(px, py + IM_HEADER_H - 1.0, pw, 1.0, &self.pal.hairline);
+        // 搜索条 + 加号（参考：(69,70,80) 圆角条 + 描边圆圈加号）
+        let sr = im_list_search_rect(px, py, pw);
+        let search_bg = solid(&self.ctx, 69.0 / 255.0, 70.0 / 255.0, 80.0 / 255.0, 1.0);
+        self.fill_rr(sr.0, sr.1, sr.2, sr.3, 12.0, &search_bg);
+        let q = im.search.trim();
+        let sicon = if im.search_focus || !q.is_empty() { &self.pal.sub } else { &self.pal.weak };
+        self.icon(&self.icons.search, sr.0 + 12.0, sr.1 + 11.5, 18.0, sicon, 1.5);
+        let ph_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.42);
+        if q.is_empty() {
+            if im.search_focus {
+                self.text("|", 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &self.pal.text);
+            } else {
+                self.text("搜索", 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &ph_col);
+            }
+        } else {
+            let txt = if im.search_focus { format!("{}|", fit_text(q, sr.2 - 52.0, 16.0)) } else { fit_text(q, sr.2 - 48.0, 16.0) };
+            self.text(&txt, 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &self.pal.text);
+        }
+        let pr = im_list_plus_rect(px, py, pw);
+        let pcx = pr.0 + 18.0;
+        let pcy = pr.1 + 20.5;
+        if hover(model.mouse, pr) {
+            self.fill_circle(pcx, pcy, 17.0, &self.pal.hover);
+        }
+        self.stroke_circle(pcx, pcy, 14.0, 1.5, &self.pal.text);
+        self.icon(&self.icons.plus, pcx - 8.0, pcy - 8.0, 16.0, &self.pal.text, 1.7);
+
+        let list_top = py + IM_LIST_TOP_OFF;
+        let list_h = (ph - IM_LIST_TOP_OFF - 6.0).max(1.0);
+        let filtered = im_filtered_indices(model.chats, im.search);
+        let n = filtered.len();
+        if n == 0 {
+            let (m1, m2): (&str, &str) = if model.chats.is_empty() && model.panel_loading {
+                ("正在加载…", "正在同步你的私信会话")
+            } else if model.chats.is_empty() {
+                if let Some(e) = model.panel_error {
+                    let _ = e;
+                    ("加载失败", "请稍后重试")
+                } else {
+                    ("暂无新消息", "收到私信或群聊消息后会显示在这里")
+                }
+            } else if !im.search.trim().is_empty() {
+                ("没有找到相关会话", "换个关键词试试")
+            } else {
+                ("暂无新消息", "收到私信或群聊消息后会显示在这里")
+            };
+            self.text(m1, 15.0, 500, 1, 1, false, px + 20.0, py + 214.0, pw - 40.0, 24.0, &self.pal.text);
+            self.text(m2, 12.5, 400, 1, 1, false, px + 20.0, py + 240.0, pw - 40.0, 20.0, &self.pal.weak);
+            return;
+        }
+        let clip = d2dc::D2D_RECT_F { left: px, top: list_top, right: px + pw, bottom: py + ph };
+        let _ = self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+        let max_scroll = (n as f32 * IM_ROW_H - list_h).max(0.0);
+        let scroll = model.panel_scroll.clamp(0.0, max_scroll);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
+        let start = (scroll / IM_ROW_H).floor() as usize;
+        let mut y = list_top - scroll + start as f32 * IM_ROW_H;
+        let blue = solid(&self.ctx, 22.0 / 255.0, 142.0 / 255.0, 249.0 / 255.0, 1.0);
+        let gold = solid(&self.ctx, 0.96, 0.77, 0.32, 1.0);
+        let gold_bg = solid(&self.ctx, 0.96, 0.77, 0.32, 0.14);
+        let prev_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
+        for k in start..n {
+            if y > py + ph {
+                break;
+            }
+            let c = &model.chats[filtered[k]];
+            let row_rect = (px, y, pw, IM_ROW_H);
+            if hover(model.mouse, row_rect) {
+                self.fill_r(px, y, pw, IM_ROW_H, &self.pal.hover);
+            }
+            let nm = if c.name.trim().is_empty() { "抖音用户" } else { c.name.trim() };
+            self.draw_avatar(&c.avatar, nm, px + 20.0 + 31.0, y + IM_ROW_H * 0.5, 31.0);
+            let tx = px + 98.0;
+            let tright = px + pw - 20.0;
+            let tw = (tright - tx).max(60.0);
+            // 右上时间 / 免打扰
+            let ts_txt = im_time_list(c.time, now);
+            if !ts_txt.is_empty() {
+                let tw_time = est_text_w(&ts_txt, 13.0).max(34.0);
+                let time_x = tright - tw_time;
+                self.text(&ts_txt, 13.0, 400, 2, 1, false, time_x, y + 16.0, tw_time, 20.0, &self.pal.weak);
+                if c.muted {
+                    self.icon(&self.icons.bell_off, time_x - 22.0, y + 19.0, 16.0, &self.pal.weak, 1.4);
+                }
+            }
+            // 名称 + 标签
+            let name_show = fit_text(nm, tw * 0.62, 17.0);
+            let nw = est_text_w(&name_show, 17.0);
+            self.text(&name_show, 17.0, 600, 0, 1, false, tx, y + 11.0, nw + 8.0, 26.0, &self.pal.text);
+            let mut bx = tx + nw + 7.0;
+            if c.is_ai && bx + 48.0 < tright - 44.0 {
+                self.fill_rr(bx, y + 16.0, 44.0, 18.0, 5.0, &gold_bg);
+                self.text("AI分身", 10.5, 500, 1, 1, false, bx, y + 16.0, 44.0, 18.0, &gold);
+                bx += 50.0;
+            }
+            if c.unread > 0 && bx + 26.0 < tright - 44.0 {
+                let cnt = if c.unread > 99 { "99+".to_string() } else { c.unread.to_string() };
+                let bw = est_text_w(&cnt, 10.5).max(10.0) + 10.0;
+                self.fill_rr(bx, y + 16.0, bw, 17.0, 4.5, &blue);
+                self.text(&cnt, 10.5, 600, 1, 1, false, bx, y + 16.0, bw, 17.0, &self.pal.text);
+            }
+            // 预览
+            let prev = c.preview.trim();
+            let prev_show = fit_text(prev, tw - 4.0, 15.0);
+            self.text(&prev_show, 15.0, 400, 0, 1, false, tx, y + 43.0, tw, 22.0, &prev_col);
+            self.fill_r(tx, y + IM_ROW_H - 1.0, (px + pw - 16.0) - tx, 1.0, &self.pal.hairline);
+            y += IM_ROW_H;
+        }
+        self.draw_im_scrollbar(px, pw, list_top, list_h, n as f32 * IM_ROW_H, scroll, max_scroll);
+        let _ = self.ctx.PopAxisAlignedClip();
+    }
+
+    unsafe fn draw_im_header(&self, model: &UiModel, cw: f32, ch: f32, px: f32, py: f32, pw: f32, cur: &crate::feed::ChatEntry) {
+        let br = im_header_back_rect(px, py);
+        if hover(model.mouse, br) {
+            self.fill_circle(br.0 + 20.0, br.1 + 19.0, 17.0, &self.pal.hover);
+        }
+        self.icon(&self.icons.chev_left, br.0 + 12.0, br.1 + 10.0, 18.0, &self.pal.text, 1.9);
+        let is_group = cur.conv_type == 2;
+        let nm = if cur.name.trim().is_empty() {
+            if is_group { "群聊" } else { "私信会话" }
+        } else {
+            cur.name.trim()
+        };
+        self.draw_avatar(&cur.avatar, nm, px + 68.0, py + 29.0, 18.0);
+        let count = if is_group {
+            let p = cur.participants as usize;
+            if p > 0 { p } else { model.im.members.len() }
+        } else {
+            0
+        };
+        let title = if is_group && count > 0 { format!("{}({})", nm, count) } else { nm.to_string() };
+        let tx = px + 98.0;
+        let right_reserve = if is_group { 16.0 + 32.0 + 42.0 } else { 143.0 };
+        let maxw = (px + pw - right_reserve - tx).max(60.0);
+        let show = fit_text(&title, maxw, 18.0);
+        self.text(&show, 18.0, 600, 0, 1, false, tx, py, maxw, IM_HEADER_H, &self.pal.text);
+        if !is_group && cur.is_ai {
+            let tw = est_text_w(&show, 18.0);
+            let tag_x = (tx + tw + 8.0).min(px + pw - right_reserve - 44.0);
+            let gold = solid(&self.ctx, 0.96, 0.77, 0.32, 1.0);
+            let gold_bg = solid(&self.ctx, 0.96, 0.77, 0.32, 0.14);
+            self.fill_rr(tag_x, py + 20.0, 44.0, 18.0, 5.0, &gold_bg);
+            self.text("AI分身", 10.5, 500, 1, 1, false, tag_x, py + 20.0, 44.0, 18.0, &gold);
+        }
+        if !is_group {
+            self.draw_im_more_btn(model, px, py, pw);
+        }
+        self.draw_im_popout_btn(model, px, py, pw);
+        self.draw_im_close_btn(model, cw, ch);
+    }
+
+    unsafe fn draw_im_more_btn(&self, model: &UiModel, px: f32, py: f32, pw: f32) {
+        let r = im_header_more_rect(px, py, pw);
+        let cx = r.0 + r.2 * 0.5;
+        let cy = r.1 + r.3 * 0.5;
+        if hover(model.mouse, r) {
+            self.fill_circle(cx, cy, 16.0, &self.pal.hover);
+        }
+        let dot = solid(&self.ctx, 1.0, 1.0, 1.0, 0.74);
+        for dx in [-7.5f32, 0.0, 7.5] {
+            self.fill_circle(cx + dx, cy, 1.8, &dot);
+        }
+    }
+
+    unsafe fn draw_im_tabs(&self, model: &UiModel, px: f32, py: f32, pw: f32, tab: u8) {
+        let labels = ["聊天", "公告", "收藏", "设置"];
+        let pill = solid(&self.ctx, 69.0 / 255.0, 70.0 / 255.0, 80.0 / 255.0, 1.0);
+        let py_pill = 11.0;
+        for (i, r) in im_tab_rects(px, py, pw).iter().enumerate() {
+            let cx = r.0 + r.2 * 0.5;
+            let sel = tab as usize == i;
+            let pr = (cx - 41.0, r.1 + py_pill, 82.0, 33.0);
+            if sel {
+                self.fill_rr(pr.0, pr.1, pr.2, pr.3, 10.0, &pill);
+            } else if hover(model.mouse, pr) {
+                self.fill_rr(pr.0, pr.1, pr.2, pr.3, 10.0, &self.pal.hover);
+            }
+            let col = if sel { &self.pal.text } else { &self.pal.sub };
+            self.text(labels[i], 16.5, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, IM_TABS_H, col);
+        }
+        self.fill_r(px, py + IM_HEADER_H + IM_TABS_H - 1.0, pw, 1.0, &self.pal.hairline);
+    }
+
+    unsafe fn draw_im_detail(&self, model: &UiModel, cw: f32, ch: f32, px: f32, py: f32, pw: f32, ph: f32) {
+        let im = &model.im;
+        let Some(cur) = im.cur else {
+            self.draw_im_list(model, cw, ch, px, py, pw, ph);
+            return;
+        };
+        let is_group = cur.conv_type == 2;
+        self.draw_im_header(model, cw, ch, px, py, pw, cur);
+        if !is_group {
+            self.fill_r(px, py + IM_HEADER_H - 1.0, pw, 1.0, &self.pal.hairline);
+        }
+        if is_group {
+            self.draw_im_tabs(model, px, py, pw, im.tab);
+            if im.tab == 3 {
+                self.draw_im_settings(model, px, py, pw, ph, cur);
+                return;
+            }
+        }
+        if is_group && (im.tab == 1 || im.tab == 2) {
+            let top = py + IM_HEADER_H + IM_TABS_H;
+            let (m1, m2) = if im.tab == 1 {
+                ("暂无群公告", "群主发布公告后会显示在这里")
+            } else {
+                ("暂无群收藏", "群聊内收藏的消息会显示在这里")
+            };
+            self.text(m1, 15.0, 500, 1, 1, false, px + 20.0, top + 110.0, pw - 40.0, 24.0, &self.pal.text);
+            self.text(m2, 12.5, 400, 1, 1, false, px + 20.0, top + 136.0, pw - 40.0, 20.0, &self.pal.weak);
+            return;
+        }
+        self.draw_im_chat_body(model, px, py, pw, ph, cur, is_group);
+        self.draw_im_input(model, px, py, pw, ph);
+        self.draw_im_emoji_panel(model, px, py, pw, ph);
+    }
+
+    unsafe fn draw_im_chat_body(&self, model: &UiModel, px: f32, py: f32, pw: f32, ph: f32, cur: &crate::feed::ChatEntry, is_group: bool) {
+        let im = &model.im;
+        let (vx, vy, vw, vh) = im_chat_view(px, py, pw, ph, is_group);
+        if im.msgs.is_empty() {
+            if im.loading {
+                self.text("正在加载消息…", 13.5, 400, 1, 1, false, vx, vy, vw, vh, &self.pal.sub);
+            } else if let Some(e) = im.error {
+                let short: String = e.chars().take(40).collect();
+                self.text("加载失败，点击重试", 14.5, 500, 1, 1, false, vx, vy + vh * 0.5 - 26.0, vw, 24.0, &self.pal.text);
+                self.text(&short, 12.0, 400, 1, 1, false, vx + 20.0, vy + vh * 0.5 + 2.0, vw - 40.0, 20.0, &self.pal.weak);
+            } else {
+                self.text("暂无消息", 13.5, 400, 1, 1, false, vx, vy, vw, vh, &self.pal.weak);
+            }
+            return;
+        }
+        let (rows, total) = im_chat_rows(im, pw);
+        let max_scroll = (total - vh).max(0.0);
+        let scroll = im.scroll.clamp(0.0, max_scroll);
+        let offset = max_scroll - scroll;
+        let clip = d2dc::D2D_RECT_F { left: vx, top: vy, right: vx + vw, bottom: vy + vh };
+        let _ = self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+        let blue = solid(&self.ctx, 22.0 / 255.0, 142.0 / 255.0, 249.0 / 255.0, 1.0);
+        let other_bg = solid(&self.ctx, 65.0 / 255.0, 66.0 / 255.0, 76.0 / 255.0, 1.0);
+        let card_bg = solid(&self.ctx, 0.13, 0.14, 0.17, 1.0);
+        let dim = solid(&self.ctx, 0.0, 0.0, 0.0, 0.42);
+        let brown = solid(&self.ctx, 0.115, 0.085, 0.055, 1.0);
+        let warm = solid(&self.ctx, 0.56, 0.42, 0.27, 1.0);
+        let sender_col = solid(&self.ctx, 0.74, 0.75, 0.82, 1.0);
+        let owner_bg = solid(&self.ctx, 0.43, 0.20, 0.24, 1.0);
+        let owner_col = solid(&self.ctx, 1.0, 0.42, 0.46, 1.0);
+        let mut last_self_row: Option<&ImRow> = None;
+        for row in &rows {
+            let ry = vy + row.y - offset;
+            if ry > vy + vh + 12.0 {
+                break;
+            }
+            if ry + row.h < vy - 12.0 {
+                continue;
+            }
+            if row.is_time {
+                self.text(&row.time_label, 13.0, 400, 1, 1, false, vx + 20.0, ry, vw - 40.0, row.h, &self.pal.weak);
+                continue;
+            }
+            if row.is_notice {
+                let s = fit_text(&row.notice_label, vw - 70.0, 15.0);
+                self.text(&s, 15.0, 400, 1, 1, false, vx + 20.0, ry, vw - 40.0, row.h, &self.pal.weak);
+                continue;
+            }
+            let Some(m) = im.msgs.get(row.idx) else { continue };
+            if !is_group && m.is_self {
+                last_self_row = Some(row);
+            }
+            let by = ry + if row.show_name { IM_NAME_ROW_H } else { 0.0 };
+            if row.show_avatar {
+                if m.is_self {
+                    let an = if model.auth_name.is_empty() { "我" } else { model.auth_name };
+                    self.draw_avatar(model.auth_avatar, an, px + pw - IM_PAD_R - IM_AVATAR_R, by + IM_AVATAR_R, IM_AVATAR_R);
+                } else {
+                    let an = if m.sender_name.is_empty() { "用户" } else { m.sender_name.as_str() };
+                    self.draw_avatar(&m.sender_avatar, an, px + IM_PAD_L + IM_AVATAR_R, by + IM_AVATAR_R, IM_AVATAR_R);
+                }
+            }
+            let owner_tag_w = 34.0f32;
+            if row.show_name {
+                let nm = if m.sender_name.is_empty() { "用户" } else { m.sender_name.as_str() };
+                let is_owner = (cur.owner_uid != 0 && m.sender_uid == cur.owner_uid)
+                    || (!cur.owner_sec.is_empty() && !m.sender_sec.is_empty() && m.sender_sec == cur.owner_sec);
+                let max_nm_w = if is_owner { 230.0 } else { 270.0 };
+                let s = fit_text(nm, max_nm_w, 14.5);
+                let nw = est_text_w(&s, 14.5);
+                self.text(&s, 14.5, 500, 0, 1, false, px + IM_CONTENT_L, ry, max_nm_w + 4.0, IM_NAME_ROW_H - 2.0, &sender_col);
+                if is_owner {
+                    let tx = px + IM_CONTENT_L + nw + 7.0;
+                    self.fill_rr(tx, ry + 1.0, owner_tag_w, 20.0, 5.0, &owner_bg);
+                    self.text("群主", 11.5, 500, 1, 1, false, tx, ry + 1.0, owner_tag_w, 20.0, &owner_col);
+                }
+            }
+            let (bx, bw, bh) = if m.is_self {
+                let r = px + pw - IM_CONTENT_R_PAD;
+                (r - row.bubble_w, row.bubble_w, row.bubble_h)
+            } else {
+                let l = px + IM_CONTENT_L;
+                (l, row.bubble_w, row.bubble_h)
+            };
+            match m.kind {
+                crate::feed::ImMsgKind::Text | crate::feed::ImMsgKind::Other => {
+                    let bg = if m.is_self { &blue } else { &other_bg };
+                    self.fill_rr(bx, by, bw, bh, 12.0, bg);
+                    let t = if m.text.is_empty() { "[暂不支持的消息]" } else { m.text.as_str() };
+                    self.text(t, IM_BUBBLE_FONT, 400, 0, 1, true, bx + IM_BUBBLE_PAD_X, by, (bw - IM_BUBBLE_PAD_X * 2.0 + 10.0).max(10.0), bh, &self.pal.text);
+                }
+                crate::feed::ImMsgKind::Image => {
+                    let ph_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
+                    self.fill_rr(bx, by, bw, bh, 10.0, &ph_bg);
+                    if !self.draw_image_rect(&m.image_url, bx, by, bw, bh) {
+                        self.icon(&self.icons.image, bx + bw * 0.5 - 11.0, by + bh * 0.5 - 11.0, 22.0, &self.pal.weak, 1.5);
+                    }
+                }
+                crate::feed::ImMsgKind::Emoji => {
+                    if !self.draw_image_rect(&m.image_url, bx, by, bw, bh) {
+                        let t = if m.text.is_empty() { "[表情]" } else { m.text.as_str() };
+                        self.text(t, 26.0, 400, 1, 1, false, bx, by, bw, bh, &self.pal.text);
+                    }
+                }
+                crate::feed::ImMsgKind::VideoCard => {
+                    self.fill_rr(bx, by, bw, bh, 10.0, &card_bg);
+                    let clip2 = d2dc::D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
+                    let _ = self.ctx.PushAxisAlignedClip(&clip2, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+                    let ok = self.draw_image_rect(&m.cover, bx, by, bw, bh);
+                    if ok {
+                        let dim2 = solid(&self.ctx, 0.0, 0.0, 0.0, 0.22);
+                        self.fill_r(bx, by + bh - 62.0, bw, 62.0, &dim2);
+                        self.fill_r(bx, by + bh - 34.0, bw, 34.0, &dim);
+                    }
+                    let _ = self.ctx.PopAxisAlignedClip();
+                    let wb = solid(&self.ctx, 1.0, 1.0, 1.0, 0.96);
+                    self.icon_fill(&self.icons.play, bx + bw * 0.5 - 17.0, by + bh * 0.5 - 21.0, 36.0, &wb);
+                    let av = if m.author_avatar.is_empty() { m.sender_avatar.as_str() } else { m.author_avatar.as_str() };
+                    let an0 = if m.author.is_empty() { m.sender_name.as_str() } else { m.author.as_str() };
+                    let an = if an0.is_empty() { "抖音用户" } else { an0 };
+                    let acy = by + bh - 21.0;
+                    self.draw_avatar(av, an, bx + 19.0, acy, 9.5);
+                    let s = fit_text(an, bw - 46.0, 13.5);
+                    self.text(&s, 13.5, 500, 0, 1, false, bx + 34.0, acy - 11.0, bw - 40.0, 22.0, &self.pal.text);
+                }
+                crate::feed::ImMsgKind::LiveCard => {
+                    // 参考：暗棕暖光卡片（不使用封面图），顶部「直播未开始」+ 居中头像 + 主播昵称
+                    self.fill_rr(bx, by, bw, bh, 10.0, &brown);
+                    let clip2 = d2dc::D2D_RECT_F { left: bx, top: by, right: bx + bw, bottom: by + bh };
+                    let _ = self.ctx.PushAxisAlignedClip(&clip2, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+                    let gcx = bx + bw * 0.5;
+                    let gcy = by + bh * 0.66;
+                    for k in 0..16 {
+                        let rad = 104.0 - k as f32 * 5.8;
+                        let c = solid(&self.ctx, 0.56, 0.42, 0.27, 0.015);
+                        self.fill_circle(gcx, gcy, rad, &c);
+                    }
+                    let _ = self.ctx.PopAxisAlignedClip();
+                    let head = "直播未开始";
+                    let hcol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.62);
+                    self.text(head, 17.0, 500, 1, 1, false, bx + 10.0, by + 18.0, bw - 20.0, 24.0, &hcol);
+                    let an0 = if m.author.is_empty() { m.sender_name.as_str() } else { m.author.as_str() };
+                    let an = if an0.is_empty() { "主播" } else { an0 };
+                    self.draw_avatar(&m.author_avatar, an, gcx, by + 99.0, 21.0);
+                    let s = fit_text(an, bw - 20.0, 15.5);
+                    self.text(&s, 15.5, 500, 1, 1, false, bx + 10.0, by + 132.0, bw - 20.0, 24.0, &self.pal.text);
+                    let _ = warm;
+                }
+                crate::feed::ImMsgKind::Notice | crate::feed::ImMsgKind::Hidden => {}
+            }
+        }
+        // 已读回执：单聊在最后一条自己发出的消息下方显示「已读」（即使后面还有对方的消息）
+        if !is_group {
+            if let Some(lr) = last_self_row {
+                let read_y = vy + lr.y - offset + lr.h + 5.0;
+                if read_y + 22.0 <= vy + vh && read_y >= vy - 4.0 {
+                    let s = "已读";
+                    let w = est_text_w(s, 12.5).max(24.0) + 2.0;
+                    let right = px + pw - IM_CONTENT_R_PAD;
+                    let rx = right - w;
+                    self.text(s, 12.5, 400, 2, 1, false, rx, read_y, w, 22.0, &self.pal.weak);
+                    self.draw_avatar(&cur.avatar, if cur.name.is_empty() { "用户" } else { cur.name.as_str() }, rx - 5.0 - 9.0, read_y + 11.0, 9.0);
+                }
+            }
+        }
+        if im.loading_more {
+            self.text("正在加载更早消息…", 11.0, 400, 1, 1, false, vx, vy + 6.0, vw, 18.0, &self.pal.weak);
+        } else if im.has_more && scroll >= max_scroll - 1.0 {
+            self.text("上滑加载更早消息", 11.0, 400, 1, 1, false, vx, vy + 6.0, vw, 18.0, &self.pal.weak);
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+        self.draw_im_scrollbar(px, pw, vy, vh, total, offset, max_scroll);
+    }
+
+    unsafe fn draw_im_switch(&self, x: f32, y: f32, on: bool, on_b: &d2d::ID2D1SolidColorBrush, off_b: &d2d::ID2D1SolidColorBrush) {
+        self.fill_rr(x, y, 44.0, 26.0, 13.0, if on { on_b } else { off_b });
+        let kx = if on { x + 44.0 - 13.0 } else { x + 13.0 };
+        self.fill_circle(kx, y + 13.0, 9.5, &self.pal.text);
+    }
+
+    unsafe fn draw_im_settings(&self, model: &UiModel, px: f32, py: f32, pw: f32, ph: f32, cur: &crate::feed::ChatEntry) {
+        let im = &model.im;
+        let top = py + IM_HEADER_H + IM_TABS_H;
+        let vh = (py + ph - top).max(1.0);
+        let mc = im.members.len();
+        let total = im_settings_total_h(pw, mc);
+        let max_scroll = (total - vh).max(0.0);
+        let scroll = im.setting_scroll.clamp(0.0, max_scroll);
+        let lay = im_settings_layout(pw, mc);
+        let clip = d2dc::D2D_RECT_F { left: px, top, right: px + pw, bottom: py + ph };
+        let _ = self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+        let card_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.065);
+        let green = solid(&self.ctx, 0.17, 0.78, 0.38, 1.0);
+        let off = solid(&self.ctx, 1.0, 1.0, 1.0, 0.20);
+        let inv_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
+        let inv_bg_h = solid(&self.ctx, 1.0, 1.0, 1.0, 0.14);
+        // 卡片 1：群聊成员
+        {
+            let c = lay.card1;
+            self.fill_rr(px + c.0, top + c.1 - scroll, c.2, c.3, 12.0, &card_bg);
+            let ty = top + c.1 - scroll;
+            let cnt = {
+                let p = cur.participants as usize;
+                p.max(mc)
+            };
+            let ttxt = format!("群聊成员 {}/500", cnt);
+            self.text(&ttxt, 15.0, 600, 0, 1, false, px + c.0 + 16.0, ty, c.2 - 56.0, lay.title_h, &self.pal.text);
+            self.icon(&self.icons.chev_right, px + c.0 + c.2 - 16.0 - 16.0, ty + lay.title_h * 0.5 - 8.0, 16.0, &self.pal.weak, 1.6);
+        }
+        for (i, r) in lay.member_cells.iter().enumerate() {
+            let Some(m) = im.members.get(i) else { break };
+            let x = px + r.0;
+            let y = top + r.1 - scroll;
+            if y + r.3 < top || y > py + ph {
+                continue;
+            }
+            let cx = x + r.2 * 0.5;
+            let nm = if m.name.is_empty() { "群成员" } else { m.name.as_str() };
+            self.draw_avatar(&m.avatar, nm, cx, y + 30.0, 23.0);
+            let s = fit_text(nm, r.2 - 8.0, 11.5);
+            self.text(&s, 11.5, 400, 1, 1, false, x + 2.0, y + 59.0, r.2 - 4.0, 18.0, &self.pal.sub);
+        }
+        {
+            let r = lay.invite_cell;
+            let x = px + r.0;
+            let y = top + r.1 - scroll;
+            if y + r.3 >= top && y <= py + ph {
+                let cx = x + r.2 * 0.5;
+                let cy = y + 30.0;
+                let hot = hover(model.mouse, (x, y, r.2, r.3));
+                self.fill_circle(cx, cy, 23.0, if hot { &inv_bg_h } else { &inv_bg });
+                self.icon(&self.icons.person, cx - 12.0, cy - 13.0, 22.0, &self.pal.sub, 1.5);
+                self.fill_circle(cx + 15.0, cy + 15.0, 8.5, &self.pal.panel);
+                self.icon(&self.icons.plus, cx + 8.0, cy + 8.0, 14.0, &self.pal.text, 1.9);
+                self.text("邀请", 11.5, 400, 1, 1, false, x + 2.0, y + 59.0, r.2 - 4.0, 18.0, &self.pal.sub);
+            }
+        }
+        {
+            let r = lay.share_row;
+            let x = px + r.0;
+            let y = top + r.1 - scroll;
+            if y + r.3 >= top && y <= py + ph {
+                if hover(model.mouse, (x, y, r.2, r.3)) {
+                    self.fill_rr(x + 8.0, y + 4.0, r.2 - 16.0, r.3 - 8.0, 8.0, &self.pal.hover);
+                }
+                self.text("分享群聊", 14.5, 500, 1, 1, false, x, y, r.2, r.3, &self.pal.text);
+            }
+        }
+        // 卡片 2：免打扰 / 置顶
+        {
+            let c = lay.card2;
+            self.fill_rr(px + c.0, top + c.1 - scroll, c.2, c.3, 12.0, &card_bg);
+            let x = px + c.0 + 16.0;
+            let r1y = top + lay.mute_row.1 - scroll;
+            self.text("消息免打扰", 15.0, 400, 0, 1, false, x, r1y, c.2 - 86.0, 56.0, &self.pal.text);
+            self.draw_im_switch(px + c.0 + c.2 - 16.0 - 44.0, r1y + 15.0, im.muted, &green, &off);
+            let r2y = top + lay.pin_row.1 - scroll;
+            self.fill_r(px + c.0 + 16.0, r2y, c.2 - 32.0, 1.0, &self.pal.hairline);
+            self.text("置顶聊天", 15.0, 400, 0, 1, false, x, r2y, c.2 - 86.0, 56.0, &self.pal.text);
+            self.draw_im_switch(px + c.0 + c.2 - 16.0 - 44.0, r2y + 15.0, im.pinned, &green, &off);
+        }
+        // 卡片 3：举报
+        {
+            let r = lay.report_row;
+            let x = px + r.0;
+            let y = top + r.1 - scroll;
+            self.fill_rr(x, y, r.2, r.3, 12.0, &card_bg);
+            self.text("举报", 15.0, 400, 0, 1, false, x + 16.0, y, r.2 - 56.0, r.3, &self.pal.text);
+            self.icon(&self.icons.chev_right, x + r.2 - 16.0 - 16.0, y + r.3 * 0.5 - 8.0, 16.0, &self.pal.weak, 1.6);
+        }
+        // 卡片 4：退出群聊
+        {
+            let r = lay.leave_row;
+            let x = px + r.0;
+            let y = top + r.1 - scroll;
+            self.fill_rr(x, y, r.2, r.3, 12.0, &card_bg);
+            self.icon(&self.icons.exit_door, x + 16.0, y + r.3 * 0.5 - 10.0, 20.0, &self.pal.red, 1.7);
+            self.text("退出群聊", 15.0, 500, 0, 1, false, x + 44.0, y, r.2 - 64.0, r.3, &self.pal.red);
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+        self.draw_im_scrollbar(px, pw, top, vh, total, scroll, max_scroll);
+    }
+
+    unsafe fn draw_im_input(&self, model: &UiModel, px: f32, py: f32, pw: f32, ph: f32) {
+        let im = &model.im;
+        let b = im_input_rect(px, py, pw, ph);
+        let box_bg = if im.input_focus {
+            solid(&self.ctx, 75.0 / 255.0, 76.0 / 255.0, 87.0 / 255.0, 1.0)
+        } else {
+            solid(&self.ctx, 69.0 / 255.0, 70.0 / 255.0, 80.0 / 255.0, 1.0)
+        };
+        self.fill_rr(b.0, b.1, b.2, b.3, 27.5, &box_bg);
+        let a = im_attach_rect(px, py, pw, ph);
+        if hover(model.mouse, a) {
+            self.fill_circle(a.0 + 16.0, a.1 + 16.0, 16.0, &self.pal.hover);
+        }
+        self.icon(&self.icons.folder, a.0 + 3.0, a.1 + 3.0, 26.0, &self.pal.sub, 1.6);
+        let e = im_emoji_rect(px, py, pw, ph);
+        if im.emoji_open || hover(model.mouse, e) {
+            self.fill_circle(e.0 + 16.0, e.1 + 16.0, 16.0, &self.pal.hover);
+        }
+        self.icon(&self.icons.smile, e.0 + 3.0, e.1 + 3.0, 26.0, &self.pal.sub, 1.6);
+        let s = im_send_rect(px, py, pw, ph);
+        let cx = s.0 + 18.0;
+        let cy = s.1 + 18.0;
+        let has_text = !im.input.trim().is_empty();
+        let arrow_col;
+        if im.sending {
+            let g = solid(&self.ctx, 1.0, 1.0, 1.0, 0.18);
+            self.fill_circle(cx, cy, 18.0, &g);
+            arrow_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.55);
+        } else if has_text {
+            if hover(model.mouse, s) {
+                let r2 = solid(&self.ctx, 0.92, 0.20, 0.36, 1.0);
+                self.fill_circle(cx, cy, 18.0, &r2);
+            } else {
+                self.fill_circle(cx, cy, 18.0, &self.pal.red);
+            }
+            arrow_col = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+        } else {
+            let dimr = solid(&self.ctx, 125.0 / 255.0, 61.0 / 255.0, 80.0 / 255.0, 1.0);
+            self.fill_circle(cx, cy, 18.0, &dimr);
+            arrow_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.40);
+        }
+        self.icon(&self.icons.send_arrow, cx - 11.0, cy - 11.0, 22.0, &arrow_col, 2.1);
+        let tx = b.0 + 20.0;
+        let tright = a.0 - 2.0;
+        let tw = (tright - tx).max(30.0);
+        if im.input.is_empty() {
+            if im.input_focus {
+                self.text("|", 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &self.pal.text);
+            } else {
+                let phc = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
+                self.text("发送消息", 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &phc);
+            }
+        } else {
+            let txt = if im.input_focus {
+                format!("{}|", fit_text(im.input, tw - 12.0, 17.0))
+            } else {
+                fit_text(im.input, tw, 17.0)
+            };
+            self.text(&txt, 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &self.pal.text);
+        }
+    }
+
+    unsafe fn draw_im_emoji_panel(&self, model: &UiModel, px: f32, py: f32, pw: f32, ph: f32) {
+        let im = &model.im;
+        if !im.emoji_open || im.tab != 0 {
+            return;
+        }
+        let p = im_emoji_panel_rect(px, py, pw, ph);
+        let (gx, gy, gw, gh) = im_emoji_grid_rect(px, py, pw, ph);
+        let shadow = solid(&self.ctx, 0.0, 0.0, 0.0, 0.34);
+        self.fill_rr(p.0 - 1.0, p.1 + 2.0, p.2 + 2.0, p.3 + 2.0, 16.0, &shadow);
+        let border = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10);
+        self.fill_rr(p.0 - 1.0, p.1 - 1.0, p.2 + 2.0, p.3 + 2.0, 15.0, &border);
+        let bg = solid(&self.ctx, 39.0 / 255.0, 40.0 / 255.0, 49.0 / 255.0, 0.99);
+        self.fill_rr(p.0, p.1, p.2, p.3, 14.0, &bg);
+
+        let n = im.emojis.len();
+        let max_scroll = im_emoji_max_scroll(n, px, py, pw, ph);
+        let scroll = im.emoji_scroll.clamp(0.0, max_scroll);
+        let total_rows = if n == 0 { 0 } else { (n + IM_EMOJI_COLS - 1) / IM_EMOJI_COLS };
+        let hovered = model
+            .mouse
+            .and_then(|(mx, my)| im_emoji_hit_index(im, px, py, pw, ph, mx, my));
+
+        // 网格区域裁剪，滚动时不会画进底部说明栏。
+        let clip = d2dc::D2D_RECT_F { left: gx, top: gy, right: gx + gw, bottom: gy + gh };
+        let _ = self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+        if n == 0 {
+            let msg = if im.emoji_loading {
+                "正在加载表情…"
+            } else if im.emoji_error.is_some() {
+                "表情加载失败"
+            } else {
+                "暂无表情"
+            };
+            self.text(msg, 13.5, 400, 1, 1, false, gx, gy, gw, gh, &self.pal.sub);
+            if im.emoji_error.is_some() {
+                self.text("点击表情按钮重试", 12.0, 400, 1, 1, false, gx, gy + 24.0, gw, gh, &self.pal.weak);
+            }
+        } else {
+            let cell_w = gw / IM_EMOJI_COLS as f32;
+            let row_h = IM_EMOJI_CELL_H;
+            let first_row = ((scroll / row_h).floor() as isize - 1).max(0) as usize;
+            let visible_rows = (gh / row_h).ceil() as usize + 3;
+            let last_row = (first_row + visible_rows).min(total_rows);
+            let hover_bg = solid(&self.ctx, 72.0 / 255.0, 73.0 / 255.0, 85.0 / 255.0, 1.0);
+            let ph_bg = solid(&self.ctx, 62.0 / 255.0, 63.0 / 255.0, 74.0 / 255.0, 1.0);
+            let img_sz = 34.0;
+            for idx in first_row * IM_EMOJI_COLS..(last_row * IM_EMOJI_COLS).min(n) {
+                let row = idx / IM_EMOJI_COLS;
+                let col = idx % IM_EMOJI_COLS;
+                let x = gx + col as f32 * cell_w;
+                let y = gy + row as f32 * row_h - scroll;
+                if y + row_h < gy || y > gy + gh {
+                    continue;
+                }
+                if hovered == Some(idx) {
+                    self.fill_rr(x + 2.0, y + 2.0, cell_w - 4.0, row_h - 4.0, 10.0, &hover_bg);
+                }
+                let e = &im.emojis[idx];
+                let ix = x + (cell_w - img_sz) * 0.5;
+                let iy = y + (row_h - img_sz) * 0.5;
+                if !self.draw_image_rect(&e.url, ix, iy, img_sz, img_sz) {
+                    self.fill_circle(x + cell_w * 0.5, y + row_h * 0.5, 14.0, &ph_bg);
+                    let short: String = e.name.trim_matches(|c| c == '[' || c == ']').chars().take(2).collect();
+                    if !short.is_empty() {
+                        self.text(&short, 12.0, 500, 1, 1, false, x, y, cell_w, row_h, &self.pal.sub);
+                    }
+                }
+            }
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+
+        if max_scroll > 0.0 && n > 0 {
+            let track_x = p.0 + p.2 - 7.0;
+            let track_y = p.1 + 10.0;
+            let track_h = (p.3 - 20.0 - IM_EMOJI_FOOTER_H).max(10.0);
+            let track = solid(&self.ctx, 1.0, 1.0, 1.0, 0.06);
+            self.fill_rr(track_x, track_y, 3.0, track_h, 1.5, &track);
+            let total = total_rows as f32 * IM_EMOJI_CELL_H + IM_EMOJI_PAD_Y;
+            let thumb_h = (gh * gh / total.max(1.0)).clamp(34.0, track_h);
+            let thumb_y = track_y + scroll / max_scroll * (track_h - thumb_h);
+            let thumb = solid(&self.ctx, 1.0, 1.0, 1.0, 0.34);
+            self.fill_rr(track_x, thumb_y, 3.0, thumb_h, 1.5, &thumb);
+        }
+
+        // 底部说明栏：左侧固定标题，右侧显示当前悬停表情名。
+        let foot_y = p.1 + p.3 - IM_EMOJI_FOOTER_H;
+        self.fill_r(p.0 + 12.0, foot_y, p.2 - 24.0, 1.0, &self.pal.hairline);
+        self.text("默认表情", 12.5, 400, 0, 1, false, p.0 + 14.0, foot_y, 120.0, IM_EMOJI_FOOTER_H, &self.pal.sub);
+        if let Some(hi) = hovered {
+            if let Some(e) = im.emojis.get(hi) {
+                let label = fit_text(&e.name, 150.0, 12.5);
+                self.text(&label, 12.5, 500, 2, 1, false, p.0 + p.2 - 170.0, foot_y, 156.0, IM_EMOJI_FOOTER_H, &self.pal.weak);
             }
         }
     }
@@ -14699,18 +17330,79 @@ impl Ui {
         }
     }
 
+    /// D17+：图文作品左右翻页圆钮（参考 2026-12-24 录屏）。
+    /// 固定悬浮在舞台两侧中部：普通态半透明黑圆底 + 细白描边 + 半透明白 chevron；
+    /// hover 时圆底加深、chevron 提亮到近白（用 hov_t 平滑过渡，由 hover_painted 驱动动画）。
+    unsafe fn draw_image_arrows(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
+        let Some(ip) = model.image_post else { return };
+        if ip.count <= 1 || model.clear_screen || model.mini {
+            return;
+        }
+        let ((lx, ly), (rx, ry)) = image_arrows_centers(cw, ch, full, comments_open);
+        let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
+        for (hit, cx, cy, dir) in [(UiHit::ImgPrev, lx, ly, -1.0f32), (UiHit::ImgNext, rx, ry, 1.0f32)] {
+            let hov = if self.hov_hit == hit { self.hov_t.clamp(0.0, 1.0) } else { 0.0 };
+            // 圆底：rgba(0,0,0,0.26) → hover 0.42；描边：白 0.14 → 0.24
+            self.fill_circle(cx, cy, IMG_ARROW_R, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.26 + 0.16 * hov));
+            self.stroke_circle(cx, cy, IMG_ARROW_R - 0.5, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14 + 0.10 * hov));
+            // chevron：约 9×18、线宽 2.2；白 α 0.42 → hover 0.96。dir=-1 顶点朝左，+1 顶点朝右。
+            let col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.42 + 0.54 * hov);
+            let x_apex = cx + dir * 4.4;
+            let x_back = cx - dir * 4.6;
+            let _ = self.ctx.DrawLine(
+                d2dc::D2D_POINT_2F { x: x_back, y: cy - 8.8 },
+                d2dc::D2D_POINT_2F { x: x_apex, y: cy },
+                &col,
+                2.2,
+                &st,
+            );
+            let _ = self.ctx.DrawLine(
+                d2dc::D2D_POINT_2F { x: x_apex, y: cy },
+                d2dc::D2D_POINT_2F { x: x_back, y: cy + 8.8 },
+                &col,
+                2.2,
+                &st,
+            );
+        }
+    }
+
     /// 1:1 复刻（D17）：图文作品舞台。加载态 = 近黑底 + 巨大暗色抖音音符水印 + 居中双点 spinner；
     /// 就绪态 = 原图低分辨率盒式模糊铺满整页 + 居中竖图（高度撑满控制条上方）。
+    /// D17+：多图翻页时旧/新两张“卡片”（各自的模糊底 + 居中主图）按 slide_dir 横向平移，
+    /// 整体裁剪在舞台矩形内；顶部 chrome / 底部控制条 / 右 rail / 左右圆钮都固定不动。
     unsafe fn draw_image_stage(&self, model: &UiModel, sx: f32, sy: f32, sw: f32, sh: f32) {
         let Some(ip) = model.image_post else { return };
+        // 深色底（加载第二层：近黑 #13161b）先铺满舞台，滑动露出卡片间隙时不露透明底。
+        self.fill_r(sx, sy, sw, sh, &solid(&self.ctx, 0.075, 0.086, 0.106, 1.0));
+        let sliding = ip.slide_dir != 0 && !ip.from_url.is_empty() && ip.slide_p < 1.0;
+        if !sliding {
+            self.draw_image_card(ip.url, sx, sy, sw, sh, model.anim_s);
+            return;
+        }
+        let _ = self.ctx.PushAxisAlignedClip(
+            &d2dc::D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh },
+            d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        let p = ip.slide_p.clamp(0.0, 1.0);
+        let d = ip.slide_dir as f32; // +1 下一张：旧图向左滑出、新图从右滑入；-1 上一张：镜像
+        let old_x = sx - d * p * sw;
+        let new_x = sx + d * (1.0 - p) * sw;
+        self.draw_image_card(ip.from_url, old_x, sy, sw, sh, model.anim_s);
+        self.draw_image_card(ip.url, new_x, sy, sw, sh, model.anim_s);
+        let _ = self.ctx.PopAxisAlignedClip();
+    }
+
+    /// D17+：绘制一张图文作品“卡片”（自己的模糊底 + 压暗 + 居中主图 / 加载水印 + 双点 spinner），
+    /// 左上角位于 (sx, sy)，尺寸 sw×sh；滑动过渡时由 draw_image_stage 平移后重复调用。
+    unsafe fn draw_image_card(&self, url: &str, sx: f32, sy: f32, sw: f32, sh: f32, anim_s: f32) {
         let bar_y = sy + sh - CTRL_H;
         let avail_h = (bar_y - sy).max(1.0);
         let ccx = sx + sw * 0.5;
         let ccy = sy + avail_h * 0.5;
         // 深色底（加载第二层：近黑 #13161b）
         self.fill_r(sx, sy, sw, sh, &solid(&self.ctx, 0.075, 0.086, 0.106, 1.0));
-        let large = self.bitmap_for_large(ip.url);
-        let blur = self.bitmap_for_blur(ip.url);
+        let large = self.bitmap_for_large(url);
+        let blur = self.bitmap_for_blur(url);
         if let Some(bb) = blur.clone() {
             if let Ok(bmp) = bb.cast::<d2d::ID2D1Bitmap>() {
                 let (iw, ih) = {
@@ -14765,7 +17457,7 @@ impl Ui {
                     self.fill_circle(wx + 8.6 * sc, wy + 17.4 * sc, 4.2 * sc, &wm);
                     self.fill_circle(wx + 17.4 * sc, wy + 14.8 * sc, 4.2 * sc, &wm);
                     // 蓝红双点 spinner（官方实测：红点在左、青点在右，轻微呼吸缩放）
-                    let ph = (model.anim_s * 2.2).sin();
+                    let ph = (anim_s * 2.2).sin();
                     let r1 = 4.4 + 0.7 * ph;
                     let r2 = 4.4 - 0.7 * ph;
                     let red = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
@@ -15046,6 +17738,35 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
             return true;
         }
         // Center-crop: source rect keeps the target aspect ratio.
+        let (sx, sy, sw, sh) = if src_ar > target_ar {
+            let sw = ih * target_ar;
+            ((iw - sw) * 0.5, 0.0, sw, ih)
+        } else {
+            let sh = iw / target_ar;
+            (0.0, (ih - sh) * 0.5, iw, sh)
+        };
+        let src = d2dc::D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
+        let dst = d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+        true
+    }
+
+    /// 始终 center-crop 铺满目标矩形（直播广场封面等：不套用 draw_image_rect 的「留边+同源底」最坏比例分支）。
+    unsafe fn draw_image_cover(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if url.is_empty() || w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        let Some(bmp1) = self.bitmap_for_url(url) else { return false };
+        let bmp: d2d::ID2D1Bitmap = match bmp1.cast::<d2d::ID2D1Bitmap>() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let (iw, ih) = unsafe {
+            let sz = bmp.GetSize();
+            (sz.width.max(1.0), sz.height.max(1.0))
+        };
+        let target_ar = w / h;
+        let src_ar = iw / ih;
         let (sx, sy, sw, sh) = if src_ar > target_ar {
             let sw = ih * target_ar;
             ((iw - sw) * 0.5, 0.0, sw, ih)
