@@ -4,6 +4,7 @@
 //! bottom-left caption with 160px scrim, 48px control bar, 360px read-only comment panel,
 //! vector-path icons (1.5px white strokes, no icon fonts / no image assets),
 //! brand red only on the progress fill and the follow "+" badge.
+use crate::anim::{AnimKey, AnimStore};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -7300,6 +7301,257 @@ pub fn search_hit_test(cw: f32, ch: f32, p: &SearchHitParams, mx: f32, my: f32) 
     }
     if my >= TOP_H { UiHit::BrowseSwallow } else { UiHit::None }
 }
+// ------------------------------------------------------------------ 命中元素表（播放页骨架）
+
+/// 悬停高亮盒：(x, y, w, h, 圆角)。与命中矩形分开登记：命中热区可以比高亮外框大（如音量键外扩 4px），
+/// 但两者都只在元素表里写一次。
+pub type HoverBox = (f32, f32, f32, f32, f32);
+
+/// 命中形状：矩形，或圆（右 rail 的头像 / 关注加号按圆判定）。
+#[derive(Clone, Copy, Debug)]
+pub enum HitShape {
+    Rect(f32, f32, f32, f32),
+    Circle(f32, f32, f32),
+}
+
+impl HitShape {
+    fn contains(self, mx: f32, my: f32) -> bool {
+        match self {
+            HitShape::Rect(x, y, w, h) => mx >= x && mx <= x + w && my >= y && my <= y + h,
+            HitShape::Circle(cx, cy, r) => (mx - cx) * (mx - cx) + (my - cy) * (my - cy) <= r * r,
+        }
+    }
+}
+
+/// 一条可交互元素登记：命中结果 + 命中形状（`None` 表示只做悬停高亮登记）+ 悬停高亮盒。
+#[derive(Clone, Copy, Debug)]
+pub struct HitEntry {
+    pub hit: UiHit,
+    pub shape: Option<HitShape>,
+    pub hover: Option<HoverBox>,
+}
+
+/// 命中元素表：命中顺序 = 入表顺序（先入表者优先）；命中测试与悬停高亮共用这一份几何。
+#[derive(Clone, Debug, Default)]
+pub struct HitTable {
+    entries: Vec<HitEntry>,
+}
+
+impl HitTable {
+    fn push_rect(&mut self, hit: UiHit, r: (f32, f32, f32, f32), hover: Option<HoverBox>) {
+        self.entries.push(HitEntry { hit, shape: Some(HitShape::Rect(r.0, r.1, r.2, r.3)), hover });
+    }
+    fn push_hit(&mut self, hit: UiHit, shape: HitShape, hover: Option<HoverBox>) {
+        self.entries.push(HitEntry { hit, shape: Some(shape), hover });
+    }
+    fn push_hover_only(&mut self, hit: UiHit, hover: HoverBox) {
+        self.entries.push(HitEntry { hit, shape: None, hover: Some(hover) });
+    }
+    /// 第一个包含点的命中项。
+    pub fn first_hit(&self, mx: f32, my: f32) -> Option<UiHit> {
+        self.entries
+            .iter()
+            .find(|e| e.shape.map(|s| s.contains(mx, my)).unwrap_or(false))
+            .map(|e| e.hit)
+    }
+    /// 某命中项的悬停高亮盒（取第一条带高亮登记的记录）。
+    pub fn hover_of(&self, hit: UiHit) -> Option<HoverBox> {
+        self.entries.iter().find(|e| e.hit == hit && e.hover.is_some()).and_then(|e| e.hover)
+    }
+}
+
+/// 播放页骨架命中表的输入：命中测试由 `HitCtx` 填、悬停高亮由 `UiModel` 填，两边走同一个构建器。
+pub struct ChromeHits<'a> {
+    pub cw: f32,
+    pub ch: f32,
+    pub fullscreen: bool,
+    pub comments_open: bool,
+    pub immersive: bool,
+    pub show_controls: bool,
+    pub quality: &'a str,
+    pub speed: &'a str,
+    pub volume_open: bool,
+    pub has_video: bool,
+    pub image_post: bool,
+    pub image_count: usize,
+    pub clear_screen: bool,
+    pub mini: bool,
+    pub rail_item_level: u8,
+    pub mine_open: bool,
+    pub collection: &'a str,
+    pub overlay_none: bool,
+    pub logged_in: bool,
+    /// 仅悬停高亮路径传入（全屏顶端热区显示退出按钮时，全屏键高亮让位）；命中路径传 None。
+    pub mouse: Option<(f32, f32)>,
+}
+
+/// 构建播放页骨架的命中元素表：控制条（含图文精简控制条）、图文翻页圆钮、右 rail、
+/// 上下作品胶囊、合集胶囊；并为顶栏图标 / 导航 / 分类页签 / 窗口按钮登记悬停高亮盒。
+pub fn player_chrome_hits(a: &ChromeHits) -> HitTable {
+    let mut t = HitTable::default();
+    let (cw, ch, full, comments_open) = (a.cw, a.ch, a.fullscreen, a.comments_open);
+
+    // ---- 控制条（与旧 hit_test 顺序一致：先按钮，再音量滑条/音量键，最后进度条与底部吞点击区）
+    if a.show_controls {
+        let fs_hover = |r0: (f32, f32, f32, f32)| {
+            if full && fullscreen_exit_top_hover(a.mouse) {
+                None
+            } else {
+                Some((r0.0 - 2.0, r0.1 - 2.0, r0.2 + 4.0, r0.3 + 4.0, 8.0))
+            }
+        };
+        if a.image_post {
+            // 图文作品精简控制条：顺序连播 / 清屏 / 小窗 / 音量 / 全屏（无进度条）
+            let l = image_controls_layout(cw, ch, full, comments_open);
+            t.push_rect(UiHit::PlayPause, l.play, Some((l.play.0, l.play.1, l.play.2, l.play.3, 8.0)));
+            t.push_rect(UiHit::AutoNext, l.order, Some((l.order.0, l.order.1, l.order.2, l.order.3, 8.0)));
+            t.push_rect(UiHit::ClearScreen, l.clear, Some((l.clear.0, l.clear.1, l.clear.2, l.clear.3, 8.0)));
+            t.push_rect(UiHit::Pip, l.pip, Some((l.pip.0 - 2.0, l.pip.1 - 2.0, l.pip.2 + 4.0, l.pip.3 + 4.0, 8.0)));
+            t.push_rect(UiHit::Fullscreen, l.fs, fs_hover(l.fs));
+            if a.volume_open {
+                t.push_rect(
+                    UiHit::VolumeSlider,
+                    (l.slider_x0 - 8.0, l.slider_y - 14.0, (l.slider_x1 - l.slider_x0) + 16.0, 28.0),
+                    None,
+                );
+            }
+            t.push_rect(
+                UiHit::VolumeIcon,
+                (l.vol.0 - 4.0, l.vol.1, l.vol.2 + 8.0, l.vol.3),
+                Some((l.vol.0 - 2.0, l.vol.1 - 2.0, l.vol.2 + 4.0, l.vol.3 + 4.0, 8.0)),
+            );
+        } else {
+            let l = controls_layout(cw, ch, full, comments_open, a.quality, a.speed);
+            t.push_rect(UiHit::PlayPause, l.play, Some((l.play.0, l.play.1, l.play.2, l.play.3, 8.0)));
+            // 弹幕按钮左右半区：右半（先入表）打开弹幕设置，左半（后入表，整块矩形）切换开关
+            let dt = l.danmaku_toggle;
+            t.push_rect(
+                UiHit::DanmakuSetting,
+                (dt.0 + 34.0, dt.1, (dt.2 - 34.0).max(0.0), dt.3),
+                Some((dt.0 + 34.0, l.bar_y + 6.0, 34.0, 36.0, 8.0)),
+            );
+            t.push_rect(UiHit::DanmakuToggle, dt, Some((dt.0, l.bar_y + 6.0, 34.0, 36.0, 8.0)));
+            t.push_rect(UiHit::DanmakuSend, l.send, Some((l.send.0, l.send.1, l.send.2, l.send.3, 15.0)));
+            t.push_rect(UiHit::DanmakuInput, l.input, Some((l.input.0, l.input.1, l.input.2, l.input.3, 16.0)));
+            t.push_rect(UiHit::AutoNext, l.auto, Some((l.auto.0, l.auto.1, l.auto.2, l.auto.3, 8.0)));
+            t.push_rect(UiHit::ClearScreen, l.clear, Some((l.clear.0, l.clear.1, l.clear.2, l.clear.3, 8.0)));
+            t.push_rect(UiHit::Smart, l.smart, Some((l.smart.0, l.smart.1, l.smart.2, l.smart.3, 8.0)));
+            t.push_rect(UiHit::Speed, l.speed, Some((l.speed.0, l.speed.1, l.speed.2, l.speed.3, 8.0)));
+            // 沉浸布局下这个按钮是「设置」入口，常规布局下是「画质」入口
+            let qual_hit = if a.immersive { UiHit::Settings } else { UiHit::Quality };
+            t.push_rect(
+                qual_hit,
+                l.qual,
+                Some((l.qual.0 - 4.0, l.qual.1 - 4.0, l.qual.2 + 8.0, l.qual.3 + 8.0, 8.0)),
+            );
+            t.push_rect(UiHit::Pip, l.pip, Some((l.pip.0 - 2.0, l.pip.1 - 2.0, l.pip.2 + 4.0, l.pip.3 + 4.0, 8.0)));
+            t.push_rect(UiHit::Fullscreen, l.fs, fs_hover(l.fs));
+            if a.volume_open {
+                t.push_rect(
+                    UiHit::VolumeSlider,
+                    (l.slider_x0 - 8.0, l.slider_y - 14.0, (l.slider_x1 - l.slider_x0) + 16.0, 28.0),
+                    None,
+                );
+            }
+            t.push_rect(
+                UiHit::VolumeIcon,
+                (l.vol.0 - 4.0, l.vol.1, l.vol.2 + 8.0, l.vol.3),
+                Some((l.vol.0 - 2.0, l.vol.1 - 2.0, l.vol.2 + 4.0, l.vol.3 + 4.0, 8.0)),
+            );
+            let (x0, x1, cy) = progress_geometry(cw, ch, full, comments_open);
+            t.push_rect(UiHit::Progress, (x0, cy - 10.0, x1 - x0, 12.0), None);
+            // 进度条下方整条控制条吞掉点击（含按钮间空隙与底边，不穿透到视频）
+            let (sx0, sy0, sw0, sh0) = stage_rect_layout(cw, ch, full, comments_open);
+            let dead_y = cy + 2.0;
+            let dead_h = (sy0 + sh0 - dead_y).max(0.0);
+            t.push_rect(UiHit::ControlDead, (sx0, dead_y, sw0, dead_h), None);
+        }
+    }
+
+    // ---- 图文作品左右翻页圆钮
+    if a.image_post && a.image_count > 1 && !a.clear_screen && !a.mini {
+        let (lp, rp) = image_arrows_rects(cw, ch, full, comments_open);
+        t.push_rect(UiHit::ImgPrev, lp, None);
+        t.push_rect(UiHit::ImgNext, rp, None);
+    }
+
+    // ---- 右 rail：关注徽标 → 头像 → 五个功能槽位
+    if a.has_video {
+        let imode = a.image_post;
+        let rail = if imode {
+            image_rail_layout(cw, ch, full, comments_open, a.rail_item_level)
+        } else {
+            rail_layout(cw, ch, full, comments_open, a.rail_item_level)
+        };
+        let rs = rail.scale;
+        let (acx, acy) = rail.avatar;
+        let (bcx, bcy, fr) = rail_follow_badge(&rail, false);
+        let _ = bcx;
+        t.push_hit(
+            UiHit::Follow,
+            HitShape::Circle(acx, bcy, fr),
+            Some((acx - fr, bcy - fr, fr * 2.0, fr * 2.0, fr)),
+        );
+        let da_r = (25.0 * rs).min((r_like_dist(&rail) - 4.0).max(12.0));
+        t.push_hit(
+            UiHit::AuthorHome,
+            HitShape::Circle(acx, acy, da_r),
+            Some((acx - 25.0 * rs, acy - 25.0 * rs, 50.0 * rs, 50.0 * rs, 25.0 * rs)),
+        );
+        for (h, rc) in rail_action_rects(&rail, imode).iter() {
+            let (zx, zy, zw, zh) = *rc;
+            // hover 外框只包住图标及数字周围紧凑一圈，不越界侵入相邻槽位
+            let hh = (zh - 6.0).max(28.0).min(56.0);
+            let cy_mid = zy + zh * 0.5;
+            t.push_rect(*h, *rc, Some((zx, cy_mid - hh * 0.5, zw + 2.0, hh, 14.0)));
+        }
+    }
+
+    // ---- 右缘上一个 / 下一个胶囊
+    if !a.mine_open {
+        if let Some((up, down)) = nav_capsule_rects(cw, ch, full, comments_open, a.image_post, a.rail_item_level) {
+            t.push_rect(UiHit::RailPrev, up, Some((up.0, up.1, up.2, up.3, up.2 * 0.5)));
+            t.push_rect(UiHit::RailNext, down, Some((down.0, down.1, down.2, down.3, down.2 * 0.5)));
+        }
+    }
+
+    // ---- 合集胶囊（点击只吞掉，避免误触暂停视频）
+    if !full && a.has_video && !comments_open && !a.collection.is_empty() && a.overlay_none {
+        let cr = collection_pill_rect(cw, ch, full, a.collection);
+        t.push_rect(UiHit::Collection, cr, None);
+    }
+
+    // ---- 只登记悬停高亮：顶栏 / 导航 / 分类页签 / 窗口按钮（命中优先级仍在 hit_test 各自分支里）
+    if !full {
+        let w0 = win_btn_rect(cw, 0);
+        t.push_hover_only(UiHit::WinMin, (w0.0, w0.1, w0.2, w0.3, 6.0));
+        let w1 = win_btn_rect(cw, 1);
+        t.push_hover_only(UiHit::WinMax, (w1.0, w1.1, w1.2, w1.3, 6.0));
+        let w2 = win_btn_rect(cw, 2);
+        t.push_hover_only(UiHit::WinClose, (w2.0, w2.1, w2.2, w2.3, 0.0));
+    }
+    // 沉浸布局下控制条已登记过 Settings（高亮盒贴控制条按钮）；这里的顶栏齿轮只服务常规布局。
+    let s0 = settings_icon_rect(ch);
+    t.push_hover_only(UiHit::Settings, (s0.0 - 2.0, s0.1 - 2.0, s0.2 + 4.0, s0.3 + 4.0, 8.0));
+    let h0 = help_icon_rect(ch);
+    t.push_hover_only(UiHit::HelpIcon, (h0.0 - 2.0, h0.1 - 2.0, h0.2 + 4.0, h0.3 + 4.0, 8.0));
+    for i in 0..7usize {
+        if i == 2 || nav_rank(i).is_none() {
+            continue;
+        }
+        let r = nav_item_rect(i);
+        t.push_hover_only(UiHit::Nav(i), (r.0, r.1, r.2, r.3, 10.0));
+    }
+    for i in 0..TOP_ICON_COUNT {
+        let r = top_icon_rect(cw, i, a.logged_in);
+        t.push_hover_only(UiHit::TopIcon(i), (r.0, r.1, r.2, r.3, 10.0));
+    }
+    for (i, r) in pick_tab_rects(cw, ch, full, comments_open).into_iter().enumerate() {
+        t.push_hover_only(UiHit::PickTab(i), (r.0, r.1, r.2, r.3, 8.0));
+    }
+    t
+}
+
 pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     // Geometry helpers that only receive `fullscreen` read the active layout mode from TLS.
     set_immersive_layout(model.immersive);
@@ -8003,154 +8255,32 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         return UiHit::Video;
     }
 
-    // Controls + progress.
-    if model.show_controls {
-        if model.image_post {
-            // 1:1 复刻（D17）：图文作品精简控制条（顺序连播 / 清屏 / 画中画 / 音量 / 全屏，无进度条）。
-            let l = image_controls_layout(cw, ch, model.fullscreen, model.comments_open);
-            if in_r(l.play) {
-                return UiHit::PlayPause;
-            }
-            if in_r(l.order) {
-                return UiHit::AutoNext;
-            }
-            if in_r(l.clear) {
-                return UiHit::ClearScreen;
-            }
-            if in_r(l.pip) {
-                return UiHit::Pip;
-            }
-            if in_r(l.fs) {
-                return UiHit::Fullscreen;
-            }
-            let hover = model.volume_open && mx >= l.slider_x0 - 8.0 && mx <= l.slider_x1 + 8.0 && (my - l.slider_y).abs() <= 14.0;
-            if hover {
-                return UiHit::VolumeSlider;
-            }
-            if in_r((l.vol.0 - 4.0, l.vol.1, l.vol.2 + 8.0, l.vol.3)) {
-                return UiHit::VolumeIcon;
-            }
-        } else {
-        let l = controls_layout(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed);
-        if in_r(l.play) {
-            return UiHit::PlayPause;
-        }
-        if in_r(l.danmaku_toggle) {
-            // left half toggles danmaku on/off, right half opens the 弹幕 settings popover
-            if mx >= l.danmaku_toggle.0 + 34.0 {
-                return UiHit::DanmakuSetting;
-            }
-            return UiHit::DanmakuToggle;
-        }
-        if in_r(l.send) {
-            return UiHit::DanmakuSend;
-        }
-        if in_r(l.input) {
-            return UiHit::DanmakuInput;
-        }
-        if in_r(l.auto) {
-            return UiHit::AutoNext;
-        }
-        if in_r(l.clear) {
-            return UiHit::ClearScreen;
-        }
-        if in_r(l.smart) {
-            return UiHit::Smart;
-        }
-        if in_r(l.speed) {
-            return UiHit::Speed;
-        }
-        if in_r(l.qual) {
-            return if model.immersive { UiHit::Settings } else { UiHit::Quality };
-        }
-        if in_r(l.pip) {
-            return UiHit::Pip;
-        }
-        if in_r(l.fs) {
-            return UiHit::Fullscreen;
-        }
-        let hover = model.volume_open && mx >= l.slider_x0 - 8.0 && mx <= l.slider_x1 + 8.0 && (my - l.slider_y).abs() <= 14.0;
-        if hover {
-            return UiHit::VolumeSlider;
-        }
-        if in_r((l.vol.0 - 4.0, l.vol.1, l.vol.2 + 8.0, l.vol.3)) {
-            return UiHit::VolumeIcon;
-        }
-        let (x0, x1, cy) = progress_geometry(cw, ch, model.fullscreen, model.comments_open);
-        if mx >= x0 && mx <= x1 && my >= cy - 10.0 && my <= cy + 2.0 {
-            return UiHit::Progress;
-        }
-        // v1.0.92：进度条下方区域全部吞掉点击（包括控制条按钮间的空隙与底边）——不暂停视频、不触发双击全屏。
-        let (sx0, sy0, sw0, sh0) = stage_rect_layout(cw, ch, model.fullscreen, model.comments_open);
-        if mx >= sx0 && mx <= sx0 + sw0 && my > cy + 2.0 && my <= sy0 + sh0 {
-            return UiHit::ControlDead;
-        }
-        }
-    }
-
-    // D17+：图文作品左右翻页圆钮（多图才显示；清屏/小窗时跟随隐藏）。
-    // 位置在舞台中部，优先级在控制条之后、右 rail / 上下作品胶囊之前（与绘制层一致）。
-    if model.image_post && model.image_count > 1 && !model.clear_screen && !model.mini {
-        let (lp, rp) = image_arrows_rects(cw, ch, model.fullscreen, model.comments_open);
-        if in_r(lp) {
-            return UiHit::ImgPrev;
-        }
-        if in_r(rp) {
-            return UiHit::ImgNext;
-        }
-    }
-
-    // Rail: avatar (+ follow), heart, comment, star, share.
-    if model.has_video {
-        let imode = model.image_post;
-        let rail = if imode {
-            image_rail_layout(cw, ch, model.fullscreen, model.comments_open, model.rail_item_level)
-        } else {
-            rail_layout(cw, ch, model.fullscreen, model.comments_open, model.rail_item_level)
-        };
-        let rs = rail.scale;
-        // 1.1.12：图文页热区按 5 项（无「听抖音」）切分，尺寸/间距与视频页一致。
-        let zones = rail_action_rects(&rail, imode);
-        // 先判 CommentIcon / Like / Collect / Share / More 之外的头像与关注加号，保持原 Follow/AuthorHome 优先级
-        let (acx, acy) = rail.avatar;
-        let (bcx, bcy, fr) = rail_follow_badge(&rail, false);
-        let _ = bcx;
-        let db = (mx - acx).powi(2) + (my - bcy).powi(2);
-        if db <= fr * fr {
-            return UiHit::Follow;
-        }
-        let da = (mx - acx).powi(2) + (my - acy).powi(2);
-        let da_r = (25.0 * rs).min((r_like_dist(&rail) - 4.0).max(12.0));
-        if da <= da_r * da_r {
-            return UiHit::AuthorHome;
-        }
-        for (h, rc) in zones.iter() {
-            if in_r(*rc) {
-                return *h;
-            }
-        }
-    }
-
-    // Right gutter previous/next capsule (drawn only when the gutter has room; image post keeps it).
-    if !model.mine_open {
-        if let Some((up, down)) = nav_capsule_rects(cw, ch, model.fullscreen, model.comments_open, model.image_post, model.rail_item_level) {
-            if in_r(up) {
-                return UiHit::RailPrev;
-            }
-            if in_r(down) {
-                return UiHit::RailNext;
-            }
-        }
-    }
-
-    // 1.0.34: 合集胶囊（点击只吞掉，避免误触暂停视频）。
-    if !model.fullscreen && model.has_video && !model.comments_open && !model.collection.is_empty()
-        && matches!(model.overlay, OverlayKind::None)
-    {
-        let cr = collection_pill_rect(cw, ch, model.fullscreen, model.collection);
-        if in_r(cr) {
-            return UiHit::Collection;
-        }
+    // 播放页骨架（控制条 / 图文控制条 / 图文翻页 / 右 rail / 上下胶囊 / 合集胶囊）统一由命中元素表给出，
+    // 与悬停高亮共用同一份几何；舞台点击区仍作为表外的兜底。
+    let table = player_chrome_hits(&ChromeHits {
+        cw,
+        ch,
+        fullscreen: model.fullscreen,
+        comments_open: model.comments_open,
+        immersive: model.immersive,
+        show_controls: model.show_controls,
+        quality: model.quality,
+        speed: model.speed,
+        volume_open: model.volume_open,
+        has_video: model.has_video,
+        image_post: model.image_post,
+        image_count: model.image_count,
+        clear_screen: model.clear_screen,
+        mini: model.mini,
+        rail_item_level: model.rail_item_level,
+        mine_open: model.mine_open,
+        collection: model.collection,
+        overlay_none: matches!(model.overlay, OverlayKind::None),
+        logged_in: model.logged_in,
+        mouse: None,
+    });
+    if let Some(h) = table.first_hit(mx, my) {
+        return h;
     }
 
     // Stage = video click area.
@@ -8971,10 +9101,9 @@ pub struct Ui {
     last_hud_tick: u32,
     // 1.0.9: hover fade animation (clickable controls get a soft white wash that fades in/out)
     hov_hit: UiHit,
-    hov_t: f32,
-    hov_target: f32,
+    /// 悬停高亮淡入淡出（AnimKey::Hover）；hov_drawn_t 记录上一次动态合成时的取值。
+    anims: AnimStore,
     hov_drawn_t: f32,
-    hov_last: Option<std::time::Instant>,
     qr_bmp: RefCell<Option<(String, d2d::ID2D1Bitmap1)>>,
     /// 内嵌 Rustreel 艺术字位图缓存：None=未加载，Some(None)=解码/创建失败，Some(Some)=可用。
     wordmark_bmp: RefCell<Option<Option<d2d::ID2D1Bitmap1>>>,
@@ -9061,10 +9190,8 @@ impl Ui {
             last_comp: None,
             last_hud_tick: 0,
             hov_hit: UiHit::None,
-            hov_t: 0.0,
-            hov_target: 0.0,
+            anims: AnimStore::new(),
             hov_drawn_t: 0.0,
-            hov_last: None,
             qr_bmp: RefCell::new(None),
             wordmark_bmp: RefCell::new(None),
         })
@@ -9598,9 +9725,7 @@ impl Ui {
         }
         let base_s = ui_scale();
         // ---- 1.0.9 hover: hand/arrow cursor + fade state (advanced once per draw call)
-        let hov_now = std::time::Instant::now();
-        let hov_dt = self.hov_last.map(|t| hov_now.duration_since(t).as_secs_f32()).unwrap_or(0.016).clamp(0.0, 0.1);
-        self.hov_last = Some(hov_now);
+        self.anims.advance(std::time::Instant::now());
         match model.mouse {
             Some((mx, my)) => {
                 let hit = self.hit_under(model, cw, ch, mx, my);
@@ -9617,19 +9742,14 @@ impl Ui {
                 if self.hov_hit != hit {
                     // new hovered element: restart the fade-in from zero
                     self.hov_hit = hit;
-                    self.hov_t = 0.0;
+                    self.anims.snap(AnimKey::Hover, 0.0);
                 }
                 let target = if clickable && Self::hover_painted(self.hov_hit) { 1.0 } else { 0.0 };
-                self.hov_target = target;
-                if self.hov_t < target {
-                    self.hov_t = (self.hov_t + hov_dt / 0.11).min(target);
-                } else if self.hov_t > target {
-                    self.hov_t = (self.hov_t - hov_dt / 0.10).max(target);
-                }
+                let dur = if target > 0.5 { 0.11 } else { 0.10 };
+                self.anims.set_target(AnimKey::Hover, target, dur);
             }
             None => {
-                self.hov_t = 0.0;
-                self.hov_target = 0.0;
+                self.anims.snap(AnimKey::Hover, 0.0);
                 self.hov_hit = UiHit::None;
                 crate::render::set_hand_cursor(false);
                 crate::render::set_resize_cursor(model.comment_resizing || model.live_panel_resizing);
@@ -9686,7 +9806,7 @@ impl Ui {
             || model.comments_loading_more
             || model.settings_open
             || model.dm_menu_open
-            || (self.hov_t - self.hov_drawn_t).abs() > 0.0005
+            || (self.anims.value(AnimKey::Hover) - self.hov_drawn_t).abs() > 0.0005
             || (model.danmaku_on
                 && !model.clear_screen
                 && model.has_video
@@ -9725,7 +9845,7 @@ impl Ui {
             self.draw_dynamic(model, cw, ch, full, comments_open);
             let _ = self.ctx.EndDraw(None, None);
         }
-        self.hov_drawn_t = self.hov_t;
+        self.hov_drawn_t = self.anims.value(AnimKey::Hover);
         UI_PROF_DYN_NS.fetch_add(_pt_dyn.elapsed().as_nanos() as u64, Ordering::Relaxed);
         let n = UI_PROF_DRAW_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
         if n % 150 == 0 && std::env::var_os("DOUYIN_PROF").is_some() {
@@ -11426,7 +11546,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.draw_window_buttons(model, cw);
         }
         // 底部控制行功能键悬停名称气泡（清晰度 / 评论区字号 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏）
-        if self.hov_t >= 0.985 && self.hov_target > 0.5 && model.ctx_menu.is_none() && !lr.share_open {
+        if self.anims.value(AnimKey::Hover) >= 0.985 && self.anims.target(AnimKey::Hover) > 0.5 && model.ctx_menu.is_none() && !lr.share_open {
             if let Some((mx, my)) = model.mouse {
                 let label: Option<String> = match self.hov_hit {
                     UiHit::LiveQuality => Some("清晰度".to_string()),
@@ -12142,7 +12262,14 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
 
     /// 1.0.9: hover hit-test / cursor kind / fade overlay + danmaku rendering + dm settings popover.
     pub fn anim_active(&self) -> bool {
-        (self.hov_t - self.hov_target).abs() > 0.0005 || (self.hov_t - self.hov_drawn_t).abs() > 0.0005
+        self.anims.is_animating(AnimKey::Hover)
+            || (self.anims.value(AnimKey::Hover) - self.hov_drawn_t).abs() > 0.0005
+    }
+
+    /// 悬停高亮补间最早到期前还需等待的时长；None 表示当前没有在跑的补间。
+    /// 主循环空闲/暂停等待时用它收紧唤醒时刻，避免睡过头拖慢淡出收尾。
+    pub fn anim_wait(&self) -> Option<std::time::Duration> {
+        self.anims.next_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()))
     }
 
     fn hit_under(&self, model: &UiModel, cw: f32, ch: f32, mx: f32, my: f32) -> UiHit {
@@ -12360,7 +12487,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         if model.live_room.open {
             return;
         }
-        let t = self.hov_t.clamp(0.0, 1.0);
+        let t = self.anims.value(AnimKey::Hover).clamp(0.0, 1.0);
         if t <= 0.003 || model.login_modal || model.help_open || model.share_open || model.ctx_menu.is_some() {
             return;
         }
@@ -12375,111 +12502,30 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         {
             return;
         }
-        let l = controls_layout(cw, ch, full, comments_open, model.quality, model.speed);
-        let r: Option<(f32, f32, f32, f32, f32)> = match self.hov_hit {
-            UiHit::PlayPause => Some((l.play.0, l.play.1, l.play.2, l.play.3, 8.0)),
-            UiHit::DanmakuToggle => Some((l.danmaku_toggle.0, l.bar_y + 6.0, 34.0, 36.0, 8.0)),
-            UiHit::DanmakuSetting => Some((l.danmaku_toggle.0 + 34.0, l.bar_y + 6.0, 34.0, 36.0, 8.0)),
-            UiHit::DanmakuInput => Some((l.input.0, l.input.1, l.input.2, l.input.3, 16.0)),
-            UiHit::DanmakuSend => Some((l.send.0, l.send.1, l.send.2, l.send.3, 15.0)),
-            UiHit::AutoNext => Some((l.auto.0, l.auto.1, l.auto.2, l.auto.3, 8.0)),
-            UiHit::ClearScreen => Some((l.clear.0, l.clear.1, l.clear.2, l.clear.3, 8.0)),
-            UiHit::Smart => Some((l.smart.0, l.smart.1, l.smart.2, l.smart.3, 8.0)),
-            UiHit::Speed => Some((l.speed.0, l.speed.1, l.speed.2, l.speed.3, 8.0)),
-            UiHit::Quality => Some((l.qual.0 - 4.0, l.qual.1 - 4.0, l.qual.2 + 8.0, l.qual.3 + 8.0, 8.0)),
-            UiHit::Fullscreen => {
-                if full && fullscreen_exit_top_hover(model.mouse) {
-                    None
-                } else {
-                    Some((l.fs.0 - 2.0, l.fs.1 - 2.0, l.fs.2 + 4.0, l.fs.3 + 4.0, 8.0))
-                }
-            }
-            UiHit::VolumeIcon => Some((l.vol.0 - 2.0, l.vol.1 - 2.0, l.vol.2 + 4.0, l.vol.3 + 4.0, 8.0)),
-            UiHit::Pip => Some((l.pip.0 - 2.0, l.pip.1 - 2.0, l.pip.2 + 4.0, l.pip.3 + 4.0, 8.0)),
-            UiHit::Settings => {
-                let r0 = settings_icon_rect(ch);
-                Some((r0.0 - 2.0, r0.1 - 2.0, r0.2 + 4.0, r0.3 + 4.0, 8.0))
-            }
-            UiHit::HelpIcon => {
-                let r0 = help_icon_rect(ch);
-                Some((r0.0 - 2.0, r0.1 - 2.0, r0.2 + 4.0, r0.3 + 4.0, 8.0))
-            }
-            UiHit::Nav(i) => {
-                let r0 = nav_item_rect(i);
-                Some((r0.0, r0.1, r0.2, r0.3, 10.0))
-            }
-            UiHit::TopIcon(i) => {
-                let r0 = top_icon_rect(cw, i, model.logged_in);
-                Some((r0.0, r0.1, r0.2, r0.3, 10.0))
-            }
-            UiHit::PickTab(i) => pick_tab_rects(cw, ch, full, comments_open).get(i).map(|r0| (r0.0, r0.1, r0.2, r0.3, 8.0)),
-            UiHit::WinMin => {
-                let r0 = win_btn_rect(cw, 0);
-                Some((r0.0, r0.1, r0.2, r0.3, 6.0))
-            }
-            UiHit::WinMax => {
-                let r0 = win_btn_rect(cw, 1);
-                Some((r0.0, r0.1, r0.2, r0.3, 6.0))
-            }
-            UiHit::WinClose => {
-                let r0 = win_btn_rect(cw, 2);
-                Some((r0.0, r0.1, r0.2, r0.3, 0.0))
-            }
-            UiHit::Like | UiHit::CommentIcon | UiHit::Collect | UiHit::Share | UiHit::More => {
-                if !model.has_video {
-                    None
-                } else {
-                    let imode = model.image_post.is_some();
-                    let rail = if imode {
-                        image_rail_layout(cw, ch, full, comments_open, model.rail_item_level)
-                    } else {
-                        rail_layout(cw, ch, full, comments_open, model.rail_item_level)
-                    };
-                    let zones = rail_action_rects(&rail, imode);
-                    let hr = zones.iter().find(|(h, _)| *h == self.hov_hit).map(|(_, rc)| *rc);
-                    hr.map(|r0| {
-                        // hover 外框只包住图标及数字周围紧凑一圈，视觉轻巧且仍不越界侵入相邻槽位
-                        let (zx, zy, zw, zh) = r0;
-                        let hh = (zh - 6.0).max(28.0).min(56.0);
-                        let cy_mid = zy + zh * 0.5;
-                        ((zx - 1.0).max(r0.0), cy_mid - hh * 0.5, (zw + 2.0), hh, 14.0)
-                    })
-                }
-            }
-            UiHit::AuthorHome => {
-                if !model.has_video {
-                    None
-                } else {
-                    let rs = rail_item_scale_factor(model.rail_item_level);
-                    let rail = if model.image_post.is_some() {
-                        image_rail_layout(cw, ch, full, comments_open, model.rail_item_level)
-                    } else {
-                        rail_layout(cw, ch, full, comments_open, model.rail_item_level)
-                    };
-                    let rr = 25.0 * rs;
-                    Some((rail.avatar.0 - rr, rail.avatar.1 - rr, rr * 2.0, rr * 2.0, rr))
-                }
-            }
-            UiHit::Follow => {
-                if !model.has_video {
-                    None
-                } else {
-                    let imode = model.image_post.is_some();
-                    let rail = if imode {
-                        image_rail_layout(cw, ch, full, comments_open, model.rail_item_level)
-                    } else {
-                        rail_layout(cw, ch, full, comments_open, model.rail_item_level)
-                    };
-                    let (fx, fy, fr) = rail_follow_badge(&rail, false);
-                    Some((fx - fr, fy - fr, fr * 2.0, fr * 2.0, fr))
-                }
-            }
-            UiHit::RailPrev | UiHit::RailNext => nav_capsule_rects(cw, ch, full, comments_open, model.image_post.is_some(), model.rail_item_level).and_then(|(up, down)| {
-                let r0 = if self.hov_hit == UiHit::RailPrev { up } else { down };
-                Some((r0.0, r0.1, r0.2, r0.3, r0.2 * 0.5))
-            }),
-            _ => None,
-        };
+        // 命中 / 悬停共用同一张播放页骨架元素表（控制条、右 rail、胶囊、顶栏与窗口按钮的高亮盒都只在表里写一次）。
+        let table = player_chrome_hits(&ChromeHits {
+            cw,
+            ch,
+            fullscreen: full,
+            comments_open,
+            immersive: model.immersive,
+            show_controls: model.show_controls,
+            quality: model.quality,
+            speed: model.speed,
+            volume_open: model.volume_t > 0.02 || model.live_room.vol_t > 0.02,
+            has_video: model.has_video,
+            image_post: model.image_post.is_some(),
+            image_count: model.image_post.map(|p| p.count).unwrap_or(0),
+            clear_screen: model.clear_screen,
+            mini: model.mini,
+            rail_item_level: model.rail_item_level,
+            mine_open: model.mine_open,
+            collection: model.collection,
+            overlay_none: matches!(overlay_kind(&model.overlay), OverlayKind::None),
+            logged_in: model.logged_in,
+            mouse: model.mouse,
+        });
+        let r = table.hover_of(self.hov_hit);
         if let Some((x, y, w, h, rad)) = r {
             let close = self.hov_hit == UiHit::WinClose;
             let a = if close { 0.35 } else { 0.16 } * t;
@@ -12495,7 +12541,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
         }
         // 1.0.18: lightweight tooltip bubbles for common icon controls after hover settles.
-        if self.hov_t >= 0.985 && self.hov_target > 0.5 && !model.mouse.is_none() {
+        if self.anims.value(AnimKey::Hover) >= 0.985 && self.anims.target(AnimKey::Hover) > 0.5 && !model.mouse.is_none() {
             let label: Option<String> = match self.hov_hit {
                 UiHit::PlayPause => Some(if model.paused || model.ended { "播放" } else { "暂停" }.to_string()),
                 UiHit::DanmakuToggle => Some(if model.danmaku_on { "关闭弹幕" } else { "开启弹幕" }.to_string()),
@@ -19152,7 +19198,7 @@ impl Ui {
 
     /// D17+：图文作品左右翻页圆钮（参考 2026-12-24 录屏）。
     /// 固定悬浮在舞台两侧中部：普通态半透明黑圆底 + 细白描边 + 半透明白 chevron；
-    /// hover 时圆底加深、chevron 提亮到近白（用 hov_t 平滑过渡，由 hover_painted 驱动动画）。
+    /// hover 时圆底加深、chevron 提亮到近白（用 AnimKey::Hover 平滑过渡，由 hover_painted 驱动动画）。
     unsafe fn draw_image_arrows(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
         let Some(ip) = model.image_post else { return };
         if ip.count <= 1 || model.clear_screen || model.mini {
@@ -19162,7 +19208,7 @@ impl Ui {
         let s = r / IMG_ARROW_R;
         let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
         for (hit, cx, cy, dir) in [(UiHit::ImgPrev, lx, ly, -1.0f32), (UiHit::ImgNext, rx, ry, 1.0f32)] {
-            let hov = if self.hov_hit == hit { self.hov_t.clamp(0.0, 1.0) } else { 0.0 };
+            let hov = if self.hov_hit == hit { self.anims.value(AnimKey::Hover).clamp(0.0, 1.0) } else { 0.0 };
             // 圆底：rgba(0,0,0,0.26) → hover 0.42；描边：白 0.14 → 0.24
             self.fill_circle(cx, cy, r, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.26 + 0.16 * hov));
             self.stroke_circle(cx, cy, r - 0.5 * s, 1.0 * s, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14 + 0.10 * hov));
@@ -22438,4 +22484,117 @@ mod reply_vol_unit_tests {
         }
     }
 
+}
+
+
+#[cfg(test)]
+mod player_chrome_hits_tests {
+    use super::*;
+
+    fn base_args<'a>() -> ChromeHits<'a> {
+        ChromeHits {
+            cw: 1600.0,
+            ch: 900.0,
+            fullscreen: false,
+            comments_open: false,
+            immersive: false,
+            show_controls: true,
+            quality: "智能",
+            speed: "1.0x",
+            volume_open: false,
+            has_video: true,
+            image_post: false,
+            image_count: 0,
+            clear_screen: false,
+            mini: false,
+            rail_item_level: 1,
+            mine_open: false,
+            collection: "",
+            overlay_none: true,
+            logged_in: true,
+            mouse: None,
+        }
+    }
+
+    #[test]
+    fn hit_table_and_hover_share_one_geometry() {
+        let old = immersive_layout_ctx();
+        set_immersive_layout(false);
+        let a = base_args();
+        let t = player_chrome_hits(&a);
+        let l = controls_layout(a.cw, a.ch, a.fullscreen, a.comments_open, a.quality, a.speed);
+        // 控制条：命中中心点与悬停高亮盒来自同一张表
+        assert_eq!(t.first_hit(l.play.0 + l.play.2 * 0.5, l.play.1 + l.play.3 * 0.5), Some(UiHit::PlayPause));
+        assert_eq!(t.hover_of(UiHit::PlayPause), Some((l.play.0, l.play.1, l.play.2, l.play.3, 8.0)));
+        // 弹幕按钮分界：x == 左缘+34 属于「弹幕设置」，再往左 1px 属于开关
+        let dt = l.danmaku_toggle;
+        let cy = dt.1 + dt.3 * 0.5;
+        assert_eq!(t.first_hit(dt.0 + 34.0, cy), Some(UiHit::DanmakuSetting));
+        assert_eq!(t.first_hit(dt.0 + 33.0, cy), Some(UiHit::DanmakuToggle));
+        assert_eq!(t.first_hit(dt.0 + dt.2 - 1.0, cy), Some(UiHit::DanmakuSetting));
+        assert_eq!(t.hover_of(UiHit::DanmakuToggle), Some((dt.0, l.bar_y + 6.0, 34.0, 36.0, 8.0)));
+        assert_eq!(t.hover_of(UiHit::DanmakuSetting), Some((dt.0 + 34.0, l.bar_y + 6.0, 34.0, 36.0, 8.0)));
+        // 清晰度按钮：命中为 l.qual 本体，高亮外扩 4px
+        assert_eq!(t.first_hit(l.qual.0 + 5.0, l.qual.1 + 5.0), Some(UiHit::Quality));
+        assert_eq!(t.hover_of(UiHit::Quality), Some((l.qual.0 - 4.0, l.qual.1 - 4.0, l.qual.2 + 8.0, l.qual.3 + 8.0, 8.0)));
+        // 常规布局：Settings 的高亮盒是顶栏齿轮
+        let s0 = settings_icon_rect(a.ch);
+        assert_eq!(t.hover_of(UiHit::Settings), Some((s0.0 - 2.0, s0.1 - 2.0, s0.2 + 4.0, s0.3 + 4.0, 8.0)));
+        // 右 rail：槽位命中与高亮盒同源
+        let rail = rail_layout(a.cw, a.ch, a.fullscreen, a.comments_open, a.rail_item_level);
+        let zones = rail_action_rects(&rail, false);
+        for (h, rc) in zones.iter() {
+            let (x, y, w, hh) = *rc;
+            assert_eq!(t.first_hit(x + w * 0.5, y + hh * 0.5), Some(*h), "rail slot {:?} 中心应命中自身", h);
+            let hov = t.hover_of(*h).expect("rail 槽位应有悬停盒");
+            assert_eq!(hov.0, x);
+            assert_eq!(hov.2, w + 2.0);
+        }
+        // 头像圆命中 + 关注徽标圆命中（先于槽位）
+        let (bcx, bcy, fr) = rail_follow_badge(&rail, false);
+        let _ = fr;
+        assert_eq!(t.first_hit(bcx, bcy + 1.0), Some(UiHit::Follow));
+        assert_eq!(t.first_hit(rail.avatar.0, rail.avatar.1), Some(UiHit::AuthorHome));
+        // 窗口按钮只登记悬停高亮，不抢占命中
+        let w = win_btn_rect(a.cw, 0);
+        assert_eq!(t.first_hit(w.0 + w.2 * 0.5, w.1 + w.3 * 0.5), None);
+        assert_eq!(t.hover_of(UiHit::WinMin), Some((w.0, w.1, w.2, w.3, 6.0)));
+        set_immersive_layout(old);
+    }
+
+    #[test]
+    fn immersive_settings_hover_stays_on_control_bar_button() {
+        let old = immersive_layout_ctx();
+        set_immersive_layout(true);
+        let mut a = base_args();
+        a.immersive = true;
+        let t = player_chrome_hits(&a);
+        let l = controls_layout(a.cw, a.ch, a.fullscreen, a.comments_open, a.quality, a.speed);
+        assert_eq!(t.first_hit(l.qual.0 + 5.0, l.qual.1 + 5.0), Some(UiHit::Settings));
+        assert_eq!(t.hover_of(UiHit::Settings), Some((l.qual.0 - 4.0, l.qual.1 - 4.0, l.qual.2 + 8.0, l.qual.3 + 8.0, 8.0)));
+        set_immersive_layout(old);
+    }
+
+    #[test]
+    fn image_post_controls_hover_matches_image_layout() {
+        let old = immersive_layout_ctx();
+        set_immersive_layout(false);
+        let mut a = base_args();
+        a.image_post = true;
+        a.image_count = 3;
+        let t = player_chrome_hits(&a);
+        let il = image_controls_layout(a.cw, a.ch, a.fullscreen, a.comments_open);
+        let cx = il.order.0 + il.order.2 * 0.5;
+        let cy = il.order.1 + il.order.3 * 0.5;
+        assert_eq!(t.first_hit(cx, cy), Some(UiHit::AutoNext));
+        assert_eq!(t.hover_of(UiHit::AutoNext), Some((il.order.0, il.order.1, il.order.2, il.order.3, 8.0)));
+        let ccx = il.clear.0 + il.clear.2 * 0.5;
+        assert_eq!(t.first_hit(ccx, cy), Some(UiHit::ClearScreen));
+        assert_eq!(t.hover_of(UiHit::ClearScreen), Some((il.clear.0, il.clear.1, il.clear.2, il.clear.3, 8.0)));
+        // 图文翻页圆钮
+        let (lp, rp) = image_arrows_rects(a.cw, a.ch, a.fullscreen, a.comments_open);
+        assert_eq!(t.first_hit(lp.0 + lp.2 * 0.5, lp.1 + lp.3 * 0.5), Some(UiHit::ImgPrev));
+        assert_eq!(t.first_hit(rp.0 + rp.2 * 0.5, rp.1 + rp.3 * 0.5), Some(UiHit::ImgNext));
+        set_immersive_layout(old);
+    }
 }

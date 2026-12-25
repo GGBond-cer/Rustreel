@@ -12,6 +12,7 @@
 //!   F/F11 fullscreen, Esc leave fullscreen, Up/Down/PgUp/PgDn + wheel switch video,
 //!   A toggle auto-next (default on), R retry feed/playback error.
 
+use crate::anim::{AnimKey, AnimStore};
 use crate::audio::AudioEngine;
 use crate::feed;
 use crate::ffi::*;
@@ -1996,6 +1997,8 @@ struct SearchUserHomeState {
     aweme_count: u64,
     profile_loading: bool,
     scroll: f32,
+    /// 作品网格滚轮平滑目标（`scroll` 每帧按评论区的指数逼近向其收口）。
+    scroll_target: f32,
 }
 
 /// 直播广场悬停预览（鼠标在卡片上停留 1.5s 后静音播放该直播间画面，移开/滚动即停）。
@@ -4295,7 +4298,6 @@ struct LoginUi {
     user_uid: String,
     cookies: Vec<(String, String)>,
     modal: bool,
-    account_menu: bool,
     status: String,
     status_bad: bool,
     web: Option<crate::weblogin::WebLogin>,
@@ -4345,7 +4347,6 @@ impl Default for LoginUi {
             user_uid: String::new(),
             cookies: Vec::new(),
             modal: false,
-            account_menu: false,
             status: String::new(),
             status_bad: false,
             web: None,
@@ -4530,10 +4531,11 @@ struct FollowPageState {
     rx: Option<Receiver<Result<crate::live::FollowingPage, String>>>,
     /// 列表栏滚动（正在直播 + 我的关注 共用一个滚动区）
     scroll: f32,
+    /// 列表栏滚轮平滑目标（`scroll` 每帧按评论区的指数逼近向其收口）。
+    scroll_target: f32,
     /// 内容区视频网格滚动
     grid_scroll: f32,
     query: String,
-    query_focus: bool,
     query_sel_all: bool,
     /// 综合排序（false）/ 直播优先（true）
     live_first: bool,
@@ -4613,9 +4615,7 @@ struct LiveRoomState {
     /// 右下「礼」礼物特效开关（仅界面状态，对齐官方控制行）
     gift_fx: bool,
     input: String,
-    input_focus: bool,
     input_sel_all: bool,
-    share_open: bool,
     /// v1.0.85 U07e：直播间分享面板二维码（与视频分享面板同款本地 QR）
     share_qr: Option<crate::qr::QrCode>,
     connected: bool,
@@ -4656,9 +4656,7 @@ impl LiveRoomState {
             panel_tab: 0,
             gift_fx: true,
             input: String::new(),
-            input_focus: false,
             input_sel_all: false,
-            share_open: false,
             share_qr: None,
             connected: false,
             ui_dirty_pending: false,
@@ -4746,6 +4744,8 @@ struct MineState {
     loading_more: bool,
     error: Option<String>,
     scroll: f32,
+    /// 滚轮平滑目标（`scroll` 每帧按评论区的指数逼近向其收口）。
+    scroll_target: f32,
     rx: Option<Receiver<Result<(Vec<Value>, i64, bool), String>>>,
     req_id: u64,
     /// Set when a video was opened from the "我的" list; Esc reopens the list.
@@ -4757,7 +4757,6 @@ struct MineState {
     profile_loading: bool,
     profile_rx: Option<Receiver<Result<feed::SelfProfile, String>>>,
     search: String,
-    search_focus: bool,
     search_sel_all: bool,
     /// 二级分类：0 用户 / 1 视频（默认） / 2 影综 / 3 直播
     subtab: u8,
@@ -4786,6 +4785,7 @@ impl Default for MineState {
             loading_more: false,
             error: None,
             scroll: 0.0,
+            scroll_target: 0.0,
             rx: None,
             req_id: 0,
             return_pending: false,
@@ -4794,7 +4794,6 @@ impl Default for MineState {
             profile_loading: false,
             profile_rx: None,
             search: String::new(),
-            search_focus: false,
             search_sel_all: false,
             subtab: 1,
             sort_mode: 0,
@@ -4897,6 +4896,25 @@ fn next_reply_cursor(req_cursor: u64, page_cursor: u64, page_raw_len: usize, has
     }
 }
 
+/// 轻量浮层（下拉菜单 / 弹出面板 / 抽屉）：由 `Shell::overlays` 栈统一管理开合顺序。
+/// 浮层本体状态（菜单坐标、选项列表等）仍各自保存在 Shell 字段里，这里只记录“哪些开着、谁在最上面”。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Overlay {
+    ContextMenu,
+    Share,
+    LiveShare,
+    Report,
+    QualityMenu,
+    LiveQualityMenu,
+    AccountMenu,
+    DmMenu,
+    SearchDrawer,
+    SearchFilter,
+    CommentSortMenu,
+    CommentEmoji,
+    CommentMention,
+}
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -4975,6 +4993,8 @@ struct Shell {
     panel_loading: bool,
     panel_error: Option<String>,
     panel_scroll: f32,
+    /// 消息列表 / 通知面板滚轮平滑目标（`panel_scroll` 每帧向它指数逼近，收敛即停）。
+    panel_scroll_target: f32,
     // ---- U06 私信聊天 ----
     im_view: u8, // 0=会话列表 1=聊天页
     im_tab: u8,  // 0=聊天 1=公告 2=收藏 3=设置
@@ -4987,16 +5007,18 @@ struct Shell {
     im_loading_more: bool,
     im_error: Option<String>,
     im_scroll: f32,
+    /// 私信聊天滚轮平滑目标（`im_scroll` 每帧向它指数逼近，收敛即停）。
+    im_scroll_target: f32,
     im_input: String,
     im_input_sel_all: bool,
-    im_input_focus: bool,
     im_search: String,
-    im_search_focus: bool,
     im_search_sel_all: bool,
     im_sending: bool,
     im_muted: bool,
     im_pinned: bool,
     im_setting_scroll: f32,
+    /// 群设置滚轮平滑目标（`im_setting_scroll` 每帧向它指数逼近，收敛即停）。
+    im_setting_scroll_target: f32,
     im_opened_at: Option<Instant>,
     im_img_tick: Option<Instant>,
     im_history_rx: Option<(String, Receiver<Result<feed::ImHistoryPage, String>>)>,
@@ -5008,6 +5030,8 @@ struct Shell {
     im_emoji_loading: bool,
     im_emoji_error: Option<String>,
     im_emoji_scroll: f32,
+    /// 表情面板滚轮平滑目标（`im_emoji_scroll` 每帧向它指数逼近，收敛即停）。
+    im_emoji_scroll_target: f32,
     im_emojis_rx: Option<Receiver<Result<Vec<feed::ImEmoji>, String>>>,
     unread_notices: u32,
     unread_rx: Option<Receiver<Result<u32, String>>>,
@@ -5020,7 +5044,6 @@ struct Shell {
     pick_tab: usize,
     pending_actions: Vec<PendingAction>,
     search_text: String,
-    search_focus: bool,
     search_sel_all: bool,
     search_sugs: Vec<String>,
     search_sugs_kw: String,
@@ -5061,6 +5084,8 @@ struct Shell {
     /// 不再把个人作品插进主界面推荐队列。仅搜索/精选详情走 browse_detail 原有逻辑。
     author_detail_home: Option<(Vec<VideoItem>, std::collections::HashSet<String>, Option<usize>)>,
     browse_scroll: f32,
+    /// 推荐 / 浏览页滚轮平滑目标（`browse_scroll` 每帧向它指数逼近，收敛即停）。
+    browse_scroll_target: f32,
     browse_single: bool,
     /// 直播广场（「直播」tab = BROWSE_LIVE）：顶部频道 tab / 「更多直播」子标签（0=全部）。
     live_chan: usize,
@@ -5074,7 +5099,6 @@ struct Shell {
     /// 直播广场悬停预览：正在预览的卡片（hit 下标 / videos 池下标 / 封面矩形：逻辑窗口坐标，已扣滚动）。
     plaza_preview: Option<PlazaPreview>,
     search_tab: u8,
-    search_filter_open: bool,
     search_chips: Vec<String>,
     search_chip_active: usize,
     search_back: Option<(feed::FeedSource, usize)>,
@@ -5087,7 +5111,6 @@ struct Shell {
     download_rx: Option<Receiver<Result<String, String>>>,
     /// 下载画质模式：0=跟随当前播放（默认） 1=最高画质 2=最低画质（prefs 持久化）
     download_quality: u8,
-    report_open: bool,
     report_reason: usize,
     related_rx: Option<(String, Receiver<Result<Vec<Value>, String>>)>,
     watch_later_rx: Option<(String, Receiver<Result<Value, String>>)>,
@@ -5103,10 +5126,6 @@ struct Shell {
     settings_open: bool,
     /// 1.0.34：沉浸页左上返回箭头打开的导航抽屉
     nav_drawer_open: bool,
-    /// D9：搜索页左上「侧栏」按钮打开的左导航抽屉
-    search_drawer_open: bool,
-    /// D9：搜索页抽屉动画进度 0..1（220ms 线性推进，绘制/命中共用 ease-out-cubic 位移）
-    search_drawer_anim_t: f32,
     perf_hud_on: bool,
     hud: ui::PerfHudUi,
     /// 拖动性能监测小窗时的抓取偏移（鼠标 - 小窗左上角），松手后清空
@@ -5181,7 +5200,6 @@ struct Shell {
     /// 转场/切换后的稳定观察期内不把过渡掉帧/欠载计入 HUD（累计计数仍保留）。
     hud_settle_until: Option<Instant>,
     comment_input: String,
-    comment_input_focus: bool,
     comment_sel_all: bool,
     comment_reply_cid: String,
     comment_reply_sub_cid: String,
@@ -5241,9 +5259,7 @@ struct Shell {
     danmaku_opacity: f32,
     danmaku_area: u8,
     danmaku_scale: u8,
-    dm_menu_open: bool,
     dm_input: String,
-    dm_input_focus: bool,
     dm_sel_all: bool,
     toast: Option<(String, Instant)>,
     mouse: Option<(f32, f32)>,
@@ -5261,7 +5277,6 @@ struct Shell {
     comments_error: Option<String>,
     comments_scroll: f32,
     comments_scroll_target: f32,
-    comments_anim_t: f32,
     /// 1.0.70: 评论区左缘拖拽拉伸状态（Some(鼠标相对面板左缘的偏移)）。
     comment_resize_drag: Option<f32>,
     /// 直播间右侧评论侧栏左缘拖拽拉伸状态（Some(鼠标相对侧栏左缘的偏移)）。
@@ -5326,16 +5341,11 @@ struct Shell {
     comment_search_kw: String,
     comment_kw_rx: Option<(String, Receiver<Result<Vec<String>, String>>)>,
     comment_kw_for: Option<String>,
-    comment_emoji_open: bool,
-    /// v1.0.72 U04：评论 @ 好友选择层（familiar/atlist 候选 + 已选 mention）。
-    comment_mention_open: bool,
     comment_at_users: Vec<Value>,
     comment_at_rx: Option<Receiver<Result<Vec<Value>, String>>>,
     comment_at_for: Option<String>,
     comment_at_loading: bool,
     comment_mentions: Vec<MentionSel>,
-    /// v1.0.72 U07d：直播间清晰度下拉是否展开。
-    live_quality_menu_open: bool,
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏）当前是否显示：
     /// 对齐官方「无操作约 6 秒淡出、移动鼠标重现」，由 tick_anims 按 last_activity 维护。
     live_ctl_show: bool,
@@ -5345,6 +5355,8 @@ struct Shell {
     live_chat_font: u8,
     /// 直播间评论区聊天流滚动：内容顶部偏移（像素；仅 live_chat_follow=false 时生效）。
     live_chat_scroll: f32,
+    /// 直播间评论区聊天流滚轮平滑目标（`live_chat_scroll` 每帧向它指数逼近，收敛即停）。
+    live_chat_scroll_target: f32,
     /// 直播间评论区聊天流是否贴底跟随最新消息（默认 true；上滚阅读旧评论后置 false）。
     live_chat_follow: bool,
     /// 拖动评论区滚动条时，指针相对滑块顶部的抓取偏移（像素）。
@@ -5360,12 +5372,16 @@ struct Shell {
     search_users_for: String,
     search_users_error: Option<String>,
     search_users_scroll: f32,
+    /// 搜索「用户」页签滚轮平滑目标（`search_users_scroll` 每帧向它指数逼近，收敛即停）。
+    search_users_scroll_target: f32,
     /// 搜索「直播」页签独立结果与分页状态（不进主播放 videos，不抢占当前 feed_source）。
     search_live_videos: Vec<VideoItem>,
     search_live_loading: bool,
     search_live_has_more: bool,
     search_live_error: Option<String>,
     search_live_scroll: f32,
+    /// 搜索「直播」页签滚轮平滑目标（`search_live_scroll` 每帧向它指数逼近，收敛即停）。
+    search_live_scroll_target: f32,
     search_live_offset: i64,
     search_live_for: String,
     search_live_sid: String,
@@ -5377,8 +5393,6 @@ struct Shell {
     mix: Option<MixState>,
     /// 评论排序：0 热门 / 1 最新回复 / 2 发布时间
     comment_sort: u8,
-    /// 评论排序下拉框是否展开
-    comment_sort_menu_open: bool,
     comment_order: Vec<String>,
     author_works: Vec<ui::MineItemUi>,
     author_works_items: Vec<VideoItem>,
@@ -5388,6 +5402,8 @@ struct Shell {
     author_works_loading: bool,
     author_works_error: Option<String>,
     author_works_scroll: f32,
+    /// 作者作品网格（搜索用户主页 / TA 的作品页签）滚轮平滑目标，每帧向它指数逼近。
+    author_works_scroll_target: f32,
     author_works_rx: Option<Receiver<Result<(Vec<Value>, i64, bool), String>>>,
     /// 1:1 复刻：TA 的作品作者头部（昵称 / 粉丝 / 获赞），取自作者作品接口的 author 字段。
     author_info_nick: String,
@@ -5452,6 +5468,8 @@ struct Shell {
     follow_live_items: Vec<VideoItem>,
     follow_live_rx: Option<Receiver<Result<Vec<feed::FollowLiveEntry>, String>>>,
     follow_live_scroll: f32,
+    /// 关注直播浮层滚轮平滑目标（`follow_live_scroll` 每帧向它指数逼近，收敛即停）。
+    follow_live_scroll_target: f32,
     follow_live_latched: bool,
     base_ui_scale: f32,
     last_ime_seq: u64,
@@ -5461,12 +5479,14 @@ struct Shell {
     caret_edit_at: Instant,
     last_caret_on: bool,
     last_focus_field: Option<ui::InputFieldId>,
+    /// 当前持有键盘焦点的输入框（单值：任何时刻最多一个输入框接收字符与编辑键）。
+    focus: Option<ui::InputFieldId>,
     follow_live_last_at: Option<Instant>,
     follow_live_error_at: Option<Instant>,
     title_expanded: bool,
     title_expanded_for: Option<String>,
-    volume_hover_t: f32,
-    controls_anim_t: f32,
+    /// 补间存储：评论抽屉 / 搜索页抽屉 / 音量浮层 / 控制条显隐（目标与时长在 tick_anims 里设置）
+    anims: AnimStore,
 
     // switching animation (slide)
     slide: Option<SlideAnim>,
@@ -5577,6 +5597,8 @@ struct Shell {
     settings_tab: u8,
     /// 设置内容区垂直滚动偏移
     settings_scroll: f32,
+    /// 设置内容区滚轮平滑目标（`settings_scroll` 每帧向它指数逼近，收敛即停）。
+    settings_scroll_target: f32,
     /// 确认弹窗状态（清理全部 / 单项 / 搜索历史 / 举报记录）
     settings_confirm: Option<SettingsConfirm>,
     /// 设置中心用的缓存快照（打开设置/切到存储 Tab/清理后重扫）
@@ -5617,6 +5639,8 @@ struct Shell {
     upd_notes_body: String,
     upd_notes_loading: bool,
     upd_notes_scroll: f32,
+    /// 更新说明面板滚轮平滑目标（`upd_notes_scroll` 每帧向它指数逼近，收敛即停）。
+    upd_notes_scroll_target: f32,
     /// 已加载过的版本更新说明缓存：(version_text, body)
     upd_notes_cache: Vec<(String, String)>,
     /// 启动时检测到的旧版本号（上次运行版本 ≠ 当前版本 = 刚更新过）
@@ -5679,7 +5703,6 @@ struct Shell {
     max_panel_hz: f32,
     /// v1.0.94：当前档位基准的来源：`measured` / `max_panel` / `window_panel`。
     pacing_base_src: &'static str,
-    quality_menu_open: bool,
     /// 1.0.10: 画质偏好。None = 智能（自动选当前视频最高画质），Some(cat) = 固定档位。
     quality_pref: Option<String>,
     play_speed: f32,
@@ -5777,7 +5800,8 @@ struct Shell {
     t_start: Instant,
     // M8
     context_menu: Option<(f32, f32)>,
-    share_open: bool,
+    /// 轻量浮层栈：打开即压栈顶（重复打开会提到栈顶）；Esc / 点击外部从栈顶弹出。
+    overlays: Vec<Overlay>,
     share_qr: Option<crate::qr::QrCode>,
     mine: MineState,
     follow_page: FollowPageState,
@@ -5936,6 +5960,21 @@ fn ease_out_cubic(t: f32) -> f32 {
     1.0 - (1.0 - t).powi(3)
 }
 
+/// 滚轮平滑：与评论区同一套指数逼近（k = min(dt*14, 1)，0.3px 内收口）。
+/// 返回 true 表示本帧位置有变化（调用方置 ui_dirty）；收口后返回 false，静止时不空转重绘。
+fn smooth_scroll_step(cur: &mut f32, target: f32, dt: f32) -> bool {
+    if (*cur - target).abs() > 0.3 {
+        let k = (dt * 14.0).min(1.0);
+        *cur += (target - *cur) * k;
+        true
+    } else if *cur != target {
+        *cur = target;
+        true
+    } else {
+        false
+    }
+}
+
 fn rel_time(ts: i64) -> String {
     if ts <= 0 {
         return String::new();
@@ -5996,7 +6035,7 @@ impl Shell {
     /// 转场期间 UI 叠加层与新画面同步位移（幅度同新画面起始下移量），随 ease-out 归位。
     fn current_slide_dy(&self) -> f32 {
         let (cw, ch) = self.logical_size();
-        let comments_vis = self.comments_open || self.comments_anim_t > 0.001;
+        let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
         let sh = if self.stage_full() {
             ui::stage_rect(cw, ch, true, comments_vis).3
         } else {
@@ -6112,6 +6151,33 @@ fn note_video_presented(&mut self, now: Instant) {
         }
         p.last_anim = Some(now);
         p.anim_frames += 1;
+    }
+
+    /// 是否仍有滚轮平滑滚动未收口（0.3px 阈值与 `smooth_scroll_step` 一致）。
+    /// 播放态据此决定本帧是否记为动画帧；收口后为 false，静止不空转。
+    fn smooth_scroll_active(&self) -> bool {
+        (self.comments_scroll - self.comments_scroll_target).abs() > 0.3
+            || (self.browse_scroll - self.browse_scroll_target).abs() > 0.3
+            || (self.search_users_scroll - self.search_users_scroll_target).abs() > 0.3
+            || (self.search_live_scroll - self.search_live_scroll_target).abs() > 0.3
+            || self
+                .search_user_home
+                .as_ref()
+                .map(|h| (h.scroll - h.scroll_target).abs() > 0.3)
+                .unwrap_or(false)
+            || (self.author_works_scroll - self.author_works_scroll_target).abs() > 0.3
+            || (self.settings_scroll - self.settings_scroll_target).abs() > 0.3
+            || (self.upd_notes_scroll - self.upd_notes_scroll_target).abs() > 0.3
+            || (self.panel_scroll - self.panel_scroll_target).abs() > 0.3
+            || (self.im_scroll - self.im_scroll_target).abs() > 0.3
+            || (self.im_emoji_scroll - self.im_emoji_scroll_target).abs() > 0.3
+            || (self.im_setting_scroll - self.im_setting_scroll_target).abs() > 0.3
+            || (self.follow_page.scroll - self.follow_page.scroll_target).abs() > 0.3
+            || (self.follow_live_scroll - self.follow_live_scroll_target).abs() > 0.3
+            || (self.mine.scroll - self.mine.scroll_target).abs() > 0.3
+            || (!self.live_chat_follow
+                && self.live_chat_scroll_drag.is_none()
+                && (self.live_chat_scroll - self.live_chat_scroll_target).abs() > 0.3)
     }
 
     fn mark_input_response(&mut self) {
@@ -7349,9 +7415,9 @@ fn note_video_presented(&mut self, now: Instant) {
         let alpha = x;
         let (cw, ch) = self.logical_size();
         let sc = ui::ui_scale();
-        let ct = ease_out_cubic(self.comments_anim_t);
+        let ct = ease_out_cubic(self.anims.value(AnimKey::Comments));
         ui::set_comment_t(ct);
-        let comments_vis = self.comments_open || self.comments_anim_t > 0.001;
+        let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
         let (sx, sy, sw, sh) = if self.stage_full() {
             ui::stage_rect(cw, ch, true, comments_vis)
         } else {
@@ -7503,7 +7569,7 @@ fn note_video_presented(&mut self, now: Instant) {
                         self.current = None;
                         self.pending_advance = false;
                         self.comments_open = false;
-                        self.comment_input_focus = false;
+                        self.blur(ui::InputFieldId::Comment);
                         self.comment_input.clear();
                         self.comments.clear();
                         self.comments_for = None;
@@ -7832,7 +7898,7 @@ fn request_feed_more(&mut self, force: bool) {
             self.startup_cache_ids.clear();
             self.current = None;
             self.comments_open = false;
-            self.comment_input_focus = false;
+            self.blur(ui::InputFieldId::Comment);
             self.comment_input.clear();
             self.comments.clear();
             self.comments_for = None;
@@ -7953,7 +8019,7 @@ fn request_feed_more(&mut self, force: bool) {
 
     /// 输入关键词停顿 420ms 后预取第一页综合搜索（官方输入期预热思路）：用户回车/点击时可直接命中缓存。
     fn schedule_search_prefetch(&mut self) {
-        if !self.search_focus {
+        if !self.focused(ui::InputFieldId::Search) {
             return;
         }
         if self.search_text.trim().chars().count() < 2 {
@@ -7981,7 +8047,7 @@ fn request_feed_more(&mut self, force: bool) {
             return;
         }
         self.search_prefetch_due = None;
-        if !self.search_focus || self.help_open || self.login_ui.modal || self.settings_open {
+        if !self.focused(ui::InputFieldId::Search) || self.help_open || self.login_ui.modal || self.settings_open {
             return;
         }
         // 组字进行中不预取，避免把拼音中间态当成关键词发搜索。
@@ -8053,16 +8119,16 @@ fn request_feed_more(&mut self, force: bool) {
         self.search_filter_time_val = time_val;
         let kw = self.search_query_kw();
         if self.search_tab == 0 {
-            self.browse_scroll = 0.0;
+            self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
             self.switch_feed_source(feed::FeedSource::Search(kw, feed::SEARCH_GENERAL_MODE), "search_filter");
         } else {
             self.search_sort = sort_val.min(2);
-            self.browse_scroll = 0.0;
+            self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
             let base = self.search_kw_base.trim().to_string();
             let kw_v = if base.is_empty() { kw } else { base };
             self.switch_feed_source(feed::FeedSource::Search(kw_v, self.search_sort.min(2)), "search_filter");
         }
-        self.search_filter_open = true;
+        self.push_overlay(Overlay::SearchFilter);
         self.ui_dirty = true;
         self.log_ctl(&json!({"ev":"search_filter_opt","i":i,"sort":sort_val,"time":time_val}).to_string());
     }
@@ -8099,8 +8165,8 @@ fn request_feed_more(&mut self, force: bool) {
         self.switch_reason = reason.to_string();
         // v1.0.72：切换视频后退出「我的关注」主页目标态、评论 @ 选择层与直播清晰度菜单。
         self.profile_user = None;
-        self.comment_mention_open = false;
-        self.live_quality_menu_open = false;
+        self.close_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::LiveQualityMenu);
         // v1.0.72 U09：切到属于合集的视频时，后台预取该合集剧集列表（同一合集只拉一次）。
         if let Some((mix_id, mix_name)) = self.videos.get(idx).map(|v| (v.mix_id.clone(), v.mix_name.clone())) {
             if !mix_id.is_empty() {
@@ -8378,7 +8444,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.cancel_right_hold();
         self.pending_video_click = None;
         self.flash = None;
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         self.dragging = false;
         self.drag_preview_s = None;
         self.pending_seek = None;
@@ -8423,14 +8489,14 @@ fn request_feed_more(&mut self, force: bool) {
         self.ended = false;
         self.title_expanded = false;
         self.title_expanded_for = Some(v.aweme_id.clone());
-        self.dm_input_focus = false;
+        self.blur(ui::InputFieldId::Danmaku);
         self.dm_input.clear();
         if self.danmaku_for.as_deref() != Some(v.aweme_id.as_str()) {
             self.request_danmaku_for(&v.aweme_id);
         }
         if self.comments_open && self.comments_for.as_deref() != Some(v.aweme_id.as_str()) {
             // 评论抽屉保持打开并切到当前图文作品的评论（TA的作品页签同上）。
-            self.comment_input_focus = false;
+            self.blur(ui::InputFieldId::Comment);
             self.comment_reply_cid.clear();
             self.comment_reply_sub_cid.clear();
             self.comment_reply_to.clear();
@@ -8696,7 +8762,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.flash = None;
         // The comment drawer stays open across video switches (official behaviour); install_resp
         // reloads it for the new aweme_id once the switch completes.
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         // Official client loads comments lazily: only when the comment panel is opened
         // (X shortcut / comment rail click). Eagerly fetching 20 comments + avatars on every
         // switch added background HTTP/UI work that caused steady frame gaps during fast scrolling.
@@ -9080,13 +9146,13 @@ fn request_feed_more(&mut self, force: bool) {
         self.history_report_for_current();
         if self.danmaku_for.as_deref() != Some(pend.aweme_id.as_str()) {
             // New video on stage: drop the previous clip's danmaku, fetch its own list.
-            self.dm_input_focus = false;
+            self.blur(ui::InputFieldId::Danmaku);
             self.dm_input.clear();
             self.request_danmaku_for(&pend.aweme_id);
         }
         if pend.kind == OpenKind::Switch && self.comments_open && self.comments_for.as_deref() != Some(pend.aweme_id.as_str()) {
             // Official keeps the comment drawer open and reloads it for the video now on stage.
-            self.comment_input_focus = false;
+            self.blur(ui::InputFieldId::Comment);
             self.comment_reply_cid.clear();
             self.comment_reply_sub_cid.clear();
             self.comment_reply_to.clear();
@@ -9246,7 +9312,7 @@ fn request_feed_more(&mut self, force: bool) {
         match pend.kind {
             OpenKind::Quality => {
                 crate::logln!("[quality] switch failed (kept current quality={}) err={}", self.quality_label, err);
-                self.quality_menu_open = false;
+                self.close_overlay(Overlay::QualityMenu);
                 if self.s.is_some() {
                     set_paused_audio(&self.audio, self.paused || self.ended);
                     self.last_master = None;
@@ -9514,7 +9580,7 @@ fn request_feed_more(&mut self, force: bool) {
     /// 成功回执后才上屏并清空输入；失败原样 toast + 日志（输入保留），不再出现「仅本机显示」。
     unsafe fn submit_danmaku(&mut self) {
         if !self.login_ui.logged_in || self.login_ui.expired {
-            self.dm_input_focus = false;
+            self.blur(ui::InputFieldId::Danmaku);
             self.open_login_modal();
             return;
         }
@@ -11030,14 +11096,14 @@ fn request_feed_more(&mut self, force: bool) {
             Some(p) => p,
             None => {
                 crate::logln!("[quality] option {} unavailable", cat.unwrap_or("smart"));
-                self.quality_menu_open = false;
+                self.close_overlay(Overlay::QualityMenu);
                 self.ui_dirty = true;
                 return;
             }
         };
         let prev_pref = self.quality_pref.clone();
         self.quality_pref = cat.map(|c| c.to_string());
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         self.ui_dirty = true;
         self.save_prefs();
         crate::logln!(
@@ -11088,7 +11154,7 @@ fn request_feed_more(&mut self, force: bool) {
             "[quality] switch begin idx={} aweme_id={} -> quality={} gear={} resume_s={:.3}",
             idx, v.aweme_id, canon, pick.gear, resume_us as f64 / 1e6
         );
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         self.ui_dirty = true;
         // Keep the old quality playing until the new session is opened and positioned.
         self.cancel_right_hold();
@@ -11124,7 +11190,7 @@ fn request_feed_more(&mut self, force: bool) {
 
     unsafe fn retry_action(&mut self) {
         self.feed_error = None;
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         if let Some(e) = self.play_error.take() {
             crate::logln!("[retry] play error cleared: {}", e);
             self.play_error_skip = false;
@@ -11731,35 +11797,109 @@ fn request_feed_more(&mut self, force: bool) {
         (w as f32 / s, h as f32 / s)
     }
 
-    /// 与 handle_input 字符/按键路由完全一致的聚焦输入框判定。
-    fn focused_input_field(&self) -> Option<ui::InputFieldId> {
+    /// 当前生效的焦点输入框：单值槽位再叠加模态遮挡与页面可见性校验。
+    /// UI 绘制、IME 归属、字符插入与按键路由共用这一个判定：页面/浮层关掉后焦点自动失效，不会悬空吞键。
+    fn active_focus(&self) -> Option<ui::InputFieldId> {
         if self.help_open || self.login_ui.modal || self.settings_open {
             return None;
         }
-        if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_search_focus {
-            Some(ui::InputFieldId::ImSearch)
-        } else if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_input_focus {
-            Some(ui::InputFieldId::ImInput)
-        } else if self.search_focus {
-            Some(ui::InputFieldId::Search)
-        } else if self.comment_input_focus {
-            Some(ui::InputFieldId::Comment)
-        } else if self.dm_input_focus {
-            Some(ui::InputFieldId::Danmaku)
-        } else if self.mine.open && self.mine.search_focus {
-            Some(ui::InputFieldId::MineSearch)
-        } else if self.follow_page.open && self.follow_page.query_focus {
-            Some(ui::InputFieldId::FollowSearch)
-        } else if self.live_room.as_ref().map(|l| l.input_focus).unwrap_or(false) {
-            Some(ui::InputFieldId::LiveInput)
-        } else {
-            None
+        let f = self.focus?;
+        match f {
+            ui::InputFieldId::ImSearch | ui::InputFieldId::ImInput => {
+                (self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in).then_some(f)
+            }
+            ui::InputFieldId::MineSearch => self.mine.open.then_some(f),
+            ui::InputFieldId::FollowSearch => self.follow_page.open.then_some(f),
+            ui::InputFieldId::LiveInput => self.live_room.is_some().then_some(f),
+            ui::InputFieldId::Search | ui::InputFieldId::Comment | ui::InputFieldId::Danmaku => Some(f),
         }
+    }
+
+    /// 焦点槽位是否正落在 `f` 上（裸状态，不含页面/模态校验；绘制态沿用旧的裸标记语义）。
+    #[inline]
+    fn focused(&self, f: ui::InputFieldId) -> bool {
+        self.focus == Some(f)
+    }
+
+    /// 把焦点交给 `f`（单值槽位，原焦点自动让位，不再需要逐框手动清其它 bool）。
+    #[inline]
+    fn set_focus(&mut self, f: ui::InputFieldId) {
+        self.focus = Some(f);
+    }
+
+    /// 仅当焦点正落在 `f` 上时清空；清别的输入框不影响当前焦点。
+    #[inline]
+    fn blur(&mut self, f: ui::InputFieldId) {
+        if self.focus == Some(f) {
+            self.focus = None;
+        }
+    }
+
+    // ---- 轻量浮层栈：打开压栈、Esc / 点击外部统一从栈顶弹出 ----
+
+    #[inline]
+    fn overlay_open(&self, o: Overlay) -> bool {
+        self.overlays.contains(&o)
+    }
+
+    /// 打开浮层：同一浮层不重复入栈，后打开（或再次打开）的在栈顶。
+    fn push_overlay(&mut self, o: Overlay) {
+        self.overlays.retain(|x| *x != o);
+        self.overlays.push(o);
+    }
+
+    /// 关闭指定浮层（幂等；栈里没有也安全）。
+    #[inline]
+    fn close_overlay(&mut self, o: Overlay) {
+        self.overlays.retain(|x| *x != o);
+    }
+
+    /// 切换浮层开合，返回切换后的状态（供日志 open:true/false 使用）。
+    fn toggle_overlay(&mut self, o: Overlay) -> bool {
+        if self.overlay_open(o) {
+            self.close_overlay(o);
+            false
+        } else {
+            self.push_overlay(o);
+            true
+        }
+    }
+
+    #[inline]
+    fn top_overlay(&self) -> Option<Overlay> {
+        self.overlays.last().copied()
+    }
+
+    /// Esc 统一出口：从栈顶弹出最近打开的轻量浮层并执行它的关闭副作用；返回 true 表示已消费本次 Esc。
+    fn dismiss_top_overlay(&mut self) -> bool {
+        let Some(o) = self.top_overlay() else {
+            return false;
+        };
+        match o {
+            Overlay::ContextMenu => self.close_context_menu(),
+            Overlay::Share => self.close_share_panel(),
+            Overlay::SearchDrawer => self.close_search_drawer(),
+            Overlay::LiveShare => {
+                self.close_overlay(o);
+                self.ui_dirty = true;
+                self.log_ctl("\"ev\":\"live_share\",\"open\":false");
+            }
+            Overlay::Report => {
+                self.close_overlay(o);
+                self.ui_dirty = true;
+                self.log_ctl("\"ev\":\"report_close\"");
+            }
+            other => {
+                self.close_overlay(other);
+                self.ui_dirty = true;
+            }
+        }
+        true
     }
 
     /// 同步 IMM 组字状态、焦点归属与 caret 闪烁相位；返回 (当前聚焦输入框, 组字内联输入框, caret_on)。
     fn sync_ime_ui_state(&mut self) -> (Option<ui::InputFieldId>, Option<ui::InputFieldId>, bool) {
-        let cur_field = self.focused_input_field();
+        let cur_field = self.active_focus();
         if cur_field != self.last_focus_field {
             self.last_focus_field = cur_field;
             self.caret_edit_at = Instant::now();
@@ -12144,16 +12284,16 @@ fn request_feed_more(&mut self, force: bool) {
 
     fn open_login_modal(&mut self) {
         if self.login_ui.logged_in && !self.login_ui.expired {
-            self.login_ui.account_menu = !self.login_ui.account_menu;
+            self.toggle_overlay(Overlay::AccountMenu);
             self.side_panel = ui::PANEL_NONE;
             self.ui_dirty = true;
             return;
         }
         self.login_ui.modal = true;
-        self.login_ui.account_menu = false;
+        self.close_overlay(Overlay::AccountMenu);
         self.side_panel = ui::PANEL_NONE;
-        self.context_menu = None;
-        self.share_open = false;
+        self.clear_context_menu();
+        self.close_overlay(Overlay::Share);
         self.start_login_page();
         self.log_ctl("\"ev\":\"login_modal\",\"open\":true");
     }
@@ -12169,7 +12309,7 @@ fn request_feed_more(&mut self, force: bool) {
         }
         self.login_ui.reset_qr();
         self.login_ui.modal = false;
-        self.login_ui.account_menu = false;
+        self.close_overlay(Overlay::AccountMenu);
         self.login_ui.status.clear();
         self.login_ui.status_bad = false;
         self.login_ui.guard_pending_cookies = None;
@@ -12222,7 +12362,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.login_ui.expiry_check = None;
         self.login_ui.expiry_src.clear();
         self.login_ui.reset_qr();
-        self.login_ui.account_menu = false;
+        self.close_overlay(Overlay::AccountMenu);
         self.login_ui.modal = false;
         self.side_panel = ui::PANEL_NONE;
         self.login_ui.status.clear();
@@ -12245,14 +12385,14 @@ fn request_feed_more(&mut self, force: bool) {
         self.chats_rx = None;
         self.panel_loading = false;
         self.panel_error = None;
-        self.panel_scroll = 0.0;
+        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
         self.unread_notices = 0;
         self.unread_rx = None;
         self.last_unread_at = None;
         self.open_video_rx = None;
         self.mine = MineState::default();
-        self.context_menu = None;
-        self.share_open = false;
+        self.clear_context_menu();
+        self.close_overlay(Overlay::Share);
         self.share_qr = None;
         crate::logln!("[login] logged out; encrypted login.json removed and memory cookies cleared");
         self.ui_dirty = true;
@@ -12690,7 +12830,7 @@ fn request_feed_more(&mut self, force: bool) {
                     self.apply_login_session(sess, false);
                     self.login_ui.reset_qr();
                     self.login_ui.modal = false;
-                    self.login_ui.account_menu = false;
+                    self.close_overlay(Overlay::AccountMenu);
                     self.login_ui.status.clear();
                     self.login_ui.status_bad = false;
                     self.toast = Some(("登录成功".into(), Instant::now()));
@@ -13229,7 +13369,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.follow_verify_official = true;
         self.login_ui.modal = true;
         self.login_ui.verify = true;
-        self.login_ui.account_menu = false;
+        self.close_overlay(Overlay::AccountMenu);
         self.login_ui.status = "请在下方官方页面完成身份验证，通过后会自动继续关注".into();
         self.login_ui.status_bad = false;
         self.ui_dirty = true;
@@ -13262,7 +13402,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.follow_verify = Some(Instant::now());
         self.login_ui.modal = true;
         self.login_ui.verify = true;
-        self.login_ui.account_menu = false;
+        self.close_overlay(Overlay::AccountMenu);
         self.login_ui.status = "请在下方官方页面完成身份验证，通过后会自动继续关注".into();
         self.login_ui.status_bad = false;
         self.ui_dirty = true;
@@ -13691,8 +13831,8 @@ fn request_feed_more(&mut self, force: bool) {
     /// 导航 hover；搜索页（D9）与沉浸详情页（1.0.36）左导航默认隐藏，需对应抽屉打开才可见。
     fn nav_layout_now(&self) -> ui::NavLayout {
         let search_page = self.browse_page_visible() == ui::BROWSE_SEARCH;
-        let sx = if search_page && self.search_drawer_open { self.search_drawer_x() } else { 0.0 };
-        ui::nav_layout(self.stage_full(), search_page, self.immersive_layout(), self.nav_drawer_open, self.search_drawer_open, sx)
+        let sx = if search_page && self.overlay_open(Overlay::SearchDrawer) { self.search_drawer_x() } else { 0.0 };
+        ui::nav_layout(self.stage_full(), search_page, self.immersive_layout(), self.nav_drawer_open, self.overlay_open(Overlay::SearchDrawer), sx)
     }
 
     fn follow_live_region_at(&self, mx: f32, my: f32) -> bool {
@@ -13988,9 +14128,9 @@ fn request_feed_more(&mut self, force: bool) {
             && !self.login_ui.modal
             && !self.settings_open
             && !self.help_open
-            && !self.search_drawer_open
+            && !self.overlay_open(Overlay::SearchDrawer)
             && self.context_menu.is_none()
-            && !self.share_open;
+            && !self.overlay_open(Overlay::Share);
         if !on_plaza {
             self.plaza_hover = None;
             self.cancel_plaza_warm();
@@ -14141,10 +14281,10 @@ fn request_feed_more(&mut self, force: bool) {
             }
         }
         self.comments_open = false;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.side_panel = 0;
         self.settings_open = false;
-        self.search_filter_open = false;
+        self.close_overlay(Overlay::SearchFilter);
         self.ui_dirty = true;
     }
 
@@ -14172,7 +14312,7 @@ fn request_feed_more(&mut self, force: bool) {
             fullscreen: self.stage_full(),
             immersive,
             nav_drawer_open: self.nav_drawer_open,
-            search_drawer_open: self.search_drawer_open,
+            search_drawer_open: self.overlay_open(Overlay::SearchDrawer),
             search_drawer_x: self.search_drawer_x(),
             collection: &coll_owned,
             image_post: self.image_view.is_some(),
@@ -14193,26 +14333,26 @@ fn request_feed_more(&mut self, force: bool) {
             show_controls: self.effective_show_controls(),
             quality: &qdisp,
             speed: &speed,
-            quality_menu_open: self.quality_menu_open && self.image_view.is_none(),
-            volume_open: self.volume_dragging || self.volume_hover_t > 0.02,
+            quality_menu_open: self.overlay_open(Overlay::QualityMenu) && self.image_view.is_none(),
+            volume_open: self.volume_dragging || self.anims.value(AnimKey::Volume) > 0.02,
             quality_count: 5,
             overlay: if self.image_view.is_some() { ui::OverlayKind::None } else { self.current_overlay_kind() },
             login_modal: self.login_ui.modal,
             login_verify: self.login_ui.verify,
-            account_menu: self.login_ui.account_menu,
+            account_menu: self.overlay_open(Overlay::AccountMenu),
             pick_active: self.nav_sel == 0 && matches!(self.feed_source, feed::FeedSource::Picks(_)) && bp == ui::BROWSE_NONE && !self.browse_detail,
             help_open: self.help_open,
             settings_open: self.settings_open,
             settings_dropdown: self.settings_dropdown,
             settings: self.settings_ui_now(),
             interp_manual_count: self.interp_manual_count as usize,
-            dm_menu_open: self.dm_menu_open,
+            dm_menu_open: self.overlay_open(Overlay::DmMenu),
             panel_rows: if self.side_panel == ui::PANEL_NOTIFY { self.notices.len() } else { 0 },
             panel_scroll: self.panel_scroll,
             im: self.im_ui(),
             im_chats: &self.chats,
             ctx_menu: self.context_menu,
-            share_open: self.share_open,
+            share_open: self.overlay_open(Overlay::Share),
             mine_open: self.mine.open,
             mine_rows: self.mine.items.len(),
             mine_scroll: self.mine.scroll,
@@ -14221,14 +14361,14 @@ fn request_feed_more(&mut self, force: bool) {
             mine_sort_open: self.mine.sort_open,
             mine_batch: self.mine.batch,
             mine_search_has_text: !self.mine.search.is_empty(),
-            search_focus: self.search_focus,
-            search_sug_count: if self.search_focus { self.search_sugs.len() } else { 0 },
+            search_focus: self.focused(ui::InputFieldId::Search),
+            search_sug_count: if self.focused(ui::InputFieldId::Search) { self.search_sugs.len() } else { 0 },
             search_has_text: !self.search_text.is_empty(),
             search_hot_count: self.search_hot.len(),
             search_history: &self.search_history,
-            search_guess_count: if self.search_focus { self.search_guess_list().len() } else { 0 },
+            search_guess_count: if self.focused(ui::InputFieldId::Search) { self.search_guess_list().len() } else { 0 },
             search_results: matches!(self.feed_source, feed::FeedSource::Search(_, _)) && bp == ui::BROWSE_NONE && !self.browse_detail,
-            report_open: self.report_open,
+            report_open: self.overlay_open(Overlay::Report),
             follow_live_count: self.follow_live.len(),
             follow_live_open: !self.follow_live.is_empty() && self.follow_live_hover_open(),
             follow_live_scroll: self.follow_live_scroll,
@@ -14242,7 +14382,7 @@ fn request_feed_more(&mut self, force: bool) {
             live_room_open: self.live_room.is_some(),
             live_panel_open: self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false),
             live_followed: live_followed_now,
-            live_share_open: self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false),
+            live_share_open: self.overlay_open(Overlay::LiveShare),
             live_qual_pill: self.live_room.as_ref().and_then(|lr| {
                 let v = self.current.and_then(|i| self.videos.get(i))?;
                 if !v.is_live {
@@ -14257,7 +14397,7 @@ fn request_feed_more(&mut self, force: bool) {
                 .filter(|v| v.is_live)
                 .map(|v| v.live_tiers.len())
                 .unwrap_or(0),
-            live_quality_menu_open: self.live_quality_menu_open,
+            live_quality_menu_open: self.overlay_open(Overlay::LiveQualityMenu),
             live_ctl_show: if self.live_room.is_some() { self.live_ctl_show } else { true },
             // 直播间顶部关注胶囊命中区（未关注「关注」/ 已关注「加粉丝团」两种宽度）
             live_follow_pill: self
@@ -14283,7 +14423,7 @@ fn request_feed_more(&mut self, force: bool) {
             browse_cards_len: self.videos.len(),
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
-            search_filter_open: self.search_filter_open,
+            search_filter_open: self.overlay_open(Overlay::SearchFilter),
             search_chips: &self.search_chips,
             search_related: &self.search_related_words,
             live_chan: self.live_chan,
@@ -14603,7 +14743,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.pending_switch = None;
                 self.pending_advance = false;
                 self.comments_open = false;
-                self.comment_input_focus = false;
+                self.blur(ui::InputFieldId::Comment);
                 self.comment_input.clear();
                 self.comments.clear();
                 self.comments_for = None;
@@ -14634,21 +14774,21 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.feed_error = None;
         self.fetch_cooldown = None;
         self.side_panel = ui::PANEL_NONE;
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         self.mine.open = false;
         self.mine.return_pending = false;
         self.mine.paused_by_leave = false;
-        self.context_menu = None;
-        self.share_open = false;
+        self.clear_context_menu();
+        self.close_overlay(Overlay::Share);
         self.browse_detail = false;
-        if self.search_drawer_open {
-            self.search_drawer_open = false;
+        if self.overlay_open(Overlay::SearchDrawer) {
+            self.close_overlay(Overlay::SearchDrawer);
             self.nav_hover = None;
             self.follow_live_latched = false;
             self.ui_dirty = true;
         }
-        self.browse_scroll = 0.0;
-        self.search_filter_open = false;
+        self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
+        self.close_overlay(Overlay::SearchFilter);
         if matches!(source, feed::FeedSource::Live) {
             // 直播广场：每次切回「直播」tab 从「全部 / 全部」开始（滚动已在上方清零）。
             self.live_chan = 0;
@@ -14692,10 +14832,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             error: self.im_error.as_deref(),
             scroll: if self.im_view == 0 { self.panel_scroll } else { self.im_scroll },
             input: &self.im_input,
-            input_focus: self.im_input_focus,
+            input_focus: self.focused(ui::InputFieldId::ImInput),
             sending: self.im_sending,
             search: &self.im_search,
-            search_focus: self.im_search_focus,
+            search_focus: self.focused(ui::InputFieldId::ImSearch),
             muted: self.im_muted,
             pinned: self.im_pinned,
             setting_scroll: self.im_setting_scroll,
@@ -14719,13 +14859,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.im_loading = false;
         self.im_loading_more = false;
         self.im_error = None;
-        self.im_input_focus = false;
+        self.blur(ui::InputFieldId::ImInput);
         self.im_input_sel_all = false;
-        self.im_scroll = 0.0;
+        self.im_scroll = 0.0; self.im_scroll_target = 0.0;
         self.im_has_more = false;
         self.im_next_cursor = 0;
         self.im_emoji_open = false;
-        self.im_emoji_scroll = 0.0;
+        self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
         self.ui_dirty = true;
     }
 
@@ -14741,16 +14881,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.im_loading = true;
         self.im_loading_more = false;
         self.im_error = None;
-        self.im_scroll = 0.0;
+        self.im_scroll = 0.0; self.im_scroll_target = 0.0;
         self.im_input.clear();
-        self.im_input_focus = false;
-        self.im_search_focus = false;
+        self.blur(ui::InputFieldId::ImInput);
+        self.blur(ui::InputFieldId::ImSearch);
         self.im_sending = false;
         self.im_muted = c.muted;
         self.im_pinned = c.pinned;
-        self.im_setting_scroll = 0.0;
+        self.im_setting_scroll = 0.0; self.im_setting_scroll_target = 0.0;
         self.im_emoji_open = false;
-        self.im_emoji_scroll = 0.0;
+        self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
         self.im_opened_at = Some(Instant::now());
         self.im_img_tick = None;
         self.im_history_rx = None;
@@ -14876,7 +15016,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.im_next_cursor = page.next_cursor;
                         self.im_loading = false;
                         self.im_error = None;
-                        self.im_scroll = 0.0;
+                        self.im_scroll = 0.0; self.im_scroll_target = 0.0;
                         self.ui_dirty = true;
                         crate::logln!("[im] history loaded count={} has_more={}", self.im_msgs.len(), self.im_has_more);
                         self.log_ctl(&format!("\"ev\":\"im_history\",\"ok\":true,\"count\":{}", self.im_msgs.len()));
@@ -14973,9 +15113,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         }
                         self.im_input.clear();
                         self.im_input_sel_all = false;
-                        self.im_scroll = 0.0;
+                        self.im_scroll = 0.0; self.im_scroll_target = 0.0;
                         self.im_emoji_open = false;
-                        self.im_emoji_scroll = 0.0;
+                        self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
                         self.ui_dirty = true;
                         crate::logln!("[im] send ok total={}", self.im_msgs.len());
                         self.log_ctl("\"ev\":\"im_send\",\"ok\":true");
@@ -15003,7 +15143,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 Ok(Ok(list)) => {
                     self.im_emoji_loading = false;
                     self.im_emoji_error = None;
-                    self.im_emoji_scroll = 0.0;
+                    self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
                     self.im_emojis = list;
                     self.im_img_tick = Some(Instant::now());
                     self.ui_dirty = true;
@@ -15145,7 +15285,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.panel_error = None;
-        self.panel_scroll = 0.0;
+        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
         self.panel_loading = true;
         if panel == ui::PANEL_NOTIFY {
             let (tx, rx) = mpsc::channel();
@@ -15252,7 +15392,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             let nickname = if !item.author.is_empty() { item.author.clone() } else { "抖音主播".to_string() };
                             let avatar = item.author_avatar.clone();
                             self.side_panel = ui::PANEL_NONE;
-                            self.panel_scroll = 0.0;
+                            self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
                             self.pending_advance = false;
                             self.feed_error = None;
                             self.log_ctl("\"ev\":\"open_notice_live\",\"phase\":\"ok\"");
@@ -15278,7 +15418,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             0
                         };
                         self.side_panel = ui::PANEL_NONE;
-                        self.panel_scroll = 0.0;
+                        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
                         self.pending_advance = false;
                         self.feed_error = None;
                         self.begin_switch(idx, "notice_open");
@@ -15770,7 +15910,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.clear_comment_selection();
         if self.comments_open {
             self.comments_open = false;
-            self.comment_input_focus = false;
+            self.blur(ui::InputFieldId::Comment);
             self.ui_dirty = true;
             self.log_ctl(&format!("\"ev\":\"comments\",\"open\":false,\"via\":\"{}\"", via));
             return;
@@ -15789,10 +15929,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.comments_error = None;
         self.comments_open = true;
         self.side_panel = ui::PANEL_NONE;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.comment_tab = 0;
-        self.comment_emoji_open = false;
-        self.comment_sort_menu_open = false;
+        self.close_overlay(Overlay::CommentEmoji);
+        self.close_overlay(Overlay::CommentSortMenu);
         self.request_comments_for(&aid);
         self.ensure_author_works_for_current();
         self.ensure_comment_search_kw();
@@ -15821,7 +15961,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         } else if self.author_subtab != 0 || self.author_mix_open.is_some() {
             self.author_subtab = 0;
             self.author_mix_open = None;
-            self.author_works_scroll = 0.0;
+            self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
         }
         // 复用右侧评论面板容器，切到「TA的作品」页签展示作者主页；
         // 不触发评论拉取，也不改变关注状态（关注只由下方红色 + 徽标负责）。
@@ -15829,10 +15969,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.comments_open = true;
         self.side_panel = ui::PANEL_NONE;
         self.comment_tab = 1;
-        self.comment_input_focus = false;
-        self.comment_emoji_open = false;
-        self.comment_mention_open = false;
-        self.comment_sort_menu_open = false;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::CommentEmoji);
+        self.close_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::CommentSortMenu);
         self.comments_error = None;
         self.ensure_author_works_for_current();
         self.ensure_author_sub_data(2);
@@ -15852,10 +15992,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.comments_open = true;
         self.side_panel = ui::PANEL_NONE;
         self.comment_tab = 1;
-        self.comment_input_focus = false;
-        self.comment_emoji_open = false;
-        self.comment_mention_open = false;
-        self.comment_sort_menu_open = false;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::CommentEmoji);
+        self.close_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::CommentSortMenu);
         self.comments_error = None;
         self.profile_user = Some(ProfileUser { sec_uid: sec.clone(), uid, nickname: nickname.clone() });
         self.author_works_error = None;
@@ -15930,7 +16070,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.author_info_likes = 0;
                 self.author_works_cursor = 0;
                 self.author_works_has_more = false;
-                self.author_works_scroll = 0.0;
+                self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
                 self.author_works_error = None;
             }
             self.author_works_for = Some(sec_uid);
@@ -16038,10 +16178,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.suspend_for_browse();
         } else {
             self.comments_open = false;
-            self.comment_input_focus = false;
-            self.comment_emoji_open = false;
-            self.comment_mention_open = false;
-            self.comment_sort_menu_open = false;
+            self.blur(ui::InputFieldId::Comment);
+            self.close_overlay(Overlay::CommentEmoji);
+            self.close_overlay(Overlay::CommentMention);
+            self.close_overlay(Overlay::CommentSortMenu);
         }
         self.profile_user = None;
         self.ui_dirty = true;
@@ -16164,7 +16304,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.author_mix_open = None;
         self.author_mix_error = None;
         self.author_subtab = tab;
-        self.author_works_scroll = 0.0;
+        self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"author_subtab\",\"tab\":{}", tab));
         self.ensure_author_sub_data(tab);
@@ -16257,7 +16397,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.author_mix_cursor = 0;
                 self.author_mix_has_more = false;
                 self.author_mix_error = None;
-                self.author_works_scroll = 0.0;
+                self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
             }
             self.author_mix_loading = true;
             self.author_mix_rx = Some(rx);
@@ -16277,7 +16417,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.author_rel_offset = 0;
                 self.author_rel_has_more = false;
                 self.author_rel_error = None;
-                self.author_works_scroll = 0.0;
+                self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
             }
             self.author_rel_kind = kind;
             self.author_rel_for = Some(sec_uid);
@@ -16335,7 +16475,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let mid = m.mix_id.clone();
         let name = if m.name.is_empty() { "合集".to_string() } else { m.name.clone() };
         self.author_mix_open = Some((mid.clone(), name));
-        self.author_works_scroll = 0.0;
+        self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"author_mix_open\",\"id_len\":{}", mid.len()));
         self.request_author_mix_aweme_page(mid, 0, false);
@@ -16472,7 +16612,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             0
         };
         self.comments_open = false;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.begin_switch(idx, reason);
         self.ui_dirty = true;
     }
@@ -16518,9 +16658,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.comment_tab = 1;
         } else {
             self.comments_open = false;
-            self.comment_input_focus = false;
+            self.blur(ui::InputFieldId::Comment);
         }
-        self.search_filter_open = false;
+        self.close_overlay(Overlay::SearchFilter);
         self.paused = false;
         if let Some(a) = &self.audio {
             a.set_paused(false);
@@ -16554,7 +16694,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.author_works_entry = false;
         self.comments_open = true;
         self.comment_tab = 2;
-        self.search_filter_open = false;
+        self.close_overlay(Overlay::SearchFilter);
         self.paused = false;
         if let Some(a) = &self.audio {
             a.set_paused(false);
@@ -17396,7 +17536,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.toast_msg("评论已发布");
                     self.comment_input.clear();
                     self.comment_mentions.clear();
-                    self.comment_mention_open = false;
+                    self.close_overlay(Overlay::CommentMention);
                     self.comment_reply_cid.clear();
                     self.comment_reply_sub_cid.clear();
                     self.comment_reply_to.clear();
@@ -17413,7 +17553,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.mark_session_expired("发评论");
                     }
                     self.toast_msg(format!("评论失败：{}", e.chars().take(36).collect::<String>()));
-                    self.comment_input_focus = true;
+                    self.set_focus(ui::InputFieldId::Comment);
                     self.log_ctl(&format!("\"ev\":\"comment_result\",\"ok\":false,\"err_len\":{}", trunc.len()));
                 }
             },
@@ -17422,7 +17562,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.danmaku_items.push((t_ms, text));
                     self.danmaku_items.sort_by(|a, b| a.0.cmp(&b.0));
                     self.dm_input.clear();
-                    self.dm_input_focus = false;
+                    self.blur(ui::InputFieldId::Danmaku);
                     self.toast_msg("弹幕已发送");
                     crate::logln!("[danmaku] send ok via page aweme_id={} t_ms={}", aweme_id, t_ms);
                     self.log_ctl(&format!("\"ev\":\"danmaku_send_result\",\"ok\":true,\"local_only\":false,\"t_ms\":{}", t_ms));
@@ -17478,7 +17618,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.follow_verify_official = false;
         self.login_ui.modal = true;
         self.login_ui.verify = true;
-        self.login_ui.account_menu = false;
+        self.close_overlay(Overlay::AccountMenu);
         self.login_ui.status = "请在下方官方页面完成身份验证，通过后会自动继续当前操作".into();
         self.login_ui.status_bad = false;
         self.ui_dirty = true;
@@ -17725,11 +17865,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.toast_msg("抖音直播 · 正在直播");
             return;
         }
-        if !self.share_open {
+        if !self.overlay_open(Overlay::Share) {
             let link = format!("https://www.douyin.com/video/{}", v.aweme_id);
             self.share_qr = crate::qr::encode(&link);
-            self.share_open = true;
-            self.context_menu = None;
+            self.push_overlay(Overlay::Share);
+            self.clear_context_menu();
             self.ui_dirty = true;
             crate::logln!("[ui] share_panel open aweme_id={} qr={}", v.aweme_id, self.share_qr.is_some());
             self.log_ctl(&format!("\"ev\":\"share_panel\",\"open\":true,\"qr\":{}", self.share_qr.is_some()));
@@ -17737,8 +17877,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn close_share_panel(&mut self) {
-        if self.share_open {
-            self.share_open = false;
+        if self.overlay_open(Overlay::Share) {
+            self.close_overlay(Overlay::Share);
             self.ui_dirty = true;
             self.log_ctl("\"ev\":\"share_panel\",\"open\":false");
         }
@@ -17781,8 +17921,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let rail = ui::rail_layout(cw, ch, self.stage_full(), self.comments_open, self.rail_item_level);
         let x = (rail.more.0 - ui::CTX_MENU_W - 16.0).max(8.0);
         let y = (rail.more.1 - 150.0).max(8.0);
-        self.share_open = false;
-        self.context_menu = None;
+        self.close_overlay(Overlay::Share);
+        self.clear_context_menu();
         self.open_context_menu(x, y);
         self.log_ctl("\"ev\":\"more_click\"");
     }
@@ -17792,14 +17932,23 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.context_menu = Some((x, y));
+        self.push_overlay(Overlay::ContextMenu);
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"ctx_menu\",\"open\":true,\"x\":{:.0},\"y\":{:.0}", x, y));
     }
 
     fn close_context_menu(&mut self) {
+        self.close_overlay(Overlay::ContextMenu);
         if self.context_menu.take().is_some() {
             self.ui_dirty = true;
             self.log_ctl("\"ev\":\"ctx_menu\",\"open\":false");
+        }
+    }
+
+    /// 静默清掉右键菜单（连同浮层栈），用于切页/重置/被其它浮层顶替的场合，不记 ctx_menu 关闭日志。
+    fn clear_context_menu(&mut self) {
+        if self.context_menu.take().is_some() {
+            self.close_overlay(Overlay::ContextMenu);
         }
     }
 
@@ -17816,7 +17965,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     unsafe fn ctx_menu_action(&mut self, i: usize) {
-        self.context_menu = None;
+        self.clear_context_menu();
         self.ui_dirty = true;
         // 直播间右键菜单只有「性能监测」一项（索引 0），与主播放器右键菜单第 6 项走同一个开关。
         if self.live_room.is_some() {
@@ -17831,10 +17980,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.do_not_interested();
             }
             1 => {
-                self.report_open = true;
+                self.push_overlay(Overlay::Report);
                 self.report_reason = 1;
                 self.settings_open = false;
-                self.search_focus = false;
+                self.blur(ui::InputFieldId::Search);
                 self.ui_dirty = true;
                 self.log_ctl("\"ev\":\"ctx_item\",\"item\":\"report\"");
             }
@@ -17869,7 +18018,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 1.0.13: 举报弹窗提交（写入本地举报记录，不向真实账号发送写请求）。
     fn submit_report(&mut self) {
-        self.report_open = false;
+        self.close_overlay(Overlay::Report);
         self.ui_dirty = true;
         let reason = ui::REPORT_REASONS.get(self.report_reason).copied().unwrap_or("其他");
         let aid = self.current_video().map(|v| v.aweme_id.clone()).unwrap_or_default();
@@ -18309,17 +18458,17 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.mine.paused_by_leave = false;
         self.browse_detail = false;
         self.comments_open = false;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.side_panel = ui::PANEL_NONE;
-        self.context_menu = None;
-        self.share_open = false;
-        self.quality_menu_open = false;
-        self.search_focus = false;
-        self.search_drawer_open = false;
+        self.clear_context_menu();
+        self.close_overlay(Overlay::Share);
+        self.close_overlay(Overlay::QualityMenu);
+        self.blur(ui::InputFieldId::Search);
+        self.close_overlay(Overlay::SearchDrawer);
         self.nav_drawer_open = false;
         self.nav_hover = None;
         self.follow_live_latched = false;
-        self.follow_live_scroll = 0.0;
+        self.follow_live_scroll = 0.0; self.follow_live_scroll_target = 0.0;
         self.nav_sel = 3;
         self.follow_page.open = true;
         // P0：进入关注页默认三栏+中栏播放器非全屏态；数据到达后自动起播首条
@@ -18340,7 +18489,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.paused = true;
         if !already || (self.follow_page.users.is_empty() && !self.follow_page.loading && self.follow_page.rx.is_none()) {
             self.follow_page.users.clear();
-            self.follow_page.scroll = 0.0;
+            self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
             self.follow_page.grid_scroll = 0.0;
             self.request_following_page(true);
         }
@@ -18370,7 +18519,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.follow_page.open = false;
-        self.follow_page.query_focus = false;
+        self.blur(ui::InputFieldId::FollowSearch);
         self.follow_page.theater = false;
         self.follow_page.transition_t = None;
         self.follow_page.pending_next = false;
@@ -18386,8 +18535,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         let is_live_preview = self.videos[video_idx].is_live;
         self.comments_open = false;
-        self.comment_input_focus = false;
-        self.search_filter_open = false;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::SearchFilter);
         self.follow_page.transition_t = Some(Instant::now());
         self.follow_page.pending_next = false;
         if self.current == Some(video_idx) && self.s.is_some() {
@@ -18430,19 +18579,19 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             });
         }
         self.stop_live_worker();
-        self.share_open = false;
-        self.context_menu = None;
+        self.close_overlay(Overlay::Share);
+        self.clear_context_menu();
         self.side_panel = ui::PANEL_NONE;
         self.comments_open = false;
-        self.comment_input_focus = false;
-        self.quality_menu_open = false;
-        self.live_quality_menu_open = false;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::QualityMenu);
+        self.close_overlay(Overlay::LiveQualityMenu);
         self.live_ctl_show = true;
         // 进直播间 / 上下切换直播间：评论区滚动重置为贴底跟随最新
-        self.live_chat_scroll = 0.0;
+        self.live_chat_scroll = 0.0; self.live_chat_scroll_target = 0.0;
         self.live_chat_follow = true;
         self.live_chat_scroll_drag = None;
-        self.follow_page.query_focus = false;
+        self.blur(ui::InputFieldId::FollowSearch);
         let room_id = room_id.trim().trim_start_matches("live_").to_string();
         let item = fallback_item.or_else(|| self.follow_live_items.get(live_idx).cloned());
         let room_id_for_state = if room_id.is_empty() { item.as_ref().map(|v| v.live_room_id.clone()).unwrap_or_default() } else { room_id };
@@ -18533,7 +18682,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         };
         self.browse_detail = false;
         self.comments_open = false;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.play_error = None;
         self.play_error_skip = false;
         self.loading_since = Some(Instant::now());
@@ -18563,7 +18712,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             slot.live_quality_name = t.name.clone();
             slot.live_quality_id = t.id.clone();
         }
-        self.live_quality_menu_open = false;
+        self.close_overlay(Overlay::LiveQualityMenu);
         self.play_error = None;
         self.begin_switch(cur, "live_quality");
         self.ui_dirty = true;
@@ -18576,9 +18725,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.live_room.is_none() {
             return;
         }
-        self.context_menu = None;
-        self.live_quality_menu_open = false;
-        self.live_chat_scroll = 0.0;
+        self.clear_context_menu();
+        self.close_overlay(Overlay::LiveQualityMenu);
+        self.live_chat_scroll = 0.0; self.live_chat_scroll_target = 0.0;
         self.live_chat_follow = true;
         if self.live_chat_scroll_drag.take().is_some() {
             let _ = ReleaseCapture();
@@ -18749,7 +18898,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 滚轮滚动、滚动条拖拽/翻页与绘制共用同一套换行高度计算，保证边界一致。
     fn live_chat_scroll_geom_now(&self, cw: f32, ch: f32) -> Option<ui::LiveChatScrollGeom> {
         let l = self.live_room.as_ref()?;
-        if !l.panel_open || l.panel_tab != 0 || l.share_open {
+        if !l.panel_open || l.panel_tab != 0 || self.overlay_open(Overlay::LiveShare) {
             return None;
         }
         let hide_enter = self.live_hide_enter;
@@ -18766,8 +18915,38 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn set_live_chat_scroll_y0(&mut self, y0: f32, g: &ui::LiveChatScrollGeom) {
         let ny = y0.clamp(0.0, g.max_scroll);
         self.live_chat_scroll = ny;
+        self.live_chat_scroll_target = ny;
         self.live_chat_follow = ny >= g.max_scroll - 0.5;
         self.ui_dirty = true;
+    }
+
+    /// 滚轮滚动直播间评论流：只更新平滑目标（tick_anims 统一按评论区的指数逼近收口）。
+    /// 贴底跟随时以当前生效的底部偏移为起点，避免从旧值长距离滑到目标；滚到底即恢复跟随。
+    fn live_chat_wheel_scroll(&mut self, delta: f32, g: &ui::LiveChatScrollGeom) {
+        let base = if self.live_chat_follow {
+            self.live_chat_scroll = g.max_scroll;
+            self.live_chat_scroll_target = g.max_scroll;
+            g.max_scroll
+        } else {
+            self.live_chat_scroll_target.clamp(0.0, g.max_scroll)
+        };
+        let t = (base + delta).clamp(0.0, g.max_scroll);
+        self.live_chat_scroll_target = t;
+        if t >= g.max_scroll - 0.5 {
+            self.live_chat_scroll = g.max_scroll;
+            self.live_chat_scroll_target = g.max_scroll;
+            self.live_chat_follow = true;
+        } else {
+            self.live_chat_follow = false;
+        }
+        self.ui_dirty = true;
+        crate::logln!(
+            "[live] chat scroll cur={:.1} target={:.1}/{:.1} follow={}",
+            self.live_chat_scroll,
+            self.live_chat_scroll_target,
+            g.max_scroll,
+            self.live_chat_follow
+        );
     }
 
     /// 评论流超过保留上限丢弃最旧消息时：若用户正在上滚阅读（未贴底），减去被丢弃消息的高度，
@@ -18778,6 +18957,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         let h = ui::live_chat_msg_height(cw, ch, &old.user, &old.text, self.live_chat_font);
         self.live_chat_scroll = (self.live_chat_scroll - h).max(0.0);
+        self.live_chat_scroll_target = (self.live_chat_scroll_target - h).max(0.0);
         self.ui_dirty = true;
     }
 
@@ -19227,10 +19407,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.mine.return_pending = false;
         self.nav_sel = 5;
         self.comments_open = false;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.side_panel = ui::PANEL_NONE;
-        self.context_menu = None;
-        self.share_open = false;
+        self.clear_context_menu();
+        self.close_overlay(Overlay::Share);
         // P0：每次打开“我的”拉一次完整资料头（关注/粉丝/获赞/抖音号）。
         if self.mine.profile.is_none() && !self.mine.profile_loading {
             self.request_mine_profile();
@@ -19247,7 +19427,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn close_mine_page(&mut self) {
         if self.mine.open {
             self.mine.open = false;
-            self.mine.search_focus = false;
+            self.blur(ui::InputFieldId::MineSearch);
             self.mine.sort_open = false;
             self.mine.batch = false;
             self.mine.selected.clear();
@@ -19299,7 +19479,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.mine.items.clear();
         self.mine.cursor = 0;
         self.mine.has_more = false;
-        self.mine.scroll = 0.0;
+        self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
         self.mine.error = None;
         self.mine.loading = false;
         self.mine.loading_more = false;
@@ -19311,7 +19491,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.mine.sort_open = false;
         self.mine.sort_mode = 0;
         self.mine.search.clear();
-        self.mine.search_focus = false;
+        self.blur(ui::InputFieldId::MineSearch);
         self.mine.subtab = 1;
         self.mine.view_list = false;
         if Self::mine_api_tab(tab).is_some() {
@@ -19499,11 +19679,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let (cw, ch) = self.logical_size();
         let idxs = self.mine_filtered_indices();
         let max_s = self.mine_max_scroll(cw, ch, idxs.len());
-        let old = self.mine.scroll;
-        self.mine.scroll = (self.mine.scroll + delta).clamp(0.0, max_s);
-        if (self.mine.scroll - old).abs() > 0.01 {
+        // 滚轮只改平滑目标，`mine.scroll` 由 tick_anims 按评论区的指数逼近收口。
+        let old = self.mine.scroll_target;
+        self.mine.scroll_target = (self.mine.scroll_target.clamp(0.0, max_s) + delta).clamp(0.0, max_s);
+        if (self.mine.scroll_target - old).abs() > 0.01 {
             self.ui_dirty = true;
-            if self.mine.scroll >= max_s - 1.0 && self.mine.has_more && !self.mine.loading_more && !self.mine.loading {
+            if self.mine.scroll_target >= max_s - 1.0 && self.mine.has_more && !self.mine.loading_more && !self.mine.loading {
                 self.request_mine_page(self.mine.cursor);
             }
         }
@@ -19551,6 +19732,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let idxs = self.mine_filtered_indices();
         let max_s = self.mine_max_scroll(cw, ch, idxs.len());
         self.mine.scroll = self.mine.scroll.min(max_s);
+        self.mine.scroll_target = self.mine.scroll_target.min(max_s);
         self.toast_msg(&format!("已从当前列表移除 {} 项（未删除云端内容）", n));
         self.ui_dirty = true;
     }
@@ -19564,7 +19746,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn mine_apply_search_or_filter(&mut self) {
-        self.mine.scroll = 0.0;
+        self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
         self.ui_dirty = true;
     }
 
@@ -19582,7 +19764,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         self.toast_msg("已不感兴趣，切换下一个");
         self.log_ctl(&format!("\"ev\":\"not_interested\",\"aweme_id\":\"{}\"", v.aweme_id));
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         self.request_switch(1, "not_interested");
     }
 
@@ -19610,52 +19792,50 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// D9：搜索页抽屉当前水平偏移（0 = 完全展开，-NAV_W = 完全收起），与绘制/命中共享。
     fn search_drawer_x(&self) -> f32 {
-        -ui::NAV_W * (1.0 - ease_out_cubic(self.search_drawer_anim_t))
+        -ui::NAV_W * (1.0 - ease_out_cubic(self.anims.value(AnimKey::SearchDrawer)))
     }
 
     /// D9：切换搜索页左导航抽屉（打开时收起搜索下拉/筛选等浮层，关闭时清悬停态）。
     fn toggle_search_drawer(&mut self) {
-        if self.search_drawer_open {
+        if self.overlay_open(Overlay::SearchDrawer) {
             self.close_search_drawer();
             return;
         }
-        self.search_drawer_open = true;
-        if self.search_focus {
-            self.search_focus = false;
+        self.push_overlay(Overlay::SearchDrawer);
+        if self.focused(ui::InputFieldId::Search) {
+            self.blur(ui::InputFieldId::Search);
             self.clear_suggest();
         }
-        self.search_filter_open = false;
+        self.close_overlay(Overlay::SearchFilter);
         self.settings_open = false;
-        self.dm_menu_open = false;
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::DmMenu);
+        self.close_overlay(Overlay::QualityMenu);
         self.ui_dirty = true;
         self.log_ctl("\"ev\":\"search_drawer\",\"open\":true");
     }
 
     /// D9：收起搜索页左导航抽屉（点遮罩/Esc/再点按钮/导航跳转/返回时调用）。
     fn close_search_drawer(&mut self) {
-        if !self.search_drawer_open {
+        if !self.overlay_open(Overlay::SearchDrawer) {
             return;
         }
-        self.search_drawer_open = false;
+        self.close_overlay(Overlay::SearchDrawer);
         self.nav_hover = None;
         self.follow_live_latched = false;
-        self.follow_live_scroll = 0.0;
+        self.follow_live_scroll = 0.0; self.follow_live_scroll_target = 0.0;
         self.ui_dirty = true;
         self.log_ctl("\"ev\":\"search_drawer\",\"open\":false");
     }
 
     fn focus_search(&mut self) {
-        let was = self.search_focus;
+        let was = self.focused(ui::InputFieldId::Search);
         // 1:1 复刻：详情页搜索框是独立入口（占位「搜索你感兴趣的内容」），首次聚焦时不带入列表页关键词。
         if self.browse_detail && !self.search_text.is_empty() && self.search_text.trim() == self.search_kw_last.trim() {
             self.search_text.clear();
             self.search_sel_all = false;
             self.clear_suggest();
         }
-        self.search_focus = true;
-        self.comment_input_focus = false;
-        self.dm_input_focus = false;
+        self.set_focus(ui::InputFieldId::Search);
         self.help_open = false;
         self.side_panel = ui::PANEL_NONE;
         self.ui_dirty = true;
@@ -19719,7 +19899,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if kw.is_empty() {
             return;
         }
-        self.search_filter_open = false;
+        self.close_overlay(Overlay::SearchFilter);
         let sort = sort.min(2);
         if self.search_sort == sort && self.search_tab == 1 {
             self.ui_dirty = true;
@@ -19734,8 +19914,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn blur_search(&mut self) {
-        if self.search_focus {
-            self.search_focus = false;
+        if self.focused(ui::InputFieldId::Search) {
+            self.blur(ui::InputFieldId::Search);
             self.log_ctl("\"ev\":\"search_blur\"");
         }
         self.clear_suggest();
@@ -19853,7 +20033,7 @@ fn poll_search_suggest(&mut self) {
             }
             SugRes::Done(seq, kw, r) => {
                 self.search_sug_rx = None;
-                if seq == self.search_sug_seq && self.search_focus && kw == self.search_text.trim() {
+                if seq == self.search_sug_seq && self.focused(ui::InputFieldId::Search) && kw == self.search_text.trim() {
                     match r {
                         Ok(list) => {
                             self.search_sugs_kw = kw.clone();
@@ -19869,7 +20049,7 @@ fn poll_search_suggest(&mut self) {
                 }
             }
         }
-        if !self.search_focus {
+        if !self.focused(ui::InputFieldId::Search) {
             return;
         }
         let now = Instant::now();
@@ -19917,11 +20097,11 @@ unsafe fn submit_search(&mut self) {
         self.search_related_words.clear();
         self.search_filter_sort_val = 0;
         self.search_filter_time_val = 0;
-        self.search_focus = false;
-        self.search_filter_open = false;
+        self.blur(ui::InputFieldId::Search);
+        self.close_overlay(Overlay::SearchFilter);
         self.close_search_drawer();
         self.browse_detail = false;
-        self.browse_scroll = 0.0;
+        self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
         self.search_tab = 0;
         self.clear_suggest();
         self.record_search_history(&kw);
@@ -19932,7 +20112,7 @@ unsafe fn submit_search(&mut self) {
         self.search_users_offset = 0;
         self.search_users_has_more = false;
         self.search_users_error = None;
-        self.search_users_scroll = 0.0;
+        self.search_users_scroll = 0.0; self.search_users_scroll_target = 0.0;
         self.search_users_rx = None;
         self.search_users_loading = false;
         self.search_user_home = None;
@@ -19959,7 +20139,7 @@ unsafe fn submit_search(&mut self) {
         self.search_live_loading = false;
         self.search_live_has_more = false;
         self.search_live_error = None;
-        self.search_live_scroll = 0.0;
+        self.search_live_scroll = 0.0; self.search_live_scroll_target = 0.0;
         self.search_live_offset = 0;
         self.search_live_for.clear();
         self.search_live_sid.clear();
@@ -20058,9 +20238,9 @@ unsafe fn submit_search(&mut self) {
             return;
         }
         self.comments_open = false;
-        self.comment_input_focus = false;
+        self.blur(ui::InputFieldId::Comment);
         self.comment_tab = 0;
-        self.search_filter_open = false;
+        self.close_overlay(Overlay::SearchFilter);
         self.side_panel = ui::PANEL_NONE;
         self.author_subtab = 0;
         self.author_mix_open = None;
@@ -20088,6 +20268,7 @@ unsafe fn submit_search(&mut self) {
             aweme_count: 0,
             profile_loading: self.search_home_profile_rx.is_some(),
             scroll: 0.0,
+            scroll_target: 0.0,
         });
         self.log_ctl("\"ev\":\"search_home_open\"");
         crate::logln!("[search] open user home nick={} has_av={}", u.nickname, !u.avatar.is_empty());
@@ -20151,7 +20332,7 @@ unsafe fn submit_search(&mut self) {
             self.search_users_offset = 0;
             self.search_users_has_more = false;
             self.search_users_error = None;
-            self.search_users_scroll = 0.0;
+            self.search_users_scroll = 0.0; self.search_users_scroll_target = 0.0;
         } else if !same || !self.search_users_has_more {
             return;
         }
@@ -20334,9 +20515,9 @@ unsafe fn submit_search(&mut self) {
         self.nav_sel = nav;
         self.close_search_drawer();
         self.browse_detail = false;
-        self.search_filter_open = false;
-        self.browse_scroll = 0.0;
-        self.search_focus = false;
+        self.close_overlay(Overlay::SearchFilter);
+        self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
+        self.blur(ui::InputFieldId::Search);
         self.clear_suggest();
         self.log_ctl("\"ev\":\"search_back\"");
         self.switch_feed_source(src, "search_back");
@@ -20347,15 +20528,15 @@ unsafe fn submit_search(&mut self) {
             self.open_login_modal();
             return;
         }
+        if self.focused(ui::InputFieldId::Search) {
+            self.blur(ui::InputFieldId::Search);
+            self.clear_suggest();
+        }
         self.comments_open = true;
-        self.comment_input_focus = true;
+        self.set_focus(ui::InputFieldId::Comment);
         self.comment_reply_cid = reply_cid;
         self.comment_reply_sub_cid.clear();
         self.comment_reply_to = reply_to;
-        if self.search_focus {
-            self.search_focus = false;
-            self.clear_suggest();
-        }
         if let Some(v) = self.current_video() {
             let aid = v.aweme_id.clone();
             self.request_comments_for(&aid);
@@ -20412,8 +20593,8 @@ unsafe fn submit_search(&mut self) {
             WriteAction::Comment { aweme_id: v.aweme_id.clone(), text, reply_id, reply_to_reply_id, text_extra },
             ActionCtx::Comment { aweme_id: v.aweme_id },
         );
-        self.comment_input_focus = false;
-        self.comment_mention_open = false;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::CommentMention);
         self.toast_msg("正在发布评论…");
         self.log_ctl(&format!("\"ev\":\"comment_submit\",\"mentions\":{}", self.comment_mentions.len()));
     }
@@ -20425,9 +20606,9 @@ unsafe fn submit_search(&mut self) {
             return;
         }
         let Some(aid) = self.comments_for.clone().or_else(|| self.current_video().map(|v| v.aweme_id.clone())) else { return };
-        self.comment_mention_open = true;
-        self.comment_emoji_open = false;
-        self.comment_input_focus = true;
+        self.push_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::CommentEmoji);
+        self.set_focus(ui::InputFieldId::Comment);
         if self.comment_at_for.as_deref() != Some(aid.as_str()) || self.comment_at_users.is_empty() {
             if self.comment_at_rx.is_none() {
                 let (tx, rx) = mpsc::channel();
@@ -20462,8 +20643,8 @@ unsafe fn submit_search(&mut self) {
         self.comment_input = chars.into_iter().collect();
         self.comment_mentions.retain(|m| m.end <= start);
         self.comment_mentions.push(MentionSel { start, end, uid, sec_uid, nickname: nick });
-        self.comment_mention_open = false;
-        self.comment_input_focus = true;
+        self.close_overlay(Overlay::CommentMention);
+        self.set_focus(ui::InputFieldId::Comment);
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"comment_mention_pick\",\"idx\":{},\"start\":{},\"end\":{}", i, start, end));
     }
@@ -20609,7 +20790,7 @@ unsafe fn submit_search(&mut self) {
                         self.toast_msg("评论已发布");
                         self.comment_input.clear();
                         self.comment_mentions.clear();
-                        self.comment_mention_open = false;
+                        self.close_overlay(Overlay::CommentMention);
                         self.comment_reply_cid.clear();
                         self.comment_reply_sub_cid.clear();
                         self.comment_reply_to.clear();
@@ -20626,7 +20807,7 @@ unsafe fn submit_search(&mut self) {
                             self.mark_session_expired("发评论");
                         }
                         self.toast_msg(format!("评论失败：{}", e.chars().take(36).collect::<String>()));
-                        self.comment_input_focus = true;
+                        self.set_focus(ui::InputFieldId::Comment);
                         self.log_ctl(&format!("\"ev\":\"comment_result\",\"ok\":false,\"err_len\":{}", trunc.len()));
                     }
                 },
@@ -20635,7 +20816,7 @@ unsafe fn submit_search(&mut self) {
                         self.danmaku_items.push((t_ms, text));
                         self.danmaku_items.sort_by(|a, b| a.0.cmp(&b.0));
                         self.dm_input.clear();
-                        self.dm_input_focus = false;
+                        self.blur(ui::InputFieldId::Danmaku);
                         self.toast_msg("弹幕已发送");
                         crate::logln!("[danmaku] send ok aweme_id={} t_ms={}", aweme_id, t_ms);
                         self.log_ctl(&format!("\"ev\":\"danmaku_send_result\",\"ok\":true,\"local_only\":false,\"t_ms\":{}", t_ms));
@@ -20673,24 +20854,10 @@ unsafe fn submit_search(&mut self) {
         self.log_ctl(&format!("\"ev\":\"action_result\",\"ok\":false,\"verb\":\"{}\"", verb));
     }
 
-    unsafe fn handle_input(&mut self) {
-        let (cw, ch) = self.logical_size();
-        ui::set_immersive_layout(self.immersive_layout());
-        if !self.search_focus { self.search_sel_all = false; }
-        if !self.comment_input_focus { self.comment_sel_all = false; }
-        if !self.dm_input_focus { self.dm_sel_all = false; }
-        if !self.follow_page.query_focus { self.follow_page.query_sel_all = false; }
-        if !self.mine.search_focus { self.mine.search_sel_all = false; }
-        if !self.im_input_focus { self.im_input_sel_all = false; }
-        if !self.im_search_focus { self.im_search_sel_all = false; }
-        if let Some(lr) = self.live_room.as_mut() {
-            if !lr.input_focus { lr.input_sel_all = false; }
-        }
-        // Text input (WM_CHAR) first, so characters produced by the same keypress that focuses a box are not inserted.
-        let chars = render::drain_chars();
-        if !chars.is_empty() && !self.help_open && !self.login_ui.modal && !self.settings_open {
-            self.caret_edit_at = Instant::now();
-            if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_search_focus {
+    /// WM_CHAR 字符插入：按当前生效焦点落到对应输入框（集中路由，各框保留原有长度上限与联动刷新）。
+    fn insert_focus_chars(&mut self, field: ui::InputFieldId, chars: Vec<char>) {
+        match field {
+            ui::InputFieldId::ImSearch => {
                 if self.im_search_sel_all {
                     self.im_search.clear();
                     self.im_search_sel_all = false;
@@ -20700,9 +20867,10 @@ unsafe fn submit_search(&mut self) {
                         self.im_search.push(c);
                     }
                 }
-                self.panel_scroll = 0.0;
+                self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
                 self.ui_dirty = true;
-            } else if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_input_focus {
+            }
+            ui::InputFieldId::ImInput => {
                 if self.im_input_sel_all {
                     self.im_input.clear();
                     self.im_input_sel_all = false;
@@ -20713,7 +20881,8 @@ unsafe fn submit_search(&mut self) {
                     }
                 }
                 self.ui_dirty = true;
-            } else if self.search_focus {
+            }
+            ui::InputFieldId::Search => {
                 if self.search_sel_all {
                     self.search_text.clear();
                     self.search_sel_all = false;
@@ -20725,7 +20894,8 @@ unsafe fn submit_search(&mut self) {
                 }
                 { self.schedule_suggest(false); self.schedule_search_prefetch(); }
                 self.ui_dirty = true;
-            } else if self.comment_input_focus {
+            }
+            ui::InputFieldId::Comment => {
                 if self.comment_sel_all {
                     self.comment_input.clear();
                     self.comment_sel_all = false;
@@ -20741,7 +20911,8 @@ unsafe fn submit_search(&mut self) {
                 }
                 self.prune_mentions();
                 self.ui_dirty = true;
-            } else if self.dm_input_focus {
+            }
+            ui::InputFieldId::Danmaku => {
                 if self.dm_sel_all {
                     self.dm_input.clear();
                     self.dm_sel_all = false;
@@ -20752,7 +20923,8 @@ unsafe fn submit_search(&mut self) {
                     }
                 }
                 self.ui_dirty = true;
-            } else if self.mine.open && self.mine.search_focus {
+            }
+            ui::InputFieldId::MineSearch => {
                 if self.mine.search_sel_all {
                     self.mine.search.clear();
                     self.mine.search_sel_all = false;
@@ -20762,9 +20934,10 @@ unsafe fn submit_search(&mut self) {
                         self.mine.search.push(c);
                     }
                 }
-                self.mine.scroll = 0.0;
+                self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
                 self.ui_dirty = true;
-            } else if self.follow_page.open && self.follow_page.query_focus {
+            }
+            ui::InputFieldId::FollowSearch => {
                 if self.follow_page.query_sel_all {
                     self.follow_page.query.clear();
                     self.follow_page.query_sel_all = false;
@@ -20774,10 +20947,11 @@ unsafe fn submit_search(&mut self) {
                         self.follow_page.query.push(c);
                     }
                 }
-                self.follow_page.scroll = 0.0;
+                self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
                 self.follow_page.grid_scroll = 0.0;
                 self.ui_dirty = true;
-            } else if self.live_room.as_ref().map(|l| l.input_focus).unwrap_or(false) {
+            }
+            ui::InputFieldId::LiveInput => {
                 if let Some(lr) = self.live_room.as_mut() {
                     if lr.input_sel_all {
                         lr.input.clear();
@@ -20790,6 +20964,345 @@ unsafe fn submit_search(&mut self) {
                     }
                 }
                 self.ui_dirty = true;
+            }
+        }
+    }
+
+    /// 输入框按键路由：在 handle_input 的焦点吞键总闸内调用；未命中的按键一律吞掉，不再外泄到视频/直播间快捷键。
+    unsafe fn handle_focus_key(&mut self, field: ui::InputFieldId, k: u32, ctrl_only: bool) {
+        match field {
+            ui::InputFieldId::ImSearch => {
+                if let Some(changed) = clipboard_edit_key(&mut self.im_search, &mut self.im_search_sel_all, k, ctrl_only, 40) {
+                    if changed {
+                        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.im_search.clear();
+                        self.blur(ui::InputFieldId::ImSearch);
+                        self.im_search_sel_all = false;
+                        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    0x0D => {
+                        self.blur(ui::InputFieldId::ImSearch);
+                        self.im_search_sel_all = false;
+                        self.ui_dirty = true;
+                    }
+                    0x08 => {
+                        if self.im_search_sel_all {
+                            self.im_search.clear();
+                            self.im_search_sel_all = false;
+                        } else {
+                            self.im_search.pop();
+                        }
+                        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::ImInput => {
+                if let Some(changed) = clipboard_edit_key(&mut self.im_input, &mut self.im_input_sel_all, k, ctrl_only, 500) {
+                    if changed {
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.blur(ui::InputFieldId::ImInput);
+                        self.im_input_sel_all = false;
+                        self.ui_dirty = true;
+                    }
+                    0x0D => self.do_im_send(),
+                    0x08 => {
+                        if self.im_input_sel_all {
+                            self.im_input.clear();
+                            self.im_input_sel_all = false;
+                        } else {
+                            self.im_input.pop();
+                        }
+                        self.ui_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::Search => {
+                if let Some(changed) = clipboard_edit_key(
+                    &mut self.search_text,
+                    &mut self.search_sel_all,
+                    k,
+                    ctrl_only,
+                    80,
+                ) {
+                    if changed {
+                        { self.schedule_suggest(false); self.schedule_search_prefetch(); }
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.blur_search();
+                    }
+                    0x0D => {
+                        if let Some(i) = self.search_sug_sel {
+                            if let Some(s) = self.search_sugs.get(i).cloned() {
+                                self.search_text = s;
+                            }
+                        }
+                        self.submit_search();
+                    }
+                    0x08 => {
+                        if self.search_sel_all {
+                            self.search_text.clear();
+                            self.search_sel_all = false;
+                        } else {
+                            self.search_text.pop();
+                        }
+                        { self.schedule_suggest(false); self.schedule_search_prefetch(); }
+                        self.ui_dirty = true;
+                    }
+                    render::VK_UP => {
+                        if !self.search_sugs.is_empty() {
+                            let n = self.search_sugs.len();
+                            self.search_sug_sel = Some(match self.search_sug_sel {
+                                None | Some(0) => n - 1,
+                                Some(i) => i - 1,
+                            });
+                            self.ui_dirty = true;
+                        }
+                    }
+                    render::VK_DOWN => {
+                        if !self.search_sugs.is_empty() {
+                            let n = self.search_sugs.len();
+                            self.search_sug_sel = Some(match self.search_sug_sel {
+                                None => 0,
+                                Some(i) if i + 1 < n => i + 1,
+                                Some(i) => i,
+                            });
+                            self.ui_dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::Comment => {
+                if let Some(changed) = clipboard_edit_key(
+                    &mut self.comment_input,
+                    &mut self.comment_sel_all,
+                    k,
+                    ctrl_only,
+                    300,
+                ) {
+                    if changed {
+                        self.prune_mentions();
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.blur(ui::InputFieldId::Comment);
+                        self.close_overlay(Overlay::CommentMention);
+                        self.close_overlay(Overlay::CommentEmoji);
+                        self.ui_dirty = true;
+                    }
+                    0x0D => self.submit_comment(),
+                    0x08 => {
+                        if self.comment_sel_all {
+                            self.comment_input.clear();
+                            self.comment_sel_all = false;
+                        } else {
+                            self.comment_input.pop();
+                        }
+                        self.prune_mentions();
+                        self.ui_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::Danmaku => {
+                if let Some(changed) = clipboard_edit_key(
+                    &mut self.dm_input,
+                    &mut self.dm_sel_all,
+                    k,
+                    ctrl_only,
+                    50,
+                ) {
+                    if changed {
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.blur(ui::InputFieldId::Danmaku);
+                        self.ui_dirty = true;
+                    }
+                    0x0D => self.submit_danmaku(),
+                    0x08 => {
+                        if self.dm_sel_all {
+                            self.dm_input.clear();
+                            self.dm_sel_all = false;
+                        } else {
+                            self.dm_input.pop();
+                        }
+                        self.ui_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::MineSearch => {
+                if let Some(changed) = clipboard_edit_key(
+                    &mut self.mine.search,
+                    &mut self.mine.search_sel_all,
+                    k,
+                    ctrl_only,
+                    40,
+                ) {
+                    if changed {
+                        self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.blur(ui::InputFieldId::MineSearch);
+                        self.mine.search_sel_all = false;
+                        self.ui_dirty = true;
+                    }
+                    0x0D => {
+                        self.blur(ui::InputFieldId::MineSearch);
+                        self.mine.search_sel_all = false;
+                        self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
+                        self.ui_dirty = true;
+                        self.log_ctl(&format!("\"ev\":\"mine_search_submit\",\"len\":{}", self.mine.search.chars().count()));
+                    }
+                    0x08 => {
+                        if self.mine.search_sel_all {
+                            self.mine.search.clear();
+                            self.mine.search_sel_all = false;
+                        } else {
+                            self.mine.search.pop();
+                        }
+                        self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::FollowSearch => {
+                if let Some(changed) = clipboard_edit_key(
+                    &mut self.follow_page.query,
+                    &mut self.follow_page.query_sel_all,
+                    k,
+                    ctrl_only,
+                    40,
+                ) {
+                    if changed {
+                        self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
+                        self.follow_page.grid_scroll = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    return;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        self.follow_page.query.clear();
+                        self.blur(ui::InputFieldId::FollowSearch);
+                        self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
+                        self.ui_dirty = true;
+                        self.log_ctl("\"ev\":\"follow_search_blur\"");
+                    }
+                    0x0D => {
+                        self.blur(ui::InputFieldId::FollowSearch);
+                        self.ui_dirty = true;
+                        self.log_ctl(&format!("\"ev\":\"follow_search_submit\",\"len\":{}", self.follow_page.query.chars().count()));
+                    }
+                    0x08 => {
+                        if self.follow_page.query_sel_all {
+                            self.follow_page.query.clear();
+                            self.follow_page.query_sel_all = false;
+                        } else {
+                            self.follow_page.query.pop();
+                        }
+                        self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
+                        self.follow_page.grid_scroll = 0.0;
+                        self.ui_dirty = true;
+                    }
+                    _ => {}
+                }
+            }
+            ui::InputFieldId::LiveInput => {
+                let mut submit = false;
+                let mut changed = false;
+                let mut blur = false;
+                if let Some(lr) = self.live_room.as_mut() {
+                    if let Some(c) = clipboard_edit_key(&mut lr.input, &mut lr.input_sel_all, k, ctrl_only, 60) {
+                        if c {
+                            changed = true;
+                        }
+                    } else {
+                        match k {
+                            render::VK_ESCAPE => {
+                                // 与其它输入框一致：Esc 仅失焦并保留草稿，不再清空已输入文本。
+                                blur = true;
+                                lr.input_sel_all = false;
+                                changed = true;
+                            }
+                            0x0D => submit = true,
+                            0x08 => {
+                                if lr.input_sel_all {
+                                    lr.input.clear();
+                                    lr.input_sel_all = false;
+                                } else {
+                                    lr.input.pop();
+                                }
+                                changed = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if blur {
+                    self.blur(ui::InputFieldId::LiveInput);
+                }
+                if submit {
+                    self.submit_live_input();
+                }
+                if changed {
+                    self.ui_dirty = true;
+                }
+                // 输入态由上面的总闸吞掉全部 WM_KEYDOWN（字符由 WM_CHAR 分支插入），杜绝 w/s/h/y/↑↓ 穿透切房间/全屏/折叠面板。
+            }
+        }
+    }
+    unsafe fn handle_input(&mut self) {
+        let (cw, ch) = self.logical_size();
+        ui::set_immersive_layout(self.immersive_layout());
+        if !self.focused(ui::InputFieldId::Search) { self.search_sel_all = false; }
+        if !self.focused(ui::InputFieldId::Comment) { self.comment_sel_all = false; }
+        if !self.focused(ui::InputFieldId::Danmaku) { self.dm_sel_all = false; }
+        if !self.focused(ui::InputFieldId::FollowSearch) { self.follow_page.query_sel_all = false; }
+        if !self.focused(ui::InputFieldId::MineSearch) { self.mine.search_sel_all = false; }
+        if !self.focused(ui::InputFieldId::ImInput) { self.im_input_sel_all = false; }
+        if !self.focused(ui::InputFieldId::ImSearch) { self.im_search_sel_all = false; }
+        let live_focused = self.focused(ui::InputFieldId::LiveInput);
+        if let Some(lr) = self.live_room.as_mut() {
+            if !live_focused { lr.input_sel_all = false; }
+        }
+        // Text input (WM_CHAR) first, so characters produced by the same keypress that focuses a box are not inserted.
+        let chars = render::drain_chars();
+        if !chars.is_empty() {
+            if let Some(field) = self.active_focus() {
+                self.caret_edit_at = Instant::now();
+                self.insert_focus_chars(field, chars);
             }
         }
         let keys = render::drain_keys();
@@ -20845,318 +21358,10 @@ unsafe fn submit_search(&mut self) {
                 }
                 continue;
             }
-            if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_search_focus {
-                if let Some(changed) = clipboard_edit_key(&mut self.im_search, &mut self.im_search_sel_all, k, ctrl && !ev.alt, 40) {
-                    if changed {
-                        self.panel_scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.im_search.clear();
-                        self.im_search_focus = false;
-                        self.im_search_sel_all = false;
-                        self.panel_scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    0x0D => {
-                        self.im_search_focus = false;
-                        self.im_search_sel_all = false;
-                        self.ui_dirty = true;
-                    }
-                    0x08 => {
-                        if self.im_search_sel_all {
-                            self.im_search.clear();
-                            self.im_search_sel_all = false;
-                        } else {
-                            self.im_search.pop();
-                        }
-                        self.panel_scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_input_focus {
-                if let Some(changed) = clipboard_edit_key(&mut self.im_input, &mut self.im_input_sel_all, k, ctrl && !ev.alt, 500) {
-                    if changed {
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.im_input_focus = false;
-                        self.im_input_sel_all = false;
-                        self.ui_dirty = true;
-                    }
-                    0x0D => self.do_im_send(),
-                    0x08 => {
-                        if self.im_input_sel_all {
-                            self.im_input.clear();
-                            self.im_input_sel_all = false;
-                        } else {
-                            self.im_input.pop();
-                        }
-                        self.ui_dirty = true;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.search_focus {
-                if let Some(changed) = clipboard_edit_key(
-                    &mut self.search_text,
-                    &mut self.search_sel_all,
-                    k,
-                    ctrl && !ev.alt,
-                    80,
-                ) {
-                    if changed {
-                        { self.schedule_suggest(false); self.schedule_search_prefetch(); }
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.blur_search();
-                    }
-                    0x0D => {
-                        if let Some(i) = self.search_sug_sel {
-                            if let Some(s) = self.search_sugs.get(i).cloned() {
-                                self.search_text = s;
-                            }
-                        }
-                        self.submit_search();
-                    }
-                    0x08 => {
-                        if self.search_sel_all {
-                            self.search_text.clear();
-                            self.search_sel_all = false;
-                        } else {
-                            self.search_text.pop();
-                        }
-                        { self.schedule_suggest(false); self.schedule_search_prefetch(); }
-                        self.ui_dirty = true;
-                    }
-                    render::VK_UP => {
-                        if !self.search_sugs.is_empty() {
-                            let n = self.search_sugs.len();
-                            self.search_sug_sel = Some(match self.search_sug_sel {
-                                None | Some(0) => n - 1,
-                                Some(i) => i - 1,
-                            });
-                            self.ui_dirty = true;
-                        }
-                    }
-                    render::VK_DOWN => {
-                        if !self.search_sugs.is_empty() {
-                            let n = self.search_sugs.len();
-                            self.search_sug_sel = Some(match self.search_sug_sel {
-                                None => 0,
-                                Some(i) if i + 1 < n => i + 1,
-                                Some(i) => i,
-                            });
-                            self.ui_dirty = true;
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.comment_input_focus {
-                if let Some(changed) = clipboard_edit_key(
-                    &mut self.comment_input,
-                    &mut self.comment_sel_all,
-                    k,
-                    ctrl && !ev.alt,
-                    300,
-                ) {
-                    if changed {
-                        self.prune_mentions();
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.comment_input_focus = false;
-                        self.comment_mention_open = false;
-                        self.comment_emoji_open = false;
-                        self.ui_dirty = true;
-                    }
-                    0x0D => self.submit_comment(),
-                    0x08 => {
-                        if self.comment_sel_all {
-                            self.comment_input.clear();
-                            self.comment_sel_all = false;
-                        } else {
-                            self.comment_input.pop();
-                        }
-                        self.prune_mentions();
-                        self.ui_dirty = true;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.dm_input_focus {
-                if let Some(changed) = clipboard_edit_key(
-                    &mut self.dm_input,
-                    &mut self.dm_sel_all,
-                    k,
-                    ctrl && !ev.alt,
-                    50,
-                ) {
-                    if changed {
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.dm_input_focus = false;
-                        self.ui_dirty = true;
-                    }
-                    0x0D => self.submit_danmaku(),
-                    0x08 => {
-                        if self.dm_sel_all {
-                            self.dm_input.clear();
-                            self.dm_sel_all = false;
-                        } else {
-                            self.dm_input.pop();
-                        }
-                        self.ui_dirty = true;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.mine.open && self.mine.search_focus {
-                if let Some(changed) = clipboard_edit_key(
-                    &mut self.mine.search,
-                    &mut self.mine.search_sel_all,
-                    k,
-                    ctrl && !ev.alt,
-                    40,
-                ) {
-                    if changed {
-                        self.mine.scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.mine.search_focus = false;
-                        self.mine.search_sel_all = false;
-                        self.ui_dirty = true;
-                    }
-                    0x0D => {
-                        self.mine.search_focus = false;
-                        self.mine.search_sel_all = false;
-                        self.mine.scroll = 0.0;
-                        self.ui_dirty = true;
-                        self.log_ctl(&format!("\"ev\":\"mine_search_submit\",\"len\":{}", self.mine.search.chars().count()));
-                    }
-                    0x08 => {
-                        if self.mine.search_sel_all {
-                            self.mine.search.clear();
-                            self.mine.search_sel_all = false;
-                        } else {
-                            self.mine.search.pop();
-                        }
-                        self.mine.scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.follow_page.open && self.follow_page.query_focus {
-                if let Some(changed) = clipboard_edit_key(
-                    &mut self.follow_page.query,
-                    &mut self.follow_page.query_sel_all,
-                    k,
-                    ctrl && !ev.alt,
-                    40,
-                ) {
-                    if changed {
-                        self.follow_page.scroll = 0.0;
-                        self.follow_page.grid_scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    continue;
-                }
-                match k {
-                    render::VK_ESCAPE => {
-                        self.follow_page.query.clear();
-                        self.follow_page.query_focus = false;
-                        self.follow_page.scroll = 0.0;
-                        self.ui_dirty = true;
-                        self.log_ctl("\"ev\":\"follow_search_blur\"");
-                    }
-                    0x0D => {
-                        self.follow_page.query_focus = false;
-                        self.ui_dirty = true;
-                        self.log_ctl(&format!("\"ev\":\"follow_search_submit\",\"len\":{}", self.follow_page.query.chars().count()));
-                    }
-                    0x08 => {
-                        if self.follow_page.query_sel_all {
-                            self.follow_page.query.clear();
-                            self.follow_page.query_sel_all = false;
-                        } else {
-                            self.follow_page.query.pop();
-                        }
-                        self.follow_page.scroll = 0.0;
-                        self.follow_page.grid_scroll = 0.0;
-                        self.ui_dirty = true;
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            if self.live_room.as_ref().map(|l| l.input_focus).unwrap_or(false) {
-                let mut submit = false;
-                let mut changed = false;
-                if let Some(lr) = self.live_room.as_mut() {
-                    if let Some(c) = clipboard_edit_key(&mut lr.input, &mut lr.input_sel_all, k, ctrl && !ev.alt, 60) {
-                        if c {
-                            changed = true;
-                        }
-                    } else {
-                        match k {
-                            render::VK_ESCAPE => {
-                                // 与其它输入框一致：Esc 仅失焦并保留草稿，不再清空已输入文本。
-                                lr.input_focus = false;
-                                lr.input_sel_all = false;
-                                changed = true;
-                            }
-                            0x0D => submit = true,
-                            0x08 => {
-                                if lr.input_sel_all {
-                                    lr.input.clear();
-                                    lr.input_sel_all = false;
-                                } else {
-                                    lr.input.pop();
-                                }
-                                changed = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if submit {
-                    self.submit_live_input();
-                }
-                if changed {
-                    self.ui_dirty = true;
-                }
-                // 输入态吞掉全部 WM_KEYDOWN（字符由 WM_CHAR 分支插入），杜绝 w/s/h/y/↑↓ 穿透切房间/全屏/折叠面板。
+            // 焦点吞键总闸：只要有输入框生效，按键全部交给它处理并直接 continue，
+            // 既不落入下方视频/直播间快捷键，也不依赖每个输入框自己记得清焦点。
+            if let Some(field) = self.active_focus() {
+                self.handle_focus_key(field, k, ctrl && !ev.alt);
                 continue;
             }
             // D19：直播间键盘（Esc 关分享/退出全屏/退出；F11/H 全屏；Y 同网页全屏按钮折叠侧栏；↑↓/W S 切换直播间）
@@ -21166,28 +21371,11 @@ unsafe fn submit_search(&mut self) {
                 }
                 match k {
                     render::VK_ESCAPE => {
-                        if self.live_quality_menu_open {
-                            self.live_quality_menu_open = false;
-                            self.ui_dirty = true;
+                        // 浮层栈统一出口：先关最近打开的那个轻量浮层，栈空后才继续退全屏/离开直播间。
+                        if self.dismiss_top_overlay() {
                             continue;
                         }
-                        if self.report_open {
-                            self.report_open = false;
-                            self.ui_dirty = true;
-                            continue;
-                        }
-                        if self.context_menu.is_some() {
-                            self.close_context_menu();
-                            continue;
-                        }
-                        let share = self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false);
-                        if share {
-                            if let Some(lr) = self.live_room.as_mut() {
-                                lr.share_open = false;
-                            }
-                            self.ui_dirty = true;
-                            self.log_ctl("\"ev\":\"live_share\",\"open\":false");
-                        } else if self.fullscreen {
+                        if self.fullscreen {
                             // 先退出全屏回到直播间窗口态，再按 Esc 才离开直播间
                             self.toggle_fullscreen_shell();
                         } else {
@@ -21215,16 +21403,8 @@ unsafe fn submit_search(&mut self) {
                     continue;
                 }
                 if k == render::VK_ESCAPE {
-                    if self.report_open {
-                        self.report_open = false;
-                        self.ui_dirty = true;
-                    } else if self.context_menu.is_some() {
-                        self.close_context_menu();
-                    } else if self.share_open {
-                        self.close_share_panel();
-                    } else if self.quality_menu_open {
-                        self.quality_menu_open = false;
-                        self.ui_dirty = true;
+                    if self.dismiss_top_overlay() {
+                        // 已关掉栈顶轻量浮层
                     } else if self.follow_page.theater {
                         self.follow_page.theater = false;
                         self.ui_dirty = true;
@@ -21264,22 +21444,12 @@ unsafe fn submit_search(&mut self) {
             //   Esc 优先关闭评论抽屉，其次返回上一页。
             if self.browse_page_visible() != ui::BROWSE_NONE || self.browse_detail {
                 if k == render::VK_ESCAPE {
-                    if self.context_menu.is_some() {
-                        self.close_context_menu();
-                    } else if self.share_open {
-                        self.close_share_panel();
-                    } else if self.report_open {
-                        self.report_open = false;
-                        self.ui_dirty = true;
-                    } else if self.quality_menu_open {
-                        self.quality_menu_open = false;
-                        self.ui_dirty = true;
-                    } else if self.search_drawer_open {
-                        self.close_search_drawer();
+                    if self.dismiss_top_overlay() {
+                        // 已关掉栈顶轻量浮层
                     } else if self.comments_open {
                         self.clear_comment_selection();
                         self.comments_open = false;
-                        self.comment_input_focus = false;
+                        self.blur(ui::InputFieldId::Comment);
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"comments\",\"open\":false");
                     } else if self.browse_detail {
@@ -21290,9 +21460,6 @@ unsafe fn submit_search(&mut self) {
                             self.pause_main_playback("search_detail_esc");
                         }
                         self.log_ctl("\"ev\":\"browse_back\"");
-                    } else if self.search_filter_open {
-                        self.search_filter_open = false;
-                        self.ui_dirty = true;
                     } else if self.browse_page_kind() == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
                         self.search_user_home = None;
                         self.search_home_profile_rx = None;
@@ -21389,11 +21556,11 @@ unsafe fn submit_search(&mut self) {
                     }
                 }
                 render::VK_UP | 0x21 => {
-                    self.quality_menu_open = false;
+                    self.close_overlay(Overlay::QualityMenu);
                     self.request_switch(-1, "key_prev");
                 }
                 render::VK_DOWN | 0x22 => {
-                    self.quality_menu_open = false;
+                    self.close_overlay(Overlay::QualityMenu);
                     self.request_switch(1, "key_next");
                 }
                 0x5A => self.do_like(),                        // Z 赞/取消赞
@@ -21436,10 +21603,8 @@ unsafe fn submit_search(&mut self) {
                 }
                 0x48 | render::VK_F11 => self.toggle_fullscreen_shell(),
                 render::VK_ESCAPE => {
-                    if self.report_open {
-                        self.report_open = false;
-                        self.ui_dirty = true;
-                        self.log_ctl("\"ev\":\"report_close\"");
+                    if self.dismiss_top_overlay() {
+                        // 已关掉栈顶轻量浮层
                     } else if self.browse_page_visible() == ui::BROWSE_SEARCH && self.browse_detail {
                         self.browse_detail = false;
                         self.comments_open = false;
@@ -21451,23 +21616,10 @@ unsafe fn submit_search(&mut self) {
                         self.search_home_profile_rx = None;
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"search_home_esc\"");
-                    } else if self.context_menu.is_some() {
-                        self.close_context_menu();
-                    } else if self.quality_menu_open {
-                        self.quality_menu_open = false;
-                        self.ui_dirty = true;
-                    } else if self.share_open {
-                        self.close_share_panel();
                     } else if self.mine.open {
                         self.close_mine_page();
                     } else if self.mine.return_pending {
                         self.open_mine_page(self.mine.tab);
-                    } else if self.login_ui.account_menu {
-                        self.login_ui.account_menu = false;
-                        self.ui_dirty = true;
-                    } else if self.dm_menu_open {
-                        self.dm_menu_open = false;
-                        self.ui_dirty = true;
                     } else if self.settings_open {
                         self.close_settings();
                     } else if self.side_panel != ui::PANEL_NONE {
@@ -21477,7 +21629,7 @@ unsafe fn submit_search(&mut self) {
                     } else if self.comments_open {
                         self.clear_comment_selection();
                         self.comments_open = false;
-                        self.comment_input_focus = false;
+                        self.blur(ui::InputFieldId::Comment);
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"comments\",\"open\":false");
                     } else if self.web_full {
@@ -21529,7 +21681,7 @@ unsafe fn submit_search(&mut self) {
             self.last_input_at = Some(Instant::now());
             match ev {
                 MouseEv::Wheel(d) => {
-                    if self.login_ui.modal || self.login_ui.account_menu {
+                    if self.login_ui.modal || self.overlay_open(Overlay::AccountMenu) {
                         continue;
                     }
                     // 1.0.61：设置中心滚轮滚动内容区（下拉/确认弹窗打开时不滚动）
@@ -21541,7 +21693,8 @@ unsafe fn submit_search(&mut self) {
                                 508.0,
                             );
                             let max_s = (total - 404.0).max(0.0);
-                            self.upd_notes_scroll = (self.upd_notes_scroll - d as f32 * 48.0).clamp(0.0, max_s);
+                            self.upd_notes_scroll_target =
+                                (self.upd_notes_scroll_target.clamp(0.0, max_s) - d as f32 * 48.0).clamp(0.0, max_s);
                             self.ui_dirty = true;
                             continue;
                         }
@@ -21550,7 +21703,8 @@ unsafe fn submit_search(&mut self) {
                                 let s = self.settings_ui_now();
                                 ui::settings_layout(cw, ch, &s).max_scroll
                             };
-                            self.settings_scroll = (self.settings_scroll - d as f32 * 56.0).clamp(0.0, max_s);
+                            self.settings_scroll_target =
+                                (self.settings_scroll_target.clamp(0.0, max_s) - d as f32 * 56.0).clamp(0.0, max_s);
                         }
                         self.ui_dirty = true;
                         continue;
@@ -21562,13 +21716,13 @@ unsafe fn submit_search(&mut self) {
                             if let Some((mx, my)) = self.mouse {
                                 let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
                                 let over_vol = ui::live_volume_trigger(cw, ch, p_open, mx, my)
-                                    || (self.volume_hover_t > 0.01 && ui::live_volume_popup_hover(cw, ch, p_open, mx, my));
+                                    || (self.anims.value(AnimKey::Volume) > 0.01 && ui::live_volume_popup_hover(cw, ch, p_open, mx, my));
                                 if over_vol {
                                     let step = if d > 0 { 0.05 } else { -0.05 } * ((d as f32 / 120.0).abs().max(1.0));
                                     let base = if self.muted { 0.0 } else { self.volume };
                                     let nv = (base + step).clamp(0.0, 1.0);
                                     self.set_volume(nv, true);
-                                    self.volume_hover_t = self.volume_hover_t.max(0.4);
+                                    self.anims.raise(AnimKey::Volume, 0.4);
                                     self.ui_dirty = true;
                                     continue;
                                 }
@@ -21582,9 +21736,8 @@ unsafe fn submit_search(&mut self) {
                                     if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
                                         if g.in_rows(my) && g.scrollable() {
                                             let step = 56.0 * ui::live_k(cw) * (d as f32 / 120.0);
-                                            self.set_live_chat_scroll_y0(g.y0 - step, &g);
                                             self.live_chat_scroll_drag = None;
-                                            crate::logln!("[live] chat scroll y0={:.1}/{:.1} follow={}", self.live_chat_scroll, g.max_scroll, self.live_chat_follow);
+                                            self.live_chat_wheel_scroll(-step, &g);
                                         }
                                     }
                                 }
@@ -21599,9 +21752,10 @@ unsafe fn submit_search(&mut self) {
                                 let n_live = self.follow_page_live_indices().len();
                                 let n_users = self.follow_page_user_indices().len();
                                 let max_s = ui::follow_list_max_scroll(ch, n_live, n_users);
-                                self.follow_page.scroll = (self.follow_page.scroll - d as f32 * 48.0).clamp(0.0, max_s);
+                                self.follow_page.scroll_target =
+                                    (self.follow_page.scroll_target.clamp(0.0, max_s) - d as f32 * 48.0).clamp(0.0, max_s);
                                 // 滚到列表底部自动翻页「我的关注」
-                                if max_s - self.follow_page.scroll < 160.0 {
+                                if max_s - self.follow_page.scroll_target < 160.0 {
                                     self.request_following_page(false);
                                 }
                                 self.ui_dirty = true;
@@ -21614,11 +21768,73 @@ unsafe fn submit_search(&mut self) {
                     }
                     if !self.follow_live.is_empty() && self.follow_live_hover_open() {
                         let max_s = ui::follow_live_max_scroll(self.follow_live.len());
-                        self.follow_live_scroll = (self.follow_live_scroll - d as f32 * ui::FOLLOW_LIVE_ROW_H).clamp(0.0, max_s);
+                        self.follow_live_scroll_target = (self.follow_live_scroll_target.clamp(0.0, max_s)
+                            - d as f32 * ui::FOLLOW_LIVE_ROW_H)
+                            .clamp(0.0, max_s);
                         self.ui_dirty = true;
-                        crate::logln!("[followlive] scroll={:.1}/{:.1}", self.follow_live_scroll, max_s);
+                        crate::logln!("[followlive] scroll target={:.1}/{:.1}", self.follow_live_scroll_target, max_s);
                         continue;
                     }
+                    if self.side_panel != ui::PANEL_NONE && !self.comments_open {
+                        if let Some((mx, my)) = self.mouse {
+                            let (px, py, pw, ph) = ui::side_panel_rect(cw, ch);
+                            if mx >= px && mx <= px + pw && my >= py && my <= py + ph {
+                                if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in {
+                                    if self.im_view == 0 {
+                                        let n = ui::im_filtered_indices(&self.chats, &self.im_search).len();
+                                        let list_h = (ph - ui::IM_LIST_TOP_OFF - 6.0).max(1.0);
+                                        let max_scroll = (n as f32 * ui::IM_ROW_H - list_h).max(0.0);
+                                        self.panel_scroll_target =
+                                            (self.panel_scroll_target.clamp(0.0, max_scroll) - d as f32 * 60.0).clamp(0.0, max_scroll);
+                                        self.ui_dirty = true;
+                                        continue;
+                                    }
+                                    let Some(cur) = self.im_cur.clone() else { continue; };
+                                    let is_group = cur.conv_type == 2;
+                                    if self.im_emoji_open && self.im_tab == 0 && !self.im_emojis.is_empty() {
+                                        let ep = ui::im_emoji_panel_rect(px, py, pw, ph);
+                                        if mx >= ep.0 && mx <= ep.0 + ep.2 && my >= ep.1 && my <= ep.1 + ep.3 {
+                                            let max_s = ui::im_emoji_max_scroll(self.im_emojis.len(), px, py, pw, ph);
+                                            self.im_emoji_scroll_target =
+                                                (self.im_emoji_scroll_target.clamp(0.0, max_s) - d as f32 * 0.45).clamp(0.0, max_s);
+                                            self.ui_dirty = true;
+                                            continue;
+                                        }
+                                    }
+                                    if is_group && self.im_tab == 3 {
+                                        let top_off = ui::IM_HEADER_H + ui::IM_TABS_H;
+                                        let vh = (ph - top_off).max(1.0);
+                                        let total = ui::im_settings_total_h(pw, self.im_members.len());
+                                        let max_s = (total - vh).max(0.0);
+                                        self.im_setting_scroll_target =
+                                            (self.im_setting_scroll_target.clamp(0.0, max_s) - d as f32 * 56.0).clamp(0.0, max_s);
+                                        self.ui_dirty = true;
+                                        continue;
+                                    }
+                                    if is_group && (self.im_tab == 1 || self.im_tab == 2) {
+                                        continue;
+                                    }
+                                    let max_s = ui::im_chat_max_scroll(&self.im_ui(), pw, ph, is_group);
+                                    let before = self.im_scroll_target;
+                                    self.im_scroll_target = (self.im_scroll_target.clamp(0.0, max_s) + d as f32 * 64.0).clamp(0.0, max_s);
+                                    if max_s - self.im_scroll_target < 90.0 && self.im_has_more && !self.im_loading_more && self.im_scroll_target > before + 0.5 {
+                                        self.request_im_more();
+                                    }
+                                    self.ui_dirty = true;
+                                    continue;
+                                }
+                                let rowh: f32 = 82.0;
+                                let n = self.notices.len();
+                                let list_h = (ph - 57.0 - 6.0).max(1.0);
+                                let max_scroll = (n as f32 * rowh - list_h).max(0.0);
+                                self.panel_scroll_target =
+                                    (self.panel_scroll_target.clamp(0.0, max_scroll) - d as f32 * 0.5).clamp(0.0, max_scroll);
+                                self.ui_dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+
                     let bp = self.browse_page_visible();
                     if bp != ui::BROWSE_NONE {
                         if let Some((mx, my)) = self.mouse {
@@ -21627,10 +21843,10 @@ unsafe fn submit_search(&mut self) {
                                 // 搜索「用户」主页视图打开时：滚动该用户作品网格，接近底部自动加载下一页
                                 if bp == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
                                     let max_s = ui::search_home_work_max_scroll(cw, ch, self.author_works.len());
-                                    let before = self.search_user_home.as_ref().map(|h| h.scroll).unwrap_or(0.0);
-                                    let after = (before - d as f32 * 0.85).clamp(0.0, max_s);
+                                    let before = self.search_user_home.as_ref().map(|h| h.scroll_target).unwrap_or(0.0);
+                                    let after = (before.clamp(0.0, max_s) - d as f32 * 0.85).clamp(0.0, max_s);
                                     if let Some(h) = self.search_user_home.as_mut() {
-                                        h.scroll = after;
+                                        h.scroll_target = after;
                                     }
                                     if (after - before).abs() > 0.01 {
                                         self.ui_dirty = true;
@@ -21646,12 +21862,13 @@ unsafe fn submit_search(&mut self) {
                                 // v1.0.72 U08：搜索「用户」页签滚动用户列表，接近底部自动加载下一页
                                 if bp == ui::BROWSE_SEARCH && self.search_tab == 2 {
                                     let max_s = ui::search_users_max_scroll(cw, ch, &self.search_chips, self.search_users.len());
-                                    let before = self.search_users_scroll;
-                                    self.search_users_scroll = (self.search_users_scroll - d as f32 * 0.85).clamp(0.0, max_s);
-                                    if (self.search_users_scroll - before).abs() > 0.01 {
+                                    let before = self.search_users_scroll_target;
+                                    self.search_users_scroll_target = (self.search_users_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85)
+                                        .clamp(0.0, max_s);
+                                    if (self.search_users_scroll_target - before).abs() > 0.01 {
                                         self.ui_dirty = true;
                                     }
-                                    if max_s - self.search_users_scroll < 260.0 && self.search_users_has_more && !self.search_users_loading {
+                                    if max_s - self.search_users_scroll_target < 260.0 && self.search_users_has_more && !self.search_users_loading {
                                         self.ensure_user_search(true);
                                     }
                                     continue;
@@ -21660,82 +21877,28 @@ unsafe fn submit_search(&mut self) {
                                 if bp == ui::BROWSE_SEARCH && self.search_tab == 3 {
                                     let m = ui::search_live_metrics(cw, ch, &self.search_chips, self.search_live_videos.len());
                                     let max_s = m.scroll_h;
-                                    let before = self.search_live_scroll;
-                                    self.search_live_scroll = (self.search_live_scroll - d as f32 * 0.85).clamp(0.0, max_s);
-                                    if (self.search_live_scroll - before).abs() > 0.01 {
+                                    let before = self.search_live_scroll_target;
+                                    self.search_live_scroll_target = (self.search_live_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85)
+                                        .clamp(0.0, max_s);
+                                    if (self.search_live_scroll_target - before).abs() > 0.01 {
                                         self.ui_dirty = true;
                                     }
-                                    if max_s - self.search_live_scroll < 260.0 && self.search_live_has_more && !self.search_live_loading {
+                                    if max_s - self.search_live_scroll_target < 260.0 && self.search_live_has_more && !self.search_live_loading {
                                         self.ensure_live_search(true);
                                     }
                                     continue;
                                 }
                                 let n_s = if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { self.videos.len() };
                                 let max_s = ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.search_related_words.len(), self.browse_single);
-                                let before = self.browse_scroll;
-                                self.browse_scroll = (self.browse_scroll - d as f32 * 0.85).clamp(0.0, max_s);
-                                if (self.browse_scroll - before).abs() > 0.01 {
+                                let before = self.browse_scroll_target;
+                                self.browse_scroll_target = (self.browse_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85).clamp(0.0, max_s);
+                                if (self.browse_scroll_target - before).abs() > 0.01 {
                                     self.ui_dirty = true;
-                                    crate::logln!("[browse] page={} scroll={:.1}/{:.1}", bp, self.browse_scroll, max_s);
+                                    crate::logln!("[browse] page={} scroll={:.1}/{:.1}", bp, self.browse_scroll_target, max_s);
                                 }
-                                if max_s - self.browse_scroll < 280.0 {
+                                if max_s - self.browse_scroll_target < 280.0 {
                                     self.request_feed_more(false);
                                 }
-                                continue;
-                            }
-                        }
-                    }
-                    if self.side_panel != ui::PANEL_NONE && !self.comments_open {
-                        if let Some((mx, my)) = self.mouse {
-                            let (px, py, pw, ph) = ui::side_panel_rect(cw, ch);
-                            if mx >= px && mx <= px + pw && my >= py && my <= py + ph {
-                                if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in {
-                                    if self.im_view == 0 {
-                                        let n = ui::im_filtered_indices(&self.chats, &self.im_search).len();
-                                        let list_h = (ph - ui::IM_LIST_TOP_OFF - 6.0).max(1.0);
-                                        let max_scroll = (n as f32 * ui::IM_ROW_H - list_h).max(0.0);
-                                        self.panel_scroll = (self.panel_scroll - d as f32 * 60.0).clamp(0.0, max_scroll);
-                                        self.ui_dirty = true;
-                                        continue;
-                                    }
-                                    let Some(cur) = self.im_cur.clone() else { continue; };
-                                    let is_group = cur.conv_type == 2;
-                                    if self.im_emoji_open && self.im_tab == 0 && !self.im_emojis.is_empty() {
-                                        let ep = ui::im_emoji_panel_rect(px, py, pw, ph);
-                                        if mx >= ep.0 && mx <= ep.0 + ep.2 && my >= ep.1 && my <= ep.1 + ep.3 {
-                                            let max_s = ui::im_emoji_max_scroll(self.im_emojis.len(), px, py, pw, ph);
-                                            self.im_emoji_scroll = (self.im_emoji_scroll - d as f32 * 0.45).clamp(0.0, max_s);
-                                            self.ui_dirty = true;
-                                            continue;
-                                        }
-                                    }
-                                    if is_group && self.im_tab == 3 {
-                                        let top_off = ui::IM_HEADER_H + ui::IM_TABS_H;
-                                        let vh = (ph - top_off).max(1.0);
-                                        let total = ui::im_settings_total_h(pw, self.im_members.len());
-                                        let max_s = (total - vh).max(0.0);
-                                        self.im_setting_scroll = (self.im_setting_scroll - d as f32 * 56.0).clamp(0.0, max_s);
-                                        self.ui_dirty = true;
-                                        continue;
-                                    }
-                                    if is_group && (self.im_tab == 1 || self.im_tab == 2) {
-                                        continue;
-                                    }
-                                    let max_s = ui::im_chat_max_scroll(&self.im_ui(), pw, ph, is_group);
-                                    let before = self.im_scroll;
-                                    self.im_scroll = (self.im_scroll + d as f32 * 64.0).clamp(0.0, max_s);
-                                    if max_s - self.im_scroll < 90.0 && self.im_has_more && !self.im_loading_more && self.im_scroll > before + 0.5 {
-                                        self.request_im_more();
-                                    }
-                                    self.ui_dirty = true;
-                                    continue;
-                                }
-                                let rowh: f32 = 82.0;
-                                let n = self.notices.len();
-                                let list_h = (ph - 57.0 - 6.0).max(1.0);
-                                let max_scroll = (n as f32 * rowh - list_h).max(0.0);
-                                self.panel_scroll = (self.panel_scroll - d as f32 * 0.5).clamp(0.0, max_scroll);
-                                self.ui_dirty = true;
                                 continue;
                             }
                         }
@@ -21777,8 +21940,9 @@ unsafe fn submit_search(&mut self) {
                                         (ui::author_grid_total_h(cw, ch, full, count), (ph - ui::COMMENT_HEADER).max(1.0), more, ld)
                                     };
                                     let max_scroll = (total_h - view_h).max(0.0);
-                                    self.author_works_scroll = (self.author_works_scroll - notches * 72.0).clamp(0.0, max_scroll);
-                                    if self.author_works_scroll >= max_scroll - 24.0 && has_more && !loading {
+                                    self.author_works_scroll_target =
+                                        (self.author_works_scroll_target.clamp(0.0, max_scroll) - notches * 72.0).clamp(0.0, max_scroll);
+                                    if self.author_works_scroll_target >= max_scroll - 24.0 && has_more && !loading {
                                         self.author_panel_load_more();
                                     }
                                     self.ui_dirty = true;
@@ -21812,7 +21976,7 @@ unsafe fn submit_search(&mut self) {
                         let dir = if self.wheel_accum > 0 { -1 } else { 1 };
                         self.wheel_accum = 0;
                         self.last_wheel_switch = Some(now);
-                        self.quality_menu_open = false;
+                        self.close_overlay(Overlay::QualityMenu);
                         self.request_switch(dir, "wheel");
                     }
                 }
@@ -21822,7 +21986,7 @@ unsafe fn submit_search(&mut self) {
                     self.last_activity = now;
                     self.show_controls = true;
                     // 点击评论面板以外的区域先收起评论排序下拉，再照常处理本次点击。
-                    if self.comment_sort_menu_open {
+                    if self.overlay_open(Overlay::CommentSortMenu) {
                         let lfx = x as f32;
                         let lfy = y as f32;
                         let in_cp = if self.comments_open {
@@ -21832,7 +21996,7 @@ unsafe fn submit_search(&mut self) {
                             false
                         };
                         if !in_cp {
-                            self.comment_sort_menu_open = false;
+                            self.close_overlay(Overlay::CommentSortMenu);
                             self.ui_dirty = true;
                         }
                     }
@@ -21859,7 +22023,7 @@ unsafe fn submit_search(&mut self) {
                         self.handle_settings_hit(hit);
                         continue;
                     }
-                    if self.login_ui.modal || self.login_ui.account_menu || self.help_open {
+                    if self.login_ui.modal || self.overlay_open(Overlay::AccountMenu) || self.help_open {
                         let hit = self.hit_here(cw, ch, x as f32, y as f32);
                         if self.login_ui.modal {
                             match hit {
@@ -21888,11 +22052,11 @@ unsafe fn submit_search(&mut self) {
                             match hit {
                                 ui::UiHit::LogoutBtn => self.logout_ui(),
                                 ui::UiHit::LoginBtn => {
-                                    self.login_ui.account_menu = false;
+                                    self.close_overlay(Overlay::AccountMenu);
                                     self.ui_dirty = true;
                                 }
                                 _ => {
-                                    self.login_ui.account_menu = false;
+                                    self.close_overlay(Overlay::AccountMenu);
                                     self.ui_dirty = true;
                                 }
                             }
@@ -21901,9 +22065,9 @@ unsafe fn submit_search(&mut self) {
                     }
                     // 1.0.64：性能监测小窗优先接管点击 —— 右上角 × 关闭，其余区域按住拖动。
                     if self.perf_hud_on
-                        && !self.share_open
+                        && !self.overlay_open(Overlay::Share)
                         && self.context_menu.is_none()
-                        && !self.report_open
+                        && !self.overlay_open(Overlay::Report)
                     {
                         let fx = x as f32;
                         let fy = y as f32;
@@ -21930,8 +22094,8 @@ unsafe fn submit_search(&mut self) {
                         && !self.stage_full()
                         && !self.login_ui.modal
                         && !self.help_open
-                        && !self.report_open
-                        && !self.share_open
+                        && !self.overlay_open(Overlay::Report)
+                        && !self.overlay_open(Overlay::Share)
                         && self.context_menu.is_none()
                         && !(self.browse_page_visible() == ui::BROWSE_NONE && !self.mine.open)
                     {
@@ -21963,9 +22127,10 @@ unsafe fn submit_search(&mut self) {
                     }
                     // 直播间评论区滚动条：按滑块拖动 / 点轨道翻页（优先于侧栏内点击，避免误触侧栏底部控件）
                     if self.context_menu.is_none()
-                        && !self.report_open
+                        && !self.overlay_open(Overlay::Report)
                         && !self.help_open
-                        && self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0 && !l.share_open).unwrap_or(false)
+                        && self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0).unwrap_or(false)
+                        && !self.overlay_open(Overlay::LiveShare)
                     {
                         if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
                             if let Some(on_thumb) = g.scrollbar_hit(x as f32, y as f32) {
@@ -21975,6 +22140,7 @@ unsafe fn submit_search(&mut self) {
                                     let _ = SetCapture(self.hwnd);
                                     // 贴底态转入拖拽：以当前生效偏移 y0 为起点
                                     self.live_chat_scroll = g.y0;
+                                    self.live_chat_scroll_target = g.y0;
                                     self.live_chat_follow = g.y0 >= g.max_scroll - 0.5;
                                     self.ui_dirty = true;
                                     crate::logln!("[live] chat scrollbar drag start y0={:.1}/{:.1}", g.y0, g.max_scroll);
@@ -22037,7 +22203,7 @@ unsafe fn submit_search(&mut self) {
                         if self.comment_sel.is_some() {
                             self.clear_comment_selection();
                         }
-                        let mention_nicks: Vec<String> = if self.comment_mention_open {
+                        let mention_nicks: Vec<String> = if self.overlay_open(Overlay::CommentMention) {
                             self.comment_at_users
                                 .iter()
                                 .filter_map(|u| u.get("nickname").and_then(|x| x.as_str()).map(|s| s.to_string()))
@@ -22078,12 +22244,12 @@ unsafe fn submit_search(&mut self) {
                                 author_mixes_len: self.author_mixes.len(),
                                 author_users_len: self.author_rel_users.len(),
                                 author_has_more: a_has_more,
-                                emoji_open: self.comment_emoji_open,
-                                mention_open: self.comment_mention_open,
+                                emoji_open: self.overlay_open(Overlay::CommentEmoji),
+                                mention_open: self.overlay_open(Overlay::CommentMention),
                                 mention_nicks: &mention_nicks,
                                 search_kw: &self.comment_search_kw,
                                 has_input_text: !self.comment_input.is_empty(),
-                                sort_menu_open: self.comment_sort_menu_open,
+                                sort_menu_open: self.overlay_open(Overlay::CommentSortMenu),
                                 author_collection_available: !self.author_collection_mix_name.is_empty() || !self.author_mixes.is_empty(),
                                 author_collection_open: self.author_collection_open,
                                 author_collection_rows: self.author_collection_items.len(),
@@ -22093,20 +22259,20 @@ unsafe fn submit_search(&mut self) {
                             ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_hit_at(cw, ch, full_for_hit, &ctx, x as f32, y as f32))
                         };
                         // v1.0.92：评论排序下拉展开时，选项优先；点击面板内其它区域只收起下拉（菜单底吞掉）。
-                        if self.comment_sort_menu_open {
+                        if self.overlay_open(Overlay::CommentSortMenu) {
                             match h {
                                 ui::CommentHit::SortOpt(i) => {
-                                    self.comment_sort_menu_open = false;
+                                    self.close_overlay(Overlay::CommentSortMenu);
                                     self.set_comment_sort(i as u8);
                                     continue;
                                 }
                                 ui::CommentHit::Sort | ui::CommentHit::Panel => {
-                                    self.comment_sort_menu_open = false;
+                                    self.close_overlay(Overlay::CommentSortMenu);
                                     self.ui_dirty = true;
                                     continue;
                                 }
                                 _ => {
-                                    self.comment_sort_menu_open = false;
+                                    self.close_overlay(Overlay::CommentSortMenu);
                                     self.ui_dirty = true;
                                 }
                             }
@@ -22115,17 +22281,17 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::Close => {
                                 self.clear_comment_selection();
                                 self.comments_open = false;
-                                self.comment_emoji_open = false;
-                                self.comment_mention_open = false;
-                                self.comment_input_focus = false;
+                                self.close_overlay(Overlay::CommentEmoji);
+                                self.close_overlay(Overlay::CommentMention);
+                                self.blur(ui::InputFieldId::Comment);
                                 self.author_collection_open = false;
                                 self.ui_dirty = true;
                                 self.log_ctl("\"ev\":\"comments\",\"open\":false");
                                 continue;
                             }
                             ui::CommentHit::Input => {
-                                self.comment_emoji_open = false;
-                                self.comment_mention_open = false;
+                                self.close_overlay(Overlay::CommentEmoji);
+                                self.close_overlay(Overlay::CommentMention);
                                 self.focus_comment_input(String::new(), String::new());
                                 continue;
                             }
@@ -22138,7 +22304,7 @@ unsafe fn submit_search(&mut self) {
                                     c.replies.get(sidx).map(|r| (c.cid.clone(), r.cid.clone(), r.user.clone()))
                                 }) {
                                     if !rcid.is_empty() && !scid.is_empty() {
-                                        self.comment_emoji_open = false;
+                                        self.close_overlay(Overlay::CommentEmoji);
                                         self.focus_comment_sub_reply(rcid, scid, name);
                                     }
                                 }
@@ -22152,7 +22318,7 @@ unsafe fn submit_search(&mut self) {
                                 let target = self.comments.get(idx).cloned();
                                 if let Some(c) = target {
                                     let name = c.user.clone();
-                                    self.comment_emoji_open = false;
+                                    self.close_overlay(Overlay::CommentEmoji);
                                     self.focus_comment_input(c.cid.clone(), name);
                                 }
                                 self.log_ctl(&format!("\"ev\":\"comment_reply_focus\",\"idx\":{}", idx));
@@ -22182,9 +22348,9 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::Tab(i) => {
                                 self.clear_comment_selection();
                                 self.comment_tab = i as u8;
-                                self.comment_emoji_open = false;
-                                self.comment_sort_menu_open = false;
-                                self.comment_input_focus = false;
+                                self.close_overlay(Overlay::CommentEmoji);
+                                self.close_overlay(Overlay::CommentSortMenu);
+                                self.blur(ui::InputFieldId::Comment);
                                 if self.comment_tab != 1 {
                                     self.author_collection_open = false;
                                 }
@@ -22211,15 +22377,15 @@ unsafe fn submit_search(&mut self) {
                             }
                             ui::CommentHit::Sort => {
                                 self.clear_comment_selection();
-                                self.comment_sort_menu_open = !self.comment_sort_menu_open;
-                                self.comment_emoji_open = false;
-                                self.comment_mention_open = false;
+                                let sort_on = self.toggle_overlay(Overlay::CommentSortMenu);
+                                self.close_overlay(Overlay::CommentEmoji);
+                                self.close_overlay(Overlay::CommentMention);
                                 self.ui_dirty = true;
-                                self.log_ctl(&format!("\"ev\":\"comment_sort_menu\",\"open\":{}", self.comment_sort_menu_open));
+                                self.log_ctl(&format!("\"ev\":\"comment_sort_menu\",\"open\":{}", sort_on));
                                 continue;
                             }
                             ui::CommentHit::SortOpt(i) => {
-                                self.comment_sort_menu_open = false;
+                                self.close_overlay(Overlay::CommentSortMenu);
                                 self.set_comment_sort(i as u8);
                                 continue;
                             }
@@ -22232,8 +22398,8 @@ unsafe fn submit_search(&mut self) {
                                     self.open_login_modal();
                                     continue;
                                 }
-                                self.comment_input_focus = true;
-                                self.comment_emoji_open = false;
+                                self.set_focus(ui::InputFieldId::Comment);
+                                self.close_overlay(Overlay::CommentEmoji);
                                 self.comment_input.push('@');
                                 self.open_mention_picker();
                                 self.ui_dirty = true;
@@ -22248,9 +22414,11 @@ unsafe fn submit_search(&mut self) {
                                     self.open_login_modal();
                                     continue;
                                 }
-                                self.comment_emoji_open = !self.comment_emoji_open;
-                                self.comment_mention_open = false;
-                                self.comment_input_focus = self.comment_emoji_open || self.comment_input_focus;
+                                let emoji_on = self.toggle_overlay(Overlay::CommentEmoji);
+                                self.close_overlay(Overlay::CommentMention);
+                                if emoji_on {
+                                    self.set_focus(ui::InputFieldId::Comment);
+                                }
                                 self.ui_dirty = true;
                                 continue;
                             }
@@ -22258,8 +22426,8 @@ unsafe fn submit_search(&mut self) {
                                 if let Some(e) = ui::COMMENT_EMOJIS.get(i) {
                                     self.comment_input.push_str(e);
                                 }
-                                self.comment_emoji_open = false;
-                                self.comment_input_focus = true;
+                                self.close_overlay(Overlay::CommentEmoji);
+                                self.set_focus(ui::InputFieldId::Comment);
                                 self.ui_dirty = true;
                                 continue;
                             }
@@ -22324,7 +22492,7 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::AuthorMixBack => {
                                 self.author_mix_open = None;
                                 self.author_mix_error = None;
-                                self.author_works_scroll = 0.0;
+                                self.author_works_scroll = 0.0; self.author_works_scroll_target = 0.0;
                                 self.ui_dirty = true;
                                 self.log_ctl("\"ev\":\"author_mix_back\"");
                                 continue;
@@ -22437,11 +22605,11 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
                     }
-                    if self.dm_input_focus && !matches!(hit, ui::UiHit::DanmakuInput | ui::UiHit::DanmakuSend) {
-                        self.dm_input_focus = false;
+                    if self.focused(ui::InputFieldId::Danmaku) && !matches!(hit, ui::UiHit::DanmakuInput | ui::UiHit::DanmakuSend) {
+                        self.blur(ui::InputFieldId::Danmaku);
                         self.ui_dirty = true;
                     }
-                    if self.search_focus
+                    if self.focused(ui::InputFieldId::Search)
                         && !matches!(
                             hit,
                             ui::UiHit::Search
@@ -22461,10 +22629,10 @@ unsafe fn submit_search(&mut self) {
                         self.blur_search();
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
                     }
-                    if self.mine.search_focus
+                    if self.focused(ui::InputFieldId::MineSearch)
                         && !matches!(hit, ui::UiHit::MineSearch | ui::UiHit::MineSearchClear)
                     {
-                        self.mine.search_focus = false;
+                        self.blur(ui::InputFieldId::MineSearch);
                         self.mine.search_sel_all = false;
                         self.ui_dirty = true;
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
@@ -22476,7 +22644,7 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
                     }
-                    if self.quality_menu_open {
+                    if self.overlay_open(Overlay::QualityMenu) {
                         match hit {
                             ui::UiHit::QualityOpt(i) => {
                                 self.switch_quality_option(i);
@@ -22484,13 +22652,13 @@ unsafe fn submit_search(&mut self) {
                             }
                             ui::UiHit::MenuSwallow => continue,
                             _ => {
-                                self.quality_menu_open = false;
+                                self.close_overlay(Overlay::QualityMenu);
                                 self.ui_dirty = true;
                                 hit = self.hit_here(cw, ch, x as f32, y as f32);
                             }
                         }
                     }
-                    if self.dm_menu_open {
+                    if self.overlay_open(Overlay::DmMenu) {
                         match hit {
                             ui::UiHit::DmSettingItem(i) => {
                                 self.dm_setting_action(i);
@@ -22498,7 +22666,7 @@ unsafe fn submit_search(&mut self) {
                             }
                             ui::UiHit::DmMenuSwallow => continue,
                             _ => {
-                                self.dm_menu_open = false;
+                                self.close_overlay(Overlay::DmMenu);
                                 self.ui_dirty = true;
                                 hit = self.hit_here(cw, ch, x as f32, y as f32);
                             }
@@ -22581,9 +22749,9 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::PlayPause => self.toggle_pause(),
                         ui::UiHit::Speed => self.cycle_speed(),
                         ui::UiHit::Quality => {
-                            self.quality_menu_open = !self.quality_menu_open;
+                            let on = self.toggle_overlay(Overlay::QualityMenu);
                             self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"quality_menu\",\"open\":{}", self.quality_menu_open));
+                            self.log_ctl(&format!("\"ev\":\"quality_menu\",\"open\":{}", on));
                         }
                         ui::UiHit::VolumeIcon => self.toggle_mute(),
                         ui::UiHit::VolumeSlider => {
@@ -22636,17 +22804,16 @@ unsafe fn submit_search(&mut self) {
                             }
                         }
                         ui::UiHit::FollowSearch => {
-                            self.follow_page.query_focus = true;
+                            self.set_focus(ui::InputFieldId::FollowSearch);
                             self.follow_page.query_sel_all = false;
-                            self.follow_page.scroll = 0.0;
+                            self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
                             self.follow_page.grid_scroll = 0.0;
-                            self.search_focus = false;
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"follow_search_focus\"");
                         }
                         ui::UiHit::FollowSort => {
                             self.follow_page.live_first = !self.follow_page.live_first;
-                            self.follow_page.scroll = 0.0;
+                            self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"follow_sort\",\"live_first\":{}", self.follow_page.live_first));
                         }
@@ -22738,16 +22905,17 @@ unsafe fn submit_search(&mut self) {
                         // v1.0.72 U07d：直播间清晰度菜单（点击胶囊展开/收起，选项切换档位重新打开流）
                         ui::UiHit::LiveQuality => {
                             let has = self.current.and_then(|i| self.videos.get(i)).map(|v| v.is_live && v.live_tiers.len() > 1).unwrap_or(false);
+                            let mut on = self.overlay_open(Overlay::LiveQualityMenu);
                             if has {
-                                self.live_quality_menu_open = !self.live_quality_menu_open;
+                                on = self.toggle_overlay(Overlay::LiveQualityMenu);
                             } else {
                                 self.toast_msg("当前直播仅有单一清晰度");
                             }
                             self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"live_quality_menu\",\"open\":{}", self.live_quality_menu_open));
+                            self.log_ctl(&format!("\"ev\":\"live_quality_menu\",\"open\":{}", on));
                         }
                         ui::UiHit::LiveQualityPick(i) => {
-                            self.live_quality_menu_open = false;
+                            self.close_overlay(Overlay::LiveQualityMenu);
                             self.switch_live_quality(i);
                         }
                         // 右下评论区字号胶囊：标准 ↔ 更大（持久化到 prefs；贴底时自动按新字号贴底）
@@ -22759,14 +22927,16 @@ unsafe fn submit_search(&mut self) {
                             self.log_ctl(&format!("\"ev\":\"live_chat_font\",\"level\":{}", self.live_chat_font));
                         }
                         ui::UiHit::LiveMore => {
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.share_open = !l.share_open;
-                                if l.share_open && l.share_qr.is_none() {
-                                    l.share_qr = crate::qr::encode(&format!("https://live.douyin.com/{}", l.room_id));
+                            let on = self.toggle_overlay(Overlay::LiveShare);
+                            if on {
+                                if let Some(l) = self.live_room.as_mut() {
+                                    if l.share_qr.is_none() {
+                                        l.share_qr = crate::qr::encode(&format!("https://live.douyin.com/{}", l.room_id));
+                                    }
                                 }
                             }
                             self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"live_share\",\"open\":{}", self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false)));
+                            self.log_ctl(&format!("\"ev\":\"live_share\",\"open\":{}", on));
                         }
                         // v1.0.85 U07a：直播间真实点赞（POST /webcast/room/like/）
                         ui::UiHit::LiveLike => {
@@ -22811,7 +22981,7 @@ unsafe fn submit_search(&mut self) {
                             if let Some(cur) = self.current {
                                 let is_live = self.videos.get(cur).map(|v| v.is_live).unwrap_or(false);
                                 if is_live && self.live_room.is_some() {
-                                    self.live_quality_menu_open = false;
+                                    self.close_overlay(Overlay::LiveQualityMenu);
                                     self.play_error = None;
                                     self.begin_switch(cur, "live_refresh");
                                     self.paused = false;
@@ -22857,10 +23027,10 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::LiveInput => {
                             if let Some(l) = self.live_room.as_mut() {
-                                l.input_focus = true;
                                 l.input_sel_all = false;
-                                l.share_open = false;
                             }
+                            self.close_overlay(Overlay::LiveShare);
+                            self.set_focus(ui::InputFieldId::LiveInput);
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"live_input_focus\"");
                         }
@@ -22876,9 +23046,7 @@ unsafe fn submit_search(&mut self) {
                                 .map(|l| format!("https://live.douyin.com/{}", l.room_id))
                                 .unwrap_or_default();
                             let ok = copy_text_clipboard(&link);
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.share_open = false;
-                            }
+                            self.close_overlay(Overlay::LiveShare);
                             self.toast_msg(if ok { "已复制直播间链接" } else { "复制失败" });
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"live_share_copy\",\"ok\":{}", ok));
@@ -22886,23 +23054,19 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::LiveShareToken => {
                             let token = self.live_room.as_ref().map(live_share_token_text).unwrap_or_default();
                             let ok = !token.is_empty() && copy_text_clipboard(&token);
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.share_open = false;
-                            }
+                            self.close_overlay(Overlay::LiveShare);
                             self.toast_msg(if ok { "已复制直播间口令" } else { "复制口令失败" });
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"live_share_token\",\"ok\":{},\"len\":{}", ok, token.len()));
                         }
                         ui::UiHit::LiveShareClose => {
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.share_open = false;
-                            }
+                            self.close_overlay(Overlay::LiveShare);
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"live_share\",\"open\":false");
                         }
                         ui::UiHit::LiveSwallow => {
-                            if self.live_quality_menu_open {
-                                self.live_quality_menu_open = false;
+                            if self.overlay_open(Overlay::LiveQualityMenu) {
+                                self.close_overlay(Overlay::LiveQualityMenu);
                                 self.ui_dirty = true;
                             }
                             // 对齐官方：直播画面双击点赞（单击无动作）
@@ -23128,14 +23292,14 @@ unsafe fn submit_search(&mut self) {
                                 // 搜索/精选等网格里若出现直播卡片，直接进直播间，避免把直播流当普通作品放进二级播放页。
                                 if self.videos[idx].is_live {
                                     self.author_works_entry = false;
-                                    self.search_filter_open = false;
+                                    self.close_overlay(Overlay::SearchFilter);
                                     self.enter_live_room_from_video_idx(idx, "browse_card");
                                     self.ui_dirty = true;
                                 } else {
                                     self.browse_detail = true;
                                     self.author_works_entry = false;
                                     self.comments_open = false;
-                                    self.search_filter_open = false;
+                                    self.close_overlay(Overlay::SearchFilter);
                                     self.paused = false;
                                     if let Some(a) = &self.audio {
                                         a.set_paused(false);
@@ -23151,7 +23315,7 @@ unsafe fn submit_search(&mut self) {
                             let i = i.min(ui::LIVE_CHAN_TABS.len() - 1);
                             if i != self.live_chan {
                                 self.live_chan = i;
-                                self.browse_scroll = 0.0;
+                                self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
                                 self.ui_dirty = true;
                                 self.log_ctl(&format!("\"ev\":\"liveplaza_chan\",\"i\":{}", i));
                             }
@@ -23160,7 +23324,7 @@ unsafe fn submit_search(&mut self) {
                             let i = i.min(ui::LIVE_SUB_TABS.len() - 1);
                             if i != self.live_sub {
                                 self.live_sub = i;
-                                self.browse_scroll = 0.0;
+                                self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
                                 self.ui_dirty = true;
                                 self.log_ctl(&format!("\"ev\":\"liveplaza_sub\",\"i\":{}", i));
                             }
@@ -23196,8 +23360,8 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::BrowseTab(t) => {
                             let t = t.min(3);
                             self.search_tab = t;
-                            self.search_filter_open = false;
-                            self.browse_scroll = 0.0;
+                            self.close_overlay(Overlay::SearchFilter);
+                            self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
                             self.search_user_home = None;
                             self.search_home_profile_rx = None;
                             // 综合(0) 走 general 搜索；视频(1) 走视频搜索（按当前排序）；用户(2) 拉用户搜索；直播(3) 拉直播搜索。
@@ -23281,23 +23445,23 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::BrowseCols(single) => {
                             if self.browse_single != single {
                                 self.browse_single = single;
-                                self.browse_scroll = 0.0;
-                                self.search_filter_open = false;
+                                self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
+                                self.close_overlay(Overlay::SearchFilter);
                                 self.ui_dirty = true;
                                 self.log_ctl(&format!("\"ev\":\"search_cols\",\"single\":{}", single));
                             }
                         }
                         ui::UiHit::BrowseFilter => {
-                            self.search_filter_open = !self.search_filter_open;
+                            let on = self.toggle_overlay(Overlay::SearchFilter);
                             self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"search_filter\",\"open\":{}", self.search_filter_open));
+                            self.log_ctl(&format!("\"ev\":\"search_filter\",\"open\":{}", on));
                         }
                         ui::UiHit::BrowseChip(i) => {
-                            self.search_filter_open = false;
+                            self.close_overlay(Overlay::SearchFilter);
                             if i < self.search_chips.len() {
                                 self.search_chip_active = i;
                                 self.search_tab = 0;
-                                self.browse_scroll = 0.0;
+                                self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
                                 let qkw = self.search_query_kw();
                                 self.log_ctl(&format!("\"ev\":\"search_chip\",\"i\":{}", i));
                                 self.switch_feed_source(feed::FeedSource::Search(qkw, feed::SEARCH_GENERAL_MODE), "search_chip");
@@ -23305,14 +23469,14 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                         }
                         ui::UiHit::BrowseRelated(i) => {
-                            self.search_filter_open = false;
+                            self.close_overlay(Overlay::SearchFilter);
                             if let Some(t) = self.search_related_words.get(i).cloned() {
                                 self.search_term(&t);
                             }
                         }
                         ui::UiHit::BrowseSwallow => {
-                            if self.search_filter_open {
-                                self.search_filter_open = false;
+                            if self.overlay_open(Overlay::SearchFilter) {
+                                self.close_overlay(Overlay::SearchFilter);
                                 self.ui_dirty = true;
                             }
                         }
@@ -23321,7 +23485,7 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                         }
                         ui::UiHit::ReportCancel | ui::UiHit::ReportClose => {
-                            self.report_open = false;
+                            self.close_overlay(Overlay::Report);
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"report_close\"");
                         }
@@ -23357,7 +23521,7 @@ unsafe fn submit_search(&mut self) {
                                 self.open_settings_tab(t);
                                 self.log_ctl(&format!("\"ev\":\"settings\",\"open\":true,\"tab\":{}", t));
                             }
-                            self.quality_menu_open = false;
+                            self.close_overlay(Overlay::QualityMenu);
                             self.ui_dirty = true;
                         }
                         ui::UiHit::SettingsItem(i) => self.settings_item_action(i),
@@ -23374,14 +23538,13 @@ unsafe fn submit_search(&mut self) {
                                 self.toast_msg("登录已过期，请重新登录");
                                 self.open_login_modal();
                             } else {
-                                self.dm_input_focus = true;
-                                self.comment_input_focus = false;
-                                if self.search_focus {
-                                    self.search_focus = false;
+                                if self.focused(ui::InputFieldId::Search) {
+                                    self.blur(ui::InputFieldId::Search);
                                     self.clear_suggest();
                                 }
-                                self.dm_menu_open = false;
-                                self.quality_menu_open = false;
+                                self.set_focus(ui::InputFieldId::Danmaku);
+                                self.close_overlay(Overlay::DmMenu);
+                                self.close_overlay(Overlay::QualityMenu);
                                 self.settings_open = false;
                                 self.ui_dirty = true;
                                 self.log_ctl("\"ev\":\"danmaku_input\",\"focus\":true");
@@ -23389,29 +23552,29 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::DanmakuSend => self.submit_danmaku(),
                         ui::UiHit::DanmakuSetting => {
-                            self.dm_menu_open = !self.dm_menu_open;
-                            self.quality_menu_open = false;
+                            let on = self.toggle_overlay(Overlay::DmMenu);
+                            self.close_overlay(Overlay::QualityMenu);
                             self.settings_open = false;
                             self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"danmaku_menu\",\"open\":{}", self.dm_menu_open));
+                            self.log_ctl(&format!("\"ev\":\"danmaku_menu\",\"open\":{}", on));
                         }
                         ui::UiHit::DmSettingItem(i) => self.dm_setting_action(i),
                         ui::UiHit::DmMenuSwallow => {}
                         ui::UiHit::Smart => {
-                            self.quality_menu_open = !self.quality_menu_open;
+                            let on = self.toggle_overlay(Overlay::QualityMenu);
                             self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"quality_menu\",\"open\":{}", self.quality_menu_open));
+                            self.log_ctl(&format!("\"ev\":\"quality_menu\",\"open\":{}", on));
                         }
                         ui::UiHit::TopIcon(i) => {
                             let want = if i == 0 { ui::PANEL_NOTIFY } else { ui::PANEL_MESSAGES };
                             self.side_panel = if self.side_panel == want { ui::PANEL_NONE } else { want };
                             if self.side_panel != ui::PANEL_NONE {
                                 self.comments_open = false;
-                                self.login_ui.account_menu = false;
+                                self.close_overlay(Overlay::AccountMenu);
                                 if want == ui::PANEL_MESSAGES {
                                     self.im_leave_chat();
                                     self.im_search.clear();
-                                    self.im_search_focus = false;
+                                    self.blur(ui::InputFieldId::ImSearch);
                                     self.im_search_sel_all = false;
                                 }
                                 self.request_panel_data(self.side_panel);
@@ -23427,7 +23590,7 @@ unsafe fn submit_search(&mut self) {
                             if self.side_panel == ui::PANEL_MESSAGES {
                                 self.im_leave_chat();
                                 self.im_search.clear();
-                                self.im_search_focus = false;
+                                self.blur(ui::InputFieldId::ImSearch);
                             }
                             self.side_panel = ui::PANEL_NONE;
                             self.ui_dirty = true;
@@ -23451,7 +23614,7 @@ unsafe fn submit_search(&mut self) {
                             if self.im_view == 1 {
                                 if self.im_tab == 3 {
                                     self.im_tab = 0;
-                                    self.im_setting_scroll = 0.0;
+                                    self.im_setting_scroll = 0.0; self.im_setting_scroll_target = 0.0;
                                     self.ui_dirty = true;
                                 } else {
                                     self.im_leave_chat();
@@ -23463,24 +23626,22 @@ unsafe fn submit_search(&mut self) {
                             let t = t.min(3);
                             if self.im_tab != t {
                                 self.im_tab = t;
-                                self.im_setting_scroll = 0.0;
-                                self.im_input_focus = false;
+                                self.im_setting_scroll = 0.0; self.im_setting_scroll_target = 0.0;
+                                self.blur(ui::InputFieldId::ImInput);
                                 self.ui_dirty = true;
                             }
                         }
                         ui::UiHit::ImPopout => self.toast_msg("独立聊天窗口暂未支持"),
                         ui::UiHit::ImMore => self.toast_msg("更多功能暂未开放"),
                         ui::UiHit::ImSearch => {
-                            self.im_search_focus = true;
+                            self.set_focus(ui::InputFieldId::ImSearch);
                             self.im_search_sel_all = false;
-                            self.im_input_focus = false;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::ImPlus => self.toast_msg("发起私信/群聊暂未开放"),
                         ui::UiHit::ImInput => {
-                            self.im_input_focus = true;
+                            self.set_focus(ui::InputFieldId::ImInput);
                             self.im_input_sel_all = false;
-                            self.im_search_focus = false;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::ImSend => self.do_im_send(),
@@ -23492,8 +23653,8 @@ unsafe fn submit_search(&mut self) {
                                 self.log_ctl("\"ev\":\"im_emoji\",\"open\":false");
                             } else {
                                 self.im_emoji_open = true;
-                                self.im_emoji_scroll = 0.0;
-                                self.im_input_focus = false;
+                                self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
+                                self.blur(ui::InputFieldId::ImInput);
                                 self.im_img_tick = Some(Instant::now());
                                 self.ui_dirty = true;
                                 self.log_ctl(&format!("\"ev\":\"im_emoji\",\"open\":true,\"cached\":{}", self.im_emojis.len()));
@@ -23505,9 +23666,8 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::ImEmojiCell(idx) => {
                             if let Some(e) = self.im_emojis.get(idx).cloned() {
                                 self.im_input.push_str(&e.name);
-                                self.im_input_focus = true;
+                                self.set_focus(ui::InputFieldId::ImInput);
                                 self.im_input_sel_all = false;
-                                self.im_search_focus = false;
                                 self.ui_dirty = true;
                                 self.log_ctl(&format!("\"ev\":\"im_emoji_pick\",\"idx\":{}", idx));
                             }
@@ -23601,7 +23761,7 @@ unsafe fn submit_search(&mut self) {
                                     self.mine.open = false;
                                     self.mine.return_pending = true;
                                     self.mine.paused_by_leave = false;
-                                    self.mine.search_focus = false;
+                                    self.blur(ui::InputFieldId::MineSearch);
                                     self.mine.sort_open = false;
                                     self.open_notice_video(aid);
                                     self.log_ctl(&format!("\"ev\":\"mine_play\",\"idx\":{}", orig));
@@ -23611,7 +23771,7 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::MineSubtab(k) => {
                             self.mine.subtab = k.min(3);
                             self.mine.sort_open = false;
-                            self.mine.scroll = 0.0;
+                            self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::MineSortToggle => {
@@ -23621,12 +23781,12 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::MineSortOpt(k) => {
                             self.mine.sort_mode = k.min(2);
                             self.mine.sort_open = false;
-                            self.mine.scroll = 0.0;
+                            self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::MineViewToggle => {
                             self.mine.view_list = !self.mine.view_list;
-                            self.mine.scroll = 0.0;
+                            self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::MineBatchToggle => {
@@ -23642,17 +23802,16 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                         }
                         ui::UiHit::MineSearch => {
-                            self.mine.search_focus = true;
+                            self.set_focus(ui::InputFieldId::MineSearch);
                             self.mine.search_sel_all = false;
                             self.mine.sort_open = false;
-                            self.search_focus = false;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::MineSearchClear => {
                             self.mine.search.clear();
-                            self.mine.search_focus = true;
+                            self.set_focus(ui::InputFieldId::MineSearch);
                             self.mine.search_sel_all = false;
-                            self.mine.scroll = 0.0;
+                            self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
                             self.ui_dirty = true;
                         }
                         ui::UiHit::MineSaveLogin => self.mine_toggle_save_login(),
@@ -23692,6 +23851,7 @@ unsafe fn submit_search(&mut self) {
                             let ny = (y as f32 - grab - g.track.1).clamp(0.0, span);
                             let y0 = if g.max_scroll > 0.5 { ny / span * g.max_scroll } else { 0.0 };
                             self.live_chat_scroll = y0.clamp(0.0, g.max_scroll);
+                            self.live_chat_scroll_target = self.live_chat_scroll;
                             self.live_chat_follow = self.live_chat_scroll >= g.max_scroll - 0.5;
                             self.ui_dirty = true;
                         }
@@ -23710,7 +23870,9 @@ unsafe fn submit_search(&mut self) {
                             self.comments_scroll = self.comments_scroll.clamp(0.0, max_scroll);
                             let grid_view_h = (ph - ui::COMMENT_HEADER).max(1.0);
                             let grid_total = ui::author_grid_total_h(cw, ch, self.stage_full(), self.author_works.len());
-                            self.author_works_scroll = self.author_works_scroll.clamp(0.0, (grid_total - grid_view_h).max(0.0));
+                            let grid_max = (grid_total - grid_view_h).max(0.0);
+                            self.author_works_scroll = self.author_works_scroll.clamp(0.0, grid_max);
+                            self.author_works_scroll_target = self.author_works_scroll_target.clamp(0.0, grid_max);
                         }
                         self.ui_dirty = true;
                         continue;
@@ -23771,16 +23933,16 @@ unsafe fn submit_search(&mut self) {
                         } else if self.follow_live_latched && !self.follow_live_region_at(x as f32, y as f32) {
                             self.follow_live_latched = false;
                         }
-                        if self.follow_live_scroll > 0.0 && !self.follow_live_hover_open() {
-                            self.follow_live_scroll = 0.0;
+                        if (self.follow_live_scroll > 0.0 || self.follow_live_scroll_target > 0.0) && !self.follow_live_hover_open() {
+                            self.follow_live_scroll = 0.0; self.follow_live_scroll_target = 0.0;
                         }
                     } else {
                         if self.nav_hover.is_some() {
                             self.nav_hover = None;
                         }
-                        if self.follow_live_latched || self.follow_live_scroll > 0.0 {
+                        if self.follow_live_latched || self.follow_live_scroll > 0.0 || self.follow_live_scroll_target > 0.0 {
                             self.follow_live_latched = false;
-                            self.follow_live_scroll = 0.0;
+                            self.follow_live_scroll = 0.0; self.follow_live_scroll_target = 0.0;
                         }
                     }
                     if self.dragging {
@@ -23889,7 +24051,7 @@ unsafe fn submit_search(&mut self) {
                 }
                 MouseEv::DblClick(x, y) => {
                     self.last_activity = Instant::now();
-                    if self.perf_hud_on && !self.share_open && self.context_menu.is_none() {
+                    if self.perf_hud_on && !self.overlay_open(Overlay::Share) && self.context_menu.is_none() {
                         let hr = self.perf_hud_rect_now(cw, ch);
                         let fx = x as f32;
                         let fy = y as f32;
@@ -23909,13 +24071,13 @@ unsafe fn submit_search(&mut self) {
                         continue;
                     }
                     self.mouse = Some((x as f32, y as f32));
-                    if self.login_ui.modal || self.mine.open || self.share_open {
+                    if self.login_ui.modal || self.mine.open || self.overlay_open(Overlay::Share) {
                         continue;
                     }
                     let fx = x as f32;
                     let fy = y as f32;
                     // 1.0.64：性能监测小窗上右键不弹视频右键菜单
-                    if self.perf_hud_on && !self.report_open && self.context_menu.is_none() {
+                    if self.perf_hud_on && !self.overlay_open(Overlay::Report) && self.context_menu.is_none() {
                         let hr = self.perf_hud_rect_now(cw, ch);
                         if fx >= hr.0 && fx <= hr.0 + hr.2 && fy >= hr.1 && fy <= hr.1 + hr.3 {
                             continue;
@@ -23923,9 +24085,9 @@ unsafe fn submit_search(&mut self) {
                     }
                     // 直播间右键菜单：只有「性能监测」一项，与主播放器右键菜单 / 设置中心共用 perf_hud_on。
                     if self.live_room.is_some() {
-                        let share_open = self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false);
-                        if !share_open && !self.report_open && !self.help_open && self.current.is_some() {
+                        if !self.overlay_open(Overlay::LiveShare) && !self.overlay_open(Overlay::Report) && !self.help_open && self.current.is_some() {
                             self.context_menu = Some((fx, fy));
+                            self.push_overlay(Overlay::ContextMenu);
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"live_ctx_menu\",\"open\":true,\"x\":{:.0},\"y\":{:.0}", fx, fy));
                         }
@@ -23935,7 +24097,7 @@ unsafe fn submit_search(&mut self) {
                     if self.comments_open && self.comment_tab == 0 && self.comment_selection_text().is_some() {
                         let (px, py, pw, ph) = ui::comment_panel_rect(cw, ch, self.stage_full());
                         if fx >= px && fx <= px + pw && fy >= py && fy <= py + ph {
-                            self.context_menu = None;
+                            self.clear_context_menu();
                             self.comment_sel_menu = Some((fx, fy));
                             self.ui_dirty = true;
                             crate::logln!("[comments] sel menu open at ({:.0},{:.0})", fx, fy);
@@ -23956,7 +24118,7 @@ unsafe fn submit_search(&mut self) {
                             let fx = x as f32;
                             let fy = y as f32;
                             if fx >= sx && fx <= sx + sw && fy >= sy && fy <= sy + sh && self.current.is_some() {
-                                self.context_menu = None;
+                                self.clear_context_menu();
                                 self.open_context_menu(fx, fy);
                             }
                         }
@@ -23976,9 +24138,11 @@ unsafe fn submit_search(&mut self) {
         self.poll_search_home_profile();
         self.poll_mix();
         let now = Instant::now();
+        // 先推进补间时钟，再让本帧所有读取看到同一时刻的取值。
+        self.anims.advance(now);
         let (cw, ch) = self.logical_size();
-        if !self.comments_open && self.comment_sort_menu_open {
-            self.comment_sort_menu_open = false;
+        if !self.comments_open && self.overlay_open(Overlay::CommentSortMenu) {
+            self.close_overlay(Overlay::CommentSortMenu);
             self.ui_dirty = true;
         }
         ui::set_immersive_layout(self.immersive_layout());
@@ -24044,14 +24208,14 @@ unsafe fn submit_search(&mut self) {
         }
         // 直播间底部控制行自动隐藏（对齐官方 PC 端：无操作约 6 秒淡出，移动鼠标重现）；
         // 暂停 / 清晰度下拉 / 分享面板 / 输入聚焦 / toast 提示期间保持显示。
-        if let Some(lr) = self.live_room.as_ref() {
+        if self.live_room.is_some() {
             let hold = self.paused
-                || self.live_quality_menu_open
-                || lr.share_open
-                || lr.input_focus
+                || self.overlay_open(Overlay::LiveQualityMenu)
+                || self.overlay_open(Overlay::LiveShare)
+                || self.focused(ui::InputFieldId::LiveInput)
                 || self.toast.is_some()
                 || self.volume_dragging
-                || self.volume_hover_t > 0.01
+                || self.anims.value(AnimKey::Volume) > 0.01
                 || now.duration_since(self.last_activity) < Duration::from_millis(6000);
             if hold != self.live_ctl_show {
                 self.live_ctl_show = hold;
@@ -24061,27 +24225,9 @@ unsafe fn submit_search(&mut self) {
             self.live_ctl_show = true;
         }
         // comments slide-in/out animation (220ms ease-out cubic)
-        let ct_target = if self.comments_open { 1.0f32 } else { 0.0f32 };
-        if (self.comments_anim_t - ct_target).abs() > 0.0005 {
-            let step = dt / 0.22;
-            if self.comments_anim_t < ct_target {
-                self.comments_anim_t = (self.comments_anim_t + step).min(1.0);
-            } else {
-                self.comments_anim_t = (self.comments_anim_t - step).max(0.0);
-            }
-            self.ui_dirty = true;
-        }
+        self.anims.set_target(AnimKey::Comments, if self.comments_open { 1.0 } else { 0.0 }, 0.22);
         // D9: 搜索页左导航抽屉滑入/滑出动画（220ms ease-out cubic，与评论抽屉一致）
-        let sd_target = if self.search_drawer_open { 1.0f32 } else { 0.0f32 };
-        if (self.search_drawer_anim_t - sd_target).abs() > 0.0005 {
-            let step = dt / 0.22;
-            if self.search_drawer_anim_t < sd_target {
-                self.search_drawer_anim_t = (self.search_drawer_anim_t + step).min(1.0);
-            } else {
-                self.search_drawer_anim_t = (self.search_drawer_anim_t - step).max(0.0);
-            }
-            self.ui_dirty = true;
-        }
+        self.anims.set_target(AnimKey::SearchDrawer, if self.overlay_open(Overlay::SearchDrawer) { 1.0 } else { 0.0 }, 0.22);
         // comment smooth scroll + near-bottom pagination
         if self.comments_open {
             let (_, _, pw, ph) = ui::comment_panel_rect(cw, ch, self.stage_full());
@@ -24109,6 +24255,35 @@ unsafe fn submit_search(&mut self) {
                 }
             }
         }
+        // 其余可滚动区域的滚轮平滑：滚轮只更新各自的 *_target，这里沿用评论区同一套
+        // 指数逼近参数（k = min(dt*14, 1)，0.3px 内收口）。收口后 smooth_scroll_step 返回 false，
+        // 不置 ui_dirty、不重绘，静止时不额外耗 CPU。
+        {
+            let mut moved = false;
+            moved |= smooth_scroll_step(&mut self.browse_scroll, self.browse_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.search_users_scroll, self.search_users_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.search_live_scroll, self.search_live_scroll_target, dt);
+            if let Some(h) = self.search_user_home.as_mut() {
+                moved |= smooth_scroll_step(&mut h.scroll, h.scroll_target, dt);
+            }
+            moved |= smooth_scroll_step(&mut self.author_works_scroll, self.author_works_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.settings_scroll, self.settings_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.upd_notes_scroll, self.upd_notes_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.panel_scroll, self.panel_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.im_scroll, self.im_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.im_emoji_scroll, self.im_emoji_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.im_setting_scroll, self.im_setting_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.follow_page.scroll, self.follow_page.scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.follow_live_scroll, self.follow_live_scroll_target, dt);
+            moved |= smooth_scroll_step(&mut self.mine.scroll, self.mine.scroll_target, dt);
+            // 直播间评论流：拖拽滚动条时由拖拽直接写值；贴底跟随时恒显示底部，不走平滑。
+            if self.live_chat_scroll_drag.is_none() && !self.live_chat_follow {
+                moved |= smooth_scroll_step(&mut self.live_chat_scroll, self.live_chat_scroll_target, dt);
+            }
+            if moved {
+                self.ui_dirty = true;
+            }
+        }
         // volume hover popover slide/fade
         let speed_s = fmt_speed(self.play_speed);
         let qd = smart_button_label(self.quality_pref.as_deref());
@@ -24116,10 +24291,10 @@ unsafe fn submit_search(&mut self) {
         // 不再覆盖左侧小窗按钮（修复悬停小窗按钮却弹出音量条、点不到小窗的问题）。
         let vt_target = if self.live_room.is_some() {
             match self.mouse {
-                Some((mx, my)) if !self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false) && self.context_menu.is_none() => {
+                Some((mx, my)) if !self.overlay_open(Overlay::LiveShare) && self.context_menu.is_none() => {
                     let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
                     let over_trigger = ui::live_volume_trigger(cw, ch, p_open, mx, my);
-                    let keep_open = (self.volume_hover_t > 0.01 || self.volume_dragging)
+                    let keep_open = (self.anims.value(AnimKey::Volume) > 0.01 || self.volume_dragging)
                         && ui::live_volume_popup_hover(cw, ch, p_open, mx, my);
                     if over_trigger || keep_open || self.volume_dragging { 1.0f32 } else { 0.0f32 }
                 }
@@ -24130,7 +24305,7 @@ unsafe fn submit_search(&mut self) {
                 Some((mx, my)) => {
                     let full = self.stage_full();
                     let over_trigger = ui::volume_hover_trigger(cw, ch, full, self.comments_open, &qd, &speed_s, mx, my);
-                    let keep_open = (self.volume_hover_t > 0.01 || self.volume_dragging)
+                    let keep_open = (self.anims.value(AnimKey::Volume) > 0.01 || self.volume_dragging)
                         && ui::volume_popup_hover(cw, ch, full, self.comments_open, &qd, &speed_s, mx, my);
                     if over_trigger || keep_open || self.volume_dragging { 1.0f32 } else { 0.0f32 }
                 }
@@ -24139,24 +24314,12 @@ unsafe fn submit_search(&mut self) {
         } else {
             0.0
         };
-        if (self.volume_hover_t - vt_target).abs() > 0.001 {
-            let step = dt / 0.12;
-            if self.volume_hover_t < vt_target {
-                self.volume_hover_t = (self.volume_hover_t + step).min(1.0);
-            } else {
-                self.volume_hover_t = (self.volume_hover_t - step).max(0.0);
-            }
-            self.ui_dirty = true;
-        }
+        self.anims.set_target(AnimKey::Volume, vt_target, 0.12);
         // control bar show/hide animation (desktop always visible; fullscreen idle auto-hide)
         let ctrl_target = if self.effective_show_controls() { 1.0f32 } else { 0.0f32 };
-        if (self.controls_anim_t - ctrl_target).abs() > 0.001 {
-            let step = dt / 0.18;
-            if self.controls_anim_t < ctrl_target {
-                self.controls_anim_t = (self.controls_anim_t + step).min(1.0);
-            } else {
-                self.controls_anim_t = (self.controls_anim_t - step).max(0.0);
-            }
+        self.anims.set_target(AnimKey::Controls, ctrl_target, 0.18);
+        // 任一补间仍在跑：本帧置脏（静态层按动画逐帧重建的既有语义不变），收口后自然停。
+        if self.anims.any_active() {
             self.ui_dirty = true;
         }
     }
@@ -24609,6 +24772,7 @@ unsafe fn submit_search(&mut self) {
             let n_scroll = match &live_plaza { Some((_, grid)) => grid.len(), None => self.videos.len() };
             let max_s = ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.search_related_words.len(), self.browse_single);
             self.browse_scroll = self.browse_scroll.clamp(0.0, max_s);
+            self.browse_scroll_target = self.browse_scroll_target.clamp(0.0, max_s);
         }
         let browse_cards: Vec<ui::BrowseCardUi> = if browse_visible != ui::BROWSE_NONE && browse_visible != ui::BROWSE_LIVE {
             self.videos
@@ -24710,12 +24874,12 @@ unsafe fn submit_search(&mut self) {
                 self.comment_total.max(self.comments.len() as u64)
             }
         };
-        let comments_vis = self.comments_open || self.comments_anim_t > 0.001;
-        let ct = ease_out_cubic(self.comments_anim_t);
+        let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
+        let ct = ease_out_cubic(self.anims.value(AnimKey::Comments));
         ui::set_comment_t(if self.comments_open { ct } else { ct });
         let slide_dy = self.current_slide_dy();
-        let controls_alpha = if self.effective_show_controls() { ease_out_cubic(self.controls_anim_t) } else { 1.0 - ease_out_cubic(self.controls_anim_t) };
-        let vol_t = ease_out_cubic(self.volume_hover_t);
+        let controls_alpha = if self.effective_show_controls() { ease_out_cubic(self.anims.value(AnimKey::Controls)) } else { 1.0 - ease_out_cubic(self.anims.value(AnimKey::Controls)) };
+        let vol_t = ease_out_cubic(self.anims.value(AnimKey::Volume));
         let comment_err = self.comments_error.as_deref();
         // 1:1 复刻：猜你想搜词条 / 作者头部统计 / 当前播放 ID（TA 的作品「播放中」覆盖层）。
         let search_guess_owned = self.search_guess_list();
@@ -25005,7 +25169,7 @@ unsafe fn submit_search(&mut self) {
             list_scroll: self.follow_page.scroll,
             grid_scroll: self.follow_page.grid_scroll,
             query: &self.follow_page.query,
-            query_focus: self.follow_page.query_focus,
+            query_focus: self.focused(ui::InputFieldId::FollowSearch),
             sort_label: follow_sort_label_owned,
             cards: &follow_cards_ui,
             grid_loading: matches!(self.feed_source, feed::FeedSource::Following) && self.fetching,
@@ -25118,7 +25282,7 @@ unsafe fn submit_search(&mut self) {
             })
             .unwrap_or_default();
         // v1.0.72：评论 @ 候选昵称（仅在选择层展开时构建）+ 直播间可选清晰度名称。
-        let mention_nicks_owned: Vec<String> = if self.comment_mention_open {
+        let mention_nicks_owned: Vec<String> = if self.overlay_open(Overlay::CommentMention) {
             self.comment_at_users
                 .iter()
                 .filter_map(|u| u.get("nickname").and_then(|x| x.as_str()).map(|s| s.to_string()))
@@ -25159,16 +25323,16 @@ unsafe fn submit_search(&mut self) {
                 panel_tab: lr.panel_tab,
                 gift_fx: lr.gift_fx,
                 input: lr.input.as_str(),
-                input_focus: lr.input_focus,
+                input_focus: self.focused(ui::InputFieldId::LiveInput),
                 loading: lr.loading,
                 error: lr.error.as_deref(),
                 idx: disp_idx,
                 total: self.follow_live_items.len(),
-                share_open: lr.share_open,
+                share_open: self.overlay_open(Overlay::LiveShare),
                 connected: lr.connected,
                 player_error: if live_player_err_owned.is_empty() { None } else { Some(live_player_err_owned.as_str()) },
                 quality_opts: &live_quality_opts_owned,
-                quality_menu_open: self.live_quality_menu_open,
+                quality_menu_open: self.overlay_open(Overlay::LiveQualityMenu),
                 followed: live_followed,
                 follow_pending: self.follow_page_pending.is_some(),
                 rank_counts: live_rank_counts,
@@ -25315,7 +25479,7 @@ unsafe fn submit_search(&mut self) {
             muted: self.muted,
             fullscreen: self.stage_full(),
             mini: self.mini,
-            show_controls: (self.effective_show_controls() || self.controls_anim_t > 0.001) && !self.follow_page.open && self.live_room.is_none(),
+            show_controls: (self.effective_show_controls() || self.anims.value(AnimKey::Controls) > 0.001) && !self.follow_page.open && self.live_room.is_none(),
             has_video,
             nav_sel: self.nav_sel,
             nav_hover: self.nav_hover,
@@ -25334,7 +25498,7 @@ unsafe fn submit_search(&mut self) {
             anim_s: self.t_start.elapsed().as_secs_f32(),
             splash: splash_now,
             overlay,
-            quality_menu_open: self.quality_menu_open && cur_v.is_some() && self.image_view.is_none(),
+            quality_menu_open: self.overlay_open(Overlay::QualityMenu) && cur_v.is_some() && self.image_view.is_none(),
             quality_opts: &qopts,
             auto_next: self.auto_next,
             auto_replay: self.auto_replay,
@@ -25344,9 +25508,9 @@ unsafe fn submit_search(&mut self) {
             danmaku_opacity: self.danmaku_opacity,
             danmaku_area: self.danmaku_area,
             danmaku_scale: self.danmaku_scale,
-            dm_menu_open: self.dm_menu_open && cur_v.is_some() && self.image_view.is_none(),
+            dm_menu_open: self.overlay_open(Overlay::DmMenu) && cur_v.is_some() && self.image_view.is_none(),
             dm_input: &self.dm_input,
-            dm_input_focus: self.dm_input_focus,
+            dm_input_focus: self.focused(ui::InputFieldId::Danmaku),
             toast: self
                 .toast
                 .as_ref()
@@ -25382,9 +25546,9 @@ unsafe fn submit_search(&mut self) {
                 .map(|q| (q.key.as_str(), q.w, q.h, q.px.as_slice())),
             login_status: &self.login_ui.status,
             login_status_bad: self.login_ui.status_bad,
-            account_menu: self.login_ui.account_menu,
+            account_menu: self.overlay_open(Overlay::AccountMenu),
             search_text: &self.search_text,
-            search_focus: self.search_focus,
+            search_focus: self.focused(ui::InputFieldId::Search),
             search_sugs: &self.search_sugs,
             search_sug_sel: self.search_sug_sel,
             search_guess: &search_guess_owned,
@@ -25455,7 +25619,7 @@ unsafe fn submit_search(&mut self) {
             },
             interp_manual_count: self.interp_manual_count,
             comment_input: &self.comment_input,
-            comment_input_focus: self.comment_input_focus,
+            comment_input_focus: self.focused(ui::InputFieldId::Comment),
             comment_reply_to: &self.comment_reply_to,
             notices: &self.notices,
             chats: &self.chats,
@@ -25464,7 +25628,7 @@ unsafe fn submit_search(&mut self) {
             panel_scroll: self.panel_scroll,
             unread_notices: self.unread_notices,
             ctx_menu: self.context_menu,
-            share_open: self.share_open,
+            share_open: self.overlay_open(Overlay::Share),
             share_url: &share_url_owned,
             share_qr: self.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
             mine_open: self.mine.open,
@@ -25484,7 +25648,7 @@ unsafe fn submit_search(&mut self) {
             mine_live_count: self.follow_live.len(),
             mine_subtab: self.mine.subtab,
             mine_search: &self.mine.search,
-            mine_search_focus: self.mine.search_focus,
+            mine_search_focus: self.focused(ui::InputFieldId::MineSearch),
             mine_sort_open: self.mine.sort_open,
             mine_sort_mode: self.mine.sort_mode,
             mine_view_list: self.mine.view_list,
@@ -25506,11 +25670,11 @@ unsafe fn submit_search(&mut self) {
             }),
             comment_sel_menu: self.comment_sel_menu,
             comment_search_kw: &self.comment_search_kw,
-            comment_emoji_open: self.comment_emoji_open,
-            comment_mention_open: self.comment_mention_open,
+            comment_emoji_open: self.overlay_open(Overlay::CommentEmoji),
+            comment_mention_open: self.overlay_open(Overlay::CommentMention),
             comment_mention_nicks: &mention_nicks_owned,
             comment_sort: self.comment_sort,
-            comment_sort_menu_open: self.comment_sort_menu_open,
+            comment_sort_menu_open: self.overlay_open(Overlay::CommentSortMenu),
             author_works: author_grid,
             author_works_loading: author_grid_loading,
             author_works_error: author_grid_err,
@@ -25559,7 +25723,7 @@ unsafe fn submit_search(&mut self) {
             search_hot: &self.search_hot,
             search_sort: self.search_sort,
             search_results: matches!(self.feed_source, feed::FeedSource::Search(_, _)) && browse_visible == ui::BROWSE_NONE && !self.browse_detail,
-            report_open: self.report_open,
+            report_open: self.overlay_open(Overlay::Report),
             report_reason: self.report_reason,
             browse_page: browse_visible,
             browse_detail: self.browse_detail,
@@ -25580,7 +25744,7 @@ unsafe fn submit_search(&mut self) {
                 None
             },
             search_tab: self.search_tab,
-            search_filter_open: self.search_filter_open,
+            search_filter_open: self.overlay_open(Overlay::SearchFilter),
             search_chips: &self.search_chips,
             search_related: &self.search_related_words,
             search_chip_active: self.search_chip_active,
@@ -25588,7 +25752,7 @@ unsafe fn submit_search(&mut self) {
             search_filter_time_val: self.search_filter_time_val,
             immersive,
             nav_drawer_open: self.nav_drawer_open,
-            search_drawer_open: self.search_drawer_open && browse_visible == ui::BROWSE_SEARCH,
+            search_drawer_open: self.overlay_open(Overlay::SearchDrawer) && browse_visible == ui::BROWSE_SEARCH,
             search_drawer_x: self.search_drawer_x(),
             collection: &collection_owned,
             image_post,
@@ -25606,10 +25770,10 @@ unsafe fn submit_search(&mut self) {
                 error: self.im_error.as_deref(),
                 scroll: if self.im_view == 0 { self.panel_scroll } else { self.im_scroll },
                 input: &self.im_input,
-                input_focus: self.im_input_focus,
+                input_focus: self.focused(ui::InputFieldId::ImInput),
                 sending: self.im_sending,
                 search: &self.im_search,
-                search_focus: self.im_search_focus,
+                search_focus: self.focused(ui::InputFieldId::ImSearch),
                 muted: self.im_muted,
                 pinned: self.im_pinned,
                 setting_scroll: self.im_setting_scroll,
@@ -25626,9 +25790,6 @@ unsafe fn submit_search(&mut self) {
         };
         let _ = loading_active;
         if self.comments_open && title.is_empty() {}
-        let ct_target = if self.comments_open { 1.0f32 } else { 0.0f32 };
-        let vt_animating = self.volume_hover_t > 0.001 && self.volume_hover_t < 0.999;
-        let ctrl_target = if self.effective_show_controls() { 1.0f32 } else { 0.0f32 };
         // 注意：`browse_detail` 不再放进 transient。个人作品/TA作品等二级播放页的静态 UI（顶栏、
         // 评论面板、TA的作品网格）变化均由 ui_dirty 精确触发重建；若每帧强制重建静态缓存，
         // 插帧每个输出时隙（含每个合成帧）都会重画整套网格与评论文本，把主循环拖到 ~30Hz 并饿死解码/音频。
@@ -25636,10 +25797,7 @@ unsafe fn submit_search(&mut self) {
             || self.dragging
             || self.volume_dragging
             || self.speed_holding
-            || (self.comments_anim_t - ct_target).abs() > 0.0005
-            || (self.search_drawer_anim_t - if self.search_drawer_open { 1.0 } else { 0.0 }).abs() > 0.0005
-            || vt_animating
-            || (self.controls_anim_t - ctrl_target).abs() > 0.001
+            || self.anims.any_active()
             || self.flash.is_some()
             || self.toast.as_ref().map(|(_, t)| t.elapsed() < Duration::from_millis(3200)).unwrap_or(false)
             || self.reply_hint_at.map(|t| t.elapsed() < Duration::from_millis(2600)).unwrap_or(false)
@@ -25647,14 +25805,14 @@ unsafe fn submit_search(&mut self) {
             || ov_kind != ui::OverlayKind::None
             || loading_active
             || self.comments_open && (self.comments_loading_more || self.comments_loading)
-            || self.quality_menu_open
-            || self.search_focus
-            || self.report_open
+            || self.overlay_open(Overlay::QualityMenu)
+            || self.focused(ui::InputFieldId::Search)
+            || self.overlay_open(Overlay::Report)
             || self.settings_open
-            || self.comment_input_focus
+            || self.focused(ui::InputFieldId::Comment)
             || self.help_open
-            || self.dm_menu_open
-            || self.dm_input_focus
+            || self.overlay_open(Overlay::DmMenu)
+            || self.focused(ui::InputFieldId::Danmaku)
             || browse_visible != ui::BROWSE_NONE
             || !self.dm_input.is_empty()
             || !self.pending_actions.is_empty();
@@ -26339,11 +26497,11 @@ unsafe fn submit_search(&mut self) {
         self.settings_open = true;
         self.settings_tab = tab.min(ui::SETTINGS_TAB_MAX);
         self.settings_last_tab = self.settings_tab;
-        self.settings_scroll = 0.0;
+        self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
         self.settings_dropdown = 0;
         self.settings_confirm = None;
         self.help_open = false;
-        self.quality_menu_open = false;
+        self.close_overlay(Overlay::QualityMenu);
         self.refresh_cache_ui(true);
         self.save_prefs();
         self.ui_dirty = true;
@@ -26354,7 +26512,7 @@ unsafe fn submit_search(&mut self) {
         self.settings_dropdown = 0;
         self.settings_confirm = None;
         self.upd_notes_open = false;
-        self.settings_scroll = 0.0;
+        self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
         self.ui_dirty = true;
         self.log_ctl("\"ev\":\"settings\",\"open\":false");
     }
@@ -26366,7 +26524,7 @@ unsafe fn submit_search(&mut self) {
         }
         self.settings_tab = tab;
         self.settings_last_tab = tab;
-        self.settings_scroll = 0.0;
+        self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
         self.settings_dropdown = 0;
         self.settings_confirm = None;
         if tab == 2 {
@@ -26658,7 +26816,7 @@ unsafe fn submit_search(&mut self) {
     fn open_update_notes(&mut self, version: String, title: String) {
         self.upd_notes_open = true;
         self.upd_notes_title = title;
-        self.upd_notes_scroll = 0.0;
+        self.upd_notes_scroll = 0.0; self.upd_notes_scroll_target = 0.0;
         if let Some((_, body)) = self.upd_notes_cache.iter().find(|(v, _)| *v == version) {
             self.upd_notes_body = body.clone();
             self.upd_notes_loading = false;
@@ -27031,7 +27189,7 @@ unsafe fn submit_search(&mut self) {
         }
         if id == ui::ST_BTN_FONT_TOGGLE {
             self.font_group_collapsed = !self.font_group_collapsed;
-            self.settings_scroll = 0.0;
+            self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
             self.save_prefs();
             self.ui_dirty = true;
             self.toast_msg(if self.font_group_collapsed { "已收起「字体大小」设置组" } else { "已展开「字体大小」设置组" });
@@ -28411,11 +28569,8 @@ unsafe fn submit_search(&mut self) {
 
             // ---- vsync-paced hold presents while playing; UI animations redraw as needed ----
             if self.s.is_some() && !self.paused && !self.ended && self.pending_switch.is_none() {
-                let anim_active = (self.comments_anim_t - if self.comments_open { 1.0 } else { 0.0 }).abs() > 0.0005
-                    || (self.search_drawer_anim_t - if self.search_drawer_open { 1.0 } else { 0.0 }).abs() > 0.0005
-                    || (self.volume_hover_t > 0.001 && self.volume_hover_t < 0.999)
-                    || (self.controls_anim_t - if self.effective_show_controls() { 1.0 } else { 0.0 }).abs() > 0.001
-                    || (self.comments_open && (self.comments_scroll - self.comments_scroll_target).abs() > 0.3)
+                let anim_active = self.anims.any_active()
+                    || self.smooth_scroll_active()
                     || self.flash.is_some()
                     || self.toast.is_some()
                     || self.dragging
@@ -28473,7 +28628,7 @@ unsafe fn submit_search(&mut self) {
                             self.settings_tab = t.min(ui::SETTINGS_TAB_MAX);
                             self.settings_last_tab = self.settings_tab;
                         }
-                        self.settings_scroll = 0.0;
+                        self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
                         self.refresh_cache_ui(true);
                         if let Some(n) = self.verify_dropdown {
                             // 兼容旧参数：2=插帧目标、3=插帧档位；4=缓存上限；6=下载画质；
@@ -28510,7 +28665,9 @@ unsafe fn submit_search(&mut self) {
                         );
                     }
                 }
-                std::thread::sleep(Duration::from_millis(16));
+                // 悬停高亮等补间有明确到期时刻时按最早到期唤醒，其余保持原有 16ms 节奏。
+                let idle_wait = self.ui.anim_wait().map(|d| d.min(Duration::from_millis(16))).unwrap_or(Duration::from_millis(16));
+                std::thread::sleep(idle_wait);
                 continue;
             }
 
@@ -28552,7 +28709,9 @@ unsafe fn submit_search(&mut self) {
                 if self.ui_dirty || self.ui.anim_active() {
                     self.repaint_current();
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                // 暂停/结束时按悬停补间的最早到期时刻收紧等待，避免睡过头拖慢淡出收尾。
+                let paused_wait = self.ui.anim_wait().map(|d| d.min(Duration::from_millis(20))).unwrap_or(Duration::from_millis(20));
+                std::thread::sleep(paused_wait);
                 continue;
             }
 
@@ -29586,6 +29745,7 @@ pub fn cmd_shell(
             panel_loading: false,
             panel_error: None,
             panel_scroll: 0.0,
+            panel_scroll_target: 0.0,
             im_view: 0,
             im_tab: 0,
             im_cur: None,
@@ -29597,16 +29757,16 @@ pub fn cmd_shell(
             im_loading_more: false,
             im_error: None,
             im_scroll: 0.0,
+            im_scroll_target: 0.0,
             im_input: String::new(),
             im_input_sel_all: false,
-            im_input_focus: false,
             im_search: String::new(),
-            im_search_focus: false,
             im_search_sel_all: false,
             im_sending: false,
             im_muted: false,
             im_pinned: false,
             im_setting_scroll: 0.0,
+            im_setting_scroll_target: 0.0,
             im_opened_at: None,
             im_img_tick: None,
             im_history_rx: None,
@@ -29618,6 +29778,7 @@ pub fn cmd_shell(
             im_emoji_loading: false,
             im_emoji_error: None,
             im_emoji_scroll: 0.0,
+            im_emoji_scroll_target: 0.0,
             im_emojis_rx: None,
             unread_notices: 0,
             unread_rx: None,
@@ -29630,7 +29791,6 @@ pub fn cmd_shell(
             pick_tab: 0,
             pending_actions: Vec::new(),
             search_text: String::new(),
-            search_focus: false,
             search_sel_all: false,
             search_sugs: Vec::new(),
             search_sugs_kw: String::new(),
@@ -29665,6 +29825,7 @@ pub fn cmd_shell(
             author_works_entry: false,
             author_detail_home: None,
             browse_scroll: 0.0,
+            browse_scroll_target: 0.0,
             browse_single: false,
             live_chan: 0,
             live_sub: 0,
@@ -29672,7 +29833,6 @@ pub fn cmd_shell(
             plaza_warm: None,
             plaza_preview: None,
             search_tab: 0,
-            search_filter_open: false,
             search_chips: vec!["全部".to_string()],
             search_chip_active: 0,
             search_back: None,
@@ -29683,7 +29843,6 @@ pub fn cmd_shell(
             autostart_on: prefs0.autostart || crate::prefs::autostart_registered(),
             download_rx: None,
             download_quality: prefs0.download_quality.min(2),
-            report_open: false,
             report_reason: 1,
             related_rx: None,
             watch_later_rx: None,
@@ -29697,8 +29856,6 @@ pub fn cmd_shell(
             help_open: false,
             settings_open: false,
             nav_drawer_open: false,
-            search_drawer_open: false,
-            search_drawer_anim_t: 0.0,
             perf_hud_on: prefs0.perf_hud,
             hud: ui::PerfHudUi {
                 pos: if prefs0.remember_settings {
@@ -29761,7 +29918,6 @@ pub fn cmd_shell(
             hud_under_base: 0,
             hud_settle_until: None,
             comment_input: String::new(),
-            comment_input_focus: false,
             comment_sel_all: false,
             comment_reply_cid: String::new(),
             comment_reply_sub_cid: String::new(),
@@ -29818,9 +29974,7 @@ pub fn cmd_shell(
             },
             danmaku_area: if prefs0.remember_settings { prefs0.danmaku_area.min(2) } else { 0 },
             danmaku_scale: if prefs0.remember_settings { prefs0.danmaku_scale.min(2) } else { 1 },
-            dm_menu_open: false,
             dm_input: String::new(),
-            dm_input_focus: false,
             dm_sel_all: false,
             toast: None,
             mouse: None,
@@ -29837,7 +29991,6 @@ pub fn cmd_shell(
             comments_error: None,
             comments_scroll: 0.0,
             comments_scroll_target: 0.0,
-            comments_anim_t: 0.0,
             comment_resize_drag: None,
             live_panel_resize_drag: None,
             replies_rxs: Vec::new(),
@@ -29881,17 +30034,16 @@ pub fn cmd_shell(
             comment_sel_menu: None,
             comment_search_kw: String::new(),
             comment_kw_rx: None,
-        comment_mention_open: false,
         comment_at_users: Vec::new(),
         comment_at_rx: None,
         comment_at_for: None,
         comment_at_loading: false,
         comment_mentions: Vec::new(),
-        live_quality_menu_open: false,
         live_ctl_show: true,
         live_hide_enter: prefs0.live_hide_enter,
         live_chat_font: prefs0.live_chat_font.min(1),
         live_chat_scroll: 0.0,
+        live_chat_scroll_target: 0.0,
         live_chat_follow: true,
         live_chat_scroll_drag: None,
         profile_user: None,
@@ -29903,11 +30055,13 @@ pub fn cmd_shell(
         search_users_for: String::new(),
         search_users_error: None,
         search_users_scroll: 0.0,
+        search_users_scroll_target: 0.0,
         search_live_videos: Vec::new(),
         search_live_loading: false,
         search_live_has_more: false,
         search_live_error: None,
         search_live_scroll: 0.0,
+        search_live_scroll_target: 0.0,
         search_live_offset: 0,
         search_live_for: String::new(),
         search_live_sid: String::new(),
@@ -29916,9 +30070,7 @@ pub fn cmd_shell(
         search_home_profile_rx: None,
         mix: None,
             comment_kw_for: None,
-            comment_emoji_open: false,
             comment_sort: 0,
-            comment_sort_menu_open: false,
             comment_order: Vec::new(),
             author_works: Vec::new(),
             author_works_items: Vec::new(),
@@ -29928,6 +30080,7 @@ pub fn cmd_shell(
             author_works_loading: false,
             author_works_error: None,
             author_works_scroll: 0.0,
+            author_works_scroll_target: 0.0,
             author_works_rx: None,
             author_info_nick: String::new(),
             author_info_fans: 0,
@@ -29983,6 +30136,7 @@ pub fn cmd_shell(
             follow_live_items: Vec::new(),
             follow_live_rx: None,
             follow_live_scroll: 0.0,
+            follow_live_scroll_target: 0.0,
             follow_live_latched: false,
             base_ui_scale: sys_scale,
             last_ime_seq: 0,
@@ -29992,12 +30146,16 @@ pub fn cmd_shell(
             caret_edit_at: Instant::now(),
             last_caret_on: true,
             last_focus_field: None,
+            focus: None,
             follow_live_last_at: None,
             follow_live_error_at: None,
             title_expanded: false,
             title_expanded_for: None,
-            volume_hover_t: 0.0,
-            controls_anim_t: 1.0,
+            anims: {
+                let mut a = AnimStore::new();
+                a.snap(AnimKey::Controls, 1.0);
+                a
+            },
             slide: None,
             slide_prev_held: None,
             slide_prev_is_old: false,
@@ -30054,6 +30212,7 @@ pub fn cmd_shell(
             verify_tab: None,
             settings_tab: prefs0.settings_last_tab.min(ui::SETTINGS_TAB_MAX),
             settings_scroll: 0.0,
+            settings_scroll_target: 0.0,
             settings_confirm: None,
             cache_ui: crate::ui::SettingsCacheUi::default(),
             cache_snap_at: None,
@@ -30084,6 +30243,7 @@ pub fn cmd_shell(
             upd_notes_body: String::new(),
             upd_notes_loading: false,
             upd_notes_scroll: 0.0,
+            upd_notes_scroll_target: 0.0,
             upd_notes_cache: Vec::new(),
             upd_just_updated: None,
             upd_prev_run_version: prefs0.last_run_version.clone(),
@@ -30128,7 +30288,6 @@ pub fn cmd_shell(
             max_panel_hz: 60.0,
             pacing_base_src: "window_panel",
             manual_hz_by_mon: Vec::new(),
-            quality_menu_open: false,
             play_speed: if prefs0.remember_settings { prefs0.play_speed.clamp(0.5, 4.0) } else { 1.0 },
             stretch: crate::audio::TimeStretch::new(),
             speed_hold_prev: if prefs0.remember_settings { prefs0.play_speed.clamp(0.5, 4.0) } else { 1.0 },
@@ -30209,7 +30368,7 @@ pub fn cmd_shell(
             ctl_log: Vec::new(),
             t_start: Instant::now(),
             context_menu: None,
-            share_open: false,
+            overlays: Vec::new(),
             share_qr: None,
             mine: MineState::default(),
             follow_page: FollowPageState::default(),

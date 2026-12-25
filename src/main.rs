@@ -6,6 +6,7 @@
 //! the exe directory) D3D11VA zero-copy decode -> D3D11 present, WASAPI shared-mode audio
 //! (audio clock is the master clock), EOF/403 reconnect with resume-at-breakpoint,
 //! pinned-version check, pause/seek/volume/fullscreen/resize.
+mod anim;
 mod audio;
 mod cache;
 mod diagnostic;
