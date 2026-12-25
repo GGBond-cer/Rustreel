@@ -2060,6 +2060,16 @@ fn video_collection_text(v: &VideoItem) -> String {
     }
 }
 
+/// 与 UiModel.collection 完全一致的合集胶囊文案口径：仅沉浸布局或舞台全屏展示合集胶囊，其余为空串。
+/// 简介绘制、「展开 / 收起」命中、黄色关键词命中共用同一口径，避免命中矩形与绘制位置偏移。
+fn ui_collection_text(v: &VideoItem, immersive: bool, stage_full: bool) -> String {
+    if immersive || stage_full {
+        video_collection_text(v)
+    } else {
+        String::new()
+    }
+}
+
 /// 1.0.34：官方合集视频标题带「第N集：」前缀（desc 未自带时补齐）。
 fn video_display_title(v: &VideoItem) -> String {
     if v.mix_cur > 0 && !v.desc.starts_with('第') {
@@ -4327,6 +4337,19 @@ struct LiveChatLine {
 /// D19：直播间全宽沉浸页状态（弹幕 WS 子线程 + 在线观众榜单 + 输入/面板）。
 const LIVE_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 直播间聊天流保留上限：支持向上滚动查看更早评论，超过上限才丢弃最旧消息。
+const LIVE_CHAT_KEEP: usize = 400;
+
+/// 聊天流追加一条并按上限裁剪；返回被丢弃的最旧消息（用于上滚阅读时保持阅读锚点不跳动）。
+fn live_chat_push_trim(chats: &mut VecDeque<LiveChatLine>, line: LiveChatLine) -> Option<LiveChatLine> {
+    chats.push_back(line);
+    if chats.len() > LIVE_CHAT_KEEP {
+        chats.pop_front()
+    } else {
+        None
+    }
+}
+
 /// 非 Esc 的 Ctrl/Alt 组合键不触发业务快捷键（例如 Ctrl+W / Ctrl+S 不应切房间或暂停）。
 fn hotkey_swallowed_by_modifiers(vk: u32, ctrl: bool, alt: bool) -> bool {
     vk != render::VK_ESCAPE && (ctrl || alt)
@@ -5066,6 +5089,14 @@ struct Shell {
     live_ctl_show: bool,
     /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（持久化到 prefs）。
     live_hide_enter: bool,
+    /// 直播间评论区字号档位：0=标准（默认） 1=更大（持久化到 prefs）。
+    live_chat_font: u8,
+    /// 直播间评论区聊天流滚动：内容顶部偏移（像素；仅 live_chat_follow=false 时生效）。
+    live_chat_scroll: f32,
+    /// 直播间评论区聊天流是否贴底跟随最新消息（默认 true；上滚阅读旧评论后置 false）。
+    live_chat_follow: bool,
+    /// 拖动评论区滚动条时，指针相对滑块顶部的抓取偏移（像素）。
+    live_chat_scroll_drag: Option<f32>,
     /// v1.0.72 U07g：从「我的关注」未开播用户进入的主页目标。
     profile_user: Option<ProfileUser>,
     /// v1.0.72 U08：搜索「用户」页签结果与分页状态。
@@ -8761,11 +8792,11 @@ fn request_feed_more(&mut self, force: bool) {
             if self.slide_prev_held.is_none() {
                 self.pending_slide_dir = 0;
             }
-            // title expansion resets per video
-            if self.title_expanded_for.as_deref() != Some(pend.aweme_id.as_str()) {
-                self.title_expanded = false;
-                self.title_expanded_for = Some(pend.aweme_id.clone());
-            }
+        }
+        // 简介「展开 / 收起」按视频重置：无论是 Switch 还是其他 OpenKind，只要换成另一个作品就恢复默认收起。
+        if self.title_expanded_for.as_deref() != Some(pend.aweme_id.as_str()) {
+            self.title_expanded = false;
+            self.title_expanded_for = Some(pend.aweme_id.clone());
         }
         self.current = Some(pend.idx);
         self.history_report_for_current();
@@ -13494,11 +13525,11 @@ fn request_feed_more(&mut self, force: bool) {
         let qdisp = smart_button_label(self.quality_pref.as_deref());
         let bp = self.browse_page_visible();
         let immersive = self.immersive_layout();
-        let coll_owned = if immersive || self.stage_full() {
-            self.current.and_then(|i| self.videos.get(i)).map(video_collection_text).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let coll_owned = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .map(|v| ui_collection_text(v, immersive, self.stage_full()))
+            .unwrap_or_default();
         let live_followed_now = self
             .live_room
             .as_ref()
@@ -17133,9 +17164,28 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
+    /// 性能监测开关（主播放器右键菜单 / 直播间右键菜单共用，与设置中心第 0 项同一份 perf_hud_on / prefs.perf_hud）。
+    fn toggle_perf_hud(&mut self, ev: &str, item: &str) {
+        self.perf_hud_on = !self.perf_hud_on;
+        if !self.perf_hud_on {
+            self.perf_hud_drag = None;
+        }
+        self.ui_dirty = true;
+        self.save_prefs();
+        self.toast_msg(if self.perf_hud_on { "已开启性能监测" } else { "已关闭性能监测" });
+        self.log_ctl(&format!("\"ev\":\"{}\",\"item\":\"{}\",\"on\":{}", ev, item, self.perf_hud_on));
+    }
+
     unsafe fn ctx_menu_action(&mut self, i: usize) {
         self.context_menu = None;
         self.ui_dirty = true;
+        // 直播间右键菜单只有「性能监测」一项（索引 0），与主播放器右键菜单第 6 项走同一个开关。
+        if self.live_room.is_some() {
+            if i == 0 {
+                self.toggle_perf_hud("live_ctx_item", "perf_hud");
+            }
+            return;
+        }
         match i {
             0 => {
                 self.log_ctl("\"ev\":\"ctx_item\",\"item\":\"dislike\"");
@@ -17172,14 +17222,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
             6 => {
                 // v1.0.87：右键菜单「性能监测」与设置页第 0 项共用 perf_hud_on / prefs.perf_hud。
-                self.perf_hud_on = !self.perf_hud_on;
-                if !self.perf_hud_on {
-                    self.perf_hud_drag = None;
-                }
-                self.ui_dirty = true;
-                self.save_prefs();
-                self.toast_msg(if self.perf_hud_on { "已开启性能监测" } else { "已关闭性能监测" });
-                self.log_ctl(&format!("\"ev\":\"ctx_item\",\"item\":\"perf_hud\",\"on\":{}", self.perf_hud_on));
+                self.toggle_perf_hud("ctx_item", "perf_hud");
             }
             _ => {}
         }
@@ -17756,6 +17799,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.quality_menu_open = false;
         self.live_quality_menu_open = false;
         self.live_ctl_show = true;
+        // 进直播间 / 上下切换直播间：评论区滚动重置为贴底跟随最新
+        self.live_chat_scroll = 0.0;
+        self.live_chat_follow = true;
+        self.live_chat_scroll_drag = None;
         self.follow_page.query_focus = false;
         let room_id = room_id.trim().trim_start_matches("live_").to_string();
         let item = fallback_item.or_else(|| self.follow_live_items.get(live_idx).cloned());
@@ -17889,6 +17936,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     unsafe fn leave_live_room(&mut self, reason: &str) {
         if self.live_room.is_none() {
             return;
+        }
+        self.context_menu = None;
+        self.live_quality_menu_open = false;
+        self.live_chat_scroll = 0.0;
+        self.live_chat_follow = true;
+        if self.live_chat_scroll_drag.take().is_some() {
+            let _ = ReleaseCapture();
         }
         self.stop_live_worker();
         self.clear_pref_ready();
@@ -18052,9 +18106,46 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
+    /// 直播间评论区当前滚动几何（按当前字号 / 进场屏蔽 / 侧栏宽度计算；侧栏关闭或非评论页签返回 None）。
+    /// 滚轮滚动、滚动条拖拽/翻页与绘制共用同一套换行高度计算，保证边界一致。
+    fn live_chat_scroll_geom_now(&self, cw: f32, ch: f32) -> Option<ui::LiveChatScrollGeom> {
+        let l = self.live_room.as_ref()?;
+        if !l.panel_open || l.panel_tab != 0 || l.share_open {
+            return None;
+        }
+        let hide_enter = self.live_hide_enter;
+        let chats: Vec<ui::LiveChatUi> = l
+            .chats
+            .iter()
+            .filter(|c| !(hide_enter && c.enter))
+            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
+            .collect();
+        Some(ui::live_chat_scroll_geom(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow))
+    }
+
+    /// 设置评论区滚动位置（内容顶部偏移 y0）：贴底判定带 0.5px 容差，到底即恢复跟随最新消息。
+    fn set_live_chat_scroll_y0(&mut self, y0: f32, g: &ui::LiveChatScrollGeom) {
+        let ny = y0.clamp(0.0, g.max_scroll);
+        self.live_chat_scroll = ny;
+        self.live_chat_follow = ny >= g.max_scroll - 0.5;
+        self.ui_dirty = true;
+    }
+
+    /// 评论流超过保留上限丢弃最旧消息时：若用户正在上滚阅读（未贴底），减去被丢弃消息的高度，
+    /// 保持视口锚定的内容不跳动；被屏蔽的进场消息不占布局高度，无需调整。
+    fn live_chat_on_pop(&mut self, cw: f32, ch: f32, old: &LiveChatLine) {
+        if self.live_chat_follow || (self.live_hide_enter && old.enter) {
+            return;
+        }
+        let h = ui::live_chat_msg_height(cw, ch, &old.user, &old.text, self.live_chat_font);
+        self.live_chat_scroll = (self.live_chat_scroll - h).max(0.0);
+        self.ui_dirty = true;
+    }
+
     unsafe fn poll_live_room(&mut self) {
         // 高频弹幕/进场 UI 脏标记按固定频率（默认 10Hz）合并冲洗；放在入口确保 events 为空时也会按时刷新。
         let now = Instant::now();
+        let (cw, ch) = self.logical_size();
         if let Some(l) = self.live_room.as_mut() {
             if l.ui_dirty_pending && now.duration_since(l.ui_last_flush) >= LIVE_UI_FLUSH_INTERVAL {
                 l.ui_dirty_pending = false;
@@ -18193,6 +18284,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             let mut ok = false;
             let mut err = String::new();
             let mut text = String::new();
+            let mut popped: Option<LiveChatLine> = None;
             if let Some(l) = self.live_room.as_mut() {
                 l.chat_pending = false;
                 l.chat_rx = None;
@@ -18201,14 +18293,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     Ok(_) => {
                         ok = true;
                         if !text.is_empty() {
-                            l.chats.push_back(LiveChatLine { user: "我".into(), text: text.clone(), enter: false });
-                            while l.chats.len() > 40 {
-                                l.chats.pop_front();
-                            }
+                            popped = live_chat_push_trim(&mut l.chats, LiveChatLine { user: "我".into(), text: text.clone(), enter: false });
                         }
                     }
                     Err(e) => err = e,
                 }
+            }
+            if let Some(old) = popped {
+                self.live_chat_on_pop(cw, ch, &old);
             }
             if ok {
                 crate::logln!("[live] chat ok chars={}", text.chars().count());
@@ -18276,6 +18368,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let mut dirty = false;
         let mut chat_n = 0usize;
         let hide_enter = self.live_hide_enter;
+        let mut dropped: Vec<LiveChatLine> = Vec::new();
         if let Some(l) = self.live_room.as_mut() {
             for ev in events {
                 match ev {
@@ -18284,9 +18377,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             continue;
                         }
                         chat_n += 1;
-                        l.chats.push_back(LiveChatLine { user: if user.is_empty() { "观众".into() } else { user }, text, enter: false });
-                        while l.chats.len() > 40 {
-                            l.chats.pop_front();
+                        if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: if user.is_empty() { "观众".into() } else { user }, text, enter: false }) {
+                            dropped.push(old);
                         }
                         dirty = true;
                     }
@@ -18297,14 +18389,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             dirty = true;
                         }
                         // 对齐官方：观众进场在消息流里显示「昵称 来了」（连续同一人只保留一条）。
-                        // 开启「屏蔽『来了』」后不再把进场消息写入聊天流，避免占满 40 条上限挤掉真实评论。
+                        // 开启「屏蔽『来了』」后不再把进场消息写入聊天流，避免占用聊天历史上限挤掉真实评论。
                         let u = user.trim().to_string();
                         if !hide_enter && !u.is_empty() {
                             let dup = l.chats.back().map(|c| c.user == u && c.text == "来了").unwrap_or(false);
                             if !dup {
-                                l.chats.push_back(LiveChatLine { user: u, text: "来了".into(), enter: true });
-                                while l.chats.len() > 40 {
-                                    l.chats.pop_front();
+                                if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: u, text: "来了".into(), enter: true }) {
+                                    dropped.push(old);
                                 }
                                 dirty = true;
                             }
@@ -18340,6 +18431,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     }
                 }
             }
+        }
+        for old in &dropped {
+            self.live_chat_on_pop(cw, ch, old);
         }
         if chat_n > 0 {
             crate::logln!("[live] chats+{} total={}", chat_n, self.live_room.as_ref().map(|l| l.chats.len()).unwrap_or(0));
@@ -20618,6 +20712,22 @@ unsafe fn submit_search(&mut self) {
                     }
                     // D19：直播间 / 关注页接管滚轮
                     if self.live_room.is_some() {
+                        // 评论区（评论页签 + 侧栏展开）：滚轮在聊天流区域滚动查看更早评论，其余区域保持不滚动
+                        if self.context_menu.is_none() {
+                            if let Some((mx, my)) = self.mouse {
+                                let (px, _, pw, _) = ui::live_panel_rect(cw, ch);
+                                if mx >= px && mx <= px + pw {
+                                    if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
+                                        if g.in_rows(my) && g.scrollable() {
+                                            let step = 56.0 * ui::live_k(cw) * (d as f32 / 120.0);
+                                            self.set_live_chat_scroll_y0(g.y0 - step, &g);
+                                            self.live_chat_scroll_drag = None;
+                                            crate::logln!("[live] chat scroll y0={:.1}/{:.1} follow={}", self.live_chat_scroll, g.max_scroll, self.live_chat_follow);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         continue;
                     }
                     if self.follow_page.open {
@@ -20957,6 +21067,34 @@ unsafe fn submit_search(&mut self) {
                             self.live_panel_resize_drag.unwrap_or(0.0)
                         );
                         continue;
+                    }
+                    // 直播间评论区滚动条：按滑块拖动 / 点轨道翻页（优先于侧栏内点击，避免误触侧栏底部控件）
+                    if self.context_menu.is_none()
+                        && !self.report_open
+                        && !self.help_open
+                        && self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0 && !l.share_open).unwrap_or(false)
+                    {
+                        if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
+                            if let Some(on_thumb) = g.scrollbar_hit(x as f32, y as f32) {
+                                if on_thumb {
+                                    let grab = (y as f32 - g.thumb.1).clamp(0.0, g.thumb.3);
+                                    self.live_chat_scroll_drag = Some(grab);
+                                    let _ = SetCapture(self.hwnd);
+                                    // 贴底态转入拖拽：以当前生效偏移 y0 为起点
+                                    self.live_chat_scroll = g.y0;
+                                    self.live_chat_follow = g.y0 >= g.max_scroll - 0.5;
+                                    self.ui_dirty = true;
+                                    crate::logln!("[live] chat scrollbar drag start y0={:.1}/{:.1}", g.y0, g.max_scroll);
+                                } else {
+                                    // 点轨道空白：向上/向下翻一屏（0.85 视口高），不开始拖拽
+                                    let dir = if (y as f32) < g.thumb.1 { -1.0 } else { 1.0 };
+                                    let ny = g.y0 + dir * g.view_h * 0.85;
+                                    self.set_live_chat_scroll_y0(ny, &g);
+                                    crate::logln!("[live] chat scroll page y0={:.1}/{:.1} follow={}", self.live_chat_scroll, g.max_scroll, self.live_chat_follow);
+                                }
+                                continue;
+                            }
+                        }
                     }
                     // comment panel interactions (1.0.12 two-tab drawer: 评论 / TA的作品)
                     if self.comments_open {
@@ -21341,17 +21479,52 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::None => {}
                         }
                     }
-                    // v1.0.92：左下角黄色关键词（#话题 / @提及）点击 -> 跳转搜索该关键词（与绘制共用同一套版式）。
+                    // 左下简介「展开 / 收起」：优先于黄色关键词与舞台视频点击拦截，避免误跳搜索或延迟触发暂停；
+                    // 与绘制共用 detail_caption_layout（同一 font_detail_level 作用域与 slide_dy 偏移）。
+                    if !self.mini && self.current.is_some() {
+                        let bp = self.browse_page_visible();
+                        let imm = self.immersive_layout();
+                        let full = self.stage_full();
+                        let imode = self.image_view.is_some();
+                        let ov = if imode { ui::OverlayKind::None } else { self.current_overlay_kind() };
+                        let cap_on_stage = !self.clear_screen && !self.mine.open && bp == ui::BROWSE_NONE
+                            && ov == ui::OverlayKind::None && !(imm && self.nav_drawer_open);
+                        if cap_on_stage {
+                            let info = self.current.and_then(|i| self.videos.get(i)).map(|v| {
+                                (video_display_title(v), v.declaration.clone(), ui_collection_text(v, imm, full), v.aweme_id.clone())
+                            });
+                            if let Some((disp_title, declaration, collection, aweme_id)) = info {
+                                let expanded_now = self.title_expanded;
+                                let sdy = self.current_slide_dy();
+                                let hit_toggle = ui::with_font_scale(self.font_detail_level.min(2), || {
+                                    ui::detail_toggle_at(
+                                        cw, ch, full, self.comments_open, imm, &disp_title, &declaration, &collection, imode,
+                                        expanded_now, sdy, x as f32, y as f32,
+                                    )
+                                });
+                                if hit_toggle {
+                                    self.title_expanded = !self.title_expanded;
+                                    self.title_expanded_for = Some(aweme_id);
+                                    self.pending_video_click = None;
+                                    self.ui_dirty = true;
+                                    self.log_ctl(&format!("\"ev\":\"detail_caption_toggle\",\"expanded\":{}", self.title_expanded));
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    // v1.0.92：左下角黄色关键词（#话题 / @提及）点击 -> 跳转搜索该关键词（与绘制共用同一套版式；仅命中可见行）。
                     if !self.comments_open && !self.mini && self.current.is_some() {
+                        let full = self.stage_full();
+                        let imm = self.immersive_layout();
                         let kw_info = self.current.and_then(|i| self.videos.get(i)).map(|v| {
-                            (video_display_title(v), v.declaration.clone(), video_collection_text(v))
+                            (video_display_title(v), v.declaration.clone(), ui_collection_text(v, imm, full))
                         });
                         if let Some((disp_title, declaration, collection)) = kw_info {
-                            let full = self.stage_full();
-                            let imm = self.immersive_layout();
                             let imode = self.image_view.is_some();
+                            let expanded_now = self.title_expanded;
                             let kw = ui::with_font_scale(self.font_detail_level.min(2), || {
-                                ui::detail_keyword_at(cw, ch, full, false, imm, &disp_title, &declaration, &collection, imode, x as f32, y as f32)
+                                ui::detail_keyword_at(cw, ch, full, false, imm, &disp_title, &declaration, &collection, imode, expanded_now, x as f32, y as f32)
                             });
                             if let Some(term) = kw {
                                 self.log_ctl(&format!("\"ev\":\"detail_keyword_click\",\"chars\":{}", term.chars().count()));
@@ -21675,6 +21848,14 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::LiveQualityPick(i) => {
                             self.live_quality_menu_open = false;
                             self.switch_live_quality(i);
+                        }
+                        // 右下评论区字号胶囊：标准 ↔ 更大（持久化到 prefs；贴底时自动按新字号贴底）
+                        ui::UiHit::LiveFontSize => {
+                            self.live_chat_font = if self.live_chat_font == 0 { 1 } else { 0 };
+                            self.ui_dirty = true;
+                            self.save_prefs();
+                            self.toast_msg(&format!("评论区字号：{}", ui::live_chat_font_label(self.live_chat_font)));
+                            self.log_ctl(&format!("\"ev\":\"live_chat_font\",\"level\":{}", self.live_chat_font));
                         }
                         ui::UiHit::LiveMore => {
                             if let Some(l) = self.live_room.as_mut() {
@@ -22536,6 +22717,18 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         continue;
                     }
+                    // 直播间评论区滚动条拖拽：滑块顶部映射到 [0, max_scroll]
+                    if let Some(grab) = self.live_chat_scroll_drag {
+                        if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
+                            let span = (g.track.3 - g.thumb.3).max(1.0);
+                            let ny = (y as f32 - grab - g.track.1).clamp(0.0, span);
+                            let y0 = if g.max_scroll > 0.5 { ny / span * g.max_scroll } else { 0.0 };
+                            self.live_chat_scroll = y0.clamp(0.0, g.max_scroll);
+                            self.live_chat_follow = self.live_chat_scroll >= g.max_scroll - 0.5;
+                            self.ui_dirty = true;
+                        }
+                        continue;
+                    }
                     // 1.0.70: 拖动评论面板左缘实时调整宽度（按 300..=640 与窗口自适应夹取）
                     if let Some(off) = self.comment_resize_drag {
                         let desired = cw - (x as f32 - off);
@@ -22648,6 +22841,19 @@ unsafe fn submit_search(&mut self) {
                         self.log_ctl(&format!("\"ev\":\"live_panel_resize\",\"w\":{:.0}", w));
                         continue;
                     }
+                    // 直播间评论区滚动条拖拽结束：落到底部则恢复贴底跟随最新消息
+                    if let Some(grab) = self.live_chat_scroll_drag.take() {
+                        let _ = ReleaseCapture();
+                        if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
+                            let span = (g.track.3 - g.thumb.3).max(1.0);
+                            let ny = (_y as f32 - grab - g.track.1).clamp(0.0, span);
+                            let y0 = if g.max_scroll > 0.5 { ny / span * g.max_scroll } else { 0.0 };
+                            self.set_live_chat_scroll_y0(y0, &g);
+                            crate::logln!("[live] chat scrollbar drag done y0={:.1}/{:.1} follow={}", self.live_chat_scroll, g.max_scroll, self.live_chat_follow);
+                        }
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 1.0.70: 评论面板拉伸结束，保存宽度偏好
                     if self.comment_resize_drag.take().is_some() {
                         let _ = ReleaseCapture();
@@ -22740,6 +22946,16 @@ unsafe fn submit_search(&mut self) {
                         if fx >= hr.0 && fx <= hr.0 + hr.2 && fy >= hr.1 && fy <= hr.1 + hr.3 {
                             continue;
                         }
+                    }
+                    // 直播间右键菜单：只有「性能监测」一项，与主播放器右键菜单 / 设置中心共用 perf_hud_on。
+                    if self.live_room.is_some() {
+                        let share_open = self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false);
+                        if !share_open && !self.report_open && !self.help_open && self.current.is_some() {
+                            self.context_menu = Some((fx, fy));
+                            self.ui_dirty = true;
+                            self.log_ctl(&format!("\"ev\":\"live_ctx_menu\",\"open\":true,\"x\":{:.0},\"y\":{:.0}", fx, fy));
+                        }
+                        continue;
                     }
                     // 1.0.27: 评论文字已选中时，右键弹「复制」按钮
                     if self.comments_open && self.comment_tab == 0 && self.comment_selection_text().is_some() {
@@ -23340,11 +23556,7 @@ unsafe fn submit_search(&mut self) {
         ui::set_immersive_layout(immersive);
         let cur_v = self.current.and_then(|i| self.videos.get(i));
         let title = cur_v.map(video_display_title).unwrap_or_default();
-        let collection_owned = if immersive || self.stage_full() {
-            cur_v.map(video_collection_text).unwrap_or_default()
-        } else {
-            String::new()
-        };
+        let collection_owned = cur_v.map(|v| ui_collection_text(v, immersive, self.stage_full())).unwrap_or_default();
         let author = cur_v.map(|v| v.author.clone()).unwrap_or_default();
         let music = match cur_v {
             Some(v) => {
@@ -23946,6 +24158,10 @@ unsafe fn submit_search(&mut self) {
                 share_url: live_share_url_owned.as_str(),
                 ctl_show: self.live_ctl_show,
                 hide_enter: self.live_hide_enter,
+                chat_font: self.live_chat_font,
+                chat_scroll: self.live_chat_scroll,
+                chat_follow: self.live_chat_follow,
+                chat_scroll_dragging: self.live_chat_scroll_drag.is_some(),
             }
         } else {
             ui::LiveRoomUi {
@@ -23983,6 +24199,10 @@ unsafe fn submit_search(&mut self) {
                 share_url: "",
                 ctl_show: true,
                 hide_enter: false,
+                chat_font: 0,
+                chat_scroll: 0.0,
+                chat_follow: true,
+                chat_scroll_dragging: false,
             }
         };
         let settings_cap_choice = crate::prefs::cache_cap_choice(self.cache_cap_mb);
@@ -24700,6 +24920,7 @@ unsafe fn submit_search(&mut self) {
             update_last_check: self.upd_last_check,
             last_run_version: updater::current_version().text(),
             live_hide_enter: self.live_hide_enter,
+            live_chat_font: self.live_chat_font.min(1),
             live_panel_w: crate::ui::live_panel_width_setting(),
         }
     }
@@ -28635,6 +28856,10 @@ pub fn cmd_shell(
         live_quality_menu_open: false,
         live_ctl_show: true,
         live_hide_enter: prefs0.live_hide_enter,
+        live_chat_font: prefs0.live_chat_font.min(1),
+        live_chat_scroll: 0.0,
+        live_chat_follow: true,
+        live_chat_scroll_drag: None,
         profile_user: None,
         search_users: Vec::new(),
         search_users_offset: 0,

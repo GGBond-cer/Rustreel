@@ -535,6 +535,14 @@ pub struct LiveRoomUi<'a> {
     pub ctl_show: bool,
     /// 侧栏底部「屏蔽『来了』进场消息」开关是否开启
     pub hide_enter: bool,
+    /// 直播间评论区字号档位：0=标准（默认）1=更大
+    pub chat_font: u8,
+    /// 评论区聊天流滚动：内容顶部偏移（像素；chat_follow=true 时忽略并贴底跟随最新）
+    pub chat_scroll: f32,
+    /// 评论区聊天流是否贴底跟随最新消息（在底部时新消息自动顶上来；上滚阅读旧评论后保持视口不动）
+    pub chat_follow: bool,
+    /// 是否正在拖动评论区滚动条（仅用于滑块高亮）
+    pub chat_scroll_dragging: bool,
 }
 
 pub struct UiModel<'a> {
@@ -1182,6 +1190,8 @@ pub enum UiHit {
     /// v1.0.72 U07d：直播间清晰度胶囊 / 下拉选项
     LiveQuality,
     LiveQualityPick(usize),
+    /// 直播间右下控制行：评论区字号胶囊（标准 / 更大）
+    LiveFontSize,
     LiveSwallow,
     BrowseBack,
     BrowseCard(usize),
@@ -3913,20 +3923,29 @@ pub fn nav_capsule_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: bool
 // ------------------------------------------------------------------ M8 geometry: context menu / share panel / mine page
 
 pub const CTX_MENU_ITEMS: [&str; 7] = ["不感兴趣", "举报", "下载视频", "复制链接", "自动重播", "清屏", "性能监测"];
+/// 直播间右键菜单：与主播放器右键菜单共用同一套浮层绘制/命中/关闭逻辑，仅「性能监测」一项，
+/// 开关状态与设置中心 / 主播放器右键菜单共用 perf_hud_on（prefs.perf_hud）。
+pub const LIVE_CTX_MENU_ITEMS: [&str; 1] = ["性能监测"];
 pub const CTX_MENU_W: f32 = 188.0;
 pub const CTX_MENU_ROW_H: f32 = 40.0;
 pub const CTX_MENU_PAD: f32 = 6.0;
 
-pub fn ctx_menu_rect(cw: f32, ch: f32, pos: (f32, f32)) -> (f32, f32, f32, f32) {
-    let h = CTX_MENU_PAD * 2.0 + CTX_MENU_ITEMS.len() as f32 * CTX_MENU_ROW_H;
+pub fn ctx_menu_rect_n(cw: f32, ch: f32, pos: (f32, f32), count: usize) -> (f32, f32, f32, f32) {
+    let h = CTX_MENU_PAD * 2.0 + count as f32 * CTX_MENU_ROW_H;
     let x = pos.0.min(cw - CTX_MENU_W - 8.0).max(8.0);
     let y = pos.1.min(ch - h - 8.0).max(8.0);
     (x, y, CTX_MENU_W, h)
 }
+pub fn ctx_menu_rect(cw: f32, ch: f32, pos: (f32, f32)) -> (f32, f32, f32, f32) {
+    ctx_menu_rect_n(cw, ch, pos, CTX_MENU_ITEMS.len())
+}
 
-pub fn ctx_menu_item_rect(cw: f32, ch: f32, pos: (f32, f32), i: usize) -> (f32, f32, f32, f32) {
-    let (x, y, w, _) = ctx_menu_rect(cw, ch, pos);
+pub fn ctx_menu_item_rect_n(cw: f32, ch: f32, pos: (f32, f32), count: usize, i: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = ctx_menu_rect_n(cw, ch, pos, count);
     (x + 6.0, y + CTX_MENU_PAD + i as f32 * CTX_MENU_ROW_H, w - 12.0, CTX_MENU_ROW_H)
+}
+pub fn ctx_menu_item_rect(cw: f32, ch: f32, pos: (f32, f32), i: usize) -> (f32, f32, f32, f32) {
+    ctx_menu_item_rect_n(cw, ch, pos, CTX_MENU_ITEMS.len(), i)
 }
 
 pub const SHARE_PANEL_W: f32 = 360.0;
@@ -5414,6 +5433,108 @@ fn live_chat_wrap(user: &str, text: &str, size: f32, max_w: f32) -> (String, usi
     (s, prefix, lines)
 }
 
+/// 直播间评论区字号档位：0=标准（默认，16k）/ 1=更大（1.32×，与设置中心「更大」同比例）。
+pub fn live_chat_font_scale(level: u8) -> f32 {
+    if level == 0 { 1.0 } else { FONT_LEVEL_FACTORS[2] }
+}
+pub fn live_chat_font_label(level: u8) -> &'static str {
+    if level == 0 { "标准" } else { "更大" }
+}
+/// 右下控制行字号胶囊文案（两档字数相同，切换时胶囊宽度不跳动）。
+pub const LIVE_CHAT_FONT_PILL_TEXT: [&str; 2] = ["字号 标准", "字号 更大"];
+pub fn live_chat_font_pill_label(level: u8) -> &'static str {
+    LIVE_CHAT_FONT_PILL_TEXT[if level == 0 { 0 } else { 1 }]
+}
+/// 直播间评论区聊天流滚动几何（列表区 + 滚动条滑块）。
+pub struct LiveChatScrollGeom {
+    pub list_x: f32,
+    pub list_top: f32,
+    pub list_w: f32,
+    pub list_bot: f32,
+    pub view_h: f32,
+    pub max_scroll: f32,
+    /// 当前生效的内容顶部偏移（像素；follow=true 时恒等于 max_scroll，贴底显示最新消息）
+    pub y0: f32,
+    pub track: (f32, f32, f32, f32),
+    pub thumb: (f32, f32, f32, f32),
+    pub scrollbar_pad: f32,
+}
+impl LiveChatScrollGeom {
+    /// 内容高度超出可视区（可以滚动）
+    pub fn scrollable(&self) -> bool {
+        self.max_scroll > 0.5
+    }
+    /// 指针是否落在聊天列表纵向区域（滚轮滚动用，横向由调用方按侧栏宽度判断）
+    pub fn in_rows(&self, my: f32) -> bool {
+        my >= self.list_top && my <= self.list_bot
+    }
+    /// 命中滚动条加宽热区：Some(true)=按在滑块上（可拖动），Some(false)=按在轨道空白（翻页）。
+    pub fn scrollbar_hit(&self, mx: f32, my: f32) -> Option<bool> {
+        if !self.scrollable() || !self.in_rows(my) {
+            return None;
+        }
+        let t = self.track;
+        let pad = self.scrollbar_pad;
+        if mx >= t.0 - pad && mx <= t.0 + t.2 + pad && my >= t.1 - pad && my <= t.1 + t.3 + pad {
+            let th = self.thumb;
+            Some(my >= th.1 && my <= th.1 + th.3)
+        } else {
+            None
+        }
+    }
+}
+/// 由评论流总高度（全部消息换行后累加）计算列表几何、有效顶部偏移与滚动条滑块位置。
+pub fn live_chat_scroll_geom_from(cw: f32, ch: f32, total_h: f32, chat_font: u8, scroll: f32, follow: bool) -> LiveChatScrollGeom {
+    let k = live_k(cw);
+    let (px, _, pw, _) = live_panel_rect(cw, ch);
+    let tbh = LIVE_TOP_BLOCK_H * k;
+    let hr = live_hide_enter_rect(cw, ch);
+    let list_x = px + 22.0 * k;
+    let list_w = (pw - 44.0 * k).max(60.0);
+    let list_top = tbh + 10.0 * k;
+    let list_bot = (hr.1 - 6.0 * k).max(list_top + 30.0 * k);
+    let view_h = (list_bot - list_top).max(1.0);
+    let max_scroll = (total_h - view_h).max(0.0);
+    let y0 = if follow { max_scroll } else { scroll.clamp(0.0, max_scroll) };
+    let sb_w = 4.0 * k;
+    let sb_x = px + pw - 14.0 * k;
+    let track = (sb_x, list_top + 2.0 * k, sb_w, (list_bot - list_top - 4.0 * k).max(8.0));
+    let min_thumb = (28.0 * k).min(track.3);
+    let thumb_h = (track.3 * (view_h / total_h.max(1.0))).max(min_thumb).min(track.3);
+    let frac = if max_scroll > 0.5 { (y0 / max_scroll).clamp(0.0, 1.0) } else { 1.0 };
+    let thumb_y = track.1 + (track.3 - thumb_h) * frac;
+    let thumb = (sb_x, thumb_y, sb_w, thumb_h);
+    LiveChatScrollGeom { list_x, list_top, list_w, list_bot, view_h, max_scroll, y0, track, thumb, scrollbar_pad: 8.0 * k }
+}
+/// 按当前（已按屏蔽开关过滤的）评论流计算滚动几何。
+pub fn live_chat_scroll_geom(cw: f32, ch: f32, chats: &[LiveChatUi], chat_font: u8, scroll: f32, follow: bool) -> LiveChatScrollGeom {
+    let k = live_k(cw);
+    let (_, _, pw, _) = live_panel_rect(cw, ch);
+    let list_w = (pw - 44.0 * k).max(60.0);
+    let sc = live_chat_font_scale(chat_font);
+    let fsize = 16.0 * k * sc;
+    let line_h = 23.0 * k * sc;
+    let msg_gap = 11.0 * k * sc;
+    let mut total_h = 0.0f32;
+    for c in chats {
+        let (_, _, lines) = live_chat_wrap(c.user, c.text, fsize, list_w);
+        total_h += lines.len() as f32 * line_h + msg_gap;
+    }
+    live_chat_scroll_geom_from(cw, ch, total_h, chat_font, scroll, follow)
+}
+/// 单条评论按当前侧栏宽度与字号换行后的占位高度（丢弃最旧消息时用于保持上滚阅读位置不跳动）。
+pub fn live_chat_msg_height(cw: f32, ch: f32, user: &str, text: &str, chat_font: u8) -> f32 {
+    let k = live_k(cw);
+    let (_, _, pw, _) = live_panel_rect(cw, ch);
+    let list_w = (pw - 44.0 * k).max(60.0);
+    let sc = live_chat_font_scale(chat_font);
+    let fsize = 16.0 * k * sc;
+    let line_h = 23.0 * k * sc;
+    let msg_gap = 11.0 * k * sc;
+    let (_, _, lines) = live_chat_wrap(user, text, fsize, list_w);
+    lines.len() as f32 * line_h + msg_gap
+}
+
 /// 直播间 UI 缩放系数：以 2560 宽参考稿（官方直播页 2560×1229，右侧栏 538px）为 1.0 设计基准，
 /// 随窗口宽度等比缩放并夹在 [0.85, 1.0]。
 /// 下限不能太低：之前 0.50 让 1280~1600 宽小窗的底栏图标缩到 22px、文字 8px 几乎看不清；
@@ -5454,9 +5575,16 @@ pub fn live_back_rect(cw: f32) -> (f32, f32, f32, f32) {
 /// 胶囊从 88 起；头像圆左缘 102，与返回键净距 26px，不再贴在一起。
 pub const LIVE_ANCHOR_X: f32 = 88.0;
 /// 左上主播信息玻璃胶囊（头像 + 昵称/点赞 + 加粉丝团 + 加会员 + 「…」）。
-pub fn live_anchor_capsule_rect(cw: f32) -> (f32, f32, f32, f32) {
+/// 宽度跟随关注态：未关注时右缘紧贴「…」按钮右缘（88+272+36=396），已关注时到「加会员 + …」右缘（500），
+/// 不再固定 412k 导致未关注态胶囊右侧多出一截空阴影。
+pub fn live_anchor_capsule_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
-    (LIVE_ANCHOR_X * k, 14.0 * k, 412.0 * k, 58.0 * k)
+    let w = if followed { 412.0 } else { 308.0 };
+    (LIVE_ANCHOR_X * k, 14.0 * k, w * k, 58.0 * k)
+}
+/// 兼容旧签名（默认已关注态胶囊）。
+pub fn live_anchor_capsule_rect(cw: f32) -> (f32, f32, f32, f32) {
+    live_anchor_capsule_rect_ex(cw, true)
 }
 /// 「…」更多（分享）：已关注时排在「加粉丝团 + 加会员」右侧；未关注时紧挨「关注」按钮。
 pub fn live_more_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
@@ -5524,8 +5652,8 @@ pub fn live_room_topbar_client_at(lx: f32, ly: f32, cw: f32) -> bool {
     let hit = |r: (f32, f32, f32, f32)| {
         lx >= r.0 - pad && lx <= r.0 + r.2 + pad && ly >= r.1 - pad && ly <= r.1 + r.3 + pad
     };
-    // 左上：返回键 + 主播信息胶囊（关注/粉丝团/会员/更多）
-    if hit(live_back_rect(cw)) || hit(live_anchor_capsule_rect(cw)) {
+    // 左上：返回键 + 主播信息胶囊（关注/粉丝团/会员/更多；宽度随关注态收缩）
+    if hit(live_back_rect(cw)) || hit(live_anchor_capsule_rect_ex(cw, st & 4 != 0)) {
         return true;
     }
     if st & 2 != 0 {
@@ -5601,9 +5729,11 @@ pub fn live_refresh_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
 pub fn live_quality_label(lr: &LiveRoomUi) -> String {
     lr.quality.to_string()
 }
-/// 视频区右下控制行（对齐官方：清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏）。
+/// 视频区右下控制行（对齐官方：清晰度 / 字号 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏）。
 pub struct LiveCtlRow {
     pub qual: (f32, f32, f32, f32),
+    /// 评论区字号胶囊（「字号 标准」/「字号 更大」）；极端窄视频区放不下时宽高为 0（收起不绘制）
+    pub font: (f32, f32, f32, f32),
     pub dm: (f32, f32, f32, f32),
     pub gift: (f32, f32, f32, f32),
     pub vol: (f32, f32, f32, f32),
@@ -5623,14 +5753,23 @@ pub fn live_ctl_row(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> LiveCtlRo
     let vol = (pip.0 - step, y, sz, sz);
     let gift = (vol.0 - step, y, sz, sz);
     let dm = (gift.0 - step, y, sz, sz);
+    // 左下暂停/刷新按钮（24k..118k）右侧留 8k 热区
+    let left_reserve = 126.0 * k;
+    let q_min = 68.0 * k;
+    // 评论区字号胶囊：放在清晰度胶囊左侧（原画之前），文字两档同宽；太窄放不下时收起，优先保证清晰度胶囊不压左下按钮。
+    // 34k 内边距：fit_text 的省略号预留（0.8em）大于 15k 字号下的剩余余量，26k 会把「字号 标准」截成「字号 标…」
+    let natural_fw = (est_text_w(LIVE_CHAT_FONT_PILL_TEXT[0], 15.0 * k) + 34.0 * k).max(64.0 * k);
+    let max_fw = vr - 304.0 * k - left_reserve - q_min;
+    let fw = if max_fw >= 52.0 * k { natural_fw.min(max_fw) } else { 0.0 };
+    let font = if fw > 0.0 { (dm.0 - 4.0 * k - fw, y, fw, sz) } else { (0.0, 0.0, 0.0, 0.0) };
     // 清晰度胶囊：文案 + 右侧下拉箭头（12k），左右各留 12k 内边距；无多档时箭头不画但宽度不变。
     // 窄窗口/侧栏拉宽时视频区会变窄：胶囊最大宽度受「左下暂停/刷新按钮右侧热区 + 8k 间隙」约束，
     // 太窄就压缩胶囊（绘制时 fit_text 省略），避免清晰度胶囊压到左下按钮或伸出视频区。
-    let left_reserve = 126.0 * k;
-    let avail_q = (vr - 300.0 * k - left_reserve).max(68.0 * k);
-    let qw = (est_text_w(qtxt, 16.0 * k) + 48.0 * k).max(68.0 * k).min(avail_q);
-    let qual = (dm.0 - 4.0 * k - qw, y, qw, sz);
-    LiveCtlRow { qual, dm, gift, vol, pip, webfs, fs }
+    let avail_q = (vr - 304.0 * k - fw - left_reserve).max(q_min);
+    let qw = (est_text_w(qtxt, 16.0 * k) + 48.0 * k).max(q_min).min(avail_q);
+    let qx = if fw > 0.0 { font.0 - 4.0 * k - qw } else { dm.0 - 4.0 * k - qw };
+    let qual = (qx, y, qw, sz);
+    LiveCtlRow { qual, font, dm, gift, vol, pip, webfs, fs }
 }
 pub fn live_quality_rect_ex(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> (f32, f32, f32, f32) {
     live_ctl_row(cw, ch, qtxt, panel_open).qual
@@ -5889,13 +6028,16 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     if in_r(live_more_rect_ex(cw, m.live_followed)) {
         return UiHit::LiveMore;
     }
-    // 视频区左下：暂停 / 刷新；右下：清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏
+    // 视频区左下：暂停 / 刷新；右下：字号 / 清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏
     if m.live_ctl_show {
         if in_r(live_pause_rect(cw, ch)) {
             return UiHit::PlayPause;
         }
         if in_r(live_refresh_rect(cw, ch)) {
             return UiHit::LiveRefresh;
+        }
+        if row.font.2 > 1.0 && in_r(row.font) {
+            return UiHit::LiveFontSize;
         }
         if in_r(row.dm) {
             return UiHit::DanmakuToggle;
@@ -6747,10 +6889,11 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     }
     // M8: context menu and share panel float above everything except the login modal.
     if let Some(pos) = model.ctx_menu {
-        let (x0, y0, w, h) = ctx_menu_rect(cw, ch, pos);
+        let count = if model.live_room_open { LIVE_CTX_MENU_ITEMS.len() } else { CTX_MENU_ITEMS.len() };
+        let (x0, y0, w, h) = ctx_menu_rect_n(cw, ch, pos, count);
         if mx >= x0 && mx <= x0 + w && my >= y0 && my <= y0 + h {
-            for i in 0..CTX_MENU_ITEMS.len() {
-                if in_r(ctx_menu_item_rect(cw, ch, pos, i)) {
+            for i in 0..count {
+                if in_r(ctx_menu_item_rect_n(cw, ch, pos, count, i)) {
                     return UiHit::CtxItem(i);
                 }
             }
@@ -10150,7 +10293,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let chw = 9.0 * k;
         let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx + chw * 0.45, y: bcy - chw }, d2dc::D2D_POINT_2F { x: bcx - chw * 0.55, y: bcy }, &self.pal.text, 2.4 * k, &st);
         let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx - chw * 0.55, y: bcy }, d2dc::D2D_POINT_2F { x: bcx + chw * 0.45, y: bcy + chw }, &self.pal.text, 2.4 * k, &st);
-        let cap = live_anchor_capsule_rect(cw);
+        let cap = live_anchor_capsule_rect_ex(cw, lr.followed);
         self.fill_rr(cap.0, cap.1, cap.2, cap.3, cap.3 * 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.30));
         let acx = (LIVE_ANCHOR_X + 38.0) * k;
         let acy = 43.0 * k;
@@ -10265,6 +10408,16 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // ── 视频区右下：清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏（对齐官方：纯白图标 + 悬停圆底）──
         let qtxt = live_quality_label(lr);
         let row = live_ctl_row(cw, ch, &qtxt, panel_open);
+        // 评论区字号胶囊（标准 / 更大；点击切换，悬停显示「评论区字号」名称气泡）
+        if row.font.2 > 1.0 {
+            let fr = row.font;
+            if in_r(fr) {
+                self.fill_rr(fr.0 + 2.0 * k, fr.1 + 5.0 * k, fr.2 - 4.0 * k, fr.3 - 10.0 * k, 10.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.16));
+            }
+            let flabel = live_chat_font_pill_label(lr.chat_font);
+            let ff = fit_text(flabel, fr.2 - 16.0 * k, 15.0 * k);
+            self.text(&ff, 15.0 * k, 600, 1, 1, false, fr.0, fr.1, fr.2, fr.3, &self.pal.text);
+        }
         if !lr.quality.is_empty() {
             let q_hot = in_r(row.qual) || lr.quality_menu_open;
             if q_hot {
@@ -10483,59 +10636,74 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let list_top = tbh + 10.0 * k;
             let list_bot = (hr.1 - 6.0 * k).max(list_top + 30.0 * k);
             if lr.panel_tab == 0 {
-                let fsize = 16.0 * k;
-                let line_h = 23.0 * k;
-                let msg_gap = 11.0 * k; // 单行消息总占位 34k，与原单行行距一致；换行消息按实际行数增高
-                let avail_h = (list_bot - list_top).max(1.0);
-                // 对齐官方 PC 端：全部页消息区 = 聊天流（顶部对齐、新消息向下追加，超出可视区整体上滚）；
-                // 1.1.12：昵称后补全角冒号，不再用省略号截断任意一边；「昵称：正文」按当前侧栏宽度逐字换行，
-                // 从最新一条往前累加完整消息高度，装不下的整条上滚出可视区；侧栏拖拽/窗口缩放时自动重排。
-                // 观众名单不在常驻流里，改为「悬停顶部『在线观众』标题行展开」（见下方浮层）。
+                let sc = live_chat_font_scale(lr.chat_font);
+                let fsize = 16.0 * k * sc;
+                let line_h = 23.0 * k * sc;
+                let msg_gap = 11.0 * k * sc; // 标准档单行总占位 34k；更大档按 1.32× 等比放大
+                // 对齐官方 PC 端：全部页消息区 = 聊天流（顶部对齐、新消息向下追加）。
+                // 1.1.12：昵称后补全角冒号，不再用省略号截断任意一边；「昵称：正文」按当前侧栏宽度逐字换行。
+                // 滚动模型：全部消息（最多 LIVE_CHAT_KEEP 条）从顶部起顺序排版，total_h 决定可滚动范围；
+                // chat_follow=true 时视口贴底跟随最新消息，上滚后以 chat_scroll（内容顶部偏移）锚定阅读位置，
+                // 新消息追加在底部不会把正在看的旧评论顶走；右侧显示滚动条（拖滑块 / 滚轮 / 点轨道翻页）。
                 if lr.chats.is_empty() {
                     let hint = if lr.connected { "欢迎来到直播间，文明发言" } else { "弹幕连接中…" };
                     self.text(hint, fsize, 400, 0, 1, false, list_x, list_top, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.40));
                 } else {
-                    let mut blocks: Vec<(String, usize, Vec<(usize, usize)>)> = Vec::new();
-                    let mut used_h = 0.0f32;
-                    for c in lr.chats.iter().rev() {
+                    let mut blocks: Vec<(String, usize, Vec<(usize, usize)>, f32)> = Vec::with_capacity(lr.chats.len());
+                    let mut total_h = 0.0f32;
+                    for c in lr.chats.iter() {
                         let (s, prefix, lines) = live_chat_wrap(c.user, c.text, fsize, list_w);
                         let bh = lines.len() as f32 * line_h + msg_gap;
-                        if !blocks.is_empty() && used_h + bh > avail_h + 0.5 {
-                            break;
-                        }
-                        used_h += bh;
-                        blocks.push((s, prefix, lines));
+                        blocks.push((s, prefix, lines, total_h));
+                        total_h += bh;
                     }
-                    blocks.reverse();
+                    let geom = live_chat_scroll_geom_from(cw, ch, total_h, lr.chat_font, lr.chat_scroll, lr.chat_follow);
+                    let y0 = geom.y0;
+                    let vis_top = y0;
+                    let vis_bot = y0 + geom.view_h;
                     let user_brush = solid(&self.ctx, 0.44, 0.82, 1.0, 0.96);
                     let text_brush = solid(&self.ctx, 1.0, 1.0, 1.0, 0.93);
                     let _ = self.ctx.PushAxisAlignedClip(
-                        &d2dc::D2D_RECT_F { left: list_x, top: list_top, right: list_x + list_w, bottom: list_bot },
+                        &d2dc::D2D_RECT_F { left: geom.list_x, top: geom.list_top, right: geom.list_x + geom.list_w, bottom: geom.list_bot },
                         d2d::D2D1_ANTIALIAS_MODE_ALIASED,
                     );
-                    let mut y = list_top;
-                    for (s, prefix, lines) in &blocks {
+                    for (s, prefix, lines, top) in &blocks {
+                        let bh = lines.len() as f32 * line_h + msg_gap;
+                        if *top + bh < vis_top - 0.5 || *top > vis_bot + 0.5 {
+                            continue;
+                        }
                         let chars: Vec<char> = s.chars().collect();
                         for (li, (ls, le)) in lines.iter().enumerate() {
-                            let ly = y + li as f32 * line_h;
+                            let ly = geom.list_top + (*top - y0) + li as f32 * line_h;
+                            if ly + line_h < geom.list_top - 0.5 || ly > geom.list_bot + 0.5 {
+                                continue;
+                            }
                             let mut seg = *ls;
-                            let mut x = list_x;
+                            let mut x = geom.list_x;
                             while seg < *le {
                                 let is_user = seg < *prefix;
                                 let end = if is_user { (*le).min(*prefix) } else { *le };
                                 if end > seg {
                                     let part: String = chars[seg..end].iter().collect();
                                     let (col, weight) = if is_user { (&user_brush, 500) } else { (&text_brush, 400) };
-                                    let w_rem = (list_w - (x - list_x)).max(1.0);
+                                    let w_rem = (geom.list_w - (x - geom.list_x)).max(1.0);
                                     self.text(&part, fsize, weight, 0, 1, false, x, ly, w_rem, line_h, col);
                                     x += self.measure_text_w(&part, fsize, weight);
                                 }
                                 seg = end;
                             }
                         }
-                        y += lines.len() as f32 * line_h + msg_gap;
                     }
                     let _ = self.ctx.PopAxisAlignedClip();
+                    // 滚动条：内容超出可视区时显示；滑块高亮（悬停或拖拽中）
+                    if geom.scrollable() {
+                        let sb_hot = lr.chat_scroll_dragging
+                            || model.mouse.map(|(mx, my)| geom.scrollbar_hit(mx, my).is_some()).unwrap_or(false);
+                        let tr = geom.track;
+                        self.fill_rr(tr.0, tr.1, tr.2, tr.3, tr.2 * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+                        let th = geom.thumb;
+                        self.fill_rr(th.0, th.1, th.2, th.3, th.2 * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, if sb_hot { 0.72 } else { 0.44 }));
+                    }
                 }
             } else if let Some(msg) = lr.rank_msg {
                 let fm = fit_text(msg, list_w, 16.0 * k);
@@ -10774,6 +10942,31 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // 窗口按钮（最小化/最大化/关闭）保持在最上层：直播间同样可关窗/最大化；全屏态没有窗口按钮。
         if !(model.fullscreen && !model.mini) {
             self.draw_window_buttons(model, cw);
+        }
+        // 底部控制行功能键悬停名称气泡（清晰度 / 评论区字号 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏）
+        if self.hov_t >= 0.985 && self.hov_target > 0.5 && model.ctx_menu.is_none() && !lr.share_open {
+            if let Some((mx, my)) = model.mouse {
+                let label: Option<String> = match self.hov_hit {
+                    UiHit::LiveQuality => Some("清晰度".to_string()),
+                    UiHit::LiveFontSize => Some(format!("评论区字号：{}", live_chat_font_label(lr.chat_font))),
+                    UiHit::DanmakuToggle => Some(if model.danmaku_on { "关闭弹幕" } else { "开启弹幕" }.to_string()),
+                    UiHit::LiveGiftFx => Some(if lr.gift_fx { "关闭礼物特效" } else { "开启礼物特效" }.to_string()),
+                    UiHit::VolumeIcon => Some(if model.muted || model.volume <= 0.001 { "取消静音" } else { "静音" }.to_string()),
+                    UiHit::Pip => Some("小窗播放".to_string()),
+                    UiHit::LiveWebFull => Some(if lr.panel_open { "网页全屏" } else { "退出网页全屏" }.to_string()),
+                    UiHit::Fullscreen => Some(if model.fullscreen && !model.mini { "退出全屏" } else { "全屏" }.to_string()),
+                    _ => None,
+                };
+                if let Some(label) = label {
+                    let ts = 13.0 * k.max(0.9);
+                    let th = 28.0 * k.max(0.9);
+                    let tw = est_text_w(&label, ts) + 20.0 * k;
+                    let bx = (mx - tw * 0.5).clamp(4.0, (cw - tw - 4.0).max(4.0));
+                    let by = if my > ch - 150.0 * k { (my - th - 16.0 * k).max(4.0) } else { (my + 18.0 * k).min(ch - th - 4.0) };
+                    self.fill_rr(bx, by, tw, th, 6.0 * k, &solid(&self.ctx, 0.10, 0.11, 0.14, 0.96));
+                    self.text(&label, ts, 500, 0, 1, false, bx + 10.0 * k, by, tw - 10.0 * k, th, &self.pal.text);
+                }
+            }
         }
         if let Some(t) = model.toast {
             let tw = est_text_w(t, 14.0) + 36.0;
@@ -11660,6 +11853,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 | UiHit::WinMin
                 | UiHit::WinMax
                 | UiHit::WinClose
+                // 直播间：悬停显示控制键名称（draw_live_room 末尾自绘气泡）
+                | UiHit::LiveQuality
+                | UiHit::LiveGiftFx
+                | UiHit::LiveWebFull
+                | UiHit::LiveFontSize
         )
     }
 
@@ -12112,7 +12310,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     unsafe fn draw_context_menu(&self, model: &UiModel, cw: f32, ch: f32, pos: (f32, f32)) {
-        let (x, y, w, h) = ctx_menu_rect(cw, ch, pos);
+        let live = model.live_room.open;
+        let items: &[&str] = if live { &LIVE_CTX_MENU_ITEMS } else { &CTX_MENU_ITEMS };
+        let count = items.len();
+        let (x, y, w, h) = ctx_menu_rect_n(cw, ch, pos, count);
         self.fill_rr(x + 1.0, y + 3.0, w, h, 10.0, &self.pal.black_a);
         self.fill_rr(x, y, w, h, 10.0, &self.pal.panel);
         let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
@@ -12122,20 +12323,20 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             radiusY: 10.0,
         };
         let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
-        for i in 0..CTX_MENU_ITEMS.len() {
-            let r = ctx_menu_item_rect(cw, ch, pos, i);
+        for i in 0..count {
+            let r = ctx_menu_item_rect_n(cw, ch, pos, count, i);
             let hot = hover(model.mouse, r);
             if hot {
                 self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
             }
-            self.text(CTX_MENU_ITEMS[i], 14.0, 400, 0, 1, false, r.0 + 14.0, r.1, r.2 - 20.0, r.3, &self.pal.text);
+            self.text(items[i], 14.0, 400, 0, 1, false, r.0 + 14.0, r.1, r.2 - 20.0, r.3, &self.pal.text);
             // 1.0.32: 自动重播为开关项，右侧显示当前状态（开启为品牌红）。
-            if i == 4 {
+            if !live && i == 4 {
                 let (st, col) = if model.auto_replay { ("已开启", &self.pal.red) } else { ("已关闭", &self.pal.weak) };
                 self.text(st, 12.0, 500, 2, 1, false, r.0, r.1, r.2 - 14.0, r.3, col);
             }
-            // v1.0.87：性能监测开关项，与设置页第 0 项共用同一状态（perf_hud_on）。
-            if i == 6 {
+            // v1.0.87：性能监测开关项（主播放器右键 i=6 / 直播间右键 i=0），与设置页第 0 项共用同一状态（perf_hud_on）。
+            if (live && i == 0) || (!live && i == 6) {
                 let (st, col) = if model.perf_hud_on { ("已开启", &self.pal.red) } else { ("已关闭", &self.pal.weak) };
                 self.text(st, 12.0, 500, 2, 1, false, r.0, r.1, r.2 - 14.0, r.3, col);
             }
@@ -16709,12 +16910,13 @@ if model.splash {
                 }
                 self.text(model.collection, 13.0, 500, 0, 1, false, px + 34.0, py, (pw - 44.0).max(20.0), ph, &self.pal.text);
             }
-            // v1.0.92：作者/时间（上）→ 完整换行正文与黄色关键词 → 作者声明（下），随「视频详情文字」字号档位缩放。
+            // v1.0.92：作者/时间（上）→ 正文（默认收起前 3 行，可点「展开 / 收起」切换）与黄色关键词 → 作者声明（下），随「视频详情文字」字号档位缩放。
             {
                 let _fg_detail = font_scale_guard(font_level_scale(model.font_detail_level.min(2)));
                 let lay = detail_caption_layout(
                     cw, ch, full, comments_open, imm,
                     model.title, model.declaration, model.collection, imode,
+                    model.title_expanded,
                 );
                 let sc = font_scale();
                 let astr = format!("@{}", model.author);
@@ -16750,6 +16952,16 @@ if model.splash {
                 if let Some(hl) = hover_link {
                     // 悬停黄色关键词：手型光标（hit_clickable）+ 下划线强调可点击。
                     self.fill_r(hl.x, hl.y + dy + hl.h - 2.0, hl.w, 1.5 * sc, &self.pal.yellow);
+                }
+                if let Some(tr) = lay.toggle {
+                    // 「展开 / 收起」胶囊：紧贴最后一行正文右侧（或展开态另起一行），半透明深底白字保证亮画面可读。
+                    let tx = tr.0;
+                    let ty = tr.1 + dy;
+                    let thot = model.mouse.map(|(mx, my)| mx >= tx && mx <= tx + tr.2 && my >= ty && my <= ty + tr.3).unwrap_or(false);
+                    let pad_y = 3.0 * sc;
+                    self.fill_rr(tx, ty + pad_y, tr.2, (tr.3 - pad_y * 2.0).max(12.0 * sc), (tr.3 - pad_y * 2.0) * 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, if thot { 0.62 } else { 0.42 }));
+                    let label = if model.title_expanded { "收起" } else { "展开" };
+                    self.text(label, DETAIL_DESC_SIZE, 600, 1, 1, false, tx, ty, tr.2, tr.3, &self.pal.text);
                 }
                 if !model.declaration.is_empty() {
                     let decl = format!("作者声明：{}", model.declaration);
@@ -16807,7 +17019,11 @@ if model.splash {
                 let head_size = 30.0 * rs;
                 self.draw_listen_icon(rail.listen.0, rail.listen.1 + dy, head_size);
                 if !compact_chrome(cw) {
-                    self.text_shadow("听抖音", 14.5 * rs, 500, 1, 1, false, rail.listen.0 - 50.0 * rs, rail.listen.1 + dy + 25.0 * rs, 100.0 * rs, 20.0 * rs, &self.pal.text);
+                    // 与计数同理：内部字号会乘 font_scale()，框高需容纳放大后的行高；中心仍锚定 listen_y + 35*rs。
+                    let eff_fs = 14.5 * rs * font_scale();
+                    let tw = (eff_fs * 6.0).max(100.0 * rs);
+                    let th = (eff_fs * 1.7).max(24.0 * rs);
+                    self.text_shadow("听抖音", 14.5 * rs, 500, 1, 1, false, rail.listen.0 - tw * 0.5, rail.listen.1 + dy + 35.0 * rs - th * 0.5, tw, th, &self.pal.text);
                 }
             }
             // more (•••)
@@ -18700,7 +18916,11 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
         let cs = fmt_count(count);
         let rs = size / if compact { 21.0 } else { 30.0 };
         let (fs, off) = if compact { (12.5 * rs, 22.0 * rs) } else { (16.0 * rs, 36.0 * rs) };
-        self.text_shadow(&cs, fs, 500, 1, 1, false, cx - 50.0, cy + off - 10.0, 100.0, 20.0, &self.pal.text);
+        // text_shadow 内部字号会乘 font_scale()（全局 UI 字号档位），旧写死 h=20/w=100 在居中 + CLIP 下会切掉「万/亿」底部笔画；
+        // 改为按有效字号放大布局框并保持文本中心 (cy + off) 不变，视觉位置不动、上下不再裁切。
+        let eff_fs = fs * font_scale();
+        let (tw, th) = rail_count_box_size(eff_fs, rs);
+        self.text_shadow(&cs, fs, 500, 1, 1, false, cx - tw * 0.5, cy + off - th * 0.5, tw, th, &self.pal.text);
     }
 
     unsafe fn draw_listen_icon(&self, cx: f32, cy: f32, size: f32) {
@@ -18842,6 +19062,12 @@ pub fn fmt_count(n: u64) -> String {
     }
 }
 
+/// 右侧操作栏计数文本布局框尺寸（逻辑像素）：按已乘过 font_scale() 的有效字号 eff_fs 计算。
+/// 高度 ≥ 1.7×有效字号（大于微软雅黑行高约 1.32em + 阴影偏移 1.6px），宽度足够容纳「123.4万」不横向裁切。
+pub fn rail_count_box_size(eff_fs: f32, rs: f32) -> (f32, f32) {
+    ((eff_fs * 7.5).max(100.0 * rs), (eff_fs * 1.7).max(24.0 * rs))
+}
+
 fn title_char_w(c: char, size: f32) -> f32 {
     if c.is_ascii() {
         if c == ' ' {
@@ -18872,6 +19098,8 @@ pub const DETAIL_META_SIZE: f32 = 14.5;
 pub const DETAIL_DESC_SIZE: f32 = 15.5;
 pub const DETAIL_DECL_SIZE: f32 = 12.5;
 pub const DETAIL_LINE_H: f32 = 23.5;
+/// 视频简介默认收起时最多展示的正文行数（3 行，处于产品要求的 3~4 行区间内，减少遮挡字幕与画面）。
+pub const DETAIL_COLLAPSED_LINES: usize = 3;
 pub const DETAIL_AUTHOR_H: f32 = 29.0;
 
 #[derive(Clone)]
@@ -18908,6 +19136,8 @@ pub struct DetailCaptionLayout {
     pub decl_y: f32,
     pub decl_h: f32,
     pub links: Vec<DetailLink>,
+    /// 「展开 / 收起」胶囊按钮矩形（布局坐标，与 links 同基准：绘制/命中再加 slide_dy）；无需折叠时为 None
+    pub toggle: Option<(f32, f32, f32, f32)>,
 }
 
 /// 关键词边界标点：遇到这些字符结束一个 #话题 / @提及。
@@ -19039,8 +19269,43 @@ fn layout_detail_lines(title: &str, max_w: f32, size_px: f32) -> Vec<DetailLine>
     lines
 }
 
-/// 计算左下角作者/详情/声明整块的排版与黄色关键词命中矩形。
+/// 把一行 runs 截断到 `max_w` 像素内（按字符宽度逐字累加，不拆字、不越界）。
+/// 若黄色关键词只露出一部分，被截断片段的 `term` 置为 None，避免半截关键词仍可点击跳搜索。
+fn truncate_detail_line(line: &DetailLine, max_w: f32, size_px: f32) -> DetailLine {
+    let mut runs: Vec<DetailRun> = Vec::new();
+    let mut x = 0.0f32;
+    for r in &line.runs {
+        if x >= max_w {
+            break;
+        }
+        if x + r.w <= max_w + 0.01 {
+            x += r.w;
+            runs.push(r.clone());
+        } else {
+            let mut text = String::new();
+            let mut used = 0.0f32;
+            for ch in r.text.chars() {
+                let cw = detail_char_w(ch, size_px);
+                if used + cw > max_w - x {
+                    break;
+                }
+                text.push(ch);
+                used += cw;
+            }
+            if !text.is_empty() {
+                runs.push(DetailRun { text, x, w: used, yellow: r.yellow, term: None });
+            }
+            break;
+        }
+    }
+    DetailLine { runs }
+}
+
+/// 计算左下角作者/详情/声明整块的排版、黄色关键词命中矩形与「展开 / 收起」按钮矩形。
 /// 需在对应字体档位作用域内调用（`with_font_scale` / `font_scale_guard`），保证绘制与命中一致。
+/// - `expanded=false` 且正文超过 `DETAIL_COLLAPSED_LINES` 行：只保留前 `DETAIL_COLLAPSED_LINES` 行，末行预留省略号与「展开」胶囊宽度；
+/// - `expanded=true`：显示全部正文，「收起」优先内联末行右侧，放不下时另起一行（额外高度计入 desc_h，不压声明与合集胶囊）；
+/// - 正文未超行数时不显示折叠按钮（全部内容已可见，无需切换）。
 #[allow(clippy::too_many_arguments)]
 pub fn detail_caption_layout(
     cw: f32,
@@ -19052,6 +19317,7 @@ pub fn detail_caption_layout(
     declaration: &str,
     collection: &str,
     image_post: bool,
+    expanded: bool,
 ) -> DetailCaptionLayout {
     let (sx, sy, sw, sh) = if immersive {
         stage_rect_imm(cw, ch, comments_open)
@@ -19072,8 +19338,47 @@ pub fn detail_caption_layout(
     };
     let author_h = DETAIL_AUTHOR_H * sc;
     let line_h = DETAIL_LINE_H * sc;
-    let lines = layout_detail_lines(title, cap_w, DETAIL_DESC_SIZE * sc);
-    let desc_h = lines.len() as f32 * line_h;
+    let ts = DETAIL_DESC_SIZE * sc;
+    let all_lines = layout_detail_lines(title, cap_w, ts);
+    let over_limit = all_lines.len() > DETAIL_COLLAPSED_LINES;
+    let label = if expanded { "收起" } else { "展开" };
+    let pill_w = detail_text_w(label, ts) + 24.0 * sc;
+    let gap_after = 8.0 * sc;
+    let ellipsis_w = detail_char_w('…', ts);
+
+    // toggle_rel = (相对 cap_x 的 x, 相对 desc_y 的 y, w, h)，先算相对几何再定 desc_y，避免循环依赖。
+    let mut toggle_rel: Option<(f32, f32, f32, f32)> = None;
+    let mut extra_h = 0.0f32;
+    let lines: Vec<DetailLine> = if !expanded && over_limit {
+        let mut v: Vec<DetailLine> = all_lines.into_iter().take(DETAIL_COLLAPSED_LINES).collect();
+        // 末行右侧给「… + 展开胶囊」留足宽度，右缘严格收在 cap_w 内。
+        let reserve = ellipsis_w + gap_after + pill_w + 8.0 * sc;
+        let max_last_w = (cap_w - reserve).max(20.0 * sc);
+        if let Some(last) = v.last_mut() {
+            *last = truncate_detail_line(last, max_last_w, ts);
+            let last_w: f32 = last.runs.iter().map(|r| r.w).sum();
+            last.runs.push(DetailRun { text: "…".into(), x: last_w, w: ellipsis_w, yellow: false, term: None });
+            let rel_x = last_w + ellipsis_w + gap_after;
+            toggle_rel = Some((rel_x, (DETAIL_COLLAPSED_LINES - 1) as f32 * line_h, pill_w, line_h));
+        }
+        v
+    } else {
+        all_lines
+    };
+
+    if toggle_rel.is_none() && expanded && over_limit {
+        if let Some(last) = lines.last() {
+            let last_w: f32 = last.runs.iter().map(|r| r.w).sum();
+            if last_w + gap_after + pill_w <= cap_w {
+                toggle_rel = Some((last_w + gap_after, (lines.len() - 1) as f32 * line_h, pill_w, line_h));
+            } else {
+                toggle_rel = Some((0.0, lines.len() as f32 * line_h, pill_w, line_h));
+                extra_h = line_h;
+            }
+        }
+    }
+
+    let desc_h = lines.len() as f32 * line_h + extra_h;
     let gap1 = 6.0 * sc;
     let has_decl = !declaration.is_empty();
     let gap2 = if has_decl && desc_h > 0.0 { 4.0 * sc } else { 0.0 };
@@ -19082,6 +19387,7 @@ pub fn detail_caption_layout(
     let top = block_bottom - total;
     let desc_y = top + author_h + gap1;
     let decl_y = desc_y + desc_h + gap2;
+    let toggle = toggle_rel.map(|(rx, ry, w, h)| (cap_x + rx, desc_y + ry, w, h));
     let mut links = Vec::new();
     for (li, line) in lines.iter().enumerate() {
         for run in &line.runs {
@@ -19111,10 +19417,11 @@ pub fn detail_caption_layout(
         decl_y,
         decl_h,
         links,
+        toggle,
     }
 }
 
-/// 左下角黄色关键词点击命中：返回去掉 #/@ 前缀的搜索关键词。
+/// 左下角黄色关键词点击命中：返回去掉 #/@ 前缀的搜索关键词（仅命中当前可见正文行中的关键词）。
 #[allow(clippy::too_many_arguments)]
 pub fn detail_keyword_at(
     cw: f32,
@@ -19126,15 +19433,39 @@ pub fn detail_keyword_at(
     declaration: &str,
     collection: &str,
     image_post: bool,
+    expanded: bool,
     mx: f32,
     my: f32,
 ) -> Option<String> {
-    let lay = detail_caption_layout(cw, ch, fullscreen, comments_open, immersive, title, declaration, collection, image_post);
+    let lay = detail_caption_layout(cw, ch, fullscreen, comments_open, immersive, title, declaration, collection, image_post, expanded);
     lay.links
         .iter()
         .rev()
         .find(|l| mx >= l.x - 2.0 && mx <= l.x + l.w + 2.0 && my >= l.y && my <= l.y + l.h)
         .map(|l| l.term.clone())
+}
+
+/// 左下角「展开 / 收起」胶囊点击命中：与 detail_caption_layout 返回的 toggle 矩形完全一致（叠加切视频滑动偏移 slide_dy）。
+#[allow(clippy::too_many_arguments)]
+pub fn detail_toggle_at(
+    cw: f32,
+    ch: f32,
+    fullscreen: bool,
+    comments_open: bool,
+    immersive: bool,
+    title: &str,
+    declaration: &str,
+    collection: &str,
+    image_post: bool,
+    expanded: bool,
+    slide_dy: f32,
+    mx: f32,
+    my: f32,
+) -> bool {
+    let lay = detail_caption_layout(cw, ch, fullscreen, comments_open, immersive, title, declaration, collection, image_post, expanded);
+    lay.toggle
+        .map(|t| mx >= t.0 && mx <= t.0 + t.2 && my >= t.1 + slide_dy && my <= t.1 + t.3 + slide_dy)
+        .unwrap_or(false)
 }
 
 /// 1.0.21：下拉框几何自检（确认「不要太长也不要太宽」且不越界）。
@@ -19203,20 +19534,108 @@ mod detail_caption_tests {
     fn layout_keeps_keywords_whole_and_font_scale_changes_layout() {
         let title = "第320集：魏延，将要重做，12月22号，更新爆料，魏延，老诸葛，将要重新评估。那么，天下盾削弱了，周瑜都督弓，笑到最后。另外，张飞，张苞，小幅加强，具体等22号，谜底揭晓 #三国志战略版 #三战创作者计划 #三国志战略版攻略";
         let small = with_font_scale(0, || {
-            detail_caption_layout(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false)
+            detail_caption_layout(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false, true)
         });
         let large = with_font_scale(2, || {
-            detail_caption_layout(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false)
+            detail_caption_layout(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false, true)
         });
-        assert!(large.lines.len() > small.lines.len(), "larger font should wrap into more lines");
+        assert!(large.lines.len() > small.lines.len(), "larger font should wrap into more lines when expanded");
         assert_eq!(small.links.len(), 3);
         assert!(small.links.iter().all(|l| l.w >= 8.0 && !l.term.is_empty() && l.x >= 180.0));
         // 整词命中：点关键词内部返回去掉 #/@ 前缀的搜索词
         let l0 = &small.links[0];
         let hit = with_font_scale(0, || {
-            detail_keyword_at(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false, l0.x + 3.0, l0.y + 5.0)
+            detail_keyword_at(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false, true, l0.x + 3.0, l0.y + 5.0)
         });
         assert_eq!(hit.as_deref(), Some("三国志战略版"));
+    }
+
+    #[test]
+    fn long_caption_collapses_to_three_lines_with_inline_toggle() {
+        // 模拟图 1 的长篇书摘简介（多话题 + 多段落），1280 宽下远超 3 行
+        let title = format!(
+            "{} #折叠线之后隐藏话题XYZ",
+            concat!(
+                "第25集：米哈里·契克森米哈赖《心流》精读 看完视频，你比90%的人更懂“积极心理学” ",
+                "#心理学 #认知 #精读好书 #启发 内容摘要：1.核心命题：幸福不是直接追求来的，而是全身心投入一件热爱的事时悄悄降临的副产品；",
+                "最满足的时刻往往是把体能智力发挥到极致，而非躺平享乐。2.不快乐的根源：世界不围绕欲望转，欲望随条件不断膨胀，外在文化与信仰的庇护失灵。",
+                "3.注意力即自我：注意力是有限的精神能量，决定什么资讯进入意识、什么资讯被排除在外，体验质量取决于注意力投向何处。",
+                "4.精神熵：焦虑愤怒等情绪强迫注意力转向错误方向，造成内在失序；心流则是意识井然有序的最优状态。",
+                "5.心流条件：明确目标、即时反馈、挑战与技巧平衡。6.黄金比例：心流出现在无聊与焦虑之间。",
+                "7.享乐与乐趣：享乐是被动满足需求，不带来成长；乐趣是超越制约完成做不到的事。",
+                "8.生命统一：把整个生命串成统一心流需要方向、决心与和谐。"
+            )
+        );
+        for &level in &[0u8, 1, 2] {
+            with_font_scale(level, || {
+                let collapsed = detail_caption_layout(1280.0, 720.0, false, false, false, &title, "个人观点，仅供参考", "", false, false);
+                assert_eq!(collapsed.lines.len(), DETAIL_COLLAPSED_LINES, "默认收起应展示 3 行 level={level}");
+                let tr = collapsed.toggle.expect("超长简介收起态应有展开按钮");
+                assert!(tr.0 >= collapsed.x && tr.0 + tr.2 <= collapsed.x + collapsed.cap_w + 0.01, "按钮右缘不能超出简介宽度");
+                assert!(tr.1 >= collapsed.desc_y && tr.1 + tr.3 <= collapsed.desc_y + collapsed.lines.len() as f32 * collapsed.desc_line_h + 0.5);
+                let last = collapsed.lines.last().unwrap();
+                let last_end: f32 = last.runs.iter().map(|r| r.x + r.w).fold(0.0f32, f32::max);
+                assert!(last_end + 4.0 <= tr.0, "末行正文与按钮不能重叠 last_end={last_end} tr0={}", tr.0);
+                assert_eq!(last.runs.last().unwrap().text, "…");
+                let (mx, my) = (tr.0 + tr.2 * 0.5, tr.1 + tr.3 * 0.5);
+                assert!(detail_toggle_at(1280.0, 720.0, false, false, false, &title, "个人观点，仅供参考", "", false, false, 0.0, mx, my));
+                assert!(!detail_toggle_at(1280.0, 720.0, false, false, false, &title, "个人观点，仅供参考", "", false, false, 0.0, mx, my + 80.0));
+                let expanded = detail_caption_layout(1280.0, 720.0, false, false, false, &title, "个人观点，仅供参考", "", false, true);
+                let full_count = layout_detail_lines(&title, collapsed.cap_w, DETAIL_DESC_SIZE * font_scale()).len();
+                assert_eq!(expanded.lines.len(), full_count);
+                assert!(expanded.lines.len() > DETAIL_COLLAPSED_LINES);
+                let etr = expanded.toggle.expect("展开态应有收起按钮");
+                assert!(etr.0 + etr.2 <= expanded.x + expanded.cap_w + 0.01, "收起按钮右缘不越界");
+                assert!(etr.1 + etr.3 <= expanded.decl_y + 0.5, "收起按钮不能与作者声明重叠");
+                assert!((expanded.decl_y + expanded.decl_h - (collapsed.decl_y + collapsed.decl_h)).abs() < 0.01, "展开/收起底部锚点保持一致");
+                assert!(expanded.links.iter().any(|l| l.term == "折叠线之后隐藏话题XYZ"), "展开态末尾话题应可见可点");
+                assert!(collapsed.links.iter().all(|l| l.term != "折叠线之后隐藏话题XYZ"), "收起态不应暴露被折行隐藏的话题");
+                for l in &collapsed.links {
+                    assert!(l.y + l.h <= collapsed.desc_y + collapsed.lines.len() as f32 * collapsed.desc_line_h + 0.5);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn short_caption_has_no_toggle_and_half_keyword_never_links() {
+        with_font_scale(1, || {
+            let short = "短简介 #话题";
+            let l1 = detail_caption_layout(1280.0, 720.0, false, false, false, short, "", "", false, false);
+            assert_eq!(l1.lines.len(), 1);
+            assert!(l1.toggle.is_none(), "不足 3 行的短简介不显示展开按钮");
+            assert!(detail_caption_layout(1280.0, 720.0, false, false, false, short, "", "", false, true).toggle.is_none());
+
+            let filler = "甲".repeat(150);
+            let title = format!("{} #这是一个非常非常长的话题标签需要跨行换行或者落在第三行末尾被截断 {}", filler, "正文继续".repeat(40));
+            let c = detail_caption_layout(1280.0, 720.0, false, false, false, &title, "", "", false, false);
+            assert_eq!(c.lines.len(), DETAIL_COLLAPSED_LINES);
+            for line in &c.lines {
+                for r in &line.runs {
+                    if r.yellow && r.term.is_some() {
+                        assert!(r.text.starts_with('#'), "可点黄色 run 必须是完整保留的词: {}", r.text);
+                    }
+                }
+            }
+            for l in &c.links {
+                let mx = l.x + l.w * 0.5;
+                let my = l.y + l.h * 0.5;
+                assert_eq!(detail_keyword_at(1280.0, 720.0, false, false, false, &title, "", "", false, false, mx, my).as_deref(), Some(l.term.as_str()));
+            }
+        });
+    }
+
+    #[test]
+    fn rail_count_box_grows_with_effective_font_and_keeps_center() {
+        // 默认档位 font_ui=1 -> font_scale=1.15，旧框高 20 远小于 16*1.15=18.4px 字号的行高（约 24px），导致「万」底被裁
+        for &(eff_fs, rs) in &[(16.0f32, 1.0f32), (18.4, 1.0), (21.12, 1.0), (25.344, 1.2), (16.4, 0.85)] {
+            let (tw, th) = rail_count_box_size(eff_fs, rs);
+            assert!(th >= eff_fs * 1.7 - 0.01, "布局框高需留足行高与阴影余量 eff_fs={eff_fs} th={th}");
+            assert!(th > eff_fs * 1.32, "必须大于微软雅黑行高（约 1.32em）");
+            assert!(tw >= eff_fs * 5.5, "宽度需容纳 17.4万 / 123.4万 等文案");
+        }
+        let (tw, th) = rail_count_box_size(18.4, 1.0);
+        assert!(tw > 100.0 && th > 24.0);
     }
 }
 
@@ -19462,7 +19881,7 @@ mod live_room_chrome_tests {
         for &cw in &[1280.0f32, 1920.0, 2560.0] {
             let k = live_k(cw);
             let b = live_back_rect(cw);
-            let cap = live_anchor_capsule_rect(cw);
+            let cap = live_anchor_capsule_rect_ex(cw, true);
             assert!(b.0 + b.2 < cap.0, "返回键必须在胶囊左侧留出间隙 cw={cw}");
             // 头像圆左缘（LIVE_ANCHOR_X+38-24）与返回键右缘净距 ≥ 20k（修复前是 0，几乎贴脸）
             let avatar_left = (LIVE_ANCHOR_X + 38.0 - 24.0) * k;
@@ -19470,16 +19889,86 @@ mod live_room_chrome_tests {
             // 胶囊内控件都在胶囊范围内，且按顺序互不重叠
             let fp = live_follow_pill_rect_ex(cw, false);
             let more = live_more_rect_ex(cw, false);
-            assert!(fp.0 > cap.0 && fp.0 + fp.2 < cap.0 + cap.2);
+            // 未关注态：胶囊阴影右缘紧贴「…」按钮右缘（头像 → 三点按钮范围），不再多出一截空阴影
+            let cap_off = live_anchor_capsule_rect_ex(cw, false);
+            assert!((cap_off.0 - cap.0).abs() < 0.01 && (cap_off.1 - cap.1).abs() < 0.01 && (cap_off.3 - cap.3).abs() < 0.01);
+            assert!((cap_off.0 + cap_off.2 - (more.0 + more.2)).abs() < 0.01, "未关注胶囊右缘应贴三点按钮右缘 cw={cw}");
+            assert!(fp.0 > cap_off.0 && fp.0 + fp.2 < cap_off.0 + cap_off.2);
             assert!(more.0 >= fp.0 + fp.2);
-            assert!(more.0 + more.2 <= cap.0 + cap.2 + 0.01);
+            assert!(more.0 + more.2 <= cap_off.0 + cap_off.2 + 0.01);
             let fp2 = live_follow_pill_rect_ex(cw, true);
             let mem = live_member_pill_rect(cw);
             let more2 = live_more_rect_ex(cw, true);
             assert!(mem.0 >= fp2.0 + fp2.2);
             assert!(more2.0 >= mem.0 + mem.2);
             assert!(more2.0 + more2.2 <= cap.0 + cap.2 + 0.01);
+            assert!((cap.0 + cap.2 - (more2.0 + more2.2)).abs() < 0.01, "已关注胶囊右缘应贴三点按钮右缘 cw={cw}");
         }
+    }
+
+    #[test]
+    fn live_ctl_row_adds_chat_font_pill_without_overlap() {
+        for &cw in &[1280.0f32, 1920.0, 2560.0] {
+            let row = live_ctl_row(cw, 900.0, "原画 2M", true);
+            assert!(row.font.2 > 0.0, "正常窗口应显示评论区字号胶囊 cw={cw}");
+            assert!(row.qual.0 + row.qual.2 <= row.font.0, "清晰度胶囊不能压到字号胶囊 cw={cw}");
+            assert!(row.font.0 + row.font.2 <= row.dm.0, "字号胶囊不能压到弹幕按钮 cw={cw}");
+            assert!(row.qual.0 >= live_refresh_rect(cw, 900.0).0 + live_refresh_rect(cw, 900.0).2 + 8.0 * live_k(cw) - 0.01);
+        }
+        // 极端窄视频区（960 宽 + 侧栏拉到最大）：字号胶囊自动收起，清晰度胶囊仍不压左下按钮
+        let cw = 960.0;
+        let old = live_panel_width_setting();
+        let eff = set_live_panel_width_drag(cw, 9999.0);
+        let row = live_ctl_row(cw, 900.0, "蓝光 1080P60", true);
+        let rr = live_refresh_rect(cw, 900.0);
+        assert!(row.qual.0 >= rr.0 + rr.2 + 8.0 * live_k(cw) - 0.01, "窄视频区清晰度胶囊压到左下按钮 qual={:?} eff={eff}", row.qual);
+        if eff > 430.0 {
+            assert_eq!(row.font.2, 0.0, "放不下时字号胶囊应收起");
+        }
+        set_live_panel_width(old);
+    }
+
+    #[test]
+    fn live_chat_scroll_geom_clamps_and_shows_scrollbar() {
+        let cw = 2560.0;
+        let ch = 1440.0;
+        let chats: Vec<LiveChatUi> = (0..60)
+            .map(|_| LiveChatUi { user: "观众", text: "这是一条用于验证直播间评论区滚动与滚动条的评论" })
+            .collect();
+        // 贴底跟随：y0 等于 max_scroll，滚动条滑块位于轨道底部
+        let g = live_chat_scroll_geom(cw, ch, &chats, 0, 0.0, true);
+        assert!(g.scrollable());
+        assert!((g.y0 - g.max_scroll).abs() < 0.01);
+        assert!(g.track.3 > 0.0 && g.thumb.3 > 0.0 && g.thumb.3 < g.track.3);
+        assert!(g.thumb.1 + g.thumb.3 <= g.track.1 + g.track.3 + 0.01);
+        let bottom_gap = (g.track.1 + g.track.3) - (g.thumb.1 + g.thumb.3);
+        // 上滚到顶：y0=0，滑块到轨道顶部
+        let g_top = live_chat_scroll_geom(cw, ch, &chats, 0, 0.0, false);
+        assert!(g_top.y0.abs() < 0.01);
+        assert!((g_top.thumb.1 - g_top.track.1).abs() < 0.01);
+        assert!(bottom_gap < 1.0);
+        // 越界输入夹在 [0, max_scroll]
+        let g_over = live_chat_scroll_geom(cw, ch, &chats, 0, 999999.0, false);
+        assert!((g_over.y0 - g.max_scroll).abs() < 0.01);
+        let g_neg = live_chat_scroll_geom(cw, ch, &chats, 0, -50.0, false);
+        assert!(g_neg.y0.abs() < 0.01);
+        // 滑块热区：点在滑块上 → Some(true)，轨道空白 → Some(false)
+        let mid_thumb = (g.thumb.0 + g.thumb.2 * 0.5, g.thumb.1 + g.thumb.3 * 0.5);
+        assert_eq!(g.scrollbar_hit(mid_thumb.0, mid_thumb.1), Some(true));
+        assert_eq!(g.scrollbar_hit(g.track.0 + g.track.2 * 0.5, g.track.1 + 2.0), Some(false));
+        // 更大字号：同样消息总高度增大，滑块更短
+        let g_big = live_chat_scroll_geom(cw, ch, &chats, 1, 0.0, true);
+        assert!(g_big.max_scroll > g.max_scroll + 1.0);
+        assert!(g_big.thumb.3 < g.thumb.3);
+        // 消息少时不可滚动，不显示滚动条
+        let few = &chats[..2];
+        let g_few = live_chat_scroll_geom(cw, ch, few, 0, 0.0, true);
+        assert!(!g_few.scrollable());
+        assert_eq!(g_few.scrollbar_hit(g_few.track.0, g_few.track.1), None);
+        // 单条消息高度随字号档位放大
+        let h0 = live_chat_msg_height(cw, ch, "观众", "测试评论内容", 0);
+        let h1 = live_chat_msg_height(cw, ch, "观众", "测试评论内容", 1);
+        assert!(h1 > h0 * 1.2);
     }
 
     #[test]
