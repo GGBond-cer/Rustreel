@@ -4043,6 +4043,74 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
         Ok((out, has_more, next))
     }
 
+    /// 搜索「直播」接口 `/aweme/v1/web/live/search/`（aweme_live 通道，只读）。
+    /// 返回 LiveSearchPage（items 为扁平直播间 VideoItem JSON，含 cover / live_room_id / live_online / 可用 FLV 流）。
+    pub fn fetch_live_search(&mut self, keyword: &str, offset: i64, search_id: &str) -> Result<LiveSearchPage, String> {
+        let kw_raw = keyword.trim();
+        if kw_raw.is_empty() {
+            return Ok(LiveSearchPage::default());
+        }
+        let kw = query_escape(kw_raw);
+        let mut extra = format!(
+            "search_channel=aweme_live&keyword={}&search_source=normal_search&query_correct_type=1&is_filter_search=0&from_group_id=&offset={}&count=15&list_type=single",
+            kw, offset.max(0)
+        );
+        let sid = search_id.trim();
+        if offset > 0 && !sid.is_empty() {
+            extra.push_str(&format!("&search_id={}", query_escape(sid)));
+        }
+        let referer = format!("https://www.douyin.com/search/{}?type=live", kw);
+        let v = self.get_json_signed("/aweme/v1/web/live/search/", &extra, &referer)?;
+        let nil_t = v.pointer("/search_nil_info/search_nil_type").and_then(|x| x.as_str()).unwrap_or("");
+        if nil_t == "need_login" {
+            return Err("请先登录后再搜索直播".into());
+        }
+        if nil_t == "verify_check" || nil_t.contains("verify") {
+            return Err("直播搜索触发安全验证，请稍后再试".into());
+        }
+        Ok(parse_live_search_items(&v, offset.max(0)))
+    }
+
+    /// 用户主页资料 `/aweme/v1/web/user/profile/other/`（只读）：
+    /// 头像大图、昵称、账号 ID、签名、关注/粉丝/获赞/作品数、认证与 IP 属地。
+    pub fn fetch_user_profile_full(&mut self, sec_uid: &str) -> Result<Value, String> {
+        let sec = sec_uid.trim();
+        if sec.is_empty() {
+            return Err("缺少用户 sec_uid".into());
+        }
+        let extra = format!(
+            "publish_video_strategy_type=2&source=channel_pc_web&personal_center_strategy=1&sec_user_id={}",
+            query_escape(sec)
+        );
+        let referer = "https://www.douyin.com/";
+        let v = self.get_json_signed("/aweme/v1/web/user/profile/other/", &extra, referer)?;
+        let u = v.get("user").ok_or_else(|| "用户资料为空（可能设置了隐私或已注销）".to_string())?;
+        let avatar_large = u.pointer("/avatar_larger/url_list/0").and_then(|x| x.as_str())
+            .or_else(|| u.pointer("/avatar_medium/url_list/0").and_then(|x| x.as_str()))
+            .or_else(|| u.pointer("/avatar_thumb/url_list/0").and_then(|x| x.as_str()))
+            .unwrap_or("");
+        let verify_custom = u.get("custom_verify").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let verify_ent = u.get("enterprise_verify_reason").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let verify = if !verify_custom.is_empty() { verify_custom } else { verify_ent };
+        let mut uid_show = u.get("unique_id").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if uid_show.is_empty() {
+            uid_show = u.get("short_id").map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string())).unwrap_or_default();
+            if uid_show == "0" { uid_show.clear(); }
+        }
+        Ok(json!({
+            "nickname": u.get("nickname").and_then(|x| x.as_str()).unwrap_or(""),
+            "avatar": avatar_large,
+            "unique_id": uid_show,
+            "signature": u.get("signature").and_then(|x| x.as_str()).unwrap_or(""),
+            "custom_verify": verify,
+            "ip_location": u.get("ip_location").and_then(|x| x.as_str()).unwrap_or(""),
+            "follower_count": u.get("follower_count").and_then(|x| x.as_u64()).unwrap_or(0),
+            "following_count": u.get("following_count").and_then(|x| x.as_u64()).unwrap_or(0),
+            "total_favorited": u.get("total_favorited").and_then(|x| x.as_u64()).unwrap_or(0),
+            "aweme_count": u.get("aweme_count").and_then(|x| x.as_u64()).unwrap_or(0),
+            "sec_uid": sec,
+        }))
+    }
     /// v1.0.72（U09）：合集条目 `/aweme/v1/web/mix/aweme/`（实测：aweme_list + cursor + has_more=1/0 + item_id_to_episode）。
     pub fn fetch_mix_aweme(&mut self, mix_id: &str, cursor: i64) -> Result<RawFeedPage, String> {
         let extra = format!("mix_id={}&cursor={}&count=10", query_escape(mix_id), cursor.max(0));
@@ -4066,6 +4134,114 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct LiveSearchPage {
+    pub items: Vec<Value>,
+    pub next_offset: i64,
+    pub has_more: bool,
+    pub search_id: String,
+}
+
+fn live_room_raw_data(lives: &Value) -> Value {
+    if let Some(rd) = lives.get("rawdata") {
+        if let Some(s) = rd.as_str() {
+            if let Ok(v) = serde_json::from_str::<Value>(s) {
+                return v;
+            }
+        } else if rd.is_object() {
+            return rd.clone();
+        }
+    }
+    lives.clone()
+}
+
+/// 解析 `/aweme/v1/web/live/search/` 响应：data[i].lives.rawdata 为完整房间 JSON 字符串。
+/// 优先用 live_room_to_item 生成带 H.264 分档流与横版封面的播放项；个别无预览流的房间保留卡片信息，
+/// play_url 留空，进房时由 enter_live_room 走 FetchLiveRoom 详情拉流兜底。
+pub fn parse_live_search_items(v: &Value, offset: i64) -> LiveSearchPage {
+    let mut raw_items: Vec<Value> = Vec::new();
+    if let Some(arr) = v.get("data").and_then(|x| x.as_array()) {
+        for e in arr {
+            if let Some(t) = e.get("type").and_then(|x| x.as_i64()) {
+                if t != 1 { continue; }
+            }
+            let Some(lives) = e.get("lives") else { continue };
+            if lives.is_null() { continue; }
+            let room = live_room_raw_data(lives);
+            let rid = {
+                let s = room.get("id_str").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                if !s.is_empty() { s } else { flex_id(room.get("id").unwrap_or(&Value::Null)) }
+            };
+            if rid.is_empty() { continue; }
+            if room.get("status").and_then(|x| x.as_i64()) == Some(4) { continue; }
+            let online = room.get("user_count").and_then(|x| x.as_u64())
+                .filter(|n| *n > 0)
+                .or_else(|| room.pointer("/stats/total_user").and_then(|x| x.as_u64()))
+                .unwrap_or(0);
+            let mut item = live_room_to_item(&room).unwrap_or_else(|| {
+                let cover = room.pointer("/cover/url_list/0").and_then(|x| x.as_str())
+                    .or_else(|| room.pointer("/room_cover/url_list/0").and_then(|x| x.as_str()))
+                    .unwrap_or("");
+                let author = room.pointer("/owner/nickname").and_then(|x| x.as_str()).unwrap_or("主播");
+                let avatar = room.pointer("/owner/avatar_thumb/url_list/0").and_then(|x| x.as_str()).unwrap_or("");
+                let title = room.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+                let desc = if title.is_empty() { format!("{} 正在直播", author) } else { format!("直播中 · {}", title) };
+                let owner_sec = room.pointer("/owner/sec_uid").and_then(|x| x.as_str()).unwrap_or("");
+                let owner_uid = room.get("id").map(|idv| flex_id(idv)).unwrap_or_default();
+                json!({
+                    "aweme_id": format!("live_{}", rid),
+                    "desc": desc,
+                    "cover": cover,
+                    "author": author,
+                    "author_avatar": avatar,
+                    "author_sec_uid": owner_sec,
+                    "author_uid": owner_uid,
+                    "aweme_type": 0,
+                    "create_time": 0,
+                    "duration_ms": 0,
+                    "play_url": "",
+                    "play_backup_urls": [],
+                    "gears": [],
+                    "digg_count": 0,
+                    "live_room": true,
+                    "live_room_id": rid,
+                    "live_online": online,
+                    "live_tiers": [],
+                })
+            });
+            if item.is_object() {
+                item["live_room"] = json!(true);
+                item["live_room_id"] = json!(rid);
+                item["aweme_id"] = json!(format!("live_{}", rid));
+                if online > 0 {
+                    item["live_online"] = json!(online);
+                }
+            }
+            raw_items.push(item);
+        }
+    }
+    let mut uniq: Vec<Value> = Vec::with_capacity(raw_items.len());
+    for it in raw_items {
+        let rid = it.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("");
+        if !uniq.iter().any(|u| u.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("") == rid) {
+            uniq.push(it);
+        }
+    }
+    let has_more_raw = v.get("has_more").and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| b as i64))).unwrap_or(0) != 0;
+    let mut next_offset = v.get("cursor")
+        .and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+        .unwrap_or(offset + uniq.len().max(1) as i64);
+    if next_offset <= offset {
+        next_offset = if uniq.is_empty() { offset } else { offset + uniq.len() as i64 };
+    }
+    let has_more = has_more_raw && !uniq.is_empty();
+    let search_id = v.pointer("/extra/logid").and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .or_else(|| v.pointer("/log_pb/impr_id").and_then(|x| x.as_str()))
+        .unwrap_or("")
+        .to_string();
+    LiveSearchPage { items: uniq, next_offset, has_more, search_id }
+}
 fn flex_id(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -7050,5 +7226,82 @@ mod search_fix_tests {
         );
         assert_eq!(SearchQueryOpts::default().source, "normal_search");
         assert!(SearchQueryOpts::default().filter_selected.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod live_search_parse_tests {
+    use super::*;
+
+    fn sample_room_json(room_id: &str, with_stream: bool, status: i64) -> Value {
+        let mut room = json!({
+            "id": 7723170356436978495u64,
+            "id_str": room_id,
+            "status": status,
+            "title": "测试直播间标题",
+            "user_count": 3361,
+            "cover": { "url_list": ["https://p11-webcast-sign.douyinpic.com/webcast-cover/abc.jpg"] },
+            "owner": {
+                "nickname": "测试主播",
+                "sec_uid": "MS4wLjABAAAAtest",
+                "id": "123456789",
+                "id_str": "123456789",
+                "avatar_thumb": { "url_list": ["https://p3.douyinpic.com/aweme/100x100/aweme-avatar/av.jpeg"] }
+            },
+            "stats": { "total_user": 953 }
+        });
+        if with_stream {
+            room["stream_url"] = json!({
+                "flv_pull_url": { "FULL_HD1": "https://pull-flv.example.com/live/test.flv", "SD1": "https://pull-flv.example.com/live/test_sd.flv" },
+                "live_core_sdk_data": {
+                    "pull_data": { "stream_data": "{\"origin\":{\"main\":{\"flv\":\"https://pull-flv.example.com/live/origin.flv\"}}}" }
+                }
+            });
+        }
+        room
+    }
+
+    #[test]
+    fn live_search_parse_flattens_room_and_keeps_cover_and_room_id() {
+        let room = sample_room_json("7723170356436978495", true, 2);
+        let raw = serde_json::to_string(&room).unwrap();
+        let v = json!({
+            "status_code": 0,
+            "data": [
+                { "type": 1, "lives": { "rawdata": raw } },
+                { "type": 2, "lives": { "rawdata": "{}" } },
+                { "type": 1, "lives": { "rawdata": serde_json::to_string(&sample_room_json("7723170356436978400", false, 4)).unwrap() } }
+            ],
+            "has_more": 1,
+            "cursor": 15,
+            "extra": { "logid": "LOG123" }
+        });
+        let page = parse_live_search_items(&v, 0);
+        assert_eq!(page.items.len(), 1, "只保留 type=1 且未下播的房间");
+        assert!(page.has_more);
+        assert_eq!(page.next_offset, 15);
+        assert_eq!(page.search_id, "LOG123");
+        let it = &page.items[0];
+        assert_eq!(it.get("live_room_id").and_then(|x| x.as_str()), Some("7723170356436978495"));
+        assert_eq!(it.get("live_room").and_then(|x| x.as_bool()), Some(true));
+        assert_eq!(it.get("live_online").and_then(|x| x.as_u64()), Some(3361));
+        assert!(!it.get("cover").and_then(|x| x.as_str()).unwrap_or("").is_empty(), "封面必须保留");
+    }
+
+    #[test]
+    fn live_search_parse_keeps_card_without_preview_stream_and_advances_cursor() {
+        let r = sample_room_json("7723999999999999999", false, 2);
+        let raw = serde_json::to_string(&r).unwrap();
+        let v = json!({
+            "data": [{ "type": 1, "lives": { "rawdata": raw } }],
+            "has_more": true,
+            "cursor": "16"
+        });
+        let page = parse_live_search_items(&v, 15);
+        assert_eq!(page.items.len(), 1, "无预览流房间也要展示卡片");
+        assert_eq!(page.next_offset, 16, "字符串 cursor 也要能解析");
+        assert!(page.has_more);
+        let rid = page.items[0].get("live_room_id").and_then(|x| x.as_str()).unwrap_or("");
+        assert_eq!(rid, "7723999999999999999");
     }
 }

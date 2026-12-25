@@ -4,9 +4,84 @@
 use crate::ffi::*;
 use std::ffi::CString;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 
 static OPEN_LOCK: Mutex<()> = Mutex::new(());
+
+/// 解码池并发闸门：限制“正在建池/解码首帧待交付”的候选数量，避免快速切换时
+/// 多路 hedged 竞速同时建出十几个 D3D11VA 帧池把显存和图形路径打满。
+/// High（切视频/切清晰度/403 刷新）最多 3 路并发；Low（后台预取）最多 1 路，
+/// 且仅在没有任何 High 活跃或等待时才能进入（Switch 永远优先）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OpenPrio {
+    High,
+    Low,
+}
+
+struct OpenGateState {
+    hi_active: usize,
+    hi_waiting: usize,
+    lo_active: usize,
+}
+
+static OPEN_GATE: (Mutex<OpenGateState>, Condvar) = (
+    Mutex::new(OpenGateState { hi_active: 0, hi_waiting: 0, lo_active: 0 }),
+    Condvar::new(),
+);
+const OPEN_GATE_HI_MAX: usize = 3;
+const OPEN_GATE_LO_MAX: usize = 1;
+
+/// 解码池并发名额的 RAII 句柄；Drop 时归还名额并唤醒等待者。
+pub struct OpenPermit {
+    prio: OpenPrio,
+}
+
+impl Drop for OpenPermit {
+    fn drop(&mut self) {
+        let (lock, cv) = &OPEN_GATE;
+        let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        match self.prio {
+            OpenPrio::High => g.hi_active = g.hi_active.saturating_sub(1),
+            OpenPrio::Low => g.lo_active = g.lo_active.saturating_sub(1),
+        }
+        cv.notify_all();
+    }
+}
+
+fn open_gate_acquire(
+    prio: OpenPrio,
+    cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<OpenPermit, String> {
+    let (lock, cv) = &OPEN_GATE;
+    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if cancel.map(|c| c()).unwrap_or(false) {
+            return Err("open canceled".into());
+        }
+        let can = match prio {
+            OpenPrio::High => g.hi_active < OPEN_GATE_HI_MAX,
+            OpenPrio::Low => g.hi_active == 0 && g.hi_waiting == 0 && g.lo_active < OPEN_GATE_LO_MAX,
+        };
+        if can {
+            match prio {
+                OpenPrio::High => g.hi_active += 1,
+                OpenPrio::Low => g.lo_active += 1,
+            }
+            return Ok(OpenPermit { prio });
+        }
+        let waiting_hi = prio == OpenPrio::High;
+        if waiting_hi {
+            g.hi_waiting += 1;
+        }
+        let (ng, _) = cv
+            .wait_timeout(g, std::time::Duration::from_millis(15))
+            .unwrap_or_else(|e| e.into_inner());
+        g = ng;
+        if waiting_hi {
+            g.hi_waiting = g.hi_waiting.saturating_sub(1);
+        }
+    }
+}
 
 /// Stage 1 A/B knobs: when > 0, override FFmpeg's default probesize (bytes) /
 /// analyzeduration (microseconds) via avformat_open_input options. 0 = FFmpeg defaults.
@@ -46,6 +121,8 @@ pub struct Session {
     pub tex_w: i32,
     pub tex_h: i32,
     pub hwframes: Vp,
+    /// 建池时占用的并发闸门名额；open_one_candidate 取走后在其返回时释放。
+    pub gate_permit: Option<OpenPermit>,
     // ---- audio stream info ----
     pub a_sample_rate: i32, // AVCodecParameters.sample_rate
     pub a_channels: i32,    // AVCodecParameters.ch_layout.nb_channels
@@ -92,7 +169,26 @@ impl Session {
         attempts: u32,
         timeout_ms: u32,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0) // 0 = auto: HEVC Main10 -> P010, else NV12
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, None, None) // 0 = auto: HEVC Main10 -> P010, else NV12
+    }
+
+    /// 与 `open_retries_timeout` 相同，但额外支持：
+    /// - `prio`：建池前申请解码池并发名额（High=切视频/质量/刷新，Low=后台预取）；
+    /// - `cancel`：在 HTTP 等待、流信息探测、等锁与建池前检查取消，被取代/落败的候选
+    ///   不再白白创建 24-slice 帧池。
+    pub unsafe fn open_retries_timeout_cancel(
+        f: &Ffi,
+        url: &str,
+        hw: bool,
+        extra_hw_frames: i32,
+        threads: i32,
+        hwdev_in: Option<Vp>,
+        attempts: u32,
+        timeout_ms: u32,
+        prio: Option<OpenPrio>,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    ) -> Result<Session, String> {
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel)
     }
 
     /// Stage 0：探针用的同一打开路径，但 hw frames 池的 `sw_format` 由调用方指定
@@ -108,7 +204,7 @@ impl Session {
         timeout_ms: u32,
         sw_format: i32,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, sw_format)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, sw_format, None, None)
     }
 
     unsafe fn open_inner(
@@ -121,7 +217,10 @@ impl Session {
         attempts: u32,
         timeout_ms: u32,
         sw_format: i32,
+        prio: Option<OpenPrio>,
+        cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     ) -> Result<Session, String> {
+        let canceled = || cancel.map(|c| c()).unwrap_or(false);
         let curl = CString::new(url).unwrap();
         let mut ic: Vp = std::ptr::null_mut();
         let mut r = -1;
@@ -165,22 +264,40 @@ impl Session {
             crate::logln!("[decoder] open opts probesize={} analyzeduration={} (override)", ps_ov, ad_ov);
         }
         for attempt in 0..attempts.max(1) {
+            if canceled() {
+                break;
+            }
             r = (f.avformat_open_input)(&mut ic, curl.as_ptr(), std::ptr::null_mut(), &mut opts);
             if r >= 0 { break; }
             trace!("[trace] open attempt {} rc={}", attempt, r);
-            std::thread::sleep(std::time::Duration::from_millis(600));
+            // Sleep in short slices so a superseded candidate leaves promptly.
+            for _ in 0..6 {
+                if canceled() { break; }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
         if !opts.is_null() {
             (f.av_dict_free)(&mut opts);
         }
         if r < 0 {
+            if canceled() {
+                return Err("open canceled".into());
+            }
             return Err(format!("avformat_open_input: {}", f.err_str(r)));
+        }
+        if canceled() {
+            (f.avformat_close_input)(&mut ic);
+            return Err("open canceled".into());
         }
         trace!("[trace] open_input ok ic={:?}", ic);
         let r = (f.avformat_find_stream_info)(ic, std::ptr::null_mut());
         if r < 0 {
             (f.avformat_close_input)(&mut ic);
             return Err(format!("avformat_find_stream_info: {}", f.err_str(r)));
+        }
+        if canceled() {
+            (f.avformat_close_input)(&mut ic);
+            return Err("open canceled".into());
         }
 
         trace!("[trace] find_stream_info r={}", r);
@@ -246,13 +363,15 @@ impl Session {
             (f.avformat_close_input)(&mut ic);
             return Err(format!("avcodec_find_decoder failed for {}", vcodec_name));
         }
-        let vctx = (f.avcodec_alloc_context3)(codec);
+        let mut vctx = (f.avcodec_alloc_context3)(codec);
         if vctx.is_null() {
             (f.avformat_close_input)(&mut ic);
             return Err("avcodec_alloc_context3 null".into());
         }
         let r = (f.avcodec_parameters_to_context)(vctx, vst.codecpar as Vp);
         if r < 0 {
+            (f.avcodec_free_context)(&mut vctx);
+            (f.avformat_close_input)(&mut ic);
             return Err(format!("avcodec_parameters_to_context: {}", f.err_str(r)));
         }
         // best_effort_timestamp is expressed in pkt_timebase units; pin it to the stream
@@ -266,7 +385,33 @@ impl Session {
         let mut tw = 0i32;
         let mut th = 0i32;
         let mut hwframes: Vp = std::ptr::null_mut();
+        // 解码池并发闸门：只在真正要建 D3D11VA 帧池之前申请名额；
+        // 之前的 HTTP/探流阶段被取消的候选不会占用名额，也不会建池。
+        let mut gate_permit: Option<OpenPermit> = None;
+        if hw {
+            if let Some(pr) = prio {
+                match open_gate_acquire(pr, cancel) {
+                    Ok(p) => gate_permit = Some(p),
+                    Err(e) => {
+                        (f.avcodec_free_context)(&mut vctx);
+                        (f.avformat_close_input)(&mut ic);
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        if canceled() {
+            (f.avcodec_free_context)(&mut vctx);
+            (f.avformat_close_input)(&mut ic);
+            return Err("open canceled".into());
+        }
         let _open_guard = if hw { Some(OPEN_LOCK.lock().unwrap_or_else(|e| e.into_inner())) } else { None };
+        // 等 OPEN_LOCK 期间可能已被更新请求取代：拿到锁后、建池前再确认一次。
+        if canceled() {
+            (f.avcodec_free_context)(&mut vctx);
+            (f.avformat_close_input)(&mut ic);
+            return Err("open canceled".into());
+        }
         // Stage 1: automatic frames-pool pixel format. HEVC Main10 (profile==2) needs a P010 pool
         // (NV12 pool would silently downgrade Main10 to software decode); every 8-bit stream keeps NV12.
         // An explicit non-zero sw_format (p010probe / tests) bypasses the auto rule.
@@ -298,6 +443,8 @@ impl Session {
             } else {
                 let r = (f.av_hwdevice_ctx_create)(&mut hwdev, hwdev_d3d11va(), std::ptr::null(), std::ptr::null_mut(), 0);
                 if r < 0 {
+                    (f.avcodec_free_context)(&mut vctx);
+                    (f.avformat_close_input)(&mut ic);
                     return Err(format!("av_hwdevice_ctx_create(D3D11VA): {}", f.err_str(r)));
                 }
             }
@@ -317,7 +464,12 @@ impl Session {
             tw = (width + align - 1) & !(align - 1);
             th = (height + align - 1) & !(align - 1);
             let frames = (f.av_hwframe_ctx_alloc)(hwdev);
-            if frames.is_null() { return Err("av_hwframe_ctx_alloc null".into()); }
+            if frames.is_null() {
+                (f.av_buffer_unref)(&mut hwdev);
+                (f.avcodec_free_context)(&mut vctx);
+                (f.avformat_close_input)(&mut ic);
+                return Err("av_hwframe_ctx_alloc null".into());
+            }
             let hf = hwframes_ctx_mut(buffer_ref(frames).data as Vp);
             hf.format = pix_d3d11();
             hf.sw_format = eff_sw;
@@ -330,6 +482,9 @@ impl Session {
             let r = (f.av_hwframe_ctx_init)(frames);
             if r < 0 {
                 let mut fr0 = frames; (f.av_buffer_unref)(&mut fr0);
+                (f.av_buffer_unref)(&mut hwdev);
+                (f.avcodec_free_context)(&mut vctx);
+                (f.avformat_close_input)(&mut ic);
                 return Err(format!("av_hwframe_ctx_init: {}", f.err_str(r)));
             }
             GF_BUFREF.store((f.av_buffer_ref) as *const () as *mut std::ffi::c_void, Ordering::Relaxed);
@@ -348,7 +503,13 @@ impl Session {
         if r < 0 {
             if !hwframes.is_null() {
                 crate::ffi::unregister_hw_frames(vctx);
+                (f.av_buffer_unref)(&mut hwframes);
             }
+            if !hwdev.is_null() {
+                (f.av_buffer_unref)(&mut hwdev);
+            }
+            (f.avcodec_free_context)(&mut vctx);
+            (f.avformat_close_input)(&mut ic);
             return Err(format!("avcodec_open2(video {}): {}", vcodec_name, f.err_str(r)));
         }
         drop(_open_guard);
@@ -402,6 +563,7 @@ impl Session {
             tex_w: tw,
             tex_h: th,
             hwframes,
+            gate_permit,
             a_sample_rate,
             a_channels,
             atb_num,
@@ -442,6 +604,8 @@ impl Session {
             (f.avformat_close_input)(&mut self.ic);
             self.ic = std::ptr::null_mut();
         }
+        // 帧池与解码器全部释放后再归还并发名额。
+        self.gate_permit = None;
     }
 }
 
@@ -473,4 +637,67 @@ pub fn color_params(colorspace: i32, color_range: i32, height: i32) -> ([f32; 8]
         (16.0 / 255.0, 255.0 / 219.0, 128.0 / 255.0, 255.0 / 224.0, "limited")
     };
     ([y_sub, y_mul, c_sub, c_mul, rv, gu, gv, bu], space, rng)
+}
+
+#[cfg(test)]
+mod open_gate_tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// 仅此测试触碰全局闸门：依次验证 High 上限 3、取消退出排队、Low 让位 High、
+    /// Low 活跃时 High 仍可立即进入。
+    #[test]
+    fn gate_caps_high_and_defers_low() {
+        let h1 = open_gate_acquire(OpenPrio::High, None).unwrap();
+        let h2 = open_gate_acquire(OpenPrio::High, None).unwrap();
+        let h3 = open_gate_acquire(OpenPrio::High, None).unwrap();
+
+        // 第 4 个 High 必须排队，取消后返回 Err。
+        let cancel4 = Arc::new(AtomicBool::new(false));
+        let c4 = cancel4.clone();
+        let t4 = std::thread::spawn(move || {
+            let start = Instant::now();
+            let cf = || c4.load(Ordering::SeqCst);
+            let r = open_gate_acquire(OpenPrio::High, Some(&cf));
+            (r.is_err(), start.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        cancel4.store(true, Ordering::SeqCst);
+        let (err4, waited) = t4.join().unwrap();
+        assert!(err4, "4th high should be canceled while 3 are active");
+        assert!(waited >= Duration::from_millis(50), "4th high should wait, waited {:?}", waited);
+
+        // High 活跃时 Low 不能进入；High 全部释放后 Low 才能拿到名额。
+        let lo_got = Arc::new(AtomicBool::new(false));
+        let lo_cancel = Arc::new(AtomicBool::new(false));
+        let lg = lo_got.clone();
+        let lc = lo_cancel.clone();
+        let (tx_lo, rx_lo) = mpsc::channel::<bool>();
+        let tl = std::thread::spawn(move || {
+            let cf = || lc.load(Ordering::SeqCst);
+            let r = open_gate_acquire(OpenPrio::Low, Some(&cf));
+            if r.is_ok() {
+                lg.store(true, Ordering::SeqCst);
+            }
+            let _ = tx_lo.send(r.is_ok());
+            r
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(!lo_got.load(Ordering::SeqCst), "low must wait while high is active");
+        drop(h1);
+        std::thread::sleep(Duration::from_millis(40));
+        assert!(!lo_got.load(Ordering::SeqCst), "low must wait while high is still active");
+        drop(h2);
+        drop(h3);
+        let got = rx_lo.recv_timeout(Duration::from_secs(1)).expect("low should acquire once high is idle");
+        assert!(got);
+        let low_permit = tl.join().unwrap().expect("low permit");
+        // Low 活跃期间 High 仍可立即进入（Switch 永远优先，不被后台预取卡住）。
+        let h4 = open_gate_acquire(OpenPrio::High, None).expect("high should not be blocked by low");
+        drop(h4);
+        drop(low_permit);
+    }
 }

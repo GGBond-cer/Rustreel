@@ -759,6 +759,14 @@ pub struct UiModel<'a> {
     pub search_users_error: Option<&'a str>,
     pub search_users_has_more: bool,
     pub search_users_scroll: f32,
+    /// 搜索「直播」页签：独立直播卡片列表
+    pub search_live: &'a [SearchLiveUi<'a>],
+    pub search_live_loading: bool,
+    pub search_live_has_more: bool,
+    pub search_live_error: Option<&'a str>,
+    pub search_live_scroll: f32,
+    /// 搜索「用户」页签内打开的用户主页（Some 时覆盖搜索列表绘制与命中，返回即恢复）
+    pub search_home: Option<SearchHomeUi<'a>>,
     /// v1.0.72 U09：合集剧集面板（合集胶囊点击展开）
     pub mix_panel_open: bool,
     pub mix_items: &'a [MixRowUi],
@@ -1209,6 +1217,13 @@ pub enum UiHit {
     LivePlazaSwallow,
     /// v1.0.72 U08：搜索「用户」页签第 i 行（进入该用户主页）
     SearchUser(usize),
+    /// 搜索「直播」页签第 i 张直播卡 / 空结果重试
+    SearchLiveCard(usize),
+    SearchLiveRetry,
+    /// 搜索「用户」主页视图：返回搜索结果 / 作品加载失败重试 / 第 i 个作品
+    SearchHomeBack,
+    SearchHomeRetry,
+    SearchHomeWork(usize),
     /// v1.0.72 U09：合集面板第 i 集
     MixRow(usize),
     /// 1.0.34：官方沉浸布局左上返回箭头
@@ -6206,6 +6221,13 @@ pub struct HitCtx<'a> {
     pub search_users_len: usize,
     pub search_users_scroll: f32,
     pub search_tab: u8,
+    pub search_live_len: usize,
+    pub search_live_scroll: f32,
+    pub search_live_retry: bool,
+    pub search_home_open: bool,
+    pub search_home_scroll: f32,
+    pub search_home_works_len: usize,
+    pub search_home_retry: bool,
     /// v1.0.72 U09：合集面板是否展开 / 剧集行数
     pub mix_panel_open: bool,
     pub mix_rows_len: usize,
@@ -6303,74 +6325,117 @@ pub fn search_filter_option_apply(i: usize, sort_val: u8, time_val: u8) -> (u8, 
     }
 }
 
-pub fn search_multi_cols(cw: f32) -> usize {
-    (((cw - 48.0) / 262.0).floor() as usize).clamp(2, 5)
+/// 3:4 卡片网格列数随内容容器宽度自适应（2..=8 列），避免宽屏/最大化时左右大片留白。
+pub fn search_multi_cols(cw: f32, ch: f32) -> usize {
+    let k = search_win_scale(cw, ch);
+    let (_, w) = search_multi_inner(cw);
+    let gap = search_card_w_gap(cw).1;
+    let min_card = (210.0 * k).clamp(172.0, 252.0);
+    let mut cols = 8usize;
+    while cols > 2 {
+        let card_w = (w - (cols as f32 - 1.0) * gap) / cols as f32;
+        if card_w >= min_card { break; }
+        cols -= 1;
+    }
+    cols.clamp(2, 8)
 }
 
 /// 官方多列网格固定逻辑卡宽 240、列间距 22，整格居中（cw=1706.67 时 x0≈209.33，5 列 grid_w=1288）。
+/// 搜索页窗口自适应缩放系数：以常见桌面逻辑画布 1900×1000 为 1.0 基准，随窗口逻辑宽高平滑变化。
+pub fn search_win_scale(cw: f32, ch: f32) -> f32 {
+    let rw = (cw / 1900.0).clamp(0.70, 1.45);
+    let rh = (ch / 1000.0).clamp(0.70, 1.45);
+    (0.60 * rw + 0.40 * rh).clamp(0.80, 1.32)
+}
+
+/// 搜索页字号：在原稿基准上统一 +2 号，再乘窗口自适应系数 k（传入 self.text 时内部再乘全局 font_scale()）。
+pub fn search_font(base_orig: f32, k: f32) -> f32 {
+    (base_orig + 2.0) * k
+}
+
+fn search_card_w_gap(cw: f32) -> (f32, f32) {
+    let card_w = ((cw * 0.142).clamp(168.0, 300.0) / 4.0).round() * 4.0;
+    let gap = (cw * 0.012).clamp(14.0, 26.0);
+    (card_w, gap)
+}
+
+/// 搜索页统一内容容器：接近满宽布局，两侧只留 3.2%（22..64px）自适应边距，
+/// 用户列表 / 直播卡 / 主页 / 视频网格 / tabs / 胶囊共用，避免宽屏两侧空带。
 fn search_multi_inner(cw: f32) -> (f32, f32) {
-    let cols = search_multi_cols(cw);
-    let card_w = 240.0f32;
-    let gap = 22.0f32;
-    let grid_w = cols as f32 * card_w + (cols as f32 - 1.0) * gap;
-    ((cw - grid_w) * 0.5, grid_w)
+    let m = (cw * 0.032).clamp(22.0, 64.0);
+    let w = (cw - 2.0 * m).max(280.0);
+    ((cw - w) * 0.5, w)
 }
 
-pub fn browse_search_tab_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
-    let ((ix, _), _) = browse_inner(cw, BROWSE_SEARCH);
-    (ix + i as f32 * 90.0, 54.0, 76.0, 24.0)
+pub fn browse_search_tab_rect(cw: f32, ch: f32, i: usize) -> (f32, f32, f32, f32) {
+    let (ix, _) = search_multi_inner(cw);
+    let k = search_win_scale(cw, ch);
+    (ix + i as f32 * (88.0 * k), TOP_H + 10.0, 76.0 * k, 30.0 * k)
 }
 
-/// 搜索页右侧「多列 / 单列」分段按钮（与 tabs 同一行，右对齐到网格右缘）。
-pub fn search_cols_rect(cw: f32, single_btn: bool) -> (f32, f32, f32, f32) {
-    let ((ix, iw), _) = browse_inner(cw, BROWSE_SEARCH);
+/// 搜索页右侧「多列 / 单列」分段按钮（仅综合/视频页签显示与命中，右对齐到网格右缘）。
+pub fn search_cols_rect(cw: f32, ch: f32, single_btn: bool) -> (f32, f32, f32, f32) {
+    let (ix, iw) = search_multi_inner(cw);
     let right = ix + iw;
-    let filter_w = 56.0;
-    let seg_w = 56.0;
+    let k = search_win_scale(cw, ch);
+    let filter_w = 64.0 * k;
+    let seg_w = 60.0 * k;
+    let g = 8.0 * k;
     if single_btn {
-        (right - filter_w - 8.0 - seg_w, 54.0, seg_w, 24.0)
+        (right - filter_w - g - seg_w, TOP_H + 10.0, seg_w, 30.0 * k)
     } else {
-        (right - filter_w - 8.0 - seg_w * 2.0, 54.0, seg_w, 24.0)
+        (right - filter_w - g - seg_w * 2.0, TOP_H + 10.0, seg_w, 30.0 * k)
     }
 }
 
-pub fn search_filter_rect(cw: f32) -> (f32, f32, f32, f32) {
-    let ((ix, iw), _) = browse_inner(cw, BROWSE_SEARCH);
-    (ix + iw - 56.0, 54.0, 56.0, 24.0)
+pub fn search_filter_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (ix, iw) = search_multi_inner(cw);
+    let k = search_win_scale(cw, ch);
+    (ix + iw - 64.0 * k, TOP_H + 10.0, 64.0 * k, 30.0 * k)
 }
 
-pub fn search_filter_menu_rect(cw: f32) -> (f32, f32, f32, f32) {
-    let (fx, fy, fw, fh) = search_filter_rect(cw);
-    (fx + fw - 176.0, fy + fh + 6.0, 176.0, 7.0 * 32.0 + 12.0)
+pub fn search_filter_menu_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (fx, fy, fw, fh) = search_filter_rect(cw, ch);
+    let k = search_win_scale(cw, ch);
+    let w = (198.0 * k).max(180.0);
+    (fx + fw - w, fy + fh + 6.0, w, 7.0 * (36.0 * k) + 12.0)
 }
 
-pub fn search_filter_option_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
-    let (x, y, w, _) = search_filter_menu_rect(cw);
-    (x + 6.0, y + 6.0 + i as f32 * 32.0, w - 12.0, 30.0)
+pub fn search_filter_option_rect(cw: f32, ch: f32, i: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = search_filter_menu_rect(cw, ch);
+    let k = search_win_scale(cw, ch);
+    (x + 6.0, y + 6.0 + i as f32 * (36.0 * k), w - 12.0, 34.0 * k)
 }
 
 /// 筛选胶囊：单行排列不换行，超出右缘即截断后续胶囊，保证网格顶部位置恒定。
-pub fn search_chip_rects(cw: f32, chips: &[String]) -> Vec<(f32, f32, f32, f32)> {
+pub fn search_chip_rects(cw: f32, ch: f32, chips: &[String]) -> Vec<(f32, f32, f32, f32)> {
     let mut out = Vec::new();
     if chips.is_empty() { return out; }
-    let ((ix, iw), _) = browse_inner(cw, BROWSE_SEARCH);
+    let (ix, iw) = search_multi_inner(cw);
+    let k = search_win_scale(cw, ch);
     let max_x = ix + iw;
     let mut x = ix;
-    let y = 92.0;
+    let t0 = browse_search_tab_rect(cw, ch, 0);
+    let y = t0.1 + t0.3 + 10.0 * k;
+    let h = 28.0 * k;
+    let fsz = search_font(12.0, k);
     for s in chips {
-        let w = (est_text_w(s, 12.0) + 20.0).clamp(44.0, 150.0);
-        if x + w > max_x {
+        let w = (est_text_w(s, fsz) + 26.0 * k).clamp(52.0 * k, 184.0 * k);
+        if x + w > max_x + 0.5 {
             break;
         }
-        out.push((x, y, w, 24.0));
-        x += w + 10.0;
+        out.push((x, y, w, h));
+        x += w + 10.0 * k;
     }
     out
 }
 
-fn search_chips_bottom(cw: f32, chips: &[String]) -> f32 {
-    let last_b = search_chip_rects(cw, chips).iter().map(|r| r.1 + r.3).fold(116.0, f32::max);
-    last_b + 18.0
+fn search_chips_bottom(cw: f32, ch: f32, chips: &[String]) -> f32 {
+    let k = search_win_scale(cw, ch);
+    let t0 = browse_search_tab_rect(cw, ch, 0);
+    let tab_bottom = t0.1 + t0.3 + 8.0 * k;
+    let last_b = search_chip_rects(cw, ch, chips).iter().map(|r| r.1 + r.3).fold(tab_bottom, f32::max);
+    last_b + 16.0 * k
 }
 
 // ---- v1.0.72 U09：合集剧集面板（浮在播放器左下、合集胶囊上方）
@@ -6397,8 +6462,6 @@ pub fn mix_row_rect(cw: f32, ch: f32, i: usize) -> (f32, f32, f32, f32) {
 }
 
 // ---- v1.0.72 U08：搜索「用户」页签结果列表（discover/search type=1）
-pub const SEARCH_USER_ROW_H: f32 = 78.0;
-
 #[derive(Clone, Copy)]
 pub struct SearchUserUi<'a> {
     pub nickname: &'a str,
@@ -6409,13 +6472,227 @@ pub struct SearchUserUi<'a> {
     pub verify: &'a str,
 }
 
-pub fn search_users_top(cw: f32, chips: &[String]) -> f32 {
-    search_chips_bottom(cw, chips).max(TOP_H + 104.0)
+#[derive(Clone, Copy)]
+pub struct SearchLiveUi<'a> {
+    pub title: &'a str,
+    pub author: &'a str,
+    pub avatar: &'a str,
+    pub cover: &'a str,
+    pub online: u64,
+}
+
+#[derive(Clone, Copy)]
+pub struct SearchHomeUi<'a> {
+    pub nickname: &'a str,
+    pub avatar: &'a str,
+    pub unique_id: &'a str,
+    pub signature: &'a str,
+    pub verify: &'a str,
+    pub ip_location: &'a str,
+    pub fans: u64,
+    pub following: u64,
+    pub likes: u64,
+    pub aweme_count: u64,
+    pub profile_loading: bool,
+    pub works: &'a [MineItemUi],
+    pub works_loading: bool,
+    pub works_has_more: bool,
+    pub works_error: Option<&'a str>,
+    pub scroll: f32,
+}
+
+pub fn search_user_row_h(cw: f32, ch: f32) -> f32 {
+    (108.0 * search_win_scale(cw, ch) * font_scale()).clamp(96.0, 220.0)
+}
+
+pub fn search_users_top(cw: f32, ch: f32, chips: &[String]) -> f32 {
+    search_chips_bottom(cw, ch, chips) + 4.0 * search_win_scale(cw, ch)
 }
 
 pub fn browse_search_user_row_rect(cw: f32, ch: f32, chips: &[String], i: usize, scroll: f32) -> (f32, f32, f32, f32) {
-    let (bx, _by, bw, _bh) = browse_content_rect(cw, ch, BROWSE_SEARCH);
-    (bx + 16.0, search_users_top(cw, chips) + i as f32 * SEARCH_USER_ROW_H - scroll, (bw - 32.0).max(200.0), SEARCH_USER_ROW_H)
+    let (x0, w) = search_multi_inner(cw);
+    let rh = search_user_row_h(cw, ch);
+    (x0, search_users_top(cw, ch, chips) + i as f32 * rh - scroll, w, rh)
+}
+
+pub fn search_users_max_scroll(cw: f32, ch: f32, chips: &[String], n: usize) -> f32 {
+    let top = search_users_top(cw, ch, chips);
+    let row_h = search_user_row_h(cw, ch);
+    let k = search_win_scale(cw, ch);
+    let content = n as f32 * row_h + (44.0 * k);
+    (content - (ch - top - 8.0).max(1.0)).max(0.0)
+}
+
+pub fn search_user_home_btn_rect(r: (f32, f32, f32, f32), k: f32) -> (f32, f32, f32, f32) {
+    let bw = 106.0 * k;
+    let bh = 34.0 * k;
+    (r.0 + r.2 - bw - 18.0 * k, r.1 + (r.3 - bh) * 0.5, bw, bh)
+}
+
+pub struct SearchLiveMetrics {
+    pub x0: f32,
+    pub top: f32,
+    pub w: f32,
+    pub cols: usize,
+    pub card_w: f32,
+    pub cover_h: f32,
+    pub title_fs: f32,
+    pub title_h: f32,
+    pub auth_fs: f32,
+    pub auth_h: f32,
+    pub card_h: f32,
+    pub gap: f32,
+    pub scroll_h: f32,
+}
+
+pub fn search_live_metrics(cw: f32, ch: f32, chips: &[String], n: usize) -> SearchLiveMetrics {
+    let k = search_win_scale(cw, ch);
+    let fs = font_scale();
+    let (x0, w) = search_multi_inner(cw);
+    let top = search_chips_bottom(cw, ch, chips) + 4.0 * k;
+    let gap = (15.0 * k).max(12.0);
+    let cols = (((w + gap) / (208.0 * k + gap)).floor() as usize).clamp(3, 9);
+    let card_w = ((w - (cols as f32 - 1.0) * gap) / cols as f32).max(120.0);
+    let cover_h = (card_w * 9.0 / 16.0).round();
+    let title_fs = search_font(14.0, k);
+    let auth_fs = search_font(12.0, k);
+    let title_h = title_fs * fs * 1.45;
+    let auth_h = auth_fs * fs * 1.45;
+    let card_h = cover_h + (10.0 * k + title_h + 6.0 * k + auth_h + 10.0 * k);
+    let rows = if n == 0 { 0 } else { (n + cols - 1) / cols };
+    let content_h = if rows == 0 { 0.0 } else { rows as f32 * (card_h + gap) + (44.0 * k) };
+    let view_h = (ch - top - 8.0).max(1.0);
+    let scroll_h = (content_h - view_h).max(0.0);
+    SearchLiveMetrics { x0, top, w, cols, card_w, cover_h, title_fs, title_h, auth_fs, auth_h, card_h, gap, scroll_h }
+}
+
+pub fn search_live_card_rect(m: &SearchLiveMetrics, i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+    let col = i % m.cols.max(1);
+    let row = i / m.cols.max(1);
+    (m.x0 + col as f32 * (m.card_w + m.gap), m.top + row as f32 * (m.card_h + m.gap) - scroll, m.card_w, m.card_h)
+}
+
+pub fn search_live_retry_rect(cw: f32, ch: f32, chips: &[String]) -> (f32, f32, f32, f32) {
+    let m = search_live_metrics(cw, ch, chips, 0);
+    let k = search_win_scale(cw, ch);
+    (m.x0 + (m.w - 128.0 * k) * 0.5, m.top + 136.0 * k, 128.0 * k, 38.0 * k)
+}
+
+// ---- 搜索页内用户主页视图几何（绘制与命中共用） ----
+pub struct SearchHomeHeaderGeom {
+    pub av_r: f32,
+    pub av_cx: f32,
+    pub av_cy: f32,
+    pub nx: f32,
+    pub nw: f32,
+    pub nick_fs: f32,
+    pub nick_y: f32,
+    pub nick_h: f32,
+    pub id_fs: f32,
+    pub id_y: f32,
+    pub id_h: f32,
+    pub stat_fs: f32,
+    pub stat_y: f32,
+    pub stat_h: f32,
+    pub sig_fs: f32,
+    pub sig_y: f32,
+    pub sig_h: f32,
+    pub sec_fs: f32,
+    pub sec_y: f32,
+    pub sec_h: f32,
+    pub panel_y: f32,
+    pub panel_h: f32,
+}
+
+pub fn search_home_back_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (x0, _) = search_multi_inner(cw);
+    let k = search_win_scale(cw, ch);
+    (x0, TOP_H + 14.0 * k, 166.0 * k, 36.0 * k)
+}
+
+pub fn search_home_header_geom(cw: f32, ch: f32) -> SearchHomeHeaderGeom {
+    let k = search_win_scale(cw, ch);
+    let fs = font_scale();
+    let (x0, w) = search_multi_inner(cw);
+    let br = search_home_back_rect(cw, ch);
+    let hy = br.1 + br.3 + (16.0 * k);
+    let av_r = 40.0 * k;
+    let av_cx = x0 + (16.0 * k) + av_r;
+    let av_cy = hy + av_r;
+    let nx = av_cx + av_r + (22.0 * k);
+    let nw = ((x0 + w - (16.0 * k)) - nx).max(120.0);
+    let nick_fs = (18.0 + 2.0) * k;
+    let nick_h = nick_fs * fs * 1.45;
+    let nick_y = hy + (2.0 * k);
+    let id_fs = search_font(13.0, k);
+    let id_h = id_fs * fs * 1.45;
+    let id_y = nick_y + nick_h + (5.0 * k);
+    let stat_fs = search_font(13.0, k);
+    let stat_h = (16.0 * k * fs * 1.45).max(20.0 * k);
+    let stat_y = id_y + id_h + (8.0 * k);
+    let info_bottom = stat_y + stat_h;
+    let sig_fs = search_font(12.0, k);
+    let sig_y = info_bottom.max(hy + 2.0 * av_r) + (12.0 * k);
+    let sig_h = 2.0 * (sig_fs * fs * 1.45);
+    let sec_fs = search_font(14.0, k);
+    let sec_y = sig_y + sig_h + (10.0 * k);
+    let sec_h = (38.0 * k);
+    let panel_y = hy - (14.0 * k);
+    let panel_h = (sec_y - panel_y) - (4.0 * k);
+    SearchHomeHeaderGeom { av_r, av_cx, av_cy, nx, nw, nick_fs, nick_y, nick_h, id_fs, id_y, id_h, stat_fs, stat_y, stat_h, sig_fs, sig_y, sig_h, sec_fs, sec_y, sec_h, panel_y, panel_h }
+}
+
+pub fn search_home_grid_top(cw: f32, ch: f32) -> f32 {
+    let g = search_home_header_geom(cw, ch);
+    g.sec_y + g.sec_h
+}
+
+pub struct SearchHomeGrid {
+    pub x0: f32,
+    pub top: f32,
+    pub w: f32,
+    pub gap: f32,
+    pub cols: usize,
+    pub card_w: f32,
+    pub cover_h: f32,
+    pub title_fs: f32,
+    pub card_h: f32,
+}
+
+pub fn search_home_work_grid(cw: f32, ch: f32) -> SearchHomeGrid {
+    let k = search_win_scale(cw, ch);
+    let fs = font_scale();
+    let (x0, w) = search_multi_inner(cw);
+    let top = search_home_grid_top(cw, ch);
+    let cols = search_multi_cols(cw, ch);
+    let gap = search_card_w_gap(cw).1;
+    let card_w = ((w - (cols as f32 - 1.0) * gap) / cols as f32).max(110.0);
+    let cover_h = (card_w * 4.0 / 3.0).round();
+    let title_fs = search_font(12.0, k);
+    let txt_h = title_fs * fs * 1.45 + (12.0 * k);
+    let card_h = cover_h + txt_h;
+    SearchHomeGrid { x0, top, w, gap, cols, card_w, cover_h, title_fs, card_h }
+}
+
+pub fn search_home_work_rect(g: &SearchHomeGrid, i: usize, scroll: f32) -> (f32, f32, f32, f32) {
+    let col = i % g.cols.max(1);
+    let row = i / g.cols.max(1);
+    (g.x0 + col as f32 * (g.card_w + g.gap), g.top + row as f32 * (g.card_h + g.gap) - scroll, g.card_w, g.card_h)
+}
+
+pub fn search_home_work_max_scroll(cw: f32, ch: f32, n: usize) -> f32 {
+    let g = search_home_work_grid(cw, ch);
+    let k = search_win_scale(cw, ch);
+    let rows = if n == 0 { 0 } else { (n + g.cols - 1) / g.cols };
+    let content_h = if rows == 0 { 0.0 } else { rows as f32 * (g.card_h + g.gap) + (44.0 * k) };
+    let view_h = (ch - g.top).max(1.0);
+    (content_h - view_h).max(0.0)
+}
+
+pub fn search_home_retry_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let g = search_home_work_grid(cw, ch);
+    let k = search_win_scale(cw, ch);
+    (g.x0 + (g.w - 128.0 * k) * 0.5, g.top + 112.0 * k, 128.0 * k, 38.0 * k)
 }
 
 pub struct SearchGridMetrics {
@@ -6427,6 +6704,8 @@ pub struct SearchGridMetrics {
     pub card_w: f32,
     pub thumb_h: f32,
     pub card_h: f32,
+    pub title_fs: f32,
+    pub meta_fs: f32,
     pub single: bool,
     pub related_slot: Option<usize>,
     pub slots: usize,
@@ -6434,31 +6713,38 @@ pub struct SearchGridMetrics {
 }
 
 pub fn search_grid_metrics(cw: f32, ch: f32, chips: &[String], related_n: usize, n: usize, single: bool) -> SearchGridMetrics {
-    let top = search_chips_bottom(cw, chips);
+    let top = search_chips_bottom(cw, ch, chips);
+    let k = search_win_scale(cw, ch);
+    let fs = font_scale();
+    let title_fs = search_font(14.0, k);
+    let meta_fs = search_font(12.0, k);
     if single {
-        let w = (cw - 64.0).clamp(300.0, 1536.0);
-        let x0 = (cw - w) * 0.5;
-        let card_h = 148.0;
-        let gap = 16.0;
+        let w = (cw * 0.70).clamp(300.0, 1600.0);
+        let x0 = ((cw - w) * 0.5).max(16.0);
+        let w = w.min(cw - 2.0 * x0).max(280.0);
+        let card_h = (148.0 * k).max(128.0);
+        let thumb_h = card_h - 16.0;
+        let gap = (16.0 * k).max(12.0);
         let rows = n;
         let content_h = rows as f32 * (card_h + gap);
         let view_h = (ch - top - 10.0).max(60.0);
         let scroll_h = (content_h - view_h + 16.0).max(0.0);
-        return SearchGridMetrics { x0, top, w, gap, cols: 1, card_w: w, thumb_h: 132.0, card_h, single, related_slot: None, slots: n, scroll_h };
+        return SearchGridMetrics { x0, top, w, gap, cols: 1, card_w: w, thumb_h, card_h, title_fs, meta_fs, single, related_slot: None, slots: n, scroll_h };
     }
     let (x0, w) = search_multi_inner(cw);
-    let cols = search_multi_cols(cw);
-    let card_w = 240.0f32;
-    let gap = 22.0f32;
+    let cols = search_multi_cols(cw, ch);
+    let gap = search_card_w_gap(cw).1;
+    let card_w = ((w - (cols as f32 - 1.0) * gap) / cols as f32).max(120.0);
     let thumb_h = (card_w * 4.0 / 3.0).round();
-    let card_h = thumb_h + 84.0;
+    let txt_h = title_fs * fs * 2.75 + meta_fs * fs * 1.45 + (26.0 * k);
+    let card_h = thumb_h + txt_h;
     let related_slot = if related_n > 0 && n >= 8 { Some(7) } else { None };
     let slots = n + usize::from(related_slot.is_some());
     let rows = if slots == 0 { 0 } else { (slots + cols - 1) / cols };
     let content_h = if rows == 0 { 0.0 } else { (rows as f32 - 1.0) * (card_h + gap) + card_h };
     let view_h = (ch - top - 12.0).max(60.0);
     let scroll_h = (content_h - view_h + 16.0).max(0.0);
-    SearchGridMetrics { x0, top, w, gap, cols, card_w, thumb_h, card_h, single, related_slot, slots, scroll_h }
+    SearchGridMetrics { x0, top, w, gap, cols, card_w, thumb_h, card_h, title_fs, meta_fs, single, related_slot, slots, scroll_h }
 }
 
 /// 网格槽位 `slot` 的矩形（未减滚动）。
@@ -6772,6 +7058,194 @@ pub fn comment_hit_ctx<'a>(model: &'a UiModel<'a>) -> CommentHitCtx<'a> {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct SearchHitParams<'a> {
+    pub search_tab: u8,
+    pub search_filter_open: bool,
+    pub search_chips: &'a [String],
+    pub search_related_len: usize,
+    pub browse_cards_len: usize,
+    pub browse_scroll: f32,
+    pub browse_single: bool,
+    pub search_users_len: usize,
+    pub search_users_scroll: f32,
+    pub search_live_len: usize,
+    pub search_live_scroll: f32,
+    pub search_live_retry: bool,
+    pub search_home_open: bool,
+    pub search_home_scroll: f32,
+    pub search_home_works_len: usize,
+    pub search_home_retry: bool,
+}
+
+/// 搜索页纯命中函数（与 draw_browse_search / draw_search_user_home 共用同一套几何函数，可独立单测）。
+/// 返回 UiHit::None 表示未消费（仅当点击在 TOP_H 上方且不属于返回/侧栏按钮时，交回顶栏命中）。
+pub fn search_hit_test(cw: f32, ch: f32, p: &SearchHitParams, mx: f32, my: f32) -> UiHit {
+    let in_r = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+    if in_r(browse_search_back_rect()) {
+        return UiHit::BrowseBack;
+    }
+    if in_r(browse_search_sidebar_rect()) {
+        return UiHit::SearchSidebar;
+    }
+    // 用户主页打开时：主页覆盖整个搜索内容区，只命中主页控件，绝不穿透到下方 tab / 胶囊 / 用户行。
+    if p.search_home_open {
+        if in_r(search_home_back_rect(cw, ch)) {
+            return UiHit::SearchHomeBack;
+        }
+        if p.search_home_retry && in_r(search_home_retry_rect(cw, ch)) {
+            return UiHit::SearchHomeRetry;
+        }
+        let g = search_home_work_grid(cw, ch);
+        if my >= g.top && my <= ch - 4.0 && p.search_home_works_len > 0 {
+            let rel_y = my - g.top + p.search_home_scroll;
+            let rel_x = mx - g.x0;
+            if rel_y >= 0.0 && rel_x >= 0.0 {
+                let row = (rel_y / (g.card_h + g.gap)).floor() as usize;
+                let col = (rel_x / (g.card_w + g.gap)).floor() as usize;
+                if col < g.cols {
+                    let i = row * g.cols + col;
+                    if i < p.search_home_works_len {
+                        let r = search_home_work_rect(&g, i, p.search_home_scroll);
+                        if mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3 - (4.0 * search_win_scale(cw, ch)) {
+                            return UiHit::SearchHomeWork(i);
+                        }
+                    }
+                }
+            }
+        }
+        return if my >= TOP_H { UiHit::BrowseSwallow } else { UiHit::None };
+    }
+    if p.search_filter_open && p.search_tab <= 1 {
+        for i in 0..SEARCH_FILTER_MENU_ITEMS.len() {
+            if in_r(search_filter_option_rect(cw, ch, i)) {
+                return UiHit::SearchSort(i as u8);
+            }
+        }
+        if in_r(search_filter_menu_rect(cw, ch)) {
+            return UiHit::BrowseSwallow;
+        }
+    }
+    for i in 0..SEARCH_TABS.len() {
+        if in_r(browse_search_tab_rect(cw, ch, i)) {
+            return UiHit::BrowseTab(i as u8);
+        }
+    }
+    // 多列/单列与筛选只对综合、视频页签有意义（用户/直播页签不显示也不响应）。
+    if p.search_tab <= 1 {
+        if in_r(search_cols_rect(cw, ch, false)) {
+            return UiHit::BrowseCols(false);
+        }
+        if in_r(search_cols_rect(cw, ch, true)) {
+            return UiHit::BrowseCols(true);
+        }
+        if in_r(search_filter_rect(cw, ch)) {
+            return UiHit::BrowseFilter;
+        }
+    }
+    let chips = p.search_chips;
+    for (i, r) in search_chip_rects(cw, ch, chips).into_iter().enumerate() {
+        if in_r(r) {
+            return UiHit::BrowseChip(i);
+        }
+    }
+    // 用户搜索页签：按放大后的行矩形命中（点击进入应用内用户主页）
+    if p.search_tab == 2 {
+        let top = search_users_top(cw, ch, chips);
+        if my >= top && my <= ch - 4.0 {
+            let rh = search_user_row_h(cw, ch);
+            let rel = my - top + p.search_users_scroll;
+            if rel >= 0.0 {
+                let i = (rel / rh).floor() as usize;
+                if i < p.search_users_len {
+                    let r = browse_search_user_row_rect(cw, ch, chips, i, p.search_users_scroll);
+                    if mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3 - 2.0 {
+                        return UiHit::SearchUser(i);
+                    }
+                }
+            }
+        }
+        let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_SEARCH);
+        if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+            return UiHit::BrowseSwallow;
+        }
+        return if my >= TOP_H { UiHit::BrowseSwallow } else { UiHit::None };
+    }
+    // 直播搜索页签：横版直播卡网格命中
+    if p.search_tab == 3 {
+        if p.search_live_retry && in_r(search_live_retry_rect(cw, ch, chips)) {
+            return UiHit::SearchLiveRetry;
+        }
+        let m = search_live_metrics(cw, ch, chips, p.search_live_len);
+        if my >= m.top && my <= ch - 4.0 && p.search_live_len > 0 {
+            let rel_y = my - m.top + p.search_live_scroll;
+            let rel_x = mx - m.x0;
+            if rel_y >= 0.0 && rel_x >= 0.0 {
+                let row = (rel_y / (m.card_h + m.gap)).floor() as usize;
+                let col = (rel_x / (m.card_w + m.gap)).floor() as usize;
+                if col < m.cols {
+                    let i = row * m.cols + col;
+                    if i < p.search_live_len {
+                        let r = search_live_card_rect(&m, i, p.search_live_scroll);
+                        if mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3 {
+                            return UiHit::SearchLiveCard(i);
+                        }
+                    }
+                }
+            }
+        }
+        let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_SEARCH);
+        if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+            return UiHit::BrowseSwallow;
+        }
+        return if my >= TOP_H { UiHit::BrowseSwallow } else { UiHit::None };
+    }
+    let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_SEARCH);
+    if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+        let m = search_grid_metrics(cw, ch, chips, p.search_related_len, p.browse_cards_len, p.browse_single);
+        if mx >= m.x0 && mx <= m.x0 + m.w && my >= m.top && my <= ch - 6.0 {
+            let rel = my + p.browse_scroll - m.top;
+            if rel >= 0.0 {
+                if m.single {
+                    let slot = (rel / (m.card_h + m.gap)).floor() as usize;
+                    if slot < m.slots {
+                        let sr = search_slot_rect(&m, slot);
+                        if mx >= sr.0 && mx <= sr.0 + sr.2 {
+                            if let Some(idx) = search_slot_video_idx(&m, slot) {
+                                if idx < p.browse_cards_len { return UiHit::BrowseCard(idx); }
+                            }
+                        }
+                    }
+                } else {
+                    let row = (rel / (m.card_h + m.gap)).floor() as usize;
+                    let colf = (mx - m.x0) / (m.card_w + m.gap);
+                    let col = colf.floor() as usize;
+                    if col < m.cols {
+                        let cell_x = m.x0 + col as f32 * (m.card_w + m.gap);
+                        if mx <= cell_x + m.card_w {
+                            let slot = row * m.cols + col;
+                            if slot < m.slots {
+                                if m.related_slot == Some(slot) {
+                                    for i in 0..p.search_related_len.min(8usize) {
+                                        let rr = search_related_row_rect(&m, slot, i);
+                                        let rr = (rr.0, rr.1 - p.browse_scroll, rr.2, rr.3);
+                                        if in_r(rr) { return UiHit::BrowseRelated(i); }
+                                    }
+                                } else if let Some(idx) = search_slot_video_idx(&m, slot) {
+                                    if idx < p.browse_cards_len {
+                                        return UiHit::BrowseCard(idx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return UiHit::BrowseSwallow;
+    }
+    if my >= TOP_H { UiHit::BrowseSwallow } else { UiHit::None }
+}
 pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     // Geometry helpers that only receive `fullscreen` read the active layout mode from TLS.
     set_immersive_layout(model.immersive);
@@ -7172,101 +7646,27 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         return UiHit::BrowseBack;
     }
     if !model.fullscreen && model.browse_page == BROWSE_SEARCH && model.side_panel == PANEL_NONE {
-        if in_r(browse_search_back_rect()) {
-            return UiHit::BrowseBack;
-        }
-        if in_r(browse_search_sidebar_rect()) {
-            return UiHit::SearchSidebar;
-        }
-        if model.search_filter_open {
-            for i in 0..SEARCH_FILTER_MENU_ITEMS.len() {
-                if in_r(search_filter_option_rect(cw, i)) {
-                    return UiHit::SearchSort(i as u8);
-                }
-            }
-            if in_r(search_filter_menu_rect(cw)) {
-                return UiHit::BrowseSwallow;
-            }
-        }
-        for i in 0..SEARCH_TABS.len() {
-            if in_r(browse_search_tab_rect(cw, i)) {
-                return UiHit::BrowseTab(i as u8);
-            }
-        }
-        if in_r(search_cols_rect(cw, false)) {
-            return UiHit::BrowseCols(false);
-        }
-        if in_r(search_cols_rect(cw, true)) {
-            return UiHit::BrowseCols(true);
-        }
-        if in_r(search_filter_rect(cw)) {
-            return UiHit::BrowseFilter;
-        }
-        let chips = model.search_chips;
-        for (i, r) in search_chip_rects(cw, chips).into_iter().enumerate() {
-            if in_r(r) {
-                return UiHit::BrowseChip(i);
-            }
-        }
-        // v1.0.72 U08：用户搜索页签按行命中（点击进入该用户主页）
-        if model.search_tab == 2 {
-            let top = search_users_top(cw, chips);
-            if my >= top {
-                let row = ((my - top + model.search_users_scroll) / SEARCH_USER_ROW_H).floor();
-                if row >= 0.0 {
-                    let i = row as usize;
-                    if i < model.search_users_len {
-                        return UiHit::SearchUser(i);
-                    }
-                }
-            }
-        }
-        let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_SEARCH);
-        if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
-            if model.search_tab >= 2 {
-                return UiHit::BrowseSwallow;
-            }
-            let m = search_grid_metrics(cw, ch, chips, model.search_related.len(), model.browse_cards_len, model.browse_single);
-            if mx >= m.x0 && mx <= m.x0 + m.w && my >= m.top && my <= ch - 6.0 {
-                let rel = my + model.browse_scroll - m.top;
-                if rel >= 0.0 {
-                    if m.single {
-                        let slot = (rel / (m.card_h + m.gap)).floor() as usize;
-                        if slot < m.slots {
-                            let sr = search_slot_rect(&m, slot);
-                            if mx >= sr.0 && mx <= sr.0 + sr.2 {
-                                if let Some(idx) = search_slot_video_idx(&m, slot) {
-                                    if idx < model.browse_cards_len { return UiHit::BrowseCard(idx); }
-                                }
-                            }
-                        }
-                    } else {
-                        let row = (rel / (m.card_h + m.gap)).floor() as usize;
-                        let colf = (mx - m.x0) / (m.card_w + m.gap);
-                        let col = colf.floor() as usize;
-                        if col < m.cols {
-                            let cell_x = m.x0 + col as f32 * (m.card_w + m.gap);
-                            if mx <= cell_x + m.card_w {
-                                let slot = row * m.cols + col;
-                                if slot < m.slots {
-                                    if m.related_slot == Some(slot) {
-                                        for i in 0..model.search_related.len().min(8usize) {
-                                            let rr = search_related_row_rect(&m, slot, i);
-                                            let rr = (rr.0, rr.1 - model.browse_scroll, rr.2, rr.3);
-                                            if in_r(rr) { return UiHit::BrowseRelated(i); }
-                                        }
-                                    } else if let Some(idx) = search_slot_video_idx(&m, slot) {
-                                        if idx < model.browse_cards_len {
-                                            return UiHit::BrowseCard(idx);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            return UiHit::BrowseSwallow;
+        let sp = SearchHitParams {
+            search_tab: model.search_tab,
+            search_filter_open: model.search_filter_open,
+            search_chips: model.search_chips,
+            search_related_len: model.search_related.len(),
+            browse_cards_len: model.browse_cards_len,
+            browse_scroll: model.browse_scroll,
+            browse_single: model.browse_single,
+            search_users_len: model.search_users_len,
+            search_users_scroll: model.search_users_scroll,
+            search_live_len: model.search_live_len,
+            search_live_scroll: model.search_live_scroll,
+            search_live_retry: model.search_live_retry,
+            search_home_open: model.search_home_open,
+            search_home_scroll: model.search_home_scroll,
+            search_home_works_len: model.search_home_works_len,
+            search_home_retry: model.search_home_retry,
+        };
+        let sh = search_hit_test(cw, ch, &sp, mx, my);
+        if sh != UiHit::None {
+            return sh;
         }
     }
     if !model.fullscreen && model.browse_page == BROWSE_PICKS && model.side_panel == PANEL_NONE {
@@ -11765,6 +12165,13 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             search_users_len: model.search_users.len(),
             search_users_scroll: model.search_users_scroll,
             search_tab: model.search_tab,
+            search_live_len: model.search_live.len(),
+            search_live_scroll: model.search_live_scroll,
+            search_live_retry: model.search_live.is_empty() && !model.search_live_loading && model.search_live_error.is_some(),
+            search_home_open: model.search_home.is_some(),
+            search_home_scroll: model.search_home.map(|h| h.scroll).unwrap_or(0.0),
+            search_home_works_len: model.search_home.map(|h| h.works.len()).unwrap_or(0),
+            search_home_retry: model.search_home.map(|h| h.works.is_empty() && !h.works_loading && h.works_error.is_some()).unwrap_or(false),
             live_chan: model.live_chan,
             live_sub: model.live_sub,
             live_feat_len: model.live_cards.len().min(4),
@@ -12514,51 +12921,62 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     unsafe fn draw_browse_search(&self, model: &UiModel, cw: f32, ch: f32) {
-        // 对齐官方图二：搜索页整页与顶栏同为 #161823 底色。
+        let k = search_win_scale(cw, ch);
+        let fs = font_scale();
         let page_bg = self.pal.bg0.clone();
         self.fill_r(0.0, TOP_H, cw, (ch - TOP_H).max(0.0), &page_bg);
         let in_r = |r: (f32, f32, f32, f32)| {
             model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
         };
         let tab_inactive_col = solid(&self.ctx, 197.0 / 255.0, 197.0 / 255.0, 200.0 / 255.0, 1.0);
-        // ---- tabs: 综合 / 视频 / 用户 / 直播（选中红字 #FE2C55 无下划线，左对齐网格左缘）
+        let tab_fs = search_font(15.0, k);
+        // ---- tabs: 综合 / 视频 / 用户 / 直播（选中红字 #FE2C55，随窗口自适应放大） ----
         for (i, label) in SEARCH_TABS.iter().enumerate() {
-            let r = browse_search_tab_rect(cw, i);
+            let r = browse_search_tab_rect(cw, ch, i);
             let sel = model.search_tab as usize == i;
             let hot = in_r(r);
             let col = if sel { &self.pal.red } else if hot { &self.pal.text } else { &tab_inactive_col };
-            self.text(label, 15.0, if sel { 600 } else { 400 }, 0, 1, false, r.0, r.1, r.2, r.3, col);
-        }
-        // ---- 多列 / 单列 segmented toggle + 筛选（与 tabs 同行右对齐到网格右缘）
-        let r_multi = search_cols_rect(cw, false);
-        let r_single = search_cols_rect(cw, true);
-        let seg_bg = solid(&self.ctx, 30.0 / 255.0, 31.0 / 255.0, 41.0 / 255.0, 1.0);
-        self.fill_rr(r_multi.0, r_multi.1, (r_single.0 + r_single.2) - r_multi.0, r_multi.3, 6.0, &seg_bg);
-        for (r, label, is_single) in [(&r_multi, "多列", false), (&r_single, "单列", true)] {
-            let sel = model.browse_single == is_single;
-            let hot = in_r(*r);
+            self.text(label, tab_fs, if sel { 600 } else { 500 }, 1, 1, false, r.0, r.1, r.2, r.3, col);
             if sel {
-                self.fill_rr(r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0, 5.0, &solid(&self.ctx, 57.0 / 255.0, 58.0 / 255.0, 68.0 / 255.0, 1.0));
-            } else if hot {
-                self.fill_rr(r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0, 5.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+                let uw = (24.0 * k).min(r.2 - 16.0 * k);
+                self.fill_rr(r.0 + (r.2 - uw) * 0.5, r.1 + r.3 - (3.0 * k), uw, (3.0 * k).max(2.0), 1.5, &self.pal.red);
             }
-            self.text(label, 12.0, if sel { 500 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, if sel || hot { &self.pal.text } else { &self.pal.sub });
         }
-        let fr = search_filter_rect(cw);
-        let fhot = in_r(fr) || model.search_filter_open;
-        self.fill_rr(fr.0, fr.1, fr.2, fr.3, 6.0, if fhot { &self.pal.search_bg } else { &seg_bg });
-        self.text("筛选", 12.0, 400, 0, 1, false, fr.0 + 10.0, fr.1, 28.0, fr.3, if fhot { &self.pal.text } else { &tab_inactive_col });
-        {
-            let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
-            let cx = fr.0 + fr.2 - 11.0;
-            let cy = fr.1 + fr.3 * 0.5 + 0.5;
-            let d = if model.search_filter_open { -1.5 } else { 1.5 };
-            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx - 3.2, y: cy - d }, d2dc::D2D_POINT_2F { x: cx, y: cy + d }, &self.pal.sub, 1.3, &st);
-            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx, y: cy + d }, d2dc::D2D_POINT_2F { x: cx + 3.2, y: cy - d }, &self.pal.sub, 1.3, &st);
+        // ---- 多列 / 单列 + 筛选（仅综合/视频页签显示） ----
+        if model.search_tab <= 1 {
+            let r_multi = search_cols_rect(cw, ch, false);
+            let r_single = search_cols_rect(cw, ch, true);
+            let seg_bg = solid(&self.ctx, 30.0 / 255.0, 31.0 / 255.0, 41.0 / 255.0, 1.0);
+            self.fill_rr(r_multi.0, r_multi.1, (r_single.0 + r_single.2) - r_multi.0, r_multi.3, 6.0 * k, &seg_bg);
+            let col_fs = search_font(12.0, k);
+            for (r, label, is_single) in [(&r_multi, "多列", false), (&r_single, "单列", true)] {
+                let sel = model.browse_single == is_single;
+                let hot = in_r(*r);
+                if sel {
+                    self.fill_rr(r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0, 5.0 * k, &solid(&self.ctx, 57.0 / 255.0, 58.0 / 255.0, 68.0 / 255.0, 1.0));
+                } else if hot {
+                    self.fill_rr(r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0, 5.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+                }
+                self.text(label, col_fs, if sel { 500 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, if sel || hot { &self.pal.text } else { &self.pal.sub });
+            }
+            let fr = search_filter_rect(cw, ch);
+            let fhot = in_r(fr) || model.search_filter_open;
+            self.fill_rr(fr.0, fr.1, fr.2, fr.3, 6.0 * k, if fhot { &self.pal.search_bg } else { &seg_bg });
+            self.text("筛选", col_fs, 400, 1, 1, false, fr.0, fr.1, fr.2 - (12.0 * k), fr.3, if fhot { &self.pal.text } else { &tab_inactive_col });
+            {
+                let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
+                let cx = fr.0 + fr.2 - (12.0 * k);
+                let cy = fr.1 + fr.3 * 0.5;
+                let d = if model.search_filter_open { -1.8 * k } else { 1.8 * k };
+                let s = 3.6 * k;
+                let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx - s, y: cy - d }, d2dc::D2D_POINT_2F { x: cx, y: cy + d }, &self.pal.sub, 1.4, &st);
+                let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx, y: cy + d }, d2dc::D2D_POINT_2F { x: cx + s, y: cy - d }, &self.pal.sub, 1.4, &st);
+            }
         }
-        // ---- 筛选胶囊（guide_search_words 短词；选中暗红底 #2E1A28 + 红字 #FE2C55，未选中 #393A44 + 白字）
+        // ---- 筛选胶囊 ----
         let chips = model.search_chips;
-        for (i, r) in search_chip_rects(cw, chips).into_iter().enumerate() {
+        let chip_fs = search_font(12.0, k);
+        for (i, r) in search_chip_rects(cw, ch, chips).into_iter().enumerate() {
             if i >= chips.len() { break; }
             let sel = i == model.search_chip_active;
             let hot = in_r(r);
@@ -12569,13 +12987,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             } else {
                 solid(&self.ctx, 57.0 / 255.0, 58.0 / 255.0, 68.0 / 255.0, 1.0)
             };
-            self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &bg);
+            self.fill_rr(r.0, r.1, r.2, r.3, (r.3 * 0.35).min(8.0 * k), &bg);
             let col = if sel { &self.pal.red } else { &self.pal.text };
-            self.text(&chips[i], 12.0, if sel { 500 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, col);
+            self.text(&chips[i], chip_fs, if sel { 500 } else { 400 }, 1, 1, false, r.0 + 6.0 * k, r.1, r.2 - 12.0 * k, r.3, col);
         }
+
         if model.search_tab == 2 {
-            // v1.0.72 U08：用户搜索结果列表
-            let top = search_users_top(cw, chips);
+            // ---- 用户搜索结果列表（头像 + 账号 ID/粉丝/认证 + 签名 + 查看主页胶囊） ----
+            let top = search_users_top(cw, ch, chips);
+            let row_h = search_user_row_h(cw, ch);
             let _ = self.ctx.PushAxisAlignedClip(
                 &d2dc::D2D_RECT_F { left: 0.0, top, right: cw, bottom: ch },
                 d2d::D2D1_ANTIALIAS_MODE_ALIASED,
@@ -12589,8 +13009,21 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 } else {
                     ("没有找到相关用户".to_string(), &self.pal.weak)
                 };
-                self.text(&msg, 14.0, 400, 1, 1, true, 0.0, top + 80.0, cw, 40.0, col);
+                self.text(&msg, search_font(14.0, k), 400, 1, 1, true, 0.0, top + 70.0 * k, cw, 44.0 * k, col);
             } else {
+                let f_name = search_font(15.0, k);
+                let f_meta = search_font(11.5, k);
+                let f_sig = search_font(12.0, k);
+                let f_btn = search_font(12.0, k);
+                let bh1 = f_name * fs * 1.45;
+                let bh2 = f_meta * fs * 1.45;
+                let bh3 = f_sig * fs * 1.45;
+                let total_txt_h = bh1 + bh2 + bh3 + (8.0 * k);
+                let card_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.035);
+                let card_hot = solid(&self.ctx, 1.0, 1.0, 1.0, 0.075);
+                let btn_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.07);
+                let btn_hot_bg = solid(&self.ctx, 0.99, 0.17, 0.33, 0.20);
+                let av_r = (25.0 * k).max(20.0);
                 for i in 0..n {
                     let r = browse_search_user_row_rect(cw, ch, chips, i, model.search_users_scroll);
                     if r.1 + r.3 < top - 2.0 || r.1 > ch + 2.0 {
@@ -12598,168 +13031,443 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     }
                     let u = &model.search_users[i];
                     let hot = in_r(r);
-                    let bg = if hot { solid(&self.ctx, 1.0, 1.0, 1.0, 0.08) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.035) };
-                    self.fill_rr(r.0, r.1, r.2, r.3 - 2.0, 10.0, &bg);
-                    let ax = r.0 + 40.0;
-                    let ay = r.1 + 38.0;
-                    if !(u.avatar.is_empty() || self.draw_avatar_url(u.avatar, ax, ay, 22.0)) {
-                        self.fill_circle(ax, ay, 22.0, &self.pal.input);
-                        self.icon(&self.icons.person, ax - 11.0, ay - 11.0, 22.0, &self.pal.sub, 1.5);
+                    self.fill_rr(r.0, r.1, r.2, r.3 - 2.0, 10.0 * k, if hot { &card_hot } else { &card_bg });
+                    let ax = r.0 + (18.0 * k) + av_r;
+                    let ay = r.1 + r.3 * 0.5;
+                    // 修复原短路条件：头像为空或绘制未命中时都画兜底圆+人像图标
+                    if u.avatar.is_empty() || !self.draw_avatar_url(u.avatar, ax, ay, av_r) {
+                        self.fill_circle(ax, ay, av_r, &self.pal.input);
+                        self.icon(&self.icons.person, ax - av_r * 0.5, ay - av_r * 0.5, av_r, &self.pal.sub, 1.6);
                     }
-                    let nx = r.0 + 76.0;
-                    let tw = (r.2 - 76.0 - 96.0).max(90.0);
-                    let name = fit_text(u.nickname, tw, 15.0);
-                    self.text(&name, 15.0, 600, 0, 1, false, nx, r.1 + 9.0, tw, 22.0, &self.pal.text);
+                    let btn_r = search_user_home_btn_rect(r, k);
+                    let btn_hot = in_r(btn_r) || hot;
+                    let nx = ax + av_r + (16.0 * k);
+                    let tw = ((btn_r.0 - nx) - (14.0 * k)).max(80.0);
+
+                    let mut ty = r.1 + (row_h - total_txt_h) * 0.5;
+                    let name = fit_text(u.nickname, tw, f_name);
+                    self.text(&name, f_name, 600, 0, 1, false, nx, ty, tw, bh1, &self.pal.text);
+                    ty += bh1 + 4.0 * k;
+
                     let mut meta = String::new();
                     if !u.unique_id.is_empty() {
                         meta.push_str(&format!("抖音号：{}", u.unique_id));
                     }
                     if u.follower_count > 0 {
-                        if !meta.is_empty() {
-                            meta.push_str("  ·  ");
-                        }
+                        if !meta.is_empty() { meta.push_str("  ·  "); }
                         meta.push_str(&format!("{}粉丝", fmt_count(u.follower_count)));
                     }
                     if !u.verify.is_empty() {
-                        if !meta.is_empty() {
-                            meta.push_str("  ·  ");
-                        }
+                        if !meta.is_empty() { meta.push_str("  ·  "); }
                         meta.push_str(u.verify);
                     }
                     if !meta.is_empty() {
-                        let m = fit_text(&meta, tw, 11.5);
-                        self.text(&m, 11.5, 400, 0, 1, false, nx, r.1 + 32.0, tw, 18.0, &self.pal.weak);
+                        let m = fit_text(&meta, tw, f_meta);
+                        self.text(&m, f_meta, 400, 0, 1, false, nx, ty, tw, bh2, &self.pal.weak);
                     }
+                    ty += bh2 + 4.0 * k;
+
                     if !u.signature.is_empty() {
-                        let sg = fit_text(u.signature, tw, 12.0);
-                        self.text(&sg, 12.0, 400, 0, 1, false, nx, r.1 + 51.0, tw, 18.0, &self.pal.sub);
+                        let sg = fit_text(&u.signature.replace(['\n', '\r'], " "), tw, f_sig);
+                        self.text(&sg, f_sig, 400, 0, 1, false, nx, ty, tw, bh3, &self.pal.sub);
                     }
-                    self.text("查看主页 ›", 12.0, 400, 1, 1, false, r.0 + r.2 - 98.0, r.1, 86.0, r.3, &self.pal.weak);
+
+                    self.fill_rr(btn_r.0, btn_r.1, btn_r.2, btn_r.3, btn_r.3 * 0.5, if btn_hot { &btn_hot_bg } else { &btn_bg });
+                    self.text("查看主页 ›", f_btn, 500, 1, 1, false, btn_r.0, btn_r.1, btn_r.2, btn_r.3, if btn_hot { &self.pal.red } else { &self.pal.text });
                 }
                 if model.search_users_loading {
-                    self.text("正在加载更多…", 12.0, 400, 1, 1, false, 0.0, ch - 36.0, cw, 24.0, &self.pal.weak);
+                    self.text("正在加载更多…", chip_fs, 400, 1, 1, false, 0.0, ch - 38.0 * k, cw, 28.0 * k, &self.pal.weak);
                 } else if !model.search_users_has_more && n > 0 {
-                    self.text("— 没有更多用户了 —", 12.0, 400, 1, 1, false, 0.0, top + n as f32 * SEARCH_USER_ROW_H - model.search_users_scroll + 6.0, cw, 24.0, &self.pal.weak);
+                    let y_end = top + n as f32 * row_h - model.search_users_scroll + 6.0 * k;
+                    if y_end < ch - 4.0 {
+                        self.text("— 没有更多用户了 —", chip_fs, 400, 1, 1, false, 0.0, y_end, cw, 28.0 * k, &self.pal.weak);
+                    }
                 }
             }
             let _ = self.ctx.PopAxisAlignedClip();
-            self.draw_search_filter_dropdown(model, cw);
-            return;
+            let max_s = search_users_max_scroll(cw, ch, chips, n);
+            self.draw_simple_vscroll(cw, ch, top, model.search_users_scroll, max_s);
+            if model.search_home.is_none() && model.search_tab <= 1 {
+                self.draw_search_filter_dropdown(model, cw, ch);
+            }
+        } else if model.search_tab == 3 {
+            self.draw_search_live_results(model, cw, ch);
+        } else {
+            let n = model.browse_cards.len();
+            let m = search_grid_metrics(cw, ch, chips, model.search_related.len(), n, model.browse_single);
+            let clip_top = m.top;
+            let _ = self.ctx.PushAxisAlignedClip(
+                &d2dc::D2D_RECT_F { left: 0.0, top: clip_top, right: cw, bottom: ch },
+                d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+            );
+            let card_bg = solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 50.0 / 255.0, 1.0);
+            let card_bg_hot = solid(&self.ctx, 45.0 / 255.0, 46.0 / 255.0, 60.0 / 255.0, 1.0);
+            let author_col = solid(&self.ctx, 168.0 / 255.0, 168.0 / 255.0, 173.0 / 255.0, 1.0);
+            if n == 0 {
+                if model.browse_loading && model.browse_error.is_none() {
+                    for slot in 0..(m.cols * 2) {
+                        let (rx, ry0, rw, rh) = search_slot_rect(&m, slot);
+                        let ry = ry0 - model.browse_scroll;
+                        if ry > ch + 2.0 { continue; }
+                        self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
+                        let sk = solid(&self.ctx, 48.0 / 255.0, 50.0 / 255.0, 62.0 / 255.0, 1.0);
+                        self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &sk);
+                        self.fill_rr(rx + 12.0 * k, ry + m.thumb_h + 12.0 * k, rw * 0.82, 11.0 * k, 4.0, &sk);
+                        self.fill_rr(rx + 12.0 * k, ry + m.thumb_h + 31.0 * k, rw * 0.58, 11.0 * k, 4.0, &sk);
+                        self.fill_rr(rx + 12.0 * k, ry + m.card_h - 24.0 * k, rw * 0.45, 11.0 * k, 4.0, &sk);
+                    }
+                } else {
+                    let (msg, col) = if let Some(e) = model.browse_error {
+                        (e.to_string(), &self.pal.sub)
+                    } else if model.search_tab == 0 {
+                        ("没有找到相关结果，试试切换「视频」或「用户」页签".to_string(), &self.pal.weak)
+                    } else {
+                        ("没有找到相关视频".to_string(), &self.pal.weak)
+                    };
+                    self.text(&msg, search_font(14.0, k), 400, 1, 1, true, m.x0, ch * 0.42, m.w, 44.0 * k, &col);
+                }
+            } else {
+                for slot in 0..m.slots {
+                    let (rx, ry0, rw, rh) = search_slot_rect(&m, slot);
+                    let ry = ry0 - model.browse_scroll;
+                    if ry + rh < clip_top - 2.0 || ry > ch + 2.0 { continue; }
+                    if m.related_slot == Some(slot) {
+                        self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
+                        self.text("相关搜索", m.title_fs, 500, 0, 1, false, rx + 14.0 * k, ry + 12.0 * k, rw - 28.0 * k, (m.title_fs * fs * 1.45), &self.pal.text);
+                        let terms = model.search_related.len().min(8);
+                        for i in 0..terms {
+                            let r0 = search_related_row_rect(&m, slot, i);
+                            let r = (r0.0, r0.1 - model.browse_scroll, r0.2, r0.3);
+                            let hot = in_r(r);
+                            if hot {
+                                self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
+                            }
+                            let iy = r.1 + (r.3 - 14.0 * k) * 0.5;
+                            self.icon(&self.icons.search, r.0 + 8.0, iy, 14.0 * k, &self.pal.weak, 1.4);
+                            let rf = search_font(12.0, k);
+                            self.text(&model.search_related[i], rf, 400, 0, 1, false, r.0 + 28.0 * k, r.1, (r.2 - 34.0 * k).max(20.0), r.3, if hot { &self.pal.text } else { &self.pal.sub });
+                        }
+                        continue;
+                    }
+                    let idx = match search_slot_video_idx(&m, slot) { Some(v) => v, None => continue };
+                    if idx >= n { continue; }
+                    let c = &model.browse_cards[idx];
+                    let hot = in_r((rx, ry, rw, rh));
+                    if m.single {
+                        let bg = if hot { &card_bg_hot } else { &card_bg };
+                        self.fill_rr(rx, ry, rw, rh, 10.0, bg);
+                        let tw = (m.card_w * 0.24).clamp(150.0, 260.0);
+                        let tx = rx + 8.0;
+                        let ty = ry + 8.0;
+                        let th = rh - 16.0;
+                        self.fill_rr(tx, ty, tw, th, 8.0, &self.pal.input);
+                        let _ = self.draw_image_cover(&c.cover, tx, ty, tw, th);
+                        self.browse_thumb_badges(tx, ty, tw, th, c.digg, c.duration_ms);
+                        let ox = tx + tw + (16.0 * k);
+                        let ow = ((rx + rw - ox) - (16.0 * k)).max(60.0);
+                        self.text_2line_ellipsis(&c.title, m.title_fs, 500, ox, ry + (12.0 * k), ow, m.title_fs * fs * 2.8, &self.pal.text);
+                        let meta = fit_text(&format!("@{} · {}", c.author, c.meta), ow, m.meta_fs);
+                        self.text(&meta, m.meta_fs, 400, 0, 1, false, ox, ry + rh - (m.meta_fs * fs * 1.45 + 12.0 * k), ow, m.meta_fs * fs * 1.45, &author_col);
+                    } else {
+                        self.fill_rr(rx, ry, rw, rh, 8.0, if hot { &card_bg_hot } else { &card_bg });
+                        self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &self.pal.input);
+                        let _ = self.draw_image_cover(&c.cover, rx, ry, rw, m.thumb_h);
+                        if hot {
+                            self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                        }
+                        self.search_card_badges(rx, ry, rw, m.thumb_h, c.digg, c.duration_ms);
+                        let t_y = ry + m.thumb_h + (8.0 * k);
+                        self.text_2line_ellipsis(&c.title, m.title_fs, 500, rx + (12.0 * k), t_y, rw - (24.0 * k), m.title_fs * fs * 2.75, &self.pal.text);
+                        let meta_y = t_y + m.title_fs * fs * 2.75 + (4.0 * k);
+                        let meta = fit_text(&format!("@{} · {}", c.author, c.meta), rw - (24.0 * k), m.meta_fs);
+                        self.text(&meta, m.meta_fs, 400, 0, 1, false, rx + (12.0 * k), meta_y, rw - (24.0 * k), m.meta_fs * fs * 1.45, &author_col);
+                    }
+                }
+                if model.browse_loading && n > 0 {
+                    self.text("正在加载更多…", chip_fs, 400, 1, 1, false, m.x0, ch - 32.0 * k, 180.0 * k, 26.0 * k, &self.pal.weak);
+                }
+            }
+            let _ = self.ctx.PopAxisAlignedClip();
+            if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_SEARCH, model.browse_scroll, m.scroll_h) {
+                self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
+            }
+            self.draw_search_filter_dropdown(model, cw, ch);
         }
-        if model.search_tab == 3 {
-            self.text("直播搜索暂未接入，先看看综合 / 视频结果", 14.0, 400, 1, 1, true, 0.0, TOP_H + 180.0, cw, 40.0, &self.pal.weak);
-            self.draw_search_filter_dropdown(model, cw);
-            return;
+
+        // 用户主页视图：最后绘制（不透明背景完整覆盖下方 tabs / 胶囊 / 用户行）
+        if model.search_home.is_some() {
+            self.draw_search_user_home(model, cw, ch);
         }
-        let n = model.browse_cards.len();
-        let m = search_grid_metrics(cw, ch, chips, model.search_related.len(), n, model.browse_single);
-        let clip_top = m.top;
+    }
+
+    unsafe fn draw_simple_vscroll(&self, cw: f32, ch: f32, top: f32, scroll: f32, max_s: f32) {
+        if max_s <= 1.0 { return; }
+        let track_h = (ch - top - 12.0).max(10.0);
+        let ratio = (track_h / (track_h + max_s)).clamp(0.08, 1.0);
+        let thumb_h = (track_h * ratio).max(28.0);
+        let y = top + 6.0 + (track_h - thumb_h) * (scroll / max_s).clamp(0.0, 1.0);
+        self.fill_rr(cw - 8.0, y, 4.0, thumb_h, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.24));
+    }
+
+    unsafe fn draw_live_badges(&self, x: f32, y: f32, w: f32, h: f32, online: u64, k: f32) {
+        if w < 80.0 || h < 50.0 { return; }
+        let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+        let lh = (24.0 * k).max(20.0);
+        let lw = (68.0 * k).max(56.0);
+        self.fill_rr(x + 8.0 * k, y + 8.0 * k, lw, lh, lh * 0.5, &self.pal.red);
+        self.text("直播中", (11.5 + 2.0) * k, 600, 1, 1, false, x + 8.0 * k, y + 8.0 * k, lw, lh, &white);
+        self.fill_bottom_scrim(x, w, y + h - 46.0 * k, y + h);
+        let fsz = search_font(11.5, k);
+        let os = format!("{} 人在看", fmt_count(online));
+        let ow = (est_text_w(&os, fsz) + 18.0 * k).min(w - 16.0 * k);
+        let oh = (25.0 * k).max(22.0);
+        let oy = y + h - oh - (8.0 * k);
+        self.fill_rr(x + 8.0 * k, oy, ow, oh, oh * 0.5, &self.pal.black_a);
+        self.text(&os, fsz, 500, 1, 1, false, x + 8.0 * k + 4.0 * k, oy, ow - 8.0 * k, oh, &white);
+    }
+
+    unsafe fn draw_search_live_results(&self, model: &UiModel, cw: f32, ch: f32) {
+        let k = search_win_scale(cw, ch);
+        let chips = model.search_chips;
+        let n = model.search_live.len();
+        let m = search_live_metrics(cw, ch, chips, n);
         let _ = self.ctx.PushAxisAlignedClip(
-            &d2dc::D2D_RECT_F { left: 0.0, top: clip_top, right: cw, bottom: ch },
+            &d2dc::D2D_RECT_F { left: 0.0, top: m.top, right: cw, bottom: ch },
             d2d::D2D1_ANTIALIAS_MODE_ALIASED,
         );
         let card_bg = solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 50.0 / 255.0, 1.0);
-        let card_bg_hot = solid(&self.ctx, 45.0 / 255.0, 46.0 / 255.0, 60.0 / 255.0, 1.0);
+        let card_hot = solid(&self.ctx, 45.0 / 255.0, 46.0 / 255.0, 60.0 / 255.0, 1.0);
         let author_col = solid(&self.ctx, 168.0 / 255.0, 168.0 / 255.0, 173.0 / 255.0, 1.0);
         if n == 0 {
-            if model.browse_loading && model.browse_error.is_none() {
-                // 官方 skeletonNum 骨架屏：点击搜索立即出现 2 行竖版骨架卡片，取代空白等待。
+            if model.search_live_loading {
+                let sk = solid(&self.ctx, 48.0 / 255.0, 50.0 / 255.0, 62.0 / 255.0, 1.0);
                 for slot in 0..(m.cols * 2) {
-                    let (rx, ry0, rw, rh) = search_slot_rect(&m, slot);
-                    let ry = ry0 - model.browse_scroll;
-                    if ry > ch + 2.0 { continue; }
-                    self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
-                    let sk = solid(&self.ctx, 48.0 / 255.0, 50.0 / 255.0, 62.0 / 255.0, 1.0);
-                    self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &sk);
-                    self.fill_rr(rx + 12.0, ry + m.thumb_h + 12.0, rw * 0.82, 11.0, 4.0, &sk);
-                    self.fill_rr(rx + 12.0, ry + m.thumb_h + 29.0, rw * 0.58, 11.0, 4.0, &sk);
-                    self.fill_rr(rx + 12.0, ry + m.card_h - 22.0, rw * 0.45, 10.0, 4.0, &sk);
+                    let (rx, ry0, rw, rh) = search_live_card_rect(&m, slot, 0.0);
+                    if ry0 + rh > ch + 2.0 { continue; }
+                    self.fill_rr(rx, ry0, rw, rh, 10.0, &card_bg);
+                    self.fill_rr(rx, ry0, rw, m.cover_h, 10.0, &sk);
+                    self.fill_rr(rx + 10.0 * k, ry0 + m.cover_h + 12.0 * k, rw * 0.78, 12.0 * k, 5.0, &sk);
+                    self.fill_rr(rx + 10.0 * k, ry0 + m.cover_h + 34.0 * k, rw * 0.5, 11.0 * k, 5.0, &sk);
                 }
+                self.text("正在搜索直播…", search_font(14.0, k), 400, 1, 1, false, m.x0, ch - 44.0 * k, m.w, 30.0 * k, &self.pal.weak);
+            } else if let Some(err) = model.search_live_error {
+                let msg = fit_text(err, m.w, search_font(13.0, k));
+                self.text(&msg, search_font(13.0, k), 400, 1, 1, true, m.x0, m.top + 68.0 * k, m.w, 44.0 * k, &self.pal.sub);
+                let rr = search_live_retry_rect(cw, ch, chips);
+                let hot = model.mouse.map(|(mx, my)| mx >= rr.0 && mx <= rr.0 + rr.2 && my >= rr.1 && my <= rr.1 + rr.3).unwrap_or(false);
+                let rbg = solid(&self.ctx, 0.99, 0.17, 0.33, if hot { 0.95 } else { 0.82 });
+                self.fill_rr(rr.0, rr.1, rr.2, rr.3, rr.3 * 0.5, &rbg);
+                let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+                self.text("重新加载", search_font(12.0, k), 600, 1, 1, false, rr.0, rr.1, rr.2, rr.3, &white);
             } else {
-                let (msg, col) = if let Some(e) = model.browse_error {
-                    (e.to_string(), &self.pal.sub)
-                } else if model.search_tab == 0 {
-                    ("没有找到相关结果，试试切换「视频」或「用户」页签".to_string(), &self.pal.weak)
-                } else {
-                    ("没有找到相关视频".to_string(), &self.pal.weak)
-                };
-                self.text(&msg, 14.0, 400, 1, 1, true, m.x0, ch * 0.42, m.w, 40.0, &col);
+                self.text("没有找到相关直播，试试换个关键词", search_font(14.0, k), 400, 1, 1, true, m.x0, m.top + 80.0 * k, m.w, 44.0 * k, &self.pal.weak);
             }
         } else {
-            for slot in 0..m.slots {
-                let (rx, ry0, rw, rh) = search_slot_rect(&m, slot);
-                let ry = ry0 - model.browse_scroll;
-                if ry + rh < clip_top - 2.0 || ry > ch + 2.0 { continue; }
-                if m.related_slot == Some(slot) {
-                    self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
-                    self.text("相关搜索", 14.0, 500, 0, 1, false, rx + 14.0, ry + 12.0, rw - 28.0, 26.0, &self.pal.text);
-                    let terms = model.search_related.len().min(8);
-                    for i in 0..terms {
-                        let r0 = search_related_row_rect(&m, slot, i);
-                        let r = (r0.0, r0.1 - model.browse_scroll, r0.2, r0.3);
-                        let hot = in_r(r);
-                        if hot {
-                            self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
-                        }
-                        let iy = r.1 + (r.3 - 14.0) * 0.5;
-                        self.icon(&self.icons.search, r.0 + 8.0, iy, 14.0, &self.pal.weak, 1.4);
-                        self.text(&model.search_related[i], 12.5, 400, 0, 1, false, r.0 + 28.0, r.1, (r.2 - 34.0).max(20.0), r.3, if hot { &self.pal.text } else { &self.pal.sub });
-                    }
-                    continue;
-                }
-                let idx = match search_slot_video_idx(&m, slot) { Some(v) => v, None => continue };
-                if idx >= n { continue; }
-                let c = &model.browse_cards[idx];
+            let in_r = |r: (f32, f32, f32, f32)| {
+                model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
+            };
+            for i in 0..n {
+                let (rx, ry, rw, rh) = search_live_card_rect(&m, i, model.search_live_scroll);
+                if ry + rh < m.top - 2.0 || ry > ch + 2.0 { continue; }
+                let l = &model.search_live[i];
                 let hot = in_r((rx, ry, rw, rh));
-                if m.single {
-                    let bg = if hot { &card_bg_hot } else { &card_bg };
-                    self.fill_rr(rx, ry, rw, rh, 10.0, bg);
-                    let tw = (m.card_w * 0.24).clamp(150.0, 260.0);
-                    let tx = rx + 8.0;
-                    let ty = ry + 8.0;
-                    let th = rh - 16.0;
-                    self.fill_rr(tx, ty, tw, th, 8.0, &self.pal.input);
-                    let _ = self.draw_image_cover(&c.cover, tx, ty, tw, th);
-                    self.browse_thumb_badges(tx, ty, tw, th, c.digg, c.duration_ms);
-                    let ox = tx + tw + 14.0;
-                    let ow = (rx + rw - ox - 14.0).max(60.0);
-                    self.text_2line_ellipsis(&c.title, 15.0, 500, ox, ry + 12.0, ow, 44.0, &self.pal.text);
-                    let meta = format!("@{} · {}", c.author, c.meta);
-                    self.text(&meta, 12.5, 400, 0, 1, false, ox, ry + rh - 34.0, (ow).min(est_text_w(&meta, 12.5) + 4.0), 20.0, &author_col);
-                } else {
-                    // 官方竖版 3:4 封面全幅 center-crop（无黑边）+ #252632 圆角卡底文字区。
-                    self.fill_rr(rx, ry, rw, rh, 8.0, if hot { &card_bg_hot } else { &card_bg });
-                    self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &self.pal.input);
-                    let _ = self.draw_image_cover(&c.cover, rx, ry, rw, m.thumb_h);
-                    if hot {
-                        self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
-                    }
-                    self.search_card_badges(rx, ry, rw, m.thumb_h, c.digg, c.duration_ms);
-                    self.text_2line_ellipsis(&c.title, 14.0, 500, rx + 12.0, ry + m.thumb_h + 7.0, rw - 24.0, 44.0, &self.pal.text);
-                    let meta = fit_text(&format!("@{} · {}", c.author, c.meta), rw - 24.0, 12.0);
-                    self.text(&meta, 12.0, 400, 0, 1, false, rx + 12.0, ry + m.thumb_h + 52.0, rw - 24.0, 20.0, &author_col);
+                self.fill_rr(rx, ry, rw, rh, 10.0, if hot { &card_hot } else { &card_bg });
+                self.fill_rr(rx, ry, rw, m.cover_h, 10.0, &self.pal.input);
+                let _ = self.draw_image_cover(l.cover, rx, ry, rw, m.cover_h);
+                self.draw_live_badges(rx, ry, rw, m.cover_h, l.online, k);
+                let ty = ry + m.cover_h + (10.0 * k);
+                let title = fit_text(l.title, rw - (20.0 * k), m.title_fs);
+                self.text(&title, m.title_fs, 500, 0, 1, false, rx + (10.0 * k), ty, rw - (20.0 * k), m.title_h, &self.pal.text);
+                let ay = ty + m.title_h + (6.0 * k);
+                let av_r = (m.auth_h * 0.34).max(7.0);
+                let acx = rx + (10.0 * k) + av_r;
+                let acy = ay + m.auth_h * 0.5;
+                if l.avatar.is_empty() || !self.draw_avatar_url(l.avatar, acx, acy, av_r) {
+                    self.fill_circle(acx, acy, av_r, &self.pal.input);
                 }
+                let ax_text = acx + av_r + (8.0 * k);
+                let aw = ((rx + rw - (10.0 * k)) - ax_text).max(40.0);
+                let aname = fit_text(l.author, aw, m.auth_fs);
+                self.text(&aname, m.auth_fs, 400, 0, 1, false, ax_text, ay, aw, m.auth_h, &author_col);
             }
-            if model.browse_loading && n > 0 {
-                self.text("正在加载更多…", 12.0, 400, 1, 1, false, m.x0, ch - 24.0, 120.0, 20.0, &self.pal.weak);
+            if model.search_live_loading {
+                self.text("正在加载更多直播…", search_font(12.0, k), 400, 1, 1, false, 0.0, ch - 34.0 * k, cw, 26.0 * k, &self.pal.weak);
+            } else if !model.search_live_has_more {
+                let rows = (n + m.cols - 1) / m.cols;
+                let y_end = m.top + rows as f32 * (m.card_h + m.gap) - model.search_live_scroll + (4.0 * k);
+                if y_end < ch - 4.0 {
+                    self.text("— 没有更多直播了 —", search_font(12.0, k), 400, 1, 1, false, m.x0, y_end, m.w, 28.0 * k, &self.pal.weak);
+                }
+            } else if let Some(err) = model.search_live_error {
+                let y_end = m.top + m.card_h - model.search_live_scroll;
+                let _ = y_end;
+                self.text(&format!("加载更多失败：{}", fit_text(err, 220.0, search_font(12.0, k))), search_font(12.0, k), 400, 0, 1, false, m.x0 + 8.0, ch - 34.0 * k, 380.0 * k, 26.0 * k, &self.pal.weak);
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
-        if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_SEARCH, model.browse_scroll, m.scroll_h) {
-            self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
-        }
-           self.draw_search_filter_dropdown(model, cw);
+        self.draw_simple_vscroll(cw, ch, m.top, model.search_live_scroll, m.scroll_h);
     }
 
-
-    unsafe fn draw_search_filter_dropdown(&self, model: &UiModel, cw: f32) {
-        if !model.search_filter_open {
-            return;
-        }
+    unsafe fn draw_search_user_home(&self, model: &UiModel, cw: f32, ch: f32) {
+        let Some(h) = model.search_home else { return };
+        let k = search_win_scale(cw, ch);
+        let fs = font_scale();
+        let (x0, w) = search_multi_inner(cw);
+        self.fill_r(0.0, TOP_H, cw, (ch - TOP_H).max(0.0), &self.pal.bg0);
         let in_r = |r: (f32, f32, f32, f32)| {
             model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
         };
-        let (mx0, my0, mw0, mh0) = search_filter_menu_rect(cw);
+
+        // ---- 作品网格先画（裁剪在「作品」栏下方），头部后画保证不被滚动卡片覆盖 ----
+        let g = search_home_work_grid(cw, ch);
+        let n = h.works.len();
+        let _ = self.ctx.PushAxisAlignedClip(
+            &d2dc::D2D_RECT_F { left: 0.0, top: g.top, right: cw, bottom: ch },
+            d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        let card_bg = solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 50.0 / 255.0, 1.0);
+        if n == 0 {
+            if h.works_loading {
+                let sk = solid(&self.ctx, 48.0 / 255.0, 50.0 / 255.0, 62.0 / 255.0, 1.0);
+                for i in 0..(g.cols * 2) {
+                    let (rx, ry, rw, rh) = search_home_work_rect(&g, i, 0.0);
+                    if ry + rh > ch + 2.0 { continue; }
+                    self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
+                    self.fill_rr(rx, ry, rw, g.cover_h, 8.0, &sk);
+                    self.fill_rr(rx + 8.0 * k, ry + g.cover_h + 10.0 * k, rw * 0.72, 11.0 * k, 4.0, &sk);
+                }
+            } else if let Some(err) = h.works_error {
+                let msg = fit_text(err, w, search_font(13.0, k));
+                self.text(&msg, search_font(13.0, k), 400, 1, 1, true, g.x0, g.top + 42.0 * k, w, 42.0 * k, &self.pal.sub);
+                let rr = search_home_retry_rect(cw, ch);
+                let hot = in_r(rr);
+                let rbg = solid(&self.ctx, 0.99, 0.17, 0.33, if hot { 0.95 } else { 0.82 });
+                self.fill_rr(rr.0, rr.1, rr.2, rr.3, rr.3 * 0.5, &rbg);
+                let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+                self.text("重新加载作品", search_font(12.0, k), 600, 1, 1, false, rr.0, rr.1, rr.2, rr.3, &white);
+            } else {
+                self.text("TA 还没有发布作品", search_font(14.0, k), 400, 1, 1, false, g.x0, g.top + 54.0 * k, w, 40.0 * k, &self.pal.weak);
+            }
+        } else {
+            for i in 0..n {
+                let (rx, ry, rw, rh) = search_home_work_rect(&g, i, h.scroll);
+                if ry + rh < g.top - 2.0 || ry > ch + 2.0 { continue; }
+                let it = &h.works[i];
+                let hot = in_r((rx, ry, rw, rh));
+                let bg = if hot { solid(&self.ctx, 45.0 / 255.0, 46.0 / 255.0, 60.0 / 255.0, 1.0) } else { card_bg.clone() };
+                self.fill_rr(rx, ry, rw, rh, 8.0, &bg);
+                self.fill_rr(rx, ry, rw, g.cover_h, 8.0, &self.pal.input);
+                let _ = self.draw_image_cover(&it.cover, rx, ry, rw, g.cover_h);
+                self.search_card_badges(rx, ry, rw, g.cover_h, it.digg, it.duration_ms);
+                if it.pinned {
+                    self.fill_rr(rx + (8.0 * k), ry + (8.0 * k), (42.0 * k), (22.0 * k), (6.0 * k), &self.pal.red);
+                    let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+                    self.text("置顶", (10.5 + 2.0) * k, 600, 1, 1, false, rx + (8.0 * k), ry + (8.0 * k), (42.0 * k), (22.0 * k), &white);
+                }
+                let t = fit_text(&it.desc.replace(['\n', '\r'], " "), rw - (6.0 * k), g.title_fs);
+                self.text(&t, g.title_fs, 400, 0, 1, false, rx + (3.0 * k), ry + g.cover_h + (6.0 * k), rw - (6.0 * k), g.title_fs * fs * 1.45, &self.pal.text);
+            }
+            let max_s = search_home_work_max_scroll(cw, ch, n);
+            let _ = max_s;
+            if h.works_loading {
+                self.text("正在加载更多作品…", search_font(12.0, k), 400, 1, 1, false, 0.0, ch - 34.0 * k, cw, 26.0 * k, &self.pal.weak);
+            } else if !h.works_has_more {
+                let rows = (n + g.cols - 1) / g.cols;
+                let y_end = g.top + rows as f32 * (g.card_h + g.gap) - h.scroll + (2.0 * k);
+                if y_end < ch - 4.0 {
+                    self.text("— 没有更多作品了 —", search_font(12.0, k), 400, 1, 1, false, g.x0, y_end, w, 28.0 * k, &self.pal.weak);
+                }
+            }
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+        self.draw_simple_vscroll(cw, ch, g.top, h.scroll, search_home_work_max_scroll(cw, ch, n));
+
+        // ---- 返回搜索结果按钮 ----
+        let br = search_home_back_rect(cw, ch);
+        let bhot = in_r(br);
+        self.fill_rr(br.0, br.1, br.2, br.3, br.3 * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, if bhot { 0.14 } else { 0.08 }));
+        self.text("‹ 返回搜索结果", search_font(13.0, k), 500, 1, 1, false, br.0, br.1, br.2, br.3, if bhot { &self.pal.text } else { &self.pal.sub });
+
+        // ---- 头部资料卡 ----
+        let hg = search_home_header_geom(cw, ch);
+        self.fill_rr(x0, hg.panel_y, w, hg.panel_h, 14.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.04));
+        let ar = hg.av_r;
+        if h.avatar.is_empty() || !self.draw_avatar_url(h.avatar, hg.av_cx, hg.av_cy, ar) {
+            self.fill_circle(hg.av_cx, hg.av_cy, ar, &self.pal.input);
+            self.icon(&self.icons.person, hg.av_cx - ar * 0.5, hg.av_cy - ar * 0.5, ar, &self.pal.sub, 1.8);
+        }
+        let ring = d2d::D2D1_ELLIPSE { point: d2dc::D2D_POINT_2F { x: hg.av_cx, y: hg.av_cy }, radiusX: ar, radiusY: ar };
+        let ring_br = solid(&self.ctx, 1.0, 1.0, 1.0, 0.14);
+        let _ = self.ctx.DrawEllipse(&ring, &ring_br, 1.5, None);
+
+        let name_s = fit_text(if h.nickname.is_empty() { "用户" } else { h.nickname }, (hg.nw * 0.62).max(120.0), hg.nick_fs);
+        self.text(&name_s, hg.nick_fs, 600, 0, 1, false, hg.nx, hg.nick_y, hg.nw, hg.nick_h, &self.pal.text);
+        if !h.verify.is_empty() {
+            let vf = (10.5 + 2.0) * k;
+            let max_vw = (hg.nw - est_text_w(&name_s, hg.nick_fs) - (28.0 * k)).clamp(60.0, 320.0 * k);
+            if max_vw > 60.0 {
+                let vtext = fit_text(h.verify, max_vw - (16.0 * k), vf);
+                let vw = (est_text_w(&vtext, vf) + (18.0 * k)).min(max_vw);
+                let vx = hg.nx + est_text_w(&name_s, hg.nick_fs) + (12.0 * k);
+                let vh = (24.0 * k).min(hg.nick_h);
+                let vy = hg.nick_y + (hg.nick_h - vh) * 0.5;
+                self.fill_rr(vx, vy, vw, vh, vh * 0.35, &solid(&self.ctx, 0.99, 0.17, 0.33, 0.16));
+                self.text(&vtext, vf, 500, 1, 1, false, vx, vy, vw, vh, &self.pal.red);
+            }
+        }
+        let mut id_line = String::new();
+        if !h.unique_id.is_empty() {
+            id_line.push_str(&format!("抖音号：{}", h.unique_id));
+        }
+        if !h.ip_location.is_empty() {
+            if !id_line.is_empty() { id_line.push_str("    ·    "); }
+            let ip_s = h.ip_location.replace("IP属地：", "");
+            id_line.push_str(&format!("IP属地 {}", ip_s));
+        }
+        if !id_line.is_empty() {
+            let ids = fit_text(&id_line, hg.nw, hg.id_fs);
+            self.text(&ids, hg.id_fs, 400, 0, 1, false, hg.nx, hg.id_y, hg.nw, hg.id_h, &self.pal.weak);
+        }
+        // 统计：关注 / 粉丝 / 获赞 / 作品
+        let stats = [
+            ("关注", fmt_count(h.following)),
+            ("粉丝", fmt_count(h.fans)),
+            ("获赞", fmt_count(h.likes)),
+            ("作品", fmt_count(h.aweme_count)),
+        ];
+        let mut sx = hg.nx;
+        let sf_val = (13.5 + 2.0) * k;
+        for (label, val) in stats.iter() {
+            let ls = format!("{} ", label);
+            let lw = est_text_w(&ls, hg.stat_fs);
+            let vw = est_text_w(val, sf_val);
+            if sx + lw + vw > hg.nx + hg.nw { break; }
+            self.text(&ls, hg.stat_fs, 400, 0, 1, false, sx, hg.stat_y, lw + 4.0, hg.stat_h, &self.pal.weak);
+            self.text(val, sf_val, 600, 0, 1, false, sx + lw, hg.stat_y, vw + 10.0, hg.stat_h, &self.pal.text);
+            sx += lw + vw + (30.0 * k);
+        }
+        if h.profile_loading {
+            self.text("资料加载中…", hg.stat_fs, 400, 2, 1, false, hg.nx, hg.stat_y, hg.nw, hg.stat_h, &self.pal.weak);
+        }
+        let sig_s = if h.signature.trim().is_empty() { "暂无简介".to_string() } else { h.signature.replace(['\r'], "") };
+        self.text_2line_ellipsis(&sig_s, hg.sig_fs, 400, x0 + (12.0 * k), hg.sig_y, w - (24.0 * k), hg.sig_h, &self.pal.sub);
+
+        // ---- 「作品」分节标题条 ----
+        self.fill_r(0.0, hg.sec_y, cw, hg.sec_h, &self.pal.bg0);
+        let sec_label = if h.aweme_count > 0 { format!("作品  {}", fmt_count(h.aweme_count)) } else { "作品".to_string() };
+        self.text(&sec_label, hg.sec_fs, 600, 0, 1, false, x0, hg.sec_y, 240.0 * k, hg.sec_h - (4.0 * k), &self.pal.text);
+        self.fill_rr(x0, hg.sec_y + hg.sec_h - (6.0 * k), (28.0 * k).min(48.0), (3.0 * k).max(2.0), 1.5, &self.pal.red);
+    }
+
+    unsafe fn draw_search_filter_dropdown(&self, model: &UiModel, cw: f32, ch: f32) {
+        if !model.search_filter_open || model.search_tab > 1 {
+            return;
+        }
+        let k = search_win_scale(cw, ch);
+        let in_r = |r: (f32, f32, f32, f32)| {
+            model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
+        };
+        let (mx0, my0, mw0, mh0) = search_filter_menu_rect(cw, ch);
         self.fill_rr(mx0 + 1.0, my0 + 4.0, mw0, mh0, 10.0, &self.pal.black_a);
         self.fill_rr(mx0, my0, mw0, mh0, 10.0, &solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 50.0 / 255.0, 1.0));
         let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10);
@@ -12769,23 +13477,21 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         };
         let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
         for i in 0..SEARCH_FILTER_MENU_ITEMS.len() {
-            let r = search_filter_option_rect(cw, i);
+            let r = search_filter_option_rect(cw, ch, i);
             let sel = search_filter_option_selected(i, model.search_filter_sort_val, model.search_filter_time_val);
             let hot = in_r(r);
             if sel {
-                self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
+                self.fill_rr(r.0, r.1, r.2, r.3, 6.0 * k, &self.pal.hover);
             } else if hot {
-                self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+                self.fill_rr(r.0, r.1, r.2, r.3, 6.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
             }
             let col = if sel { &self.pal.red } else { &self.pal.text };
-            self.text(SEARCH_FILTER_MENU_ITEMS[i], 12.5, if sel { 500 } else { 400 }, 0, 1, false, r.0 + 10.0, r.1, r.2 - 28.0, r.3, col);
+            self.text(SEARCH_FILTER_MENU_ITEMS[i], search_font(12.5, k), if sel { 500 } else { 400 }, 0, 1, false, r.0 + 12.0 * k, r.1, r.2 - 36.0 * k, r.3, col);
             if sel {
-                self.icon(&self.icons.check, r.0 + r.2 - 24.0, r.1 + 8.0, 14.0, &self.pal.red, 1.8);
+                self.icon(&self.icons.check, r.0 + r.2 - (26.0 * k), r.1 + (r.3 - 14.0 * k) * 0.5, 14.0 * k, &self.pal.red, 1.8);
             }
         }
-    
     }
-
     unsafe fn draw_browse_picks(&self, model: &UiModel, cw: f32, ch: f32) {
         let page_bg = solid(&self.ctx, 0.063, 0.071, 0.102, 1.0); // #10121a
         self.fill_r(NAV_W, TOP_H, (cw - NAV_W).max(0.0), (ch - TOP_H).max(0.0), &page_bg);
@@ -21393,35 +22099,34 @@ mod search_layout_fix_tests {
     fn official_search_grid_and_top_rows_alignment() {
         let old_imm = immersive_layout_ctx();
         set_immersive_layout(false);
-        let cw = 2560.0f32 / 1.5; // 官方参考图逻辑宽 1706.67
-        let ch = 1379.0f32 / 1.5;
+        let cw = 1918.0f32;
+        let ch = 1011.0f32;
         let chips = vec!["全部".to_string(), "开荒".to_string(), "小程序".to_string(), "配将".to_string()];
         let m = search_grid_metrics(cw, ch, &chips, 8, 17, false);
-        assert_eq!(m.cols, 5);
-        assert!((m.card_w - 240.0).abs() < 0.5, "card_w={}", m.card_w);
-        assert!((m.gap - 22.0).abs() < 0.5);
+        assert_eq!(m.cols, 7, "cw=1918 应自适应为 7 列铺满内容宽");
+        assert!(m.card_w >= 225.0, "card_w={}", m.card_w);
         assert!(m.thumb_h > m.card_w * 1.3, "封面必须是竖版 3:4 而非横版: thumb_h={} card_w={}", m.thumb_h, m.card_w);
-        assert!((m.top - 134.0).abs() < 0.5, "m.top={}", m.top);
-        assert!((m.x0 - 209.33).abs() < 1.0, "m.x0={}", m.x0);
+        assert!(m.title_fs >= 16.0, "标题须比原 14 大两号: {}", m.title_fs);
+        assert!(m.meta_fs >= 14.0, "meta 须比原 12 大两号: {}", m.meta_fs);
         // tabs 左、chips 左、网格左对齐；筛选按钮右与网格右对齐。
-        assert!((browse_search_tab_rect(cw, 0).0 - m.x0).abs() < 0.01);
-        let cr = search_chip_rects(cw, &chips);
+        assert!((browse_search_tab_rect(cw, ch, 0).0 - m.x0).abs() < 0.01);
+        let cr = search_chip_rects(cw, ch, &chips);
         assert!((cr[0].0 - m.x0).abs() < 0.01);
-        let fr = search_filter_rect(cw);
+        let fr = search_filter_rect(cw, ch);
         assert!((fr.0 + fr.2 - (m.x0 + m.w)).abs() < 0.5, "filter right={} grid right={}", fr.0 + fr.2, m.x0 + m.w);
         // 多列/筛选与 tabs 同一行
-        assert!((fr.1 - browse_search_tab_rect(cw, 0).1).abs() < 0.01);
+        assert!((fr.1 - browse_search_tab_rect(cw, ch, 0).1).abs() < 0.01);
         assert_eq!(m.related_slot, Some(7));
         assert!(search_slot_video_idx(&m, 7).is_none());
         assert_eq!(search_slot_video_idx(&m, 8), Some(7));
 
-        // 15 个短筛选词全部单行不换行
+        // 15 个短筛选词单行排列不换行，y / h 自适应且大于原 24 高
         let many: Vec<String> = (0..15).map(|i| format!("词{}", i)).collect();
-        let mcr = search_chip_rects(cw, &many);
-        assert!(mcr.len() >= 10);
+        let mcr = search_chip_rects(cw, ch, &many);
+        assert!(mcr.len() >= 8);
         for r in &mcr {
-            assert_eq!(r.1, 92.0);
-            assert_eq!(r.3, 24.0);
+            assert!((r.1 - mcr[0].1).abs() < 0.01);
+            assert!(r.3 >= 27.0, "chip h={}", r.3);
         }
 
         // 搜索页顶栏搜索框 500×35；普通顶栏仍 520×44
@@ -21443,5 +22148,165 @@ mod search_layout_fix_tests {
         assert!(search_filter_option_selected(2, 1, 180));
         assert!(search_filter_option_selected(6, 1, 180));
         assert!(!search_filter_option_selected(1, 1, 180));
+    }
+}
+
+#[cfg(test)]
+mod search_upgrade_tests {
+    use super::*;
+
+    fn params<'a>(chips: &'a [String], tab: u8) -> SearchHitParams<'a> {
+        SearchHitParams {
+            search_tab: tab,
+            search_filter_open: false,
+            search_chips: chips,
+            search_related_len: 0,
+            browse_cards_len: 20,
+            browse_scroll: 0.0,
+            browse_single: false,
+            search_users_len: 10,
+            search_users_scroll: 0.0,
+            search_live_len: 24,
+            search_live_scroll: 0.0,
+            search_live_retry: false,
+            search_home_open: false,
+            search_home_scroll: 0.0,
+            search_home_works_len: 12,
+            search_home_retry: false,
+        }
+    }
+
+    #[test]
+    fn search_font_is_plus_two_and_adaptive() {
+        assert!((search_font(15.0, 1.0) - 17.0).abs() < 0.001);
+        assert!((search_font(11.5, 1.0) - 13.5).abs() < 0.001);
+        assert!((search_font(12.0, 1.0) - 14.0).abs() < 0.001);
+        let k_small = search_win_scale(1100.0, 780.0);
+        let k_base = search_win_scale(1900.0, 1000.0);
+        let k_large = search_win_scale(2800.0, 1500.0);
+        assert!(k_small < k_base && k_base < k_large, "k small={} base={} large={}", k_small, k_base, k_large);
+        assert!((k_base - 1.0).abs() < 0.001);
+        assert!(k_small >= 0.80 && k_large <= 1.32);
+    }
+
+    #[test]
+    fn search_header_never_overlaps_across_window_sizes() {
+        let chips: Vec<String> = (0..14).map(|i| format!("关键词{}", i)).collect();
+        for &(cw, ch) in &[
+            (900.0, 700.0), (1067.0, 800.0), (1280.0, 900.0), (1600.0, 900.0),
+            (1918.0, 1011.0), (2400.0, 1200.0), (3200.0, 1500.0),
+        ] {
+            let t0 = browse_search_tab_rect(cw, ch, 0);
+            let t3 = browse_search_tab_rect(cw, ch, 3);
+            let cm = search_cols_rect(cw, ch, false);
+            let cs = search_cols_rect(cw, ch, true);
+            let fr = search_filter_rect(cw, ch);
+            for i in 0..3 {
+                let a = browse_search_tab_rect(cw, ch, i);
+                let b = browse_search_tab_rect(cw, ch, i + 1);
+                assert!(a.0 + a.2 <= b.0, "tabs overlap at ({},{})", cw, ch);
+            }
+            assert!(t3.0 + t3.2 < cm.0, "tab3 right {} overlaps multi left {} at cw={}", t3.0 + t3.2, cm.0, cw);
+            assert!(cm.0 + cm.2 <= cs.0 + 0.5);
+            assert!(cs.0 + cs.2 <= fr.0 + 0.5);
+            assert!(t0.1 >= TOP_H, "tabs must sit below top bar: t0.1={}", t0.1);
+            let cr = search_chip_rects(cw, ch, &chips);
+            for r in &cr {
+                assert!(r.1 >= t0.1 + t0.3, "chip overlaps tab row");
+                assert!(r.0 + r.2 <= fr.0 + fr.2 + 0.5);
+            }
+        }
+    }
+
+    #[test]
+    fn user_rows_hit_and_row_height_match() {
+        let chips = vec!["全部".to_string()];
+        let cw = 1918.0;
+        let ch = 1011.0;
+        let p = params(&chips, 2);
+        let rh = search_user_row_h(cw, ch);
+        assert!(rh >= 100.0, "user row height should grow with larger fonts: {}", rh);
+        // 用户行中心命中对应行
+        for i in 0..3 {
+            let r = browse_search_user_row_rect(cw, ch, &chips, i, 0.0);
+            let hit = search_hit_test(cw, ch, &p, r.0 + 60.0, r.1 + r.3 * 0.5);
+            assert_eq!(hit, UiHit::SearchUser(i), "row {} hit mismatch", i);
+        }
+        // 行与行之间的 2px 间隙不应命中上一行
+        let r0 = browse_search_user_row_rect(cw, ch, &chips, 0, 0.0);
+        let gap_hit = search_hit_test(cw, ch, &p, r0.0 + 60.0, r0.1 + r0.3 - 1.0);
+        assert_eq!(gap_hit, UiHit::BrowseSwallow);
+        // 行高随窗口缩小而变小
+        assert!(search_user_row_h(1050.0, 760.0) < rh);
+    }
+
+    #[test]
+    fn live_grid_hit_matches_card_rects_and_tab3_hides_cols_filter() {
+        let chips = vec!["全部".to_string(), "游戏".to_string()];
+        let cw = 1918.0;
+        let ch = 1011.0;
+        let p = params(&chips, 3);
+        let m = search_live_metrics(cw, ch, &chips, 24);
+        assert!(m.cover_h < m.card_w, "直播封面应为横版: cover_h={} card_w={}", m.cover_h, m.card_w);
+        for i in 0..(m.cols * 2) {
+            let r = search_live_card_rect(&m, i, 0.0);
+            if r.1 + r.3 > ch { continue; }
+            let hit = search_hit_test(cw, ch, &p, r.0 + r.2 * 0.5, r.1 + r.3 * 0.5);
+            assert_eq!(hit, UiHit::SearchLiveCard(i), "live card {} hit mismatch", i);
+        }
+        // 直播页签点原「多列」「筛选」按钮位置不应触发切换
+        let cm = search_cols_rect(cw, ch, false);
+        assert_eq!(search_hit_test(cw, ch, &p, cm.0 + 5.0, cm.1 + cm.3 * 0.5), UiHit::BrowseSwallow);
+    }
+
+    #[test]
+    fn user_home_open_swallows_underlying_search_hits() {
+        let chips = vec!["全部".to_string(), "测试".to_string()];
+        let cw = 1918.0;
+        let ch = 1011.0;
+        let mut p = params(&chips, 2);
+        p.search_home_open = true;
+        // 点击底下列表用户行原位置 -> 绝不穿透返回 SearchUser（落在主页作品卡上则命中作品卡）
+        let r1 = browse_search_user_row_rect(cw, ch, &chips, 1, 0.0);
+        assert!(!matches!(search_hit_test(cw, ch, &p, r1.0 + 80.0, r1.1 + r1.3 * 0.5), UiHit::SearchUser(_)));
+        // 点击右侧网格之外的留白区 -> BrowseSwallow
+        assert_eq!(search_hit_test(cw, ch, &p, cw - 20.0, r1.1 + r1.3 * 0.5), UiHit::BrowseSwallow);
+        // 点击胶囊原位置 -> BrowseSwallow（不触发 BrowseChip）
+        let cr0 = search_chip_rects(cw, ch, &chips)[0];
+        assert_eq!(search_hit_test(cw, ch, &p, cr0.0 + cr0.2 * 0.5, cr0.1 + cr0.3 * 0.5), UiHit::BrowseSwallow);
+        // 点击被盖住的原「视频」tab 位置：绝不触发 BrowseTab（若落在上方可见的「返回搜索结果」胶囊上则返回 SearchHomeBack）
+        let t1 = browse_search_tab_rect(cw, ch, 1);
+        assert!(!matches!(search_hit_test(cw, ch, &p, t1.0 + 10.0, t1.1 + t1.3 * 0.5), UiHit::BrowseTab(_)));
+        // 原「直播」tab 位置未被主页返回胶囊覆盖 -> BrowseSwallow，绝不触发 BrowseTab
+        let t3 = browse_search_tab_rect(cw, ch, 3);
+        assert_eq!(search_hit_test(cw, ch, &p, t3.0 + 10.0, t3.1 + t3.3 * 0.5), UiHit::BrowseSwallow);
+        // 主页返回按钮命中
+        let br = search_home_back_rect(cw, ch);
+        assert_eq!(search_hit_test(cw, ch, &p, br.0 + br.2 * 0.5, br.1 + br.3 * 0.5), UiHit::SearchHomeBack);
+        // 主页作品卡命中
+        let g = search_home_work_grid(cw, ch);
+        let w0 = search_home_work_rect(&g, 0, 0.0);
+        assert_eq!(search_hit_test(cw, ch, &p, w0.0 + w0.2 * 0.5, w0.1 + g.cover_h * 0.5), UiHit::SearchHomeWork(0));
+        // 重试按钮命中
+        p.search_home_retry = true;
+        let rr = search_home_retry_rect(cw, ch);
+        assert_eq!(search_hit_test(cw, ch, &p, rr.0 + rr.2 * 0.5, rr.1 + rr.3 * 0.5), UiHit::SearchHomeRetry);
+    }
+
+    #[test]
+    fn search_wide_container_fills_both_side_margins() {
+        for &(cw, ch) in &[(1280.0, 990.0), (1918.0, 1011.0), (2560.0, 1380.0)] {
+            let (x0, w) = search_multi_inner(cw);
+            assert!(x0 <= 65.0, "left margin too wide at cw={}: {}", cw, x0);
+            assert!(cw - (x0 + w) <= 65.0, "right margin too wide at cw={}: {}", cw, cw - (x0 + w));
+            let chips = vec!["全部".to_string()];
+            let rr = browse_search_user_row_rect(cw, ch, &chips, 0, 0.0);
+            assert!((rr.0 - x0).abs() < 0.01 && (rr.2 - w).abs() < 0.01);
+            let m = search_grid_metrics(cw, ch, &chips, 0, 20, false);
+            assert!(m.cols >= 6, "cols should scale up on wide windows: {}", m.cols);
+            assert!(m.card_w >= 160.0 && m.card_w <= 310.0, "card_w out of range: {}", m.card_w);
+            let lm = search_live_metrics(cw, ch, &chips, 20);
+            assert!(lm.card_w >= 150.0 && lm.card_w <= 420.0, "live card_w out of range: {}", lm.card_w);
+        }
     }
 }

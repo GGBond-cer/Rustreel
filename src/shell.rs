@@ -16,7 +16,7 @@ use crate::audio::AudioEngine;
 use crate::feed;
 use crate::ffi::*;
 use crate::render::{self, MouseEv};
-use crate::session::{color_params, Session};
+use crate::session::{color_params, OpenPrio, Session};
 use crate::ui::{self, Ui, UiModel};
 use crate::updater;
 use crate::{audio_frame_to_stereo, PS_CSO, VS_CSO};
@@ -357,6 +357,10 @@ pub enum FeedCmd {
     FetchAtList { aweme_id: String, reply: Sender<Result<Vec<Value>, String>> },
     /// v1.0.72 U08：用户搜索（discover/search type=1）。
     FetchUserSearch { keyword: String, offset: u32, reply: Sender<Result<(Vec<Value>, i64, bool), String>> },
+    /// 搜索「直播」页签：live/search 只读接口。
+    FetchLiveSearch { keyword: String, offset: i64, search_id: String, reply: Sender<Result<feed::LiveSearchPage, String>> },
+    /// 搜索「用户」主页视图：他人主页资料 user/profile/other（只读）。
+    FetchUserHomeProfile { sec_uid: String, reply: Sender<Result<Value, String>> },
     /// v1.0.72 U09：合集列表（mix/aweme）。
     FetchMixAweme { mix_id: String, cursor: i64, reply: Sender<Result<(Vec<Value>, i64, bool), String>> },
     /// v1.0.87 U12：作者主页「喜欢」列表（aweme/favorite；隐藏时为空）。
@@ -1634,26 +1638,84 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Se
                                 st = Some(s);
                             }
                             let (list, has_more, next) = st.as_mut().unwrap().fetch_user_search(&keyword, offset)?;
-                            // 只保留画 UI 需要的字段，避免把原始大 JSON 长期留在内存。
-                            let out: Vec<Value> = list
-                                .iter()
-                                .filter_map(|u| u.get("user_info").or(Some(u)))
-                                .map(|u| {
-                                    serde_json::json!({
-                                        "uid": u.get("uid").cloned().unwrap_or(Value::Null),
-                                        "sec_uid": u.get("sec_uid").cloned().unwrap_or(Value::Null),
-                                        "nickname": u.get("nickname").cloned().unwrap_or(Value::Null),
-                                        "avatar": u.pointer("/avatar_thumb/url_list/0").cloned().unwrap_or(Value::Null),
-                                        "follower_count": u.get("follower_count").cloned().unwrap_or(Value::Null),
-                                        "signature": u.get("signature").cloned().unwrap_or(Value::Null),
-                                        "unique_id": u.get("unique_id").cloned().unwrap_or(Value::Null),
-                                        "custom_verify": u.get("custom_verify").cloned().unwrap_or(Value::Null),
-                                        "follow_status": u.get("follow_status").cloned().unwrap_or(Value::Null),
-                                        "room_id": u.get("room_id").cloned().unwrap_or(Value::Null),
-                                    })
-                                })
-                                .collect();
+                            // fetch_user_search 已把 user_info 拍平（avatar 就是头像 URL 字符串），直接透传；
+                            // 历史 bug 是这里再取 avatar_thumb/url_list 把 avatar 覆盖成 Null，导致用户头像全空白。
+                            let out: Vec<Value> = list;
                             Ok((out, next, has_more))
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchLiveSearch { keyword, offset, search_id, reply } => {
+                        let r: Result<feed::LiveSearchPage, String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() {
+                                    s.set_login_cookie(login_cookie.clone());
+                                }
+                                if !login_uid.trim().is_empty() {
+                                    s.set_login_uid(login_uid.clone());
+                                }
+                                st = Some(s);
+                            }
+                            let first = st.as_mut().unwrap().fetch_live_search(&keyword, offset, &search_id)?;
+                            // 首次加载自动连拉补足首屏卡片量：单页含非直播条目与已下播房，单页过滤后常只有十余个房间
+                            if offset != 0 || first.items.len() >= 40 || !first.has_more {
+                                return Ok(first);
+                            }
+                            let mut all = first.items;
+                            let mut seen: std::collections::HashSet<String> = all.iter()
+                                .filter_map(|v| v.get("live_room_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
+                                .collect();
+                            let mut cur_offset = if first.next_offset > offset { first.next_offset } else { offset + 15 };
+                            let mut has_more = first.has_more;
+                            let sid = if !first.search_id.is_empty() { first.search_id } else { search_id.clone() };
+                            let mut pages = 1usize;
+                            while all.len() < 40 && has_more && pages < 6 {
+                                std::thread::sleep(std::time::Duration::from_millis(160));
+                                let page = match st.as_mut().unwrap().fetch_live_search(&keyword, cur_offset, &sid) {
+                                    Ok(p) => p,
+                                    Err(_) => break, // 后续页异常时保留已拉到的直播间，保证首屏可用
+                                };
+                                pages += 1;
+                                let got = page.items.len();
+                                let mut new_cnt = 0usize;
+                                for it in page.items {
+                                    let rid = it.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                                    if rid.is_empty() || seen.insert(rid) {
+                                        all.push(it);
+                                        new_cnt += 1;
+                                    }
+                                }
+                                has_more = page.has_more && got > 0;
+                                if page.next_offset > cur_offset {
+                                    cur_offset = page.next_offset;
+                                } else if got > 0 {
+                                    cur_offset += got as i64;
+                                } else {
+                                    break;
+                                }
+                                if new_cnt == 0 {
+                                    break;
+                                }
+                            }
+                            crate::logln!("[search] live initial multi-page pages={} rooms={} next_offset={} more={}", pages, all.len(), cur_offset, has_more);
+                            Ok(feed::LiveSearchPage { items: all, next_offset: cur_offset, has_more, search_id: sid })
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchUserHomeProfile { sec_uid, reply } => {
+                        let r: Result<Value, String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() {
+                                    s.set_login_cookie(login_cookie.clone());
+                                }
+                                if !login_uid.trim().is_empty() {
+                                    s.set_login_uid(login_uid.clone());
+                                }
+                                st = Some(s);
+                            }
+                            st.as_mut().unwrap().fetch_user_profile_full(&sec_uid)
                         })();
                         let _ = reply.send(r);
                     }
@@ -1916,6 +1978,24 @@ struct SearchUserItem {
     signature: String,
     unique_id: String,
     verify: String,
+}
+
+/// 搜索「用户」页签内打开的用户主页视图状态（保持在 BROWSE_SEARCH 内，返回即回到原搜索结果列表）。
+#[derive(Clone, Debug)]
+struct SearchUserHomeState {
+    sec_uid: String,
+    nickname: String,
+    avatar: String,
+    signature: String,
+    unique_id: String,
+    verify: String,
+    ip_location: String,
+    fans: u64,
+    following: u64,
+    likes: u64,
+    aweme_count: u64,
+    profile_loading: bool,
+    scroll: f32,
 }
 
 /// 直播广场悬停预览（鼠标在卡片上停留 1.5s 后静音播放该直播间画面，移开/滚动即停）。
@@ -2634,6 +2714,20 @@ struct OpenResp {
     ready: Result<OpenReady, String>,
     logs: Vec<String>,
     elapsed_ms: f64,
+    /// 因被更新请求取代或主动取消而中止（而非真实打开/解码失败）；
+    /// 预取路径不得把这种响应记入 pref_failed。
+    canceled: bool,
+}
+
+/// 取消判定闭包：跨线程共享，返回 true 表示候选/请求应尽快放弃。
+type OpenCancelFn = Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// 离开作用域时把取消标志置 true（用于 race 结束/胜出后立即叫停其余候选）。
+struct CancelOnDrop(Arc<AtomicBool>);
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
 }
 
 struct OpenMailboxState {
@@ -2644,12 +2738,15 @@ struct OpenMailboxState {
 #[derive(Clone)]
 struct OpenMailbox {
     slot: Arc<(Mutex<OpenMailboxState>, Condvar)>,
+    /// 最近一次提交（或被显式取消归零）的票据号；worker 里旧票据的在途请求据此提前中止。
+    latest: Arc<AtomicU64>,
 }
 
 impl OpenMailbox {
     fn new() -> OpenMailbox {
         OpenMailbox {
             slot: Arc::new((Mutex::new(OpenMailboxState { req: None, closed: false }), Condvar::new())),
+            latest: Arc::new(AtomicU64::new(0)),
         }
     }
     fn submit(&self, req: OpenReq) {
@@ -2658,14 +2755,20 @@ impl OpenMailbox {
         if g.closed {
             return;
         }
+        self.latest.store(req.id, Ordering::SeqCst);
         g.req = Some(req);
         cv.notify_one();
+    }
+    /// 作废指定票据的排队/在途请求（不提交新请求）；不影响其他更新的票据。
+    fn cancel_id(&self, id: u64) {
+        let _ = self.latest.compare_exchange(id, 0, Ordering::SeqCst, Ordering::SeqCst);
     }
     fn close(&self) {
         let (lock, cv) = &*self.slot;
         let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
         g.closed = true;
         g.req = None;
+        self.latest.store(0, Ordering::SeqCst);
         cv.notify_all();
     }
 }
@@ -3721,6 +3824,13 @@ unsafe fn close_open_ready_addr(ffi_addr: usize, mut r: OpenReady) {
     r.sess.0.close();
 }
 
+fn open_prio_for(kind: OpenKind) -> OpenPrio {
+    match kind {
+        OpenKind::Switch | OpenKind::Quality | OpenKind::Refresh => OpenPrio::High,
+        OpenKind::Prefetch => OpenPrio::Low,
+    }
+}
+
 unsafe fn open_one_candidate(
     ffi_addr: usize,
     hwdev_addr: usize,
@@ -3729,6 +3839,7 @@ unsafe fn open_one_candidate(
     resume_us: i64,
     cand: &CandReq,
     timeout_ms: u32,
+    cancel: &(dyn Fn() -> bool + Send + Sync),
 ) -> (Result<OpenReady, String>, Vec<String>, f64) {
     let f = &*(ffi_addr as *const Ffi);
     let hwdev = hwdev_addr as Vp;
@@ -3736,11 +3847,29 @@ unsafe fn open_one_candidate(
     if cand.url.is_empty() || cand.url.contains("/play/dash/") {
         return (Err("invalid candidate url".into()), logs, 0.0);
     }
+    if cancel() {
+        return (Err("open canceled".into()), logs, 0.0);
+    }
     let tc = Instant::now();
     // Stage 1 ③: 16 base + 8 extra slices so decoding up to 3 pre-decode frames on the open/prefetch
 // worker never starves the pool (NV12 1080p ≈ +6 MB vs old 6-extra; P010 ≈ +12 MB per session).
-    match Session::open_retries_timeout(f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms) {
+    match Session::open_retries_timeout_cancel(
+        f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms,
+        Some(open_prio_for(kind)), Some(cancel),
+    ) {
         Ok(mut sess) => {
+            // 名额随候选存活到本次 open_one_candidate 返回（含解码首帧）；返回即释放，
+            // 已交付/安装的会话不再占用并发名额。
+            let _gate_permit = sess.gate_permit.take();
+            if cancel() {
+                let ms = tc.elapsed().as_secs_f64() * 1000.0;
+                sess.close();
+                logs.push(format!(
+                    "[switch] open canceled idx={} kind={:?} quality={} gear={} ms={:.0}",
+                    idx, kind, cand.label, cand.gear, ms
+                ));
+                return (Err("open canceled".into()), logs, ms);
+            }
             let mut seek_rc = 0;
             if resume_us > 0 {
                 let tb = sess.tb();
@@ -3751,9 +3880,31 @@ unsafe fn open_one_candidate(
                     (f.avcodec_flush_buffers)(sess.actx);
                 }
             }
+            if cancel() {
+                let ms = tc.elapsed().as_secs_f64() * 1000.0;
+                sess.close();
+                logs.push(format!(
+                    "[switch] open canceled before first frame idx={} kind={:?} quality={} gear={} ms={:.0}",
+                    idx, kind, cand.label, cand.gear, ms
+                ));
+                return (Err("open canceled".into()), logs, ms);
+            }
             match decode_first_frame(f, &sess) {
                 Ok((frames, audio)) => {
                     let ms = tc.elapsed().as_secs_f64() * 1000.0;
+                    if cancel() {
+                        for fr in frames {
+                            (f.av_frame_unref)(fr.frm);
+                            let mut p = fr.frm;
+                            (f.av_frame_free)(&mut p);
+                        }
+                        sess.close();
+                        logs.push(format!(
+                            "[switch] open canceled after first frame idx={} kind={:?} quality={} gear={} ms={:.0}",
+                            idx, kind, cand.label, cand.gear, ms
+                        ));
+                        return (Err("open canceled".into()), logs, ms);
+                    }
                     let actual_short = frames.first().map(|fr| fr.fw.min(fr.fh)).unwrap_or(0);
                     if cand.expect_short >= 720 && actual_short > 0 && actual_short * 4 < cand.expect_short * 3 {
                         let actual_w = frames.first().map(|fr| fr.fw).unwrap_or(0);
@@ -3802,6 +3953,13 @@ unsafe fn open_one_candidate(
         }
         Err(e) => {
             let ms = tc.elapsed().as_secs_f64() * 1000.0;
+            if e == "open canceled" {
+                logs.push(format!(
+                    "[switch] open canceled idx={} kind={:?} quality={} gear={} src={} ms={:.0}",
+                    idx, kind, cand.label, cand.gear, cand.source, ms
+                ));
+                return (Err(e), logs, ms);
+            }
             logs.push(format!(
                 "[switch] open failed idx={} quality={} gear={} src={} ms={:.0} err={}",
                 idx, cand.label, cand.gear, cand.source, ms, e
@@ -3827,11 +3985,23 @@ fn spawn_race_candidate(
     cidx: usize,
     tx: Sender<RaceMsg>,
     timeout_ms: u32,
+    cancel: OpenCancelFn,
 ) {
     let _ = std::thread::Builder::new().name("open-race".into()).spawn(move || {
-        let (ready, logs, ms) = unsafe {
-            open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, &cand, timeout_ms)
+        let (mut ready, logs, ms) = if cancel() {
+            (Err("open canceled".into()), Vec::new(), 0.0)
+        } else {
+            unsafe {
+                open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, &cand, timeout_ms, &*cancel)
+            }
         };
+        // 结果刚产生就被取消/被同场竞速胜出取代：立即释放已建好的帧池，不再送回主线程。
+        if cancel() {
+            if let Ok(r) = ready {
+                unsafe { close_open_ready_addr(ffi_addr, r) };
+            }
+            ready = Err("open canceled".into());
+        }
         let msg = RaceMsg { cidx, ready, logs, ms };
         if let Err(e) = tx.send(msg) {
             let m = e.0;
@@ -3842,18 +4012,48 @@ fn spawn_race_candidate(
     });
 }
 
-unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Instant) -> OpenResp {
+/// 回收 race 通道里已经到达但未被选中的候选结果（避免队列中的帧池泄漏）。
+unsafe fn drain_race_msgs(rrx: &Receiver<RaceMsg>, ffi_addr: usize, logs: &mut Vec<String>, idx: usize) {
+    while let Ok(m) = rrx.try_recv() {
+        logs.extend(m.logs);
+        if let Ok(r) = m.ready {
+            crate::logln!("[race] close late loser idx={} cand={} quality={}", idx, m.cidx, r.label);
+            close_open_ready_addr(ffi_addr, r);
+        }
+    }
+}
+
+unsafe fn run_open_req(
+    ffi_addr: usize,
+    hwdev_addr: usize,
+    req: OpenReq,
+    t0: Instant,
+    stale: OpenCancelFn,
+) -> OpenResp {
     let mut logs: Vec<String> = Vec::new();
     let mut last_err = String::from("no candidates");
     let mut start_idx = 0usize;
+    let req_id = req.id;
+    let req_idx = req.idx;
+    let req_aweme = req.aweme_id.clone();
+    let req_kind = req.kind;
+    // 被信箱里更新的票据取代，或（Switch/Quality/Refresh）被更新一次切换取代。
+    // 后台预取不受 SWITCH_SUPERSEDE_BEFORE 影响（只在同槽位被新预取取代时取消）。
+    let superseded: OpenCancelFn = {
+        let stale = stale.clone();
+        Arc::new(move || {
+            stale() || (req_kind != OpenKind::Prefetch && req_id <= SWITCH_SUPERSEDE_BEFORE.load(Ordering::Relaxed))
+        })
+    };
     let canceled = |logs: Vec<String>| OpenResp {
-        id: req.id,
-        idx: req.idx,
-        aweme_id: req.aweme_id.clone(),
-        kind: req.kind,
+        id: req_id,
+        idx: req_idx,
+        aweme_id: req_aweme.clone(),
+        kind: req_kind,
         ready: Err("superseded by newer switch".into()),
         logs,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        canceled: true,
     };
 
     // v1.0.46：Hedged 并行打开：候选 0 立即开始，随后按 500/900/1200/1500ms 梯次启动
@@ -3862,6 +4062,15 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
     if matches!(req.kind, OpenKind::Switch | OpenKind::Prefetch | OpenKind::Refresh)
         && req.candidates.len() >= 2
     {
+        // 进入 race 的候选共享此取消标志：胜出/超时/被取代时立即置位，
+        // 其余候选在等名额、探流后、建池前与解码首帧后都会尽快退出并释放帧池。
+        let race_cancel = Arc::new(AtomicBool::new(false));
+        let _race_cancel_guard = CancelOnDrop(race_cancel.clone());
+        let cand_cancel: OpenCancelFn = {
+            let rc = race_cancel.clone();
+            let sup = superseded.clone();
+            Arc::new(move || rc.load(Ordering::SeqCst) || sup())
+        };
         // Switch 需要抢首帧，覆盖前 8 个候选；Prefetch 后台运行只跑前 3 个，
         // 避免“前后双预取 × 8 并发”把 CDN 连接打满反而触发 403/-138。
         // 1.0.93: Refresh（403 恢复）也走 hedged：rebuild（常 403）+ persistent 并行，
@@ -3886,13 +4095,12 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
         let mut finished = 0u32;
         let mut timed_out = false;
         loop {
-            if req.kind == OpenKind::Switch
-                && req.id <= SWITCH_SUPERSEDE_BEFORE.load(Ordering::Relaxed)
-            {
+            if superseded() {
                 logs.push(format!(
                     "[race] canceled superseded idx={} id={} after {:.0}ms",
                     req.idx, req.id, race_t0.elapsed().as_secs_f64() * 1000.0
                 ));
+                drain_race_msgs(&rrx, ffi_addr, &mut logs, req.idx);
                 return canceled(logs);
             }
             let now = Instant::now();
@@ -3902,6 +4110,7 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
                 spawn_race_candidate(
                     ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us,
                     req.candidates[next_cand].clone(), next_cand, rtx.clone(), M5_RACE_TIMEOUT_MS,
+                    cand_cancel.clone(),
                 );
                 next_cand += 1;
                 scheduled += 1;
@@ -3932,14 +4141,18 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
                                 "[race] winner idx={} kind={:?} cand={} quality={} gear={} src={} ms={:.0}",
                                 req.idx, req.kind, m.cidx, ready.label, ready.gear, ready.source, m.ms
                             );
+                            // 胜出后立刻叫停其余候选，并回收已排队到达的其他结果。
+                            race_cancel.store(true, Ordering::SeqCst);
+                            drain_race_msgs(&rrx, ffi_addr, &mut logs, req.idx);
                             return OpenResp {
                                 id: req.id,
                                 idx: req.idx,
-                                aweme_id: req.aweme_id.clone(),
+                                aweme_id: req_aweme.clone(),
                                 kind: req.kind,
                                 ready: Ok(ready),
                                 logs,
                                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                canceled: false,
                             };
                         }
                         Err(e) => last_err = e,
@@ -3957,9 +4170,7 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
     }
 
     for cand in req.candidates.iter().skip(start_idx) {
-        if req.kind == OpenKind::Switch
-            && req.id <= SWITCH_SUPERSEDE_BEFORE.load(Ordering::Relaxed)
-        {
+        if superseded() {
             logs.push(format!("[race] canceled superseded idx={} id={} (fallback)", req.idx, req.id));
             return canceled(logs);
         }
@@ -3971,7 +4182,7 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
             M5_RACE_TIMEOUT_MS
         };
         let (res, clogs, _ms) = open_one_candidate(
-            ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us, cand, timeout_ms
+            ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us, cand, timeout_ms, &*superseded
         );
         logs.extend(clogs);
         match res {
@@ -3979,24 +4190,27 @@ unsafe fn run_open_req(ffi_addr: usize, hwdev_addr: usize, req: OpenReq, t0: Ins
                 return OpenResp {
                     id: req.id,
                     idx: req.idx,
-                    aweme_id: req.aweme_id.clone(),
+                    aweme_id: req_aweme.clone(),
                     kind: req.kind,
                     ready: Ok(ready),
                     logs,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                    canceled: false,
                 };
             }
             Err(e) => last_err = e,
         }
     }
+    let was_canceled = superseded();
     OpenResp {
         id: req.id,
         idx: req.idx,
-        aweme_id: req.aweme_id.clone(),
+        aweme_id: req_aweme.clone(),
         kind: req.kind,
-        ready: Err(last_err),
+        ready: Err(if was_canceled { "superseded by newer switch".into() } else { last_err }),
         logs,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        canceled: was_canceled,
     }
 }
 
@@ -4023,8 +4237,12 @@ fn spawn_open_worker(
                     g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
                 }
             };
+            // 同一信箱一旦提交新票据，本请求（排队/在途竞速/兜底）立即视为被取代。
+            let my_id = req.id;
+            let stale_mb = mb.clone();
+            let stale: OpenCancelFn = Arc::new(move || stale_mb.latest.load(Ordering::SeqCst) != my_id);
             let t0 = Instant::now();
-            let resp = unsafe { run_open_req(ffi_addr, hwdev_addr, req, t0) };
+            let resp = unsafe { run_open_req(ffi_addr, hwdev_addr, req, t0, stale) };
             if resp_tx.send(resp).is_err() {
                 break;
             }
@@ -5108,6 +5326,19 @@ struct Shell {
     search_users_for: String,
     search_users_error: Option<String>,
     search_users_scroll: f32,
+    /// 搜索「直播」页签独立结果与分页状态（不进主播放 videos，不抢占当前 feed_source）。
+    search_live_videos: Vec<VideoItem>,
+    search_live_loading: bool,
+    search_live_has_more: bool,
+    search_live_error: Option<String>,
+    search_live_scroll: f32,
+    search_live_offset: i64,
+    search_live_for: String,
+    search_live_sid: String,
+    search_live_rx: Option<Receiver<Result<feed::LiveSearchPage, String>>>,
+    /// 搜索页内打开的用户主页（Some 时覆盖搜索列表绘制与命中）。
+    search_user_home: Option<SearchUserHomeState>,
+    search_home_profile_rx: Option<Receiver<Result<Value, String>>>,
     /// v1.0.72 U09：合集连播状态。
     mix: Option<MixState>,
     /// 评论排序：0 热门 / 1 最新回复 / 2 发布时间
@@ -8590,17 +8821,25 @@ fn request_feed_more(&mut self, force: bool) {
                     })
                     .unwrap_or(false);
                 if need_pending {
-                    if resp.ready.is_ok() {
+                    if resp.ready.is_ok() && !resp.canceled {
                         crate::logln!("[switch] prefetch awaited idx={} aweme_id={} waited_ms={:.0}", resp.idx, resp.aweme_id, resp.elapsed_ms);
                         self.install_resp(resp);
                     } else {
                         let e = resp.ready.as_ref().err().cloned().unwrap_or_default();
-                        // prefetch failed: fall through to a dedicated switch request
+                        let was_canceled = resp.canceled;
+                        // prefetch failed/canceled: fall through to a dedicated switch request
                         if let Some(pend) = self.pending_switch.take() {
-                            crate::logln!(
-                                "[switch] prefetch failed idx={} aweme_id={} err={} -> dedicated open",
-                                resp.idx, resp.aweme_id, e
-                            );
+                            if was_canceled {
+                                crate::logln!(
+                                    "[switch] prefetch canceled idx={} aweme_id={} -> dedicated open",
+                                    resp.idx, resp.aweme_id
+                                );
+                            } else {
+                                crate::logln!(
+                                    "[switch] prefetch failed idx={} aweme_id={} err={} -> dedicated open",
+                                    resp.idx, resp.aweme_id, e
+                                );
+                            }
                             Self::drop_resp(resp);
                             let candidates = self.candidates_for(&self.videos[pend.idx]);
                             self.open_seq += 1;
@@ -8663,9 +8902,14 @@ fn request_feed_more(&mut self, force: bool) {
                     }
                 } else {
                     if is_desired {
-                        let e = resp.ready.as_ref().err().cloned().unwrap_or_default();
-                        crate::logln!("[prefetch] failed idx={} aweme_id={} err={}", resp.idx, resp.aweme_id, e);
-                        self.pref_failed.insert((resp.idx, resp.aweme_id.clone()));
+                        if resp.canceled {
+                            // 被取代/主动取消的预取不是真实失败，不写入 pref_failed（否则该视频以后不再预取）。
+                            crate::logln!("[prefetch] canceled idx={} aweme_id={} id={}", resp.idx, resp.aweme_id, resp.id);
+                        } else {
+                            let e = resp.ready.as_ref().err().cloned().unwrap_or_default();
+                            crate::logln!("[prefetch] failed idx={} aweme_id={} err={}", resp.idx, resp.aweme_id, e);
+                            self.pref_failed.insert((resp.idx, resp.aweme_id.clone()));
+                        }
                     }
                     Self::drop_resp(resp);
                 }
@@ -10437,6 +10681,12 @@ fn request_feed_more(&mut self, force: bool) {
         if prev_pref != self.quality_pref {
             // 预取缓存是按旧档位打开的：换档后作废，由安装完成后的 preload_next 按新档位重开。
             self.clear_pref_ready();
+            for slot in 0..self.pref_inflight.len() {
+                if let Some((_, _, id)) = self.pref_inflight[slot].as_ref() {
+                    let id = *id;
+                    self.pref_mb[slot].cancel_id(id);
+                }
+            }
             self.pref_inflight = [None, None];
             self.pref_started = [None, None];
         }
@@ -10689,6 +10939,25 @@ fn request_feed_more(&mut self, force: bool) {
         self.pref_ready = kept;
         self.pref_failed
             .retain(|(t, a)| desired.iter().any(|(dt, da, _)| dt == t && da == a));
+        // 快速滑动后不再需要的旧邻片预取：作废并归还槽位，避免旧预取继续建池，
+        // 也避免它占着槽位拖慢新邻片的预取；直播广场悬停预热的在途请求不在此列。
+        let warm_target = self.plaza_warm.as_ref().map(|(i, a, _)| (*i, a.clone()));
+        for slot in 0..self.pref_inflight.len() {
+            let stale_id = match &self.pref_inflight[slot] {
+                Some((t, a, id))
+                    if !desired.iter().any(|(dt, da, _)| dt == t && da == a)
+                        && warm_target.as_ref().map(|(wt, wa)| wt != t || wa != a).unwrap_or(true) =>
+                {
+                    Some(*id)
+                }
+                _ => None,
+            };
+            if let Some(id) = stale_id {
+                self.pref_mb[slot].cancel_id(id);
+                self.pref_inflight[slot] = None;
+                self.pref_started[slot] = None;
+            }
+        }
         for (t, aid, cands) in desired {
             if self
                 .pref_ready
@@ -13286,6 +13555,8 @@ fn request_feed_more(&mut self, force: bool) {
         self.pref_ready = kept;
         if let Some(slot) = self.pref_inflight_slot(widx, &waid) {
             if self.pref_inflight[slot].as_ref().map(|x| x.2 == wid).unwrap_or(false) {
+                // 作废同票据的在途预取，让 worker 尽早退出而不必建出无用的帧池。
+                self.pref_mb[slot].cancel_id(wid);
                 self.pref_inflight[slot] = None;
                 self.pref_started[slot] = None;
             }
@@ -13640,6 +13911,13 @@ fn request_feed_more(&mut self, force: bool) {
             search_users_len: self.search_users.len(),
             search_users_scroll: self.search_users_scroll,
             search_tab: self.search_tab,
+            search_live_len: self.search_live_videos.len(),
+            search_live_scroll: self.search_live_scroll,
+            search_live_retry: self.search_live_videos.is_empty() && !self.search_live_loading && self.search_live_error.is_some(),
+            search_home_open: self.search_user_home.is_some(),
+            search_home_scroll: self.search_user_home.as_ref().map(|h| h.scroll).unwrap_or(0.0),
+            search_home_works_len: self.author_works.len(),
+            search_home_retry: self.author_works.is_empty() && !self.author_works_loading && self.author_works_error.is_some(),
             mix_panel_open: self.mix.as_ref().map(|m| m.open).unwrap_or(false),
             mix_rows_len: self.mix.as_ref().map(|m| m.items.len()).unwrap_or(0),
             browse_page: bp,
@@ -15306,6 +15584,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn ensure_author_works_for_current(&mut self) {
+        if self.search_user_home.is_some() {
+            return;
+        }
         let Some(v) = self.current_video() else { return };
         let sec = if v.author_sec_uid.is_empty() { v.author_uid.clone() } else { v.author_sec_uid.clone() };
         if sec.is_empty() {
@@ -19296,6 +19577,9 @@ unsafe fn submit_search(&mut self) {
         self.search_users_scroll = 0.0;
         self.search_users_rx = None;
         self.search_users_loading = false;
+        self.search_user_home = None;
+        self.search_home_profile_rx = None;
+        self.reset_live_search_cache();
         self.nav_sel = 99;
         self.log_ctl(r#"{"ev":"search_submit"}"#);
         self.switch_feed_source(feed::FeedSource::Search(kw, feed::SEARCH_GENERAL_MODE), "search");
@@ -19310,6 +19594,188 @@ unsafe fn submit_search(&mut self) {
     }
 
     /// v1.0.72 U08：按当前关键词拉取用户搜索结果（offset=0 重新拉取下一页则追加）。
+    // ───────────── 搜索「直播」页签（live/search）与用户主页视图 ─────────────
+
+    fn reset_live_search_cache(&mut self) {
+        self.search_live_videos.clear();
+        self.search_live_loading = false;
+        self.search_live_has_more = false;
+        self.search_live_error = None;
+        self.search_live_scroll = 0.0;
+        self.search_live_offset = 0;
+        self.search_live_for.clear();
+        self.search_live_sid.clear();
+        self.search_live_rx = None;
+    }
+
+    fn ensure_live_search(&mut self, append: bool) {
+        let kw = self.search_kw_last.trim().to_string();
+        if kw.is_empty() { return; }
+        if append && !self.search_live_has_more { return; }
+        if self.search_live_loading || self.search_live_rx.is_some() { return; }
+        let (offset, sid) = if append {
+            (self.search_live_offset, self.search_live_sid.clone())
+        } else {
+            (0, String::new())
+        };
+        if !append && self.search_live_for == kw && !self.search_live_videos.is_empty() && self.search_live_error.is_none() {
+            return;
+        }
+        self.search_live_loading = true;
+        self.search_live_error = None;
+        if !append {
+            self.search_live_offset = 0;
+        }
+        let (tx, rx) = mpsc::channel();
+        if self.cmt_tx.send(FeedCmd::FetchLiveSearch {
+            keyword: kw.clone(),
+            offset,
+            search_id: sid,
+            reply: tx,
+        }).is_ok() {
+            self.search_live_rx = Some(rx);
+            self.log_ctl(&format!("\"ev\":\"live_search_req\",\"append\":{},\"offset\":{}", append, offset));
+            crate::logln!("[search] live req kw={} offset={} append={}", kw, offset, append);
+        } else {
+            self.search_live_loading = false;
+            self.search_live_error = Some("网络通道不可用，请稍后重试".into());
+        }
+        self.ui_dirty = true;
+    }
+
+    fn poll_live_search(&mut self) {
+        let mut done: Option<Result<feed::LiveSearchPage, String>> = None;
+        if let Some(rx) = self.search_live_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(r) => done = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err("直播搜索通道中断".into()));
+                }
+            }
+        }
+        if let Some(res) = done {
+            self.search_live_rx = None;
+            self.search_live_loading = false;
+            match res {
+                Ok(page) => {
+
+                    let mut added = 0usize;
+                    for v in &page.items {
+                        let vid = v.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                        if vid.is_empty() { continue; }
+                        if self.search_live_videos.iter().any(|it| it.live_room_id == vid) { continue; }
+                        if let Some(item) = VideoItem::from_value(v) {
+                            self.search_live_videos.push(item);
+                            added += 1;
+                        }
+                    }
+                    self.search_live_has_more = page.has_more && !page.items.is_empty();
+                    if page.next_offset > self.search_live_offset {
+                        self.search_live_offset = page.next_offset;
+                    } else if added > 0 {
+                        self.search_live_offset += added as i64;
+                    }
+                    if !page.search_id.is_empty() {
+                        self.search_live_sid = page.search_id;
+                    }
+                    self.search_live_for = self.search_kw_last.clone();
+                    self.search_live_error = None;
+                    self.log_ctl(&format!("\"ev\":\"live_search_resp\",\"added\":{},\"total\":{},\"has_more\":{},\"offset\":{}", added, self.search_live_videos.len(), self.search_live_has_more, self.search_live_offset));
+                    crate::logln!("[search] live ok added={} total={} more={} offset={}", added, self.search_live_videos.len(), self.search_live_has_more, self.search_live_offset);
+                }
+                Err(e) => {
+                    crate::logln!("[search] live failed: {}", e.chars().take(100).collect::<String>());
+                    self.log_ctl(&format!("\"ev\":\"live_search_err\",\"msg\":\"{}\"", e.chars().take(40).collect::<String>().replace('"', "'")));
+                    self.search_live_error = Some(format!("直播搜索失败：{}", e.chars().take(40).collect::<String>()));
+                }
+            }
+            self.ui_dirty = true;
+        }
+    }
+
+    fn open_search_user_home(&mut self, u: SearchUserItem) {
+        if u.sec_uid.trim().is_empty() {
+            self.toast_msg("该用户缺少主页信息，暂时无法查看");
+            return;
+        }
+        self.comments_open = false;
+        self.comment_input_focus = false;
+        self.comment_tab = 0;
+        self.search_filter_open = false;
+        self.side_panel = ui::PANEL_NONE;
+        self.author_subtab = 0;
+        self.author_mix_open = None;
+        // 先释放可能由后台其它请求占用的作品列表 loading 标志，保证本次主页作品请求一定发出
+        self.author_works_loading = false;
+        self.author_works_rx = None;
+        self.request_author_works_page(u.sec_uid.clone(), 0, false);
+
+        let (tx, rx) = mpsc::channel();
+        self.search_home_profile_rx = None;
+        if self.cmt_tx.send(FeedCmd::FetchUserHomeProfile { sec_uid: u.sec_uid.clone(), reply: tx }).is_ok() {
+            self.search_home_profile_rx = Some(rx);
+        }
+        self.search_user_home = Some(SearchUserHomeState {
+            sec_uid: u.sec_uid.clone(),
+            nickname: u.nickname.clone(),
+            avatar: u.avatar.clone(),
+            signature: u.signature.clone(),
+            unique_id: if u.unique_id.is_empty() { u.uid.clone() } else { u.unique_id.clone() },
+            verify: u.verify.clone(),
+            ip_location: String::new(),
+            fans: u.follower_count,
+            following: 0,
+            likes: 0,
+            aweme_count: 0,
+            profile_loading: self.search_home_profile_rx.is_some(),
+            scroll: 0.0,
+        });
+        self.log_ctl("\"ev\":\"search_home_open\"");
+        crate::logln!("[search] open user home nick={} has_av={}", u.nickname, !u.avatar.is_empty());
+        self.ui_dirty = true;
+    }
+
+    fn poll_search_home_profile(&mut self) {
+        let mut done: Option<Result<Value, String>> = None;
+        if let Some(rx) = self.search_home_profile_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(r) => done = Some(r),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    done = Some(Err("用户资料请求中断".into()));
+                }
+            }
+        }
+        if let Some(res) = done {
+            self.search_home_profile_rx = None;
+            if let Some(h) = self.search_user_home.as_mut() {
+                h.profile_loading = false;
+                match res {
+                    Ok(v) => {
+                        let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                        let n = s("nickname"); if !n.is_empty() { h.nickname = n; }
+                        let a = s("avatar"); if !a.is_empty() { h.avatar = a; }
+                        let u = s("unique_id"); if !u.is_empty() { h.unique_id = u; }
+                        let sig = s("signature"); if !sig.is_empty() { h.signature = sig; }
+                        let vf = s("custom_verify"); if !vf.is_empty() { h.verify = vf; }
+                        let ip = s("ip_location"); if !ip.is_empty() { h.ip_location = ip; }
+                        if let Some(x) = v.get("follower_count").and_then(|x| x.as_u64()) { h.fans = x; }
+                        if let Some(x) = v.get("following_count").and_then(|x| x.as_u64()) { h.following = x; }
+                        if let Some(x) = v.get("total_favorited").and_then(|x| x.as_u64()) { h.likes = x; }
+                        if let Some(x) = v.get("aweme_count").and_then(|x| x.as_u64()) { h.aweme_count = x; }
+                        crate::logln!("[search] user profile ok nick={} fans={} works={}", h.nickname, h.fans, h.aweme_count);
+                        self.log_ctl("\"ev\":\"search_home_profile_ok\"");
+                    }
+                    Err(e) => {
+                        crate::logln!("[search] user profile failed: {}", e);
+                        self.log_ctl("\"ev\":\"search_home_profile_err\"");
+                    }
+                }
+            }
+            self.ui_dirty = true;
+        }
+    }
     fn ensure_user_search(&mut self, append: bool) {
         let kw = self.search_kw_last.trim().to_string();
         if kw.is_empty() {
@@ -19504,6 +19970,8 @@ unsafe fn submit_search(&mut self) {
 
     /// 搜索页左上返回：回到搜索前的页面（默认推荐）。
     unsafe fn leave_search_page(&mut self) {
+        self.search_user_home = None;
+        self.search_home_profile_rx = None;
         let (src, nav) = self.search_back.take().unwrap_or((feed::FeedSource::Recommend, 1));
         self.nav_sel = nav;
         self.close_search_drawer();
@@ -20460,10 +20928,18 @@ unsafe fn submit_search(&mut self) {
                         self.browse_detail = false;
                         self.comments_open = false;
                         self.suspend_for_browse();
+                        if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                            self.pause_main_playback("search_detail_esc");
+                        }
                         self.log_ctl("\"ev\":\"browse_back\"");
                     } else if self.search_filter_open {
                         self.search_filter_open = false;
                         self.ui_dirty = true;
+                    } else if self.browse_page_kind() == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
+                        self.search_user_home = None;
+                        self.search_home_profile_rx = None;
+                        self.ui_dirty = true;
+                        self.log_ctl("\"ev\":\"search_home_esc\"");
                     } else if self.browse_page_kind() == ui::BROWSE_SEARCH {
                         self.leave_search_page();
                     }
@@ -20606,6 +21082,17 @@ unsafe fn submit_search(&mut self) {
                         self.report_open = false;
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"report_close\"");
+                    } else if self.browse_page_visible() == ui::BROWSE_SEARCH && self.browse_detail {
+                        self.browse_detail = false;
+                        self.comments_open = false;
+                        self.suspend_for_browse();
+                        self.pause_main_playback("search_detail_esc");
+                        self.ui_dirty = true;
+                    } else if self.browse_page_visible() == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
+                        self.search_user_home = None;
+                        self.search_home_profile_rx = None;
+                        self.ui_dirty = true;
+                        self.log_ctl("\"ev\":\"search_home_esc\"");
                     } else if self.context_menu.is_some() {
                         self.close_context_menu();
                     } else if self.quality_menu_open {
@@ -20761,12 +21248,29 @@ unsafe fn submit_search(&mut self) {
                     if bp != ui::BROWSE_NONE {
                         if let Some((mx, my)) = self.mouse {
                             let (bx, by, bw, bh) = ui::browse_content_rect(cw, ch, bp);
-                            if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+                            if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) || (bp == ui::BROWSE_SEARCH && my >= ui::TOP_H) {
+                                // 搜索「用户」主页视图打开时：滚动该用户作品网格，接近底部自动加载下一页
+                                if bp == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
+                                    let max_s = ui::search_home_work_max_scroll(cw, ch, self.author_works.len());
+                                    let before = self.search_user_home.as_ref().map(|h| h.scroll).unwrap_or(0.0);
+                                    let after = (before - d as f32 * 0.85).clamp(0.0, max_s);
+                                    if let Some(h) = self.search_user_home.as_mut() {
+                                        h.scroll = after;
+                                    }
+                                    if (after - before).abs() > 0.01 {
+                                        self.ui_dirty = true;
+                                    }
+                                    if max_s - after < 260.0 && self.author_works_has_more && !self.author_works_loading {
+                                        if let Some(sec) = self.search_user_home.as_ref().map(|h| h.sec_uid.clone()) {
+                                            let cur = self.author_works_cursor;
+                                            self.request_author_works_page(sec, cur, true);
+                                        }
+                                    }
+                                    continue;
+                                }
                                 // v1.0.72 U08：搜索「用户」页签滚动用户列表，接近底部自动加载下一页
                                 if bp == ui::BROWSE_SEARCH && self.search_tab == 2 {
-                                    let top = ui::search_users_top(cw, &self.search_chips);
-                                    let row_total = self.search_users.len() as f32 * ui::SEARCH_USER_ROW_H;
-                                    let max_s = (row_total - (ch - top).max(1.0) + 16.0).max(0.0);
+                                    let max_s = ui::search_users_max_scroll(cw, ch, &self.search_chips, self.search_users.len());
                                     let before = self.search_users_scroll;
                                     self.search_users_scroll = (self.search_users_scroll - d as f32 * 0.85).clamp(0.0, max_s);
                                     if (self.search_users_scroll - before).abs() > 0.01 {
@@ -20774,6 +21278,20 @@ unsafe fn submit_search(&mut self) {
                                     }
                                     if max_s - self.search_users_scroll < 260.0 && self.search_users_has_more && !self.search_users_loading {
                                         self.ensure_user_search(true);
+                                    }
+                                    continue;
+                                }
+                                // 搜索「直播」页签滚动直播卡片网格，接近底部自动加载下一页
+                                if bp == ui::BROWSE_SEARCH && self.search_tab == 3 {
+                                    let m = ui::search_live_metrics(cw, ch, &self.search_chips, self.search_live_videos.len());
+                                    let max_s = m.scroll_h;
+                                    let before = self.search_live_scroll;
+                                    self.search_live_scroll = (self.search_live_scroll - d as f32 * 0.85).clamp(0.0, max_s);
+                                    if (self.search_live_scroll - before).abs() > 0.01 {
+                                        self.ui_dirty = true;
+                                    }
+                                    if max_s - self.search_live_scroll < 260.0 && self.search_live_has_more && !self.search_live_loading {
+                                        self.ensure_live_search(true);
                                     }
                                     continue;
                                 }
@@ -22154,8 +22672,17 @@ unsafe fn submit_search(&mut self) {
                                 self.browse_detail = false;
                                 self.comments_open = false;
                                 self.suspend_for_browse();
+                                if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                                    self.pause_main_playback("search_detail_backarrow");
+                                }
                             } else if self.browse_page_kind() == ui::BROWSE_SEARCH {
-                                self.leave_search_page();
+                                if self.search_user_home.is_some() {
+                                    self.search_user_home = None;
+                                    self.search_home_profile_rx = None;
+                                    self.ui_dirty = true;
+                                } else {
+                                    self.leave_search_page();
+                                }
                             } else {
                                 self.nav_drawer_open = !self.nav_drawer_open;
                                 self.ui_dirty = true;
@@ -22199,9 +22726,18 @@ unsafe fn submit_search(&mut self) {
                                 self.browse_detail = false;
                                 self.comments_open = false;
                                 self.suspend_for_browse();
+                                if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                                    self.pause_main_playback("search_detail_back");
+                                }
                                 self.log_ctl("\"ev\":\"browse_back\"");
                             } else if self.browse_page_kind() == ui::BROWSE_SEARCH {
-                                self.leave_search_page();
+                                if self.search_user_home.is_some() {
+                                    self.search_user_home = None;
+                                    self.search_home_profile_rx = None;
+                                    self.ui_dirty = true;
+                                } else {
+                                    self.leave_search_page();
+                                }
                             }
                         }
                         ui::UiHit::BrowseCard(idx) => {
@@ -22279,9 +22815,13 @@ unsafe fn submit_search(&mut self) {
                             self.search_tab = t;
                             self.search_filter_open = false;
                             self.browse_scroll = 0.0;
-                            // 综合(0) 走 general 搜索；视频(1) 走视频搜索（按当前排序）；用户(2) 拉用户搜索。
+                            self.search_user_home = None;
+                            self.search_home_profile_rx = None;
+                            // 综合(0) 走 general 搜索；视频(1) 走视频搜索（按当前排序）；用户(2) 拉用户搜索；直播(3) 拉直播搜索。
                             if t == 2 {
                                 self.ensure_user_search(false);
+                            } else if t == 3 {
+                                self.ensure_live_search(false);
                             } else if t <= 1 {
                                 let kw = self.search_kw_last.trim().to_string();
                                 if !kw.is_empty() {
@@ -22299,15 +22839,60 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"search_tab\",\"tab\":{}", t));
                         }
-                        // v1.0.72 U08：点击用户搜索结果 → 在右侧「TA 的作品」打开该用户主页
+                        // v1.0.72 U08：点击用户搜索结果 → 在搜索页内打开完整用户主页（头像/资料/作品网格）
                         ui::UiHit::SearchUser(i) => {
                             if let Some(u) = self.search_users.get(i).cloned() {
-                                if u.nickname.is_empty() || (u.sec_uid.is_empty() && u.uid.is_empty()) {
+                                if u.nickname.is_empty() || u.sec_uid.is_empty() {
                                     self.toast_msg("该用户缺少主页信息");
                                 } else {
                                     self.log_ctl(&format!("\"ev\":\"search_user_click\",\"idx\":{}", i));
-                                    self.open_profile_user(u.sec_uid.clone(), u.uid.clone(), u.nickname.clone());
+                                    self.open_search_user_home(u);
                                 }
+                            }
+                        }
+                        ui::UiHit::SearchLiveCard(i) => {
+                            if let Some(item) = self.search_live_videos.get(i).cloned() {
+                                let rid = item.live_room_id.trim().to_string();
+                                if rid.is_empty() {
+                                    self.toast_msg("直播间信息不完整");
+                                } else {
+                                    let nickname = if item.author.is_empty() { "主播".to_string() } else { item.author.clone() };
+                                    let avatar = item.author_avatar.clone();
+                                    self.plaza_preview = None;
+                                    self.log_ctl(&format!("\"ev\":\"search_live_card\",\"idx\":{},\"room_len\":{}", i, rid.len()));
+                                    let has_stream = !item.default_play_url.is_empty();
+                                    self.enter_live_room(usize::MAX, rid, nickname, avatar, if has_stream { Some(item) } else { None });
+                                    // 退出搜索直播间回到搜索直播列表，不自动恢复后台推荐流声音
+                                    if let Some(ret) = self.live_return.as_mut() {
+                                        ret.restore_prev = false;
+                                        ret.prev_current = None;
+                                    }
+                                    self.ui_dirty = true;
+                                }
+                            }
+                        }
+                        ui::UiHit::SearchLiveRetry => {
+                            self.search_live_error = None;
+                            self.search_live_for.clear();
+                            self.ensure_live_search(false);
+                        }
+                        ui::UiHit::SearchHomeBack => {
+                            self.search_user_home = None;
+                            self.search_home_profile_rx = None;
+                            self.ui_dirty = true;
+                            self.log_ctl("\"ev\":\"search_home_back\"");
+                        }
+                        ui::UiHit::SearchHomeRetry => {
+                            if let Some(sec) = self.search_user_home.as_ref().map(|h| h.sec_uid.clone()) {
+                                self.author_works_loading = false;
+                                self.author_works_rx = None;
+                                self.request_author_works_page(sec, 0, false);
+                                self.ui_dirty = true;
+                            }
+                        }
+                        ui::UiHit::SearchHomeWork(i) => {
+                            if self.search_user_home.is_some() && i < self.author_works_items.len() {
+                                self.play_author_work(i);
                             }
                         }
                         ui::UiHit::BrowseCols(single) => {
@@ -22998,6 +23583,8 @@ unsafe fn submit_search(&mut self) {
     unsafe fn tick_anims(&mut self) {
         self.poll_actions();
         self.poll_user_search();
+        self.poll_live_search();
+        self.poll_search_home_profile();
         self.poll_mix();
         let now = Instant::now();
         let (cw, ch) = self.logical_size();
@@ -23761,6 +24348,39 @@ unsafe fn submit_search(&mut self) {
                 verify: u.verify.as_str(),
             })
             .collect();
+        let search_live_ui_owned: Vec<ui::SearchLiveUi> = self
+            .search_live_videos
+            .iter()
+            .map(|v| ui::SearchLiveUi {
+                title: v.desc.as_str(),
+                author: v.author.as_str(),
+                avatar: v.author_avatar.as_str(),
+                cover: v.cover.as_str(),
+                online: v.live_online,
+            })
+            .collect();
+        let search_home_ui_owned: Option<ui::SearchHomeUi> = self.search_user_home.as_ref().map(|h| {
+            let fans = if h.fans > 0 { h.fans } else { self.author_info_fans };
+            let likes = if h.likes > 0 { h.likes } else { self.author_info_likes };
+            ui::SearchHomeUi {
+                nickname: h.nickname.as_str(),
+                avatar: h.avatar.as_str(),
+                unique_id: h.unique_id.as_str(),
+                signature: h.signature.as_str(),
+                verify: h.verify.as_str(),
+                ip_location: h.ip_location.as_str(),
+                fans,
+                following: h.following,
+                likes,
+                aweme_count: h.aweme_count,
+                profile_loading: h.profile_loading,
+                works: self.author_works.as_slice(),
+                works_loading: self.author_works_loading,
+                works_has_more: self.author_works_has_more,
+                works_error: self.author_works_error.as_deref(),
+                scroll: h.scroll,
+            }
+        });
         // v1.0.87 U12：作者主页子页签数据（仅在右侧作者页签打开时构建，避免无谓分配）。
         // P1-3：comment_tab==2 为「相关推荐」，与作者页共享面板布局。
         let author_panel_open = self.comments_open && (self.comment_tab == 1 || self.comment_tab == 2);
@@ -24517,6 +25137,12 @@ unsafe fn submit_search(&mut self) {
             search_users_error: self.search_users_error.as_deref(),
             search_users_has_more: self.search_users_has_more,
             search_users_scroll: self.search_users_scroll,
+            search_live: &search_live_ui_owned,
+            search_live_loading: self.search_live_loading,
+            search_live_has_more: self.search_live_has_more,
+            search_live_error: self.search_live_error.as_deref(),
+            search_live_scroll: self.search_live_scroll,
+            search_home: search_home_ui_owned,
             mix_panel_open: self.mix.as_ref().map(|m| m.open).unwrap_or(false),
             mix_items: &mix_items_ui_owned,
             mix_loading: self.mix.as_ref().map(|m| m.loading).unwrap_or(false),
@@ -28869,6 +29495,17 @@ pub fn cmd_shell(
         search_users_for: String::new(),
         search_users_error: None,
         search_users_scroll: 0.0,
+        search_live_videos: Vec::new(),
+        search_live_loading: false,
+        search_live_has_more: false,
+        search_live_error: None,
+        search_live_scroll: 0.0,
+        search_live_offset: 0,
+        search_live_for: String::new(),
+        search_live_sid: String::new(),
+        search_live_rx: None,
+        search_user_home: None,
+        search_home_profile_rx: None,
         mix: None,
             comment_kw_for: None,
             comment_emoji_open: false,
