@@ -32,7 +32,8 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, RegisterClassW, SetWindowPos, CS_HREDRAW,
-    CS_VREDRAW, HMENU, HWND_TOP, SWP_NOACTIVATE, SWP_NOZORDER, SWP_SHOWWINDOW, WINDOW_EX_STYLE,
+    CS_VREDRAW, HMENU, HWND_TOP, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+    SWP_SHOWWINDOW, WINDOW_EX_STYLE,
     WNDCLASSW, WS_CHILD, WS_CLIPCHILDREN, WS_VISIBLE,
 };
 
@@ -1850,6 +1851,8 @@ pub struct GuardPageFetch {
     poll_inflight: bool,
     last_poll: Instant,
     last_used: Instant,
+    /// 完全空闲且页面已就绪热身时被挂起可见渲染（SetIsVisible(false)）；任何请求/验证前立即恢复。
+    idle_suspended: bool,
     url: String,
     req_method: String,
     req_ct: String,
@@ -1962,6 +1965,7 @@ impl GuardPageFetch {
             poll_inflight: false,
             last_poll: Instant::now() - Duration::from_millis(500),
             last_used: Instant::now(),
+            idle_suspended: false,
             url,
             req_method: "GET".into(),
             req_ct: String::new(),
@@ -1994,6 +1998,52 @@ impl GuardPageFetch {
         self.armed = false;
         self.fetch_started = false;
         self.fetch_started_at = None;
+    }
+
+    /// 空闲隐藏页降低 Chromium 合成/排版开销：
+    /// - suspend=true：仅应在 `is_ready() && is_idle()` 时调用，隐藏 WebView2 可见性并隐藏宿主窗口。
+    /// - suspend=false：在 `begin_request` / `show_verify` 前自动恢复宿主与 WebView2 可见性，
+    ///   保证签名 SDK 请求期间拥有与原先完全一致的 rAF / 定时器 / 页面可见性环境。
+    pub fn set_idle_suspended(&mut self, on: bool) {
+        if self.idle_suspended == on || self.host.0.is_null() {
+            return;
+        }
+        let Some(wv) = self.webview.as_ref() else { return };
+        if on {
+            if let Err(e) = wv.set_visible(false) {
+                crate::logln!("[reply-page] suspend idle visibility failed: {}", e);
+                return;
+            }
+            unsafe {
+                let _ = SetWindowPos(
+                    self.host,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_HIDEWINDOW,
+                );
+            }
+            self.idle_suspended = true;
+        } else {
+            unsafe {
+                let _ = SetWindowPos(
+                    self.host,
+                    HWND_TOP,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW,
+                );
+            }
+            if let Err(e) = wv.set_visible(true) {
+                crate::logln!("[reply-page] resume idle visibility failed: {}", e);
+                return;
+            }
+            self.idle_suspended = false;
+        }
     }
 
     pub fn is_ready(&self) -> bool {
@@ -2054,6 +2104,7 @@ impl GuardPageFetch {
         if self.host.0.is_null() {
             return;
         }
+        self.set_idle_suspended(false);
         let (px, py, pw, ph) = physical_rect(rect, scale);
         unsafe {
             let _ = SetWindowPos(
@@ -2090,12 +2141,17 @@ impl GuardPageFetch {
                 SWP_NOACTIVATE | SWP_NOZORDER | SWP_SHOWWINDOW,
             );
         }
+        self.idle_suspended = false;
+        if self.is_idle() {
+            self.set_idle_suspended(true);
+        }
         crate::logln!("[follow-verify] official page hidden again");
     }
 
     /// 在完整官方首页里调用抖音自带的 passport 二次验证调度器，
     /// decision 为网关返回的 x-tt-verify-passport-decision 原文。
     pub fn start_passport_verify(&mut self, decision: &str) -> Result<(), String> {
+        self.set_idle_suspended(false);
         let Some(wv) = self.webview.as_ref() else {
             return Err("official page gone".into());
         };
@@ -2172,6 +2228,7 @@ impl GuardPageFetch {
     }
 
     fn begin_request(&mut self, url: String, method: &str, ct: &str, body: &str, kind: PageReqKind, tries: u32, retry_biz: bool) -> Result<(), String> {
+        self.set_idle_suspended(false);
         if self.webview.is_none() {
             return Err("reply page closed".into());
         }
@@ -2206,6 +2263,7 @@ impl GuardPageFetch {
     }
 
     fn launch_fetch(&mut self) -> Result<(), String> {
+        self.set_idle_suspended(false);
         let js = match &self.req_kind {
             PageReqKind::Fetch | PageReqKind::Write => PAGE_FETCH_START_JS
                 .replace("__RUSTDY_URL__", &serde_json::to_string(&self.url).unwrap_or_else(|_| "\"\"".into()))

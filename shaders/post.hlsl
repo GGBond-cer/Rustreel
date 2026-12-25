@@ -2,6 +2,7 @@
 // Compiled twice:
 //   fxc /T ps_5_0 /E blur_ps /Fo blur_ps.cso post.hlsl
 //   fxc /T ps_5_0 /E blit_ps /Fo blit_ps.cso post.hlsl
+//   overlay2_ps is compiled once at runtime via D3DCompiler_47.dll (no fxc required).
 
 cbuffer PostParams : register(b0)
 {
@@ -9,6 +10,7 @@ cbuffer PostParams : register(b0)
 };
 
 Texture2D<float4> tex : register(t0);
+Texture2D<float4> tex_dyn : register(t1);
 SamplerState       samp : register(s0);
 
 struct VSOut
@@ -16,6 +18,17 @@ struct VSOut
     float4 pos : SV_POSITION;
     float2 uv  : TEXCOORD0;
 };
+
+// Two premultiplied-alpha UI layers (static on t0, dynamic on t1) over back buffer in one pass.
+// Result Cs = d + s*(1-d.a), As = d.a + s.a*(1-d.a); with blend (ONE, INV_SRC_ALPHA):
+// Cs + D*(1-As) = d + s*(1-d.a) + D*(1-d.a)*(1-s.a), identical to static->dynamic two draws.
+float4 overlay2_ps(VSOut i) : SV_Target
+{
+    float4 s = tex.Sample(samp, i.uv);
+    float4 d = tex_dyn.Sample(samp, i.uv);
+    float inv_da = 1.0 - d.a;
+    return float4(d.rgb + s.rgb * inv_da, d.a + s.a * inv_da);
+}
 
 float4 blur_ps(VSOut i) : SV_Target
 {

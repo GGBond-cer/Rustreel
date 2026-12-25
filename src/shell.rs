@@ -4227,6 +4227,22 @@ struct LiveChatLine {
 }
 
 /// D19：直播间全宽沉浸页状态（弹幕 WS 子线程 + 在线观众榜单 + 输入/面板）。
+const LIVE_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+
+/// 非 Esc 的 Ctrl/Alt 组合键不触发业务快捷键（例如 Ctrl+W / Ctrl+S 不应切房间或暂停）。
+fn hotkey_swallowed_by_modifiers(vk: u32, ctrl: bool, alt: bool) -> bool {
+    vk != render::VK_ESCAPE && (ctrl || alt)
+}
+
+#[test]
+fn hotkey_modifier_guard_unit() {
+    assert!(hotkey_swallowed_by_modifiers(0x57, true, false)); // Ctrl+W
+    assert!(hotkey_swallowed_by_modifiers(0x53, true, false)); // Ctrl+S
+    assert!(hotkey_swallowed_by_modifiers(0x48, false, true)); // Alt+H
+    assert!(!hotkey_swallowed_by_modifiers(0x57, false, false)); // plain W
+    assert!(!hotkey_swallowed_by_modifiers(render::VK_ESCAPE, true, false)); // Esc still handled
+}
+
 struct LiveRoomState {
     /// 在 follow_live / follow_live_items 中的序号
     idx: usize,
@@ -4264,6 +4280,9 @@ struct LiveRoomState {
     /// v1.0.85 U07e：直播间分享面板二维码（与视频分享面板同款本地 QR）
     share_qr: Option<crate::qr::QrCode>,
     connected: bool,
+    /// 直播间高频弹幕/进场事件合并到最多 10Hz 刷新一次 UI，避免每条消息重建整张静态层。
+    ui_dirty_pending: bool,
+    ui_last_flush: Instant,
     events_rx: Option<Receiver<Result<crate::live::LiveEvent, String>>>,
     ttwid_rx: Option<Receiver<Result<String, String>>>,
     room_rx: Option<Receiver<Result<Value, String>>>,
@@ -4303,6 +4322,8 @@ impl LiveRoomState {
             share_open: false,
             share_qr: None,
             connected: false,
+            ui_dirty_pending: false,
+            ui_last_flush: Instant::now() - Duration::from_millis(200),
             events_rx: None,
             ttwid_rx: None,
             room_rx: None,
@@ -7402,6 +7423,9 @@ fn request_feed_more(&mut self, force: bool) {
         if idx >= self.videos.len() {
             return;
         }
+        if let Some(rr) = self.rend.as_mut() {
+            rr.invalidate_bg();
+        }
         if self.current != Some(idx) {
             self.history_leave_current();
         }
@@ -8227,7 +8251,7 @@ fn request_feed_more(&mut self, force: bool) {
                         .pref_ready
                         .iter()
                         .any(|r| r.idx == resp.idx && r.aweme_id == resp.aweme_id);
-                    if is_desired && self.pending_switch.is_none() && !already {
+                    if is_desired && self.pending_switch.is_none() && !already && !self.paused {
                         let depth = cur.map(|c| resp.idx.saturating_sub(c)).unwrap_or(0);
                         crate::logln!(
                             "[prefetch] ready idx={} aweme_id={} depth={} ms={:.0}{}",
@@ -9909,6 +9933,10 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     unsafe fn preload_next(&mut self, idx: usize) {
+        // 暂停时不新建邻片预取会话，避免后台多开 D3D11VA 解码池推高暂停显存。
+        if self.paused {
+            return;
+        }
         // M9: bidirectional prefetch — keep the previous entry warm as well as the next one so
         // scrolling back (上滑回拨) is a prefetch hit instead of a fresh ~400-600 ms open. Two
         // slots: slot 0 = next (idx+1), slot 1 = previous (idx-1). Each prefetch job only opens
@@ -11604,6 +11632,12 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     fn poll_reply_page_fetch(&mut self) {
+        // 空闲且已加载热身的隐藏官方页挂起可见性（Chromium 不再持续排版/合成）；
+        // 任何请求/验证在飞时 is_idle()=false，立即恢复完整可见环境。
+        if let Some(pf) = self.reply_page_fetch.as_mut() {
+            let suspend = pf.is_ready() && pf.is_idle() && self.follow_verify.is_none();
+            pf.set_idle_suspended(suspend);
+        }
         if self.follow_verify.is_some() {
             self.poll_follow_verify();
             return;
@@ -11659,11 +11693,17 @@ fn request_feed_more(&mut self, force: bool) {
                 }
                 return;
             }
-            if self.reply_page_fetch.as_ref().map(|pf| pf.idle_for() >= Duration::from_secs(120)).unwrap_or(false) {
+            // 空闲保留从 120s 缩短到默认 20s：兼顾连续点赞/评论的热页秒发与及时释放整套 WebView2 进程。
+            let idle_secs = std::env::var("RUSTDY_PF_IDLE_SECS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|s| *s >= 5)
+                .unwrap_or(20);
+            if self.reply_page_fetch.as_ref().map(|pf| pf.idle_for() >= Duration::from_secs(idle_secs)).unwrap_or(false) {
                 if let Some(mut old) = self.reply_page_fetch.take() {
                     old.destroy();
                 }
-                crate::logln!("[reply-page] warm official page closed after 120s idle");
+                crate::logln!("[reply-page] idle official page closed after {}s idle (mem released)", idle_secs);
             }
             return;
         }
@@ -12631,6 +12671,9 @@ fn request_feed_more(&mut self, force: bool) {
         }
         set_paused_audio(&self.audio, true);
         self.paused = true;
+        if let Some(rr) = self.rend.as_mut() {
+            rr.trim();
+        }
         self.last_master = None;
         if was_playing || had_pending {
             self.ui_dirty = true;
@@ -15575,8 +15618,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.ui_dirty = true;
         }
 
-        // 3) 空闲时预热一次隐藏官方页，首次点赞即可秒发热页（120s 无写任务后仍按原逻辑关闭释放内存）。
-        if self.page_free_for_new_job()
+        // 3) 默认关闭空闲预热：避免启动/登录后无写操作就拉起整套 WebView2 子进程并驻留大量内存。
+        //    首次点赞/评论/收藏/IM 等真实需求触发时再按需创建；排障可设 RUSTDY_WRITE_PREWARM=1 恢复预热。
+        let prewarm_opt_in = std::env::var("RUSTDY_WRITE_PREWARM").map(|v| v.trim() == "1").unwrap_or(false);
+        if prewarm_opt_in
+            && self.page_free_for_new_job()
             && self.write_sched.is_empty()
             && !self.write_prewarm_done
             && Instant::now() >= self.write_prewarm_not_before
@@ -17228,6 +17274,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     unsafe fn poll_live_room(&mut self) {
+        // 高频弹幕/进场 UI 脏标记按固定频率（默认 10Hz）合并冲洗；放在入口确保 events 为空时也会按时刷新。
+        let now = Instant::now();
+        if let Some(l) = self.live_room.as_mut() {
+            if l.ui_dirty_pending && now.duration_since(l.ui_last_flush) >= LIVE_UI_FLUSH_INTERVAL {
+                l.ui_dirty_pending = false;
+                l.ui_last_flush = now;
+                self.ui_dirty = true;
+            }
+        }
         // 1) 房间详情 reflow（按需）
         let room_res = self
             .live_room
@@ -17511,7 +17566,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             crate::logln!("[live] chats+{} total={}", chat_n, self.live_room.as_ref().map(|l| l.chats.len()).unwrap_or(0));
         }
         if dirty {
-            self.ui_dirty = true;
+            if let Some(l) = self.live_room.as_mut() {
+                l.ui_dirty_pending = true;
+            }
         }
     }
 
@@ -19079,6 +19136,12 @@ unsafe fn submit_search(&mut self) {
                 }
                 continue;
             }
+            if self.login_ui.modal {
+                if k == render::VK_ESCAPE {
+                    self.close_login_modal();
+                }
+                continue;
+            }
             if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_search_focus {
                 if let Some(changed) = clipboard_edit_key(&mut self.im_search, &mut self.im_search_sel_all, k, ctrl && !ev.alt, 40) {
                     if changed {
@@ -19357,17 +19420,17 @@ unsafe fn submit_search(&mut self) {
             if self.live_room.as_ref().map(|l| l.input_focus).unwrap_or(false) {
                 let mut submit = false;
                 let mut changed = false;
-                let mut handled = false;
                 if let Some(lr) = self.live_room.as_mut() {
                     if let Some(c) = clipboard_edit_key(&mut lr.input, &mut lr.input_sel_all, k, ctrl && !ev.alt, 60) {
-                        handled = true;
-                        changed = c;
+                        if c {
+                            changed = true;
+                        }
                     } else {
-                        handled = true;
                         match k {
                             render::VK_ESCAPE => {
+                                // 与其它输入框一致：Esc 仅失焦并保留草稿，不再清空已输入文本。
                                 lr.input_focus = false;
-                                lr.input.clear();
+                                lr.input_sel_all = false;
                                 changed = true;
                             }
                             0x0D => submit = true,
@@ -19380,7 +19443,7 @@ unsafe fn submit_search(&mut self) {
                                 }
                                 changed = true;
                             }
-                            _ => handled = false,
+                            _ => {}
                         }
                     }
                 }
@@ -19390,20 +19453,30 @@ unsafe fn submit_search(&mut self) {
                 if changed {
                     self.ui_dirty = true;
                 }
-                if handled || submit {
-                    continue;
-                }
-            }
-            if self.login_ui.modal {
-                if k == render::VK_ESCAPE {
-                    self.close_login_modal();
-                }
+                // 输入态吞掉全部 WM_KEYDOWN（字符由 WM_CHAR 分支插入），杜绝 w/s/h/y/↑↓ 穿透切房间/全屏/折叠面板。
                 continue;
             }
             // D19：直播间键盘（Esc 关分享/退出全屏/退出；F11/H 全屏；Y 同网页全屏按钮折叠侧栏；↑↓/W S 切换直播间）
             if self.live_room.is_some() {
+                if hotkey_swallowed_by_modifiers(k, ctrl, ev.alt) {
+                    continue;
+                }
                 match k {
                     render::VK_ESCAPE => {
+                        if self.live_quality_menu_open {
+                            self.live_quality_menu_open = false;
+                            self.ui_dirty = true;
+                            continue;
+                        }
+                        if self.report_open {
+                            self.report_open = false;
+                            self.ui_dirty = true;
+                            continue;
+                        }
+                        if self.context_menu.is_some() {
+                            self.close_context_menu();
+                            continue;
+                        }
                         let share = self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false);
                         if share {
                             if let Some(lr) = self.live_room.as_mut() {
@@ -19435,8 +19508,21 @@ unsafe fn submit_search(&mut self) {
             }
             // P0：关注页站内播放流键盘（Esc 退出全屏/退出关注页；↑↓ 切条；空格暂停；←→ 快进退；M 静音）
             if self.follow_page.open {
+                if hotkey_swallowed_by_modifiers(k, ctrl, ev.alt) {
+                    continue;
+                }
                 if k == render::VK_ESCAPE {
-                    if self.follow_page.theater {
+                    if self.report_open {
+                        self.report_open = false;
+                        self.ui_dirty = true;
+                    } else if self.context_menu.is_some() {
+                        self.close_context_menu();
+                    } else if self.share_open {
+                        self.close_share_panel();
+                    } else if self.quality_menu_open {
+                        self.quality_menu_open = false;
+                        self.ui_dirty = true;
+                    } else if self.follow_page.theater {
                         self.follow_page.theater = false;
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"follow_theater\",\"on\":false");
@@ -19475,7 +19561,17 @@ unsafe fn submit_search(&mut self) {
             //   Esc 优先关闭评论抽屉，其次返回上一页。
             if self.browse_page_visible() != ui::BROWSE_NONE || self.browse_detail {
                 if k == render::VK_ESCAPE {
-                    if self.search_drawer_open {
+                    if self.context_menu.is_some() {
+                        self.close_context_menu();
+                    } else if self.share_open {
+                        self.close_share_panel();
+                    } else if self.report_open {
+                        self.report_open = false;
+                        self.ui_dirty = true;
+                    } else if self.quality_menu_open {
+                        self.quality_menu_open = false;
+                        self.ui_dirty = true;
+                    } else if self.search_drawer_open {
                         self.close_search_drawer();
                     } else if self.comments_open {
                         self.clear_comment_selection();
@@ -19501,15 +19597,17 @@ unsafe fn submit_search(&mut self) {
                     self.open_author_profile();
                     continue;
                 }
+                // 详情页键盘与鼠标滚轮对齐：除基础播放键外，同步放开 ↑↓ / W / S / PgUp / PgDn 切换上下条。
                 let detail_keys = matches!(
                     k,
-                    render::VK_SPACE | render::VK_LEFT | render::VK_RIGHT | 0x5A | 0x58 | 0x43 | 0x47 | 0x42 | 0x4A | 0x4B | 0x4D | 0xBB | 0x6B | 0xBD | 0x6D
+                    render::VK_SPACE | render::VK_LEFT | render::VK_RIGHT | render::VK_UP | render::VK_DOWN | 0x21 | 0x22 | 0x57 | 0x53
+                        | 0x5A | 0x58 | 0x43 | 0x47 | 0x42 | 0x4A | 0x4B | 0x4D | 0xBB | 0x6B | 0xBD | 0x6D
                 );
-                if !(self.browse_detail && detail_keys) {
+                if !(self.browse_detail && detail_keys) || hotkey_swallowed_by_modifiers(k, ctrl, ev.alt) {
                     continue;
                 }
             }
-            if ctrl {
+            if ctrl || ev.alt {
                 continue;
             }
             // WASD 导航（仅在非输入态生效：上方搜索框/评论/弹幕输入分支均已 continue）：
@@ -19633,6 +19731,9 @@ unsafe fn submit_search(&mut self) {
                         self.log_ctl("\"ev\":\"report_close\"");
                     } else if self.context_menu.is_some() {
                         self.close_context_menu();
+                    } else if self.quality_menu_open {
+                        self.quality_menu_open = false;
+                        self.ui_dirty = true;
                     } else if self.share_open {
                         self.close_share_panel();
                     } else if self.mine.open {
@@ -19657,9 +19758,6 @@ unsafe fn submit_search(&mut self) {
                         self.comment_input_focus = false;
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"comments\",\"open\":false");
-                    } else if self.quality_menu_open {
-                        self.quality_menu_open = false;
-                        self.ui_dirty = true;
                     } else if self.web_full {
                         self.toggle_web_full();
                     } else if self.mini {
@@ -22213,6 +22311,17 @@ unsafe fn submit_search(&mut self) {
             return;
         }
         self.paused = !self.paused;
+        if self.paused {
+            // 暂停期间不保留邻片预取会话/预解帧（2 路 D3D11VA 解码池+帧缓冲是暂停显存大头）；
+            // 当前视频会话、解码队列与音频位置保持不动，恢复播放依旧原地秒续。
+            self.clear_pref_ready();
+            self.pref_inflight = [None, None];
+            self.pref_started = [None, None];
+            self.pref_wait_by = None;
+            if let Some(rr) = self.rend.as_mut() {
+                rr.trim();
+            }
+        }
         if !self.paused {
             // D17+：图文页恢复播放时重新计时自动连播，避免暂停期间超时导致一恢复就立刻切图。
             if let Some(iv) = self.image_view.as_mut() {
@@ -22235,6 +22344,9 @@ unsafe fn submit_search(&mut self) {
         // P2-2: pending seek snapshot — progress bar/time stay at the target until
         // the first post-seek frame actually reaches it.
         self.seek_snapshot = Some(crate::telemetry::SeekSnapshot::new(t));
+        if let Some(rr) = self.rend.as_mut() {
+            rr.invalidate_bg();
+        }
         crate::logln!(
             "[seek] snapshot begin target={:.2}s display_pos={:.2}s",
             t,

@@ -8724,7 +8724,6 @@ impl Ui {
             || model.pick_active
             || model.browse_page != BROWSE_NONE
             || model.follow_page.open
-            || model.live_room.open
             || model.search_drawer_open
             || model.browse_detail
             || model.browse_loading

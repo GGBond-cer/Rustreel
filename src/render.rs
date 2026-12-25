@@ -2,7 +2,7 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
-use windows::core::{w, Interface, PCWSTR};
+use windows::core::{w, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -18,7 +18,7 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_SWAP_EFFECT_FLIP_DISCARD, DXGI_USAGE_RENDER_TARGET_OUTPUT,
 };
 use windows::Win32::System::Threading::WaitForSingleObject;
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryA};
 use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_CAPTION_COLOR, DWMWA_TEXT_COLOR,
     DWMWA_USE_IMMERSIVE_DARK_MODE, DWMWA_WINDOW_CORNER_PREFERENCE,
@@ -36,6 +36,143 @@ const BLIT_PS_CSO: &[u8] = include_bytes!("../shaders/blit_ps.cso");
 // v1.0.87 缩放清晰度：合成插帧前景 RGBA bicubic 16-tap（与真实帧统一，消除静态呼吸）。
 const BLIT_BICUBIC_PS_CSO: &[u8] = include_bytes!("../shaders/blit_bicubic_ps.cso");
 const OVERLAY_PS_CSO: &[u8] = include_bytes!("../shaders/overlay_ps.cso");
+
+// ---- Single-pass two-texture premultiplied UI overlay shader (runtime compiled once) ----
+type D3dCompileFn = unsafe extern "system" fn(
+    *const c_void,
+    usize,
+    *const std::ffi::c_char,
+    *const c_void,
+    *mut c_void,
+    *const std::ffi::c_char,
+    *const std::ffi::c_char,
+    u32,
+    u32,
+    *mut *mut D3dBlob,
+    *mut *mut D3dBlob,
+) -> windows::core::HRESULT;
+
+#[repr(C)]
+struct D3dBlob {
+    vtbl: *const D3dBlobVtbl,
+}
+
+#[repr(C)]
+struct D3dBlobVtbl {
+    qi: usize,
+    add_ref: usize,
+    release: unsafe extern "system" fn(*mut D3dBlob) -> u32,
+    get_buffer_pointer: unsafe extern "system" fn(*mut D3dBlob) -> *mut c_void,
+    get_buffer_size: unsafe extern "system" fn(*mut D3dBlob) -> usize,
+}
+
+unsafe fn release_blob(b: *mut D3dBlob) {
+    if !b.is_null() {
+        let vt = (*b).vtbl;
+        if !vt.is_null() {
+            ((*vt).release)(b);
+        }
+    }
+}
+
+/// Compile `overlay2_ps` from shaders/post.hlsl once at Renderer creation via system D3DCompiler_47.dll.
+/// Returns None on any failure so callers fall back to the original two-pass `ps_overlay` path.
+unsafe fn compile_overlay2_ps(device: &ID3D11Device) -> Option<ID3D11PixelShader> {
+    let hmod = LoadLibraryA(PCSTR(b"d3dcompiler_47.dll\0".as_ptr())).ok()?;
+    let far = GetProcAddress(hmod, PCSTR(b"D3DCompile\0".as_ptr()))?;
+    let compile: D3dCompileFn = std::mem::transmute(far);
+    let src = include_bytes!("../shaders/post.hlsl");
+    let mut code: *mut D3dBlob = std::ptr::null_mut();
+    let mut errs: *mut D3dBlob = std::ptr::null_mut();
+    let hr = compile(
+        src.as_ptr() as *const c_void,
+        src.len(),
+        std::ptr::null(),
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        b"overlay2_ps\0".as_ptr() as *const std::ffi::c_char,
+        b"ps_5_0\0".as_ptr() as *const std::ffi::c_char,
+        0,
+        0,
+        &mut code,
+        &mut errs,
+    );
+    if !hr.is_ok() || code.is_null() {
+        release_blob(code);
+        release_blob(errs);
+        crate::logln!("[render] overlay2_ps compile skipped (hr=0x{:08x}), fallback to 2-pass", hr.0 as u32);
+        return None;
+    }
+    release_blob(errs);
+    let vt = (*code).vtbl;
+    let ptr = ((*vt).get_buffer_pointer)(code) as *const u8;
+    let size = ((*vt).get_buffer_size)(code);
+    let mut pso_opt: Option<ID3D11PixelShader> = None;
+    let res = if ptr.is_null() || size == 0 {
+        Err(windows::core::Error::from(windows::core::HRESULT(-1)))
+    } else {
+        let bytes = std::slice::from_raw_parts(ptr, size);
+        device.CreatePixelShader(bytes, None, Some(&mut pso_opt))
+    };
+    release_blob(code);
+    match res {
+        Ok(()) => pso_opt,
+        Err(e) => {
+            crate::logln!("[render] CreatePixelShader(overlay2) failed: {}, fallback to 2-pass", e);
+            None
+        }
+    }
+}
+
+/// Premultiplied two-layer formula equivalence check used by unit tests to guard shader math.
+#[cfg(test)]
+fn overlay_two_layers_premul(s: [f32; 4], d: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
+    let inv_da = 1.0 - d[3];
+    let cs = [
+        d[0] + s[0] * inv_da,
+        d[1] + s[1] * inv_da,
+        d[2] + s[2] * inv_da,
+        d[3] + s[3] * inv_da,
+    ];
+    let inv_a = 1.0 - cs[3];
+    [
+        cs[0] + dst[0] * inv_a,
+        cs[1] + dst[1] * inv_a,
+        cs[2] + dst[2] * inv_a,
+        cs[3] + dst[3] * inv_a,
+    ]
+}
+
+#[cfg(test)]
+fn overlay_two_draws_premul(s: [f32; 4], d: [f32; 4], mut dst: [f32; 4]) -> [f32; 4] {
+    for (ch, sc) in dst.iter_mut().zip(s.iter()) {
+        *ch = *sc + *ch * (1.0 - s[3]);
+    }
+    for (ch, dc) in dst.iter_mut().zip(d.iter()) {
+        *ch = *dc + *ch * (1.0 - d[3]);
+    }
+    dst
+}
+
+#[test]
+fn overlay_single_pass_matches_two_pass_math() {
+    for &(sa, da) in &[(0.0f32, 0.0f32), (0.25, 0.75), (0.9, 0.1), (1.0, 1.0), (0.5, 0.5)] {
+        let s = [0.6 * sa, 0.3 * sa, 0.1 * sa, sa];
+        let d = [0.2 * da, 0.8 * da, 0.4 * da, da];
+        let dst = [0.15f32, 0.25, 0.35, 1.0];
+        let a = overlay_two_layers_premul(s, d, dst);
+        let b = overlay_two_draws_premul(s, d, dst);
+        for (x, y) in a.iter().zip(b.iter()) {
+            assert!((x - y).abs() < 1e-6, "single-pass mismatch: {:?} vs {:?}", a, b);
+        }
+    }
+}
+
+struct Nv12Views {
+    srv_y: ID3D11ShaderResourceView,
+    srv_uv: ID3D11ShaderResourceView,
+    is_p010: bool,
+}
 // AMD FidelityFX CAS (standalone MIT header) final output pass.
 const CAS_AMD_PS_CSO: &[u8] = include_bytes!("../shaders/cas_amd_ps.cso");
 // v1.0.79 deband（f3kdb 系）去色带 pass，置于 CAS 之前。
@@ -1228,6 +1365,7 @@ pub struct Renderer {
     ps_blit: ID3D11PixelShader,
     ps_blit_bicubic: ID3D11PixelShader,
     ps_overlay: ID3D11PixelShader,
+    ps_overlay2: Option<ID3D11PixelShader>,
     /// P1-2：关注流直播预览中心 9:16 裁切用（开启 Scissor 的 RasterizerState）。
     raster_scissor: ID3D11RasterizerState,
     /// AMD CAS post-pass scratch copy of the video foreground region (same format/size as back buffer).
@@ -1251,6 +1389,10 @@ pub struct Renderer {
     bg_b_tex: Option<ID3D11Texture2D>,
     bg_b_srv: Option<ID3D11ShaderResourceView>,
     bg_b_rtv: Option<ID3D11RenderTargetView>,
+    /// Blurred ambient background cache: recomputed at most every 100ms (10Hz) and invalidated
+    /// on scene switch / resize / texture recreation, avoiding 3 redundant GPU passes per video frame.
+    bg_valid: bool,
+    bg_last_update: std::time::Instant,
     fb_copy: Option<ID3D11Texture2D>,
     pub cw: u32,
     pub ch: u32,
@@ -1492,7 +1634,7 @@ impl Renderer {
 
         Ok(Renderer {
             nowait_skipped: 0,
-            device,
+            device: device.clone(),
             ctx,
             swap,
             latency_wait,
@@ -1522,6 +1664,7 @@ impl Renderer {
             ps_blit,
             ps_blit_bicubic,
             ps_overlay,
+            ps_overlay2: compile_overlay2_ps(&device),
             raster_scissor,
             cas_copy: None,
             cas_copy_srv: None,
@@ -1539,6 +1682,8 @@ impl Renderer {
             bg_b_tex: None,
             bg_b_srv: None,
             bg_b_rtv: None,
+            bg_valid: false,
+            bg_last_update: std::time::Instant::now(),
             fb_copy: None,
             cw: w,
             ch: h,
@@ -1601,6 +1746,7 @@ impl Renderer {
 
 
     pub unsafe fn resize(&mut self, w: u32, h: u32) {
+        self.bg_valid = false;
         if w == 0 || h == 0 || (w == self.cw && h == self.ch) {
             return;
         }
@@ -2063,15 +2209,22 @@ impl Renderer {
         self.ctx.RSSetViewports(Some(&[vp]));
         self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
         self.ctx.VSSetShader(&self.vs, None);
-        self.ctx.PSSetShader(&self.ps_overlay, None);
         self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
         self.ctx.OMSetBlendState(&self.blend_overlay, Some(&[0.0f32; 4]), 0xffffffff);
-        self.ctx.PSSetShaderResources(0, Some(&[Some(static_srv.clone())]));
-        self.ctx.Draw(3, 0);
-        self.ctx.PSSetShaderResources(0, Some(&[Some(dynamic_srv.clone())]));
-        self.ctx.Draw(3, 0);
+        if let Some(ps2) = &self.ps_overlay2 {
+            self.ctx.PSSetShader(ps2, None);
+            self.ctx.PSSetShaderResources(0, Some(&[Some(static_srv.clone()), Some(dynamic_srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        } else {
+            self.ctx.PSSetShader(&self.ps_overlay, None);
+            self.ctx.PSSetShaderResources(0, Some(&[Some(static_srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[Some(dynamic_srv.clone())]));
+            self.ctx.Draw(3, 0);
+            self.ctx.PSSetShaderResources(0, Some(&[None]));
+        }
         self.ctx.OMSetBlendState(None, None, 0xffffffff);
-        self.ctx.PSSetShaderResources(0, Some(&[None]));
         Ok(())
     }
 
@@ -2302,19 +2455,15 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         }
     }
 
-    unsafe fn bind_nv12(
-        &mut self,
+    unsafe fn make_nv12_views(
+        &self,
         tex_raw: *mut c_void,
         slice: u32,
         fw: i32,
         fh: i32,
         tex_w: i32,
         tex_h: i32,
-        params: &[f32; 8],
-        fsr_up: bool,
-        out_w: f32,
-        out_h: f32,
-    ) -> Result<(), String> {
+    ) -> Result<Nv12Views, String> {
         let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
         let res: ID3D11Resource = tex.cast().map_err(|e| format!("cast texture: {}", e))?;
         let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
@@ -2364,7 +2513,25 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             .map_err(|e| format!("SRV UV: {}", e))?;
         let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
         std::mem::forget(tex);
+        Ok(Nv12Views { srv_y, srv_uv, is_p010 })
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn bind_nv12_views(
+        &mut self,
+        v: &Nv12Views,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+        fsr_up: bool,
+        out_w: f32,
+        out_h: f32,
+    ) -> Result<(), String> {
+        let is_p010 = v.is_p010;
+        let srv_y = v.srv_y.clone();
+        let srv_uv = v.srv_uv.clone();
         let use_fsr = fsr_up && !is_p010 && self.fsr_easu && self.scale_bicubic;
         if use_fsr {
             // FSR1 EASU：前 12 float 与 nv12 shader 相同，其后 con0..3（16 float）+ rect（4 float）。
@@ -2479,7 +2646,13 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         self.bg_b_rtv = Some(rb);
         self.bg_w = nw;
         self.bg_h = nh;
+        self.bg_valid = false;
         Ok(())
+    }
+
+    /// Force next draw to refresh the blurred ambient background (call on scene switch / seek).
+    pub fn invalidate_bg(&mut self) {
+        self.bg_valid = false;
     }
 
     /// Draw one decoded NV12 frame into the video stage with Douyin-style blurred fill:
@@ -2576,12 +2749,14 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         let fsr_up = fsr_easu_active(self.fsr_easu, self.scale_bicubic, scale);
         self.note_fsr(fw, fh, scale, tex_raw_is_p010(tex_raw));
 
+        let nv12 = self.make_nv12_views(tex_raw, slice, fw, fh, tex_w, tex_h)?;
         if blur {
             self.ensure_bg(sw, sh)?;
+            let a_srv = self.bg_a_srv.as_ref().unwrap().clone();
+            if !self.bg_valid || self.bg_last_update.elapsed() >= std::time::Duration::from_millis(100) {
             let bw = self.bg_w;
             let bh = self.bg_h;
             let a_rtv = self.bg_a_rtv.as_ref().unwrap().clone();
-            let a_srv = self.bg_a_srv.as_ref().unwrap().clone();
             let b_rtv = self.bg_b_rtv.as_ref().unwrap().clone();
             let b_srv = self.bg_b_srv.as_ref().unwrap().clone();
 
@@ -2601,7 +2776,7 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             };
             self.ctx.RSSetViewports(Some(&[cvp]));
             // Background is blurred/darkened: never sharpen it.
-            self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params, false, 0.0, 0.0)?;
+            self.bind_nv12_views(&nv12, fw, fh, tex_w, tex_h, params, false, 0.0, 0.0)?;
             self.ctx.Draw(3, 0);
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
 
@@ -2640,7 +2815,11 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             self.ctx.Draw(3, 0);
             self.ctx.PSSetShaderResources(0, Some(&[None]));
 
-            // 3) stage background: blurred low-res cover, darkened 40%
+            self.bg_valid = true;
+            self.bg_last_update = std::time::Instant::now();
+            }
+
+            // 3) stage background: blit cached blurred cover, darkened 40%
             self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             if clear {
                 self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
@@ -2674,7 +2853,7 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             self.ctx.RSSetScissorRects(Some(&[sc_rect]));
             self.ctx.RSSetState(Some(&self.raster_scissor));
         }
-        self.bind_nv12(tex_raw, slice, fw, fh, tex_w, tex_h, params, fsr_up, fg_vp.Width, fg_vp.Height)?;
+        self.bind_nv12_views(&nv12, fw, fh, tex_w, tex_h, params, fsr_up, fg_vp.Width, fg_vp.Height)?;
         self.ctx.Draw(3, 0);
         self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         if use_scissor {
