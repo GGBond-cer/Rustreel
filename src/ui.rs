@@ -3663,38 +3663,41 @@ pub fn rail_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, rail
 }
 
 /// 图文作品播放页右 rail（D17）。
-/// 相对视频 rail 更紧凑：无「听抖音」，头像/点赞/评论/收藏/分享/更多分别距舞台底 443/369/294/210/157/105（参考 910 高舞台）。
+/// 1.1.12：与视频播放页统一尺寸（头像 23 / 图标 30 / 计数 16，按舞台高度 k 与 rail 档位 rs 等比缩放，
+/// 矮窗口自动压缩间距）；仅因图文页没有「听抖音」，整列相对视频页少占一格、逐项下移一档，
+/// 保持与视频页相同的项间距，避免多出空洞。
 pub fn image_rail_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, rail_level: u8) -> RailLayout {
     let rs = rail_item_scale_factor(rail_level);
     let (sx, sy, sw, sh) = stage_rect_layout(cw, ch, fullscreen, comments_open);
-    let cx = (sx + sw - 56.0).max(sx + 56.0);
+    let cx = (sx + sw - 46.0).max(sx + 46.0);
     let sb = sy + sh - CTRL_H - 0.4;
     let h_eff = (sb - sy).max(1.0);
     let k = (h_eff / 910.0).clamp(0.72, 1.12);
-    let more_y = sb - 105.0 * k * rs;
-    let min_cy = sy + 30.0 + 16.0 * rs;
-    let span_top = (more_y - (sb - 443.0 * k * rs)).max(1.0);
-    let avail = (more_y - min_cy).max(80.0);
+    let more_y = sb - 38.0 * k * rs;
+    let min_cy = sy + 34.0 + 23.0 * rs;
+    let span_top = (more_y - (sb - 440.0 * k * rs)).max(1.0);
+    let avail = (more_y - min_cy).max(90.0);
     let fit = (avail / span_top).clamp(0.42, 1.0);
-    let y_at = |off: f32| more_y - (off - 105.0) * k * rs * fit;
+    let y_at = |off: f32| more_y - (off - 38.0) * k * rs * fit;
     RailLayout {
-        avatar: (cx, y_at(443.0)),
-        like: (cx, y_at(369.0)),
-        comment: Some((cx, y_at(294.0))),
-        collect: (cx, y_at(210.0)),
-        share: (cx, y_at(157.0)),
-        listen: (cx, y_at(0.0)),
-        more: (cx, y_at(105.0)),
+        avatar: (cx, y_at(440.0)),
+        like: (cx, y_at(359.0)),
+        comment: Some((cx, y_at(274.0))),
+        collect: (cx, y_at(192.0)),
+        share: (cx, y_at(111.0)),
+        listen: (cx, y_at(0.0)), // 图文页无「听抖音」，仅占位
+        more: (cx, y_at(38.0)),
         scale: rs,
     }
 }
 
 /// 右侧 rail 关注加号徽标的圆心与半径（绘制、hover、点击共用同一几何，且保证下缘不侵入点赞热区槽位）。
-pub fn rail_follow_badge(r: &RailLayout, imode: bool) -> (f32, f32, f32) {
+/// 1.1.12：图文页与视频页统一徽标尺寸（偏移 22.5、半径 14.5，均按 rail 档位缩放），不再区分紧凑版。
+pub fn rail_follow_badge(r: &RailLayout, _imode: bool) -> (f32, f32, f32) {
     let rs = r.scale;
-    let bcy = r.avatar.1 + (if imode { 14.5 } else { 22.5 }) * rs;
+    let bcy = r.avatar.1 + 22.5 * rs;
     let like_y = r.like.1;
-    let fr = ((if imode { 10.5 } else { 14.5 }) * rs).min(((like_y - bcy) * 0.5 - 2.0).max(6.0));
+    let fr = (14.5 * rs).min(((like_y - bcy) * 0.5 - 2.0).max(6.0));
     (r.avatar.0, bcy, fr)
 }
 
@@ -3793,12 +3796,20 @@ pub fn image_controls_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: 
     ImgControls { bar_y, cy, play, order, clear, pip, vol, fs, slider_x0, slider_x1, slider_y }
 }
 
-/// D17+：图文作品左右翻页圆钮几何（参考 2026-12-24 录屏：圆直径 36、位于舞台两侧中部）。
-/// 垂直：圆心 y = sy + (bar_y - sy) * 0.477（实测网页 908 宽舞台 cy≈392）；
-/// 水平：左圆心距舞台左缘 clamp(sw*0.089, 56, 132)；右圆心对称但额外避让舞台内右 rail（sw-56），
-/// 故右侧缩进至少 104px（圆 36 + 边距，圆心在 rail 左侧）。返回 (左, 右) 命中矩形：46×46（圆 + 5px 外扩）。
-pub const IMG_ARROW_R: f32 = 18.0;
-pub fn image_arrows_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+/// D17+：图文作品左右翻页圆钮几何（位于舞台两侧中部）。
+/// 1.1.12：圆钮基准半径 18→23（直径 46，大一号），并与右 rail 同源按舞台可用高度等比缩放
+/// （h_eff/910，夹在 [0.75, 1.12]：720p 约 38px、2560×1380 约 52px、更小窗口不低于 35px），
+/// 圆底、chevron、线宽与命中区都由同一半径派生，窗口缩放时同步自适应。
+/// 垂直：圆心 y = sy + (bar_y - sy) * 0.477；
+/// 水平：左圆心距舞台左缘 clamp(sw*0.089, 56, 132)；右圆心对称但额外避让舞台内右 rail，
+/// 故右侧缩进至少 104px。返回 (左, 右) 命中矩形：圆 + 5px 外扩（随缩放同步）。
+pub const IMG_ARROW_R: f32 = 23.0;
+pub fn image_arrow_scale(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> f32 {
+    let (_sx, _sy, _sw, sh) = stage_rect_layout(cw, ch, fullscreen, comments_open);
+    ((sh - CTRL_H).max(1.0) / 910.0).clamp(0.75, 1.12)
+}
+/// 翻页圆钮 (左圆心, 右圆心, 半径)，绘制与命中同源。
+pub fn image_arrows_geom(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32), (f32, f32), f32) {
     let (sx, sy, sw, sh) = stage_rect_layout(cw, ch, fullscreen, comments_open);
     let bar_y = sy + sh - CTRL_H;
     let cy = sy + (bar_y - sy).max(1.0) * 0.477;
@@ -3806,14 +3817,19 @@ pub fn image_arrows_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: boo
     let inset_r = (sw * 0.089).clamp(56.0, 132.0).max(104.0);
     let lx = sx + inset_l;
     let rx = sx + sw - inset_r;
-    let hs = 46.0;
-    ((lx - hs * 0.5, cy - hs * 0.5, hs, hs), (rx - hs * 0.5, cy - hs * 0.5, hs, hs))
+    let r = IMG_ARROW_R * image_arrow_scale(cw, ch, fullscreen, comments_open);
+    ((lx, cy), (rx, cy), r)
+}
+pub fn image_arrows_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let ((lx, ly), (rx, ry), r) = image_arrows_geom(cw, ch, fullscreen, comments_open);
+    let hs = r * 2.0 + 10.0;
+    ((lx - hs * 0.5, ly - hs * 0.5, hs, hs), (rx - hs * 0.5, ry - hs * 0.5, hs, hs))
 }
 
 /// D17+：翻页圆钮圆心（绘制与命中同源）。
 pub fn image_arrows_centers(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32), (f32, f32)) {
-    let (l, r) = image_arrows_rects(cw, ch, fullscreen, comments_open);
-    ((l.0 + l.2 * 0.5, l.1 + l.3 * 0.5), (r.0 + r.2 * 0.5, r.1 + r.3 * 0.5))
+    let (l, r, _) = image_arrows_geom(cw, ch, fullscreen, comments_open);
+    (l, r)
 }
 
 /// Right gutter previous/next capsule hit rects: (up, down). Mirrors the drawing geometry.
@@ -5329,6 +5345,73 @@ pub fn follow_grid_max_scroll(cw: f32, ch: f32, n: usize) -> f32 {
     let (_, _, _, _, row_h) = follow_grid_card(cw, ch, 0, 0.0);
     let total = (gy - TOP_H) + rows as f32 * (row_h + 14.0) - 14.0;
     (total - gh).max(0.0)
+}
+
+/// 直播间评论流逐字换行用的保守字宽（与评论区一致，宁可比实际字形略宽，避免绘制时右缘被裁切）。
+fn live_chat_char_w(c: char, size: f32) -> f32 {
+    let u = c as u32;
+    if u == 0x200D || u == 0xFE0F || u == 0xFE0E || (0x0300..=0x036F).contains(&u) || c == '\r' || c == '\n' {
+        return 0.0;
+    }
+    if c.is_ascii() {
+        let k = match c {
+            '\t' => 1.50,
+            ' ' => 0.34,
+            'i' | 'l' | 'I' | '!' | '.' | ',' | ':' | ';' | '\'' | '|' => 0.34,
+            'j' => 0.38,
+            'f' | 't' | 'r' | '(' | ')' | '[' | ']' | '-' | '/' | '\\' | '"' | '`' => 0.48,
+            'm' | 'w' | 'M' | 'W' | '@' | '%' | '&' => 1.02,
+            'A'..='Z' => 0.80,
+            'a'..='z' => 0.66,
+            '0'..='9' => 0.66,
+            _ => 0.66,
+        };
+        size * k
+    } else if u >= 0x1F000 || (0x2190..=0x2BFF).contains(&u) {
+        size * 1.35
+    } else {
+        size * 1.06
+    }
+}
+
+/// 直播间评论流：把「昵称：正文」拼成整条消息并按可用宽度逐字换行（不截断、不加省略号）。
+/// 返回 (整条显示串, 昵称+全角冒号的字符数, 每行字符区间)。侧栏拖拽/窗口缩放时用新宽度重算即可自适应。
+fn live_chat_wrap(user: &str, text: &str, size: f32, max_w: f32) -> (String, usize, Vec<(usize, usize)>) {
+    let user = if user.is_empty() { "观众" } else { user };
+    let mut s = String::with_capacity(user.len() + text.len() + 4);
+    s.push_str(user);
+    s.push('：');
+    let prefix = s.chars().count();
+    s.push_str(text);
+    let chars: Vec<char> = s.chars().collect();
+    let max_w = max_w.max(1.0);
+    let mut lines: Vec<(usize, usize)> = Vec::new();
+    let mut line_start = 0usize;
+    let mut w = 0.0f32;
+    for (i, &ch) in chars.iter().enumerate() {
+        if ch == '\n' {
+            lines.push((line_start, i));
+            line_start = i + 1;
+            w = 0.0;
+            continue;
+        }
+        if ch == '\r' { continue; }
+        let cw = live_chat_char_w(ch, size);
+        if w + cw > max_w && i > line_start {
+            lines.push((line_start, i));
+            line_start = i;
+            w = cw;
+        } else {
+            w += cw;
+        }
+    }
+    if line_start <= chars.len() {
+        lines.push((line_start, chars.len()));
+    }
+    if lines.is_empty() {
+        lines.push((0, 0));
+    }
+    (s, prefix, lines)
 }
 
 /// 直播间 UI 缩放系数：以 2560 宽参考稿（官方直播页 2560×1229，右侧栏 538px）为 1.0 设计基准，
@@ -7429,17 +7512,18 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             rail_layout(cw, ch, model.fullscreen, model.comments_open, model.rail_item_level)
         };
         let rs = rail.scale;
+        // 1.1.12：图文页热区按 5 项（无「听抖音」）切分，尺寸/间距与视频页一致。
         let zones = rail_action_rects(&rail, imode);
         // 先判 CommentIcon / Like / Collect / Share / More 之外的头像与关注加号，保持原 Follow/AuthorHome 优先级
         let (acx, acy) = rail.avatar;
-        let (bcx, bcy, fr) = rail_follow_badge(&rail, imode);
+        let (bcx, bcy, fr) = rail_follow_badge(&rail, false);
         let _ = bcx;
         let db = (mx - acx).powi(2) + (my - bcy).powi(2);
         if db <= fr * fr {
             return UiHit::Follow;
         }
         let da = (mx - acx).powi(2) + (my - acy).powi(2);
-        let da_r = ((if imode { 17.0 } else { 25.0 }) * rs).min((r_like_dist(&rail) - 4.0).max(12.0));
+        let da_r = (25.0 * rs).min((r_like_dist(&rail) - 4.0).max(12.0));
         if da <= da_r * da_r {
             return UiHit::AuthorHome;
         }
@@ -10399,25 +10483,59 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let list_top = tbh + 10.0 * k;
             let list_bot = (hr.1 - 6.0 * k).max(list_top + 30.0 * k);
             if lr.panel_tab == 0 {
-                let line_h = 34.0 * k;
-                let max_lines = (((list_bot - list_top) / line_h).floor() as usize).max(1);
+                let fsize = 16.0 * k;
+                let line_h = 23.0 * k;
+                let msg_gap = 11.0 * k; // 单行消息总占位 34k，与原单行行距一致；换行消息按实际行数增高
+                let avail_h = (list_bot - list_top).max(1.0);
                 // 对齐官方 PC 端：全部页消息区 = 聊天流（顶部对齐、新消息向下追加，超出可视区整体上滚）；
+                // 1.1.12：昵称后补全角冒号，不再用省略号截断任意一边；「昵称：正文」按当前侧栏宽度逐字换行，
+                // 从最新一条往前累加完整消息高度，装不下的整条上滚出可视区；侧栏拖拽/窗口缩放时自动重排。
                 // 观众名单不在常驻流里，改为「悬停顶部『在线观众』标题行展开」（见下方浮层）。
                 if lr.chats.is_empty() {
                     let hint = if lr.connected { "欢迎来到直播间，文明发言" } else { "弹幕连接中…" };
-                    self.text(hint, 16.0 * k, 400, 0, 1, false, list_x, list_top, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.40));
+                    self.text(hint, fsize, 400, 0, 1, false, list_x, list_top, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.40));
                 } else {
-                    let start = lr.chats.len().saturating_sub(max_lines);
-                    let mut y = list_top;
-                    for c in lr.chats[start..].iter() {
-                        let user = if c.user.is_empty() { "观众" } else { c.user };
-                        let ufit = fit_text(user, (list_w * 0.45).max(60.0 * k), 16.0 * k);
-                        let uw = est_text_w(&ufit, 16.0 * k) + 4.0 * k;
-                        let tfit = fit_text(c.text, (list_w - uw - 8.0 * k).max(30.0 * k), 16.0 * k);
-                        self.text(&ufit, 16.0 * k, 500, 0, 1, false, list_x, y, uw + 2.0 * k, line_h, &solid(&self.ctx, 0.44, 0.82, 1.0, 0.96));
-                        self.text(&tfit, 16.0 * k, 400, 0, 1, false, list_x + uw, y, list_w - uw, line_h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.93));
-                        y += line_h;
+                    let mut blocks: Vec<(String, usize, Vec<(usize, usize)>)> = Vec::new();
+                    let mut used_h = 0.0f32;
+                    for c in lr.chats.iter().rev() {
+                        let (s, prefix, lines) = live_chat_wrap(c.user, c.text, fsize, list_w);
+                        let bh = lines.len() as f32 * line_h + msg_gap;
+                        if !blocks.is_empty() && used_h + bh > avail_h + 0.5 {
+                            break;
+                        }
+                        used_h += bh;
+                        blocks.push((s, prefix, lines));
                     }
+                    blocks.reverse();
+                    let user_brush = solid(&self.ctx, 0.44, 0.82, 1.0, 0.96);
+                    let text_brush = solid(&self.ctx, 1.0, 1.0, 1.0, 0.93);
+                    let _ = self.ctx.PushAxisAlignedClip(
+                        &d2dc::D2D_RECT_F { left: list_x, top: list_top, right: list_x + list_w, bottom: list_bot },
+                        d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+                    );
+                    let mut y = list_top;
+                    for (s, prefix, lines) in &blocks {
+                        let chars: Vec<char> = s.chars().collect();
+                        for (li, (ls, le)) in lines.iter().enumerate() {
+                            let ly = y + li as f32 * line_h;
+                            let mut seg = *ls;
+                            let mut x = list_x;
+                            while seg < *le {
+                                let is_user = seg < *prefix;
+                                let end = if is_user { (*le).min(*prefix) } else { *le };
+                                if end > seg {
+                                    let part: String = chars[seg..end].iter().collect();
+                                    let (col, weight) = if is_user { (&user_brush, 500) } else { (&text_brush, 400) };
+                                    let w_rem = (list_w - (x - list_x)).max(1.0);
+                                    self.text(&part, fsize, weight, 0, 1, false, x, ly, w_rem, line_h, col);
+                                    x += self.measure_text_w(&part, fsize, weight);
+                                }
+                                seg = end;
+                            }
+                        }
+                        y += lines.len() as f32 * line_h + msg_gap;
+                    }
+                    let _ = self.ctx.PopAxisAlignedClip();
                 }
             } else if let Some(msg) = lr.rank_msg {
                 let fm = fit_text(msg, list_w, 16.0 * k);
@@ -11665,7 +11783,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     } else {
                         rail_layout(cw, ch, full, comments_open, model.rail_item_level)
                     };
-                    let (fx, fy, fr) = rail_follow_badge(&rail, imode);
+                    let (fx, fy, fr) = rail_follow_badge(&rail, false);
                     Some((fx - fr, fy - fr, fr * 2.0, fr * 2.0, fr))
                 }
             }
@@ -16653,36 +16771,37 @@ if model.splash {
             let rs = rail.scale;
             let (acx, acy) = rail.avatar;
             let acy = acy + dy;
-            let av_r = (if imode { 14.5 } else { 23.0 }) * rs;
+            // 1.1.12：图文页操作栏与视频页同尺寸（头像 23 / 关注徽标 11.2 / 图标 30 / 计数 16），随舞台缩放。
+            let av_r = 23.0 * rs;
             self.draw_avatar(model.author_avatar, model.author, acx, acy, av_r);
             // follow badge: red plus, turns into white check on red once followed（圆心/半径与命中同一 rail_follow_badge）
-            let (_, bcy_rel, _) = rail_follow_badge(&rail, imode);
+            let (_, bcy_rel, _) = rail_follow_badge(&rail, false);
             let bcy = bcy_rel + dy;
-            let br_r = (if imode { 7.6 } else { 11.2 }) * rs;
+            let br_r = 11.2 * rs;
             self.fill_circle(acx, bcy, br_r, &self.pal.red);
             if model.followed {
-                let bs = (if imode { 9.0 } else { 13.6 }) * rs;
-                self.icon(&self.icons.check, acx - bs * 0.5, bcy - bs * 0.5, bs, &self.pal.text, if imode { 1.6 } else { 2.0 });
+                let bs = 13.6 * rs;
+                self.icon(&self.icons.check, acx - bs * 0.5, bcy - bs * 0.5, bs, &self.pal.text, 2.0);
             } else {
-                let bs = (if imode { 9.6 } else { 14.4 }) * rs;
-                self.icon(&self.icons.plus, acx - bs * 0.5, bcy - bs * 0.5, bs, &self.pal.text, if imode { 1.8 } else { 2.3 });
+                let bs = 14.4 * rs;
+                self.icon(&self.icons.plus, acx - bs * 0.5, bcy - bs * 0.5, bs, &self.pal.text, 2.3);
             }
 
-            let rsize = (if imode { 21.0 } else { 30.0 }) * rs;
+            let rsize = 30.0 * rs;
             let heart_col = if model.liked { &self.pal.red } else { &self.pal.text };
-            self.draw_rail_item_sized(rail.like.0, rail.like.1 + dy, rsize, &self.icons.heart, model.like_count, heart_col, imode);
+            self.draw_rail_item_sized(rail.like.0, rail.like.1 + dy, rsize, &self.icons.heart, model.like_count, heart_col, false);
             if let Some((cx, cy)) = rail.comment {
                 let cy = cy + dy;
-                self.draw_rail_item_sized(cx, cy, rsize, &self.icons.bubble_fill, model.comment_count, &self.pal.text, imode);
+                self.draw_rail_item_sized(cx, cy, rsize, &self.icons.bubble_fill, model.comment_count, &self.pal.text, false);
                 let dots = &self.pal.bg0;
-                let dk = (if imode { 0.72 } else { 1.0 }) * rs;
+                let dk = rs;
                 for k in [-1.0f32, 0.0, 1.0] {
                     self.fill_circle(cx + k * 4.9 * dk, cy - 1.4 * dk, 1.65 * dk, dots);
                 }
             }
             let star_col = if model.collected { &self.pal.yellow } else { &self.pal.text };
-            self.draw_rail_item_sized(rail.collect.0, rail.collect.1 + dy, rsize, &self.icons.star, model.collect_count, star_col, imode);
-            self.draw_rail_item_sized(rail.share.0, rail.share.1 + dy, rsize, &self.icons.share_fill, model.share_count, &self.pal.text, imode);
+            self.draw_rail_item_sized(rail.collect.0, rail.collect.1 + dy, rsize, &self.icons.star, model.collect_count, star_col, false);
+            self.draw_rail_item_sized(rail.share.0, rail.share.1 + dy, rsize, &self.icons.share_fill, model.share_count, &self.pal.text, false);
             if !imode {
                 // 听抖音: headphone glyph + caption below（图文作品页无此入口）
                 let head_size = 30.0 * rs;
@@ -16692,7 +16811,7 @@ if model.splash {
                 }
             }
             // more (•••)
-            let mk = (if imode { 0.72 } else { 1.0 }) * rs;
+            let mk = rs;
             for k in [-1.0f32, 0.0, 1.0] {
                 self.fill_circle(rail.more.0 + k * 6.2 * mk, rail.more.1 + dy, 1.8 * mk, &self.pal.text);
             }
@@ -18034,29 +18153,30 @@ impl Ui {
         if ip.count <= 1 || model.clear_screen || model.mini {
             return;
         }
-        let ((lx, ly), (rx, ry)) = image_arrows_centers(cw, ch, full, comments_open);
+        let ((lx, ly), (rx, ry), r) = image_arrows_geom(cw, ch, full, comments_open);
+        let s = r / IMG_ARROW_R;
         let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
         for (hit, cx, cy, dir) in [(UiHit::ImgPrev, lx, ly, -1.0f32), (UiHit::ImgNext, rx, ry, 1.0f32)] {
             let hov = if self.hov_hit == hit { self.hov_t.clamp(0.0, 1.0) } else { 0.0 };
             // 圆底：rgba(0,0,0,0.26) → hover 0.42；描边：白 0.14 → 0.24
-            self.fill_circle(cx, cy, IMG_ARROW_R, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.26 + 0.16 * hov));
-            self.stroke_circle(cx, cy, IMG_ARROW_R - 0.5, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14 + 0.10 * hov));
-            // chevron：约 9×18、线宽 2.2；白 α 0.42 → hover 0.96。dir=-1 顶点朝左，+1 顶点朝右。
+            self.fill_circle(cx, cy, r, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.26 + 0.16 * hov));
+            self.stroke_circle(cx, cy, r - 0.5 * s, 1.0 * s, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14 + 0.10 * hov));
+            // chevron：随圆钮等比缩放；白 α 0.42 → hover 0.96。dir=-1 顶点朝左，+1 顶点朝右。
             let col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.42 + 0.54 * hov);
-            let x_apex = cx + dir * 4.4;
-            let x_back = cx - dir * 4.6;
+            let x_apex = cx + dir * 4.4 * s;
+            let x_back = cx - dir * 4.6 * s;
             let _ = self.ctx.DrawLine(
-                d2dc::D2D_POINT_2F { x: x_back, y: cy - 8.8 },
+                d2dc::D2D_POINT_2F { x: x_back, y: cy - 8.8 * s },
                 d2dc::D2D_POINT_2F { x: x_apex, y: cy },
                 &col,
-                2.2,
+                2.2 * s,
                 &st,
             );
             let _ = self.ctx.DrawLine(
                 d2dc::D2D_POINT_2F { x: x_apex, y: cy },
-                d2dc::D2D_POINT_2F { x: x_back, y: cy + 8.8 },
+                d2dc::D2D_POINT_2F { x: x_back, y: cy + 8.8 * s },
                 &col,
-                2.2,
+                2.2 * s,
                 &st,
             );
         }
@@ -19496,6 +19616,31 @@ mod live_room_chrome_tests {
         assert_eq!(live_panel_width_setting(), 0.0);
         set_live_panel_width(old);
     }
+
+    #[test]
+    fn live_chat_wrap_adds_colon_and_never_ellipsizes() {
+        let size = 16.0f32;
+        let user = "梦幻 何兵";
+        let text = "伤害期望是25，伤害最高的法术法术了，这是一段很长的直播间评论用来验证换行完整显示";
+        let (s, prefix, lines_narrow) = live_chat_wrap(user, text, size, 160.0);
+        assert!(s.starts_with("梦幻 何兵："), "昵称后必须带全角冒号: {s}");
+        assert_eq!(prefix, "梦幻 何兵：".chars().count());
+        assert!(!s.contains('…'), "不得出现省略号折叠: {s}");
+        let recon: String = lines_narrow
+            .iter()
+            .map(|&(a, b)| s.chars().skip(a).take(b - a).collect::<String>())
+            .collect();
+        assert_eq!(recon, s, "换行后必须能还原完整消息");
+        assert!(lines_narrow.len() > 1, "窄宽度下应自动换行");
+        for &(a, b) in &lines_narrow {
+            let w: f32 = s.chars().skip(a).take(b - a).map(|c| live_chat_char_w(c, size)).sum();
+            assert!(w <= 160.0 + 0.01 || b - a <= 1, "行宽超界: {w}");
+        }
+        let (_, _, lines_mid) = live_chat_wrap(user, text, size, 400.0);
+        let (_, _, lines_wide) = live_chat_wrap(user, text, size, 2000.0);
+        assert_eq!(lines_wide.len(), 1, "侧栏拉宽后应完整单行显示");
+        assert!(lines_wide.len() <= lines_mid.len() && lines_mid.len() <= lines_narrow.len(), "行数随宽度单调自适应");
+    }
 }
 
 #[cfg(test)]
@@ -19796,6 +19941,23 @@ mod comment_layout_tests {
     }
 
     #[test]
+    fn image_arrows_enlarge_and_scale_with_window() {
+        let old_imm = immersive_layout_ctx();
+        // 图文作品页走沉浸式布局（整窗舞台），测试与真实页面一致。
+        set_immersive_layout(true);
+        let (_, _, r_small) = image_arrows_geom(960.0, 560.0, false, false);
+        let (_, _, r_std) = image_arrows_geom(1280.0, 800.0, false, true);
+        let (_, _, r_big) = image_arrows_geom(2560.0, 1440.0, false, false);
+        assert!(r_std > 18.0, "新基准半径应大于旧 18: {r_std}");
+        assert!(r_big > r_std && r_std > r_small, "圆钮随窗口尺寸缩放: {r_small} < {r_std} < {r_big}");
+        let (lp, rp) = image_arrows_rects(1280.0, 800.0, false, true);
+        assert!(lp.2 > 46.0 && rp.2 > 46.0, "命中区随圆钮同步放大: {} {}", lp.2, rp.2);
+        let (_, _, r_full) = image_arrows_geom(1280.0, 800.0, false, false);
+        assert!(r_full >= r_std, "关闭评论栏舞台更宽时不应缩小: {r_full} vs {r_std}");
+        set_immersive_layout(old_imm);
+    }
+
+    #[test]
     fn rail_action_rects_never_overlap_across_levels_and_heights() {
         let rects_overlap = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
             a.0 < b.0 + b.2 - 0.01 && b.0 < a.0 + a.2 - 0.01 && a.1 < b.1 + b.3 - 0.01 && b.1 < a.1 + a.3 - 0.01
@@ -19817,12 +19979,12 @@ mod comment_layout_tests {
                                     "rail 热区重叠: lv={lv} ch={ch} imode={imode} i={i} j={j} a={:?} b={:?}", zones[i].1, zones[j].1);
                             }
                         }
-                        let (_, fy, fr) = rail_follow_badge(&r, imode);
+                        let (_, fy, fr) = rail_follow_badge(&r, false);
                         let like_top = zones.iter().find(|(h, _)| *h == UiHit::Like).unwrap().1.1;
-                        assert!(fy + fr <= like_top + 0.5, "关注徽标不侵入点赞热区: bottom={} like_top={like_top}", fy + fr);
+                        assert!(fy + fr <= like_top + 0.5, "关注徽标不侵入点赞热区: lv={lv} ch={ch} imode={imode} bottom={} like_top={like_top}", fy + fr);
                         if ch >= 800.0 {
                             let (sx, sy, _, _) = stage_rect_layout(1440.0, ch, false, comments_open);
-                            let av_r = if imode { 14.5 } else { 23.0 } * r.scale;
+                            let av_r = 23.0 * r.scale;
                             assert!(r.avatar.1 - av_r >= sy, "舞台高度充足时头像不顶出舞台顶: top={} sy={sy} sx={sx}", r.avatar.1 - av_r);
                         }
                     }
