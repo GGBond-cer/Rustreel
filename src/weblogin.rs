@@ -1315,6 +1315,7 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
   }, 200);
   to = setTimeout(() => { if (!out.done) { out.done = true; out.error = "page fetch overall timeout"; abortNow(); } stop(); }, totalTimeoutMs);
   const isPost = method !== "GET" && method !== "HEAD";
+  const isReplyGet = (!isPost && url.indexOf("/comment/list/reply/") >= 0);
   const start = async () => {
     if (!isPost && url.indexOf("/comment/list/reply") >= 0) {
       // 回复 GET：确保页面安全 SDK（bdms fetch 拦截器）就绪后再发，避免首包未加签被网关挂起慢响应；
@@ -1343,7 +1344,8 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
       const ctrl = new AbortController();
       curCtrl = ctrl;
       const remain = Math.max(1500, totalTimeoutMs - 3000);
-      const at = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, Math.min(12000, remain));
+      const perTryMs = isReplyGet ? Math.min(4500, remain) : Math.min(12000, remain);
+      const at = setTimeout(() => { try { ctrl.abort(); } catch (_) {} }, perTryMs);
       let shouldRetry = false;
       try {
         const opt = { method: method, credentials: "include", signal: ctrl.signal };
@@ -1356,7 +1358,7 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
           const xhr = new XMLHttpRequest();
           xhr.open("GET", url, true);
           xhr.withCredentials = true;
-          xhr.timeout = Math.min(12000, remain);
+          xhr.timeout = perTryMs;
           const onAbort = () => { try { xhr.abort(); } catch (_) {} };
           if (ctrl.signal.aborted) { onAbort(); reject(new Error("aborted")); return; }
           ctrl.signal.addEventListener("abort", onAbort, { once: true });
@@ -1399,7 +1401,7 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
       }
       if (out.done) break;
       if (!shouldRetry) { out.done = true; stop(); return; }
-      await sleep(800 * attempt);
+      await sleep((isReplyGet ? 220 : 800) * attempt);
     }
     if (!out.done) { out.done = true; stop(); }
   };
@@ -2102,25 +2104,31 @@ impl GuardPageFetch {
 
     /// 复用已预热的隐藏官方页，发起一次新的页面内 fetch（不走重新加载 WebView）。
     pub fn begin_fetch(&mut self, url: String) -> Result<(), String> {
-        self.begin_request(url, "GET", "", "", PageReqKind::Fetch, 1, false)
+        self.begin_request(url, "GET", "", "", PageReqKind::Fetch, 1, false, None)
+    }
+
+    /// 楼中楼回复专用页内读取：最多 2 次尝试并开启非零 status_code 页内退避重试；
+    /// 单次 XHR 超时收紧到 4.5s、退避间隔 220ms 起，总预算 11s，兼顾成功率与首包延迟。
+    pub fn begin_reply_fetch(&mut self, url: String) -> Result<(), String> {
+        self.begin_request(url, "GET", "", "", PageReqKind::Fetch, 2, true, Some(11_000))
     }
 
     /// 1.0.63：复用同一隐藏官方页，在页面上下文直接 POST 写接口。
     /// 页面安全 SDK 自动附带签名、ticket-guard 与 x-tt-session-dtrait（直连签名会被空 200 拒绝）。
     pub fn begin_post(&mut self, url: String, content_type: &str, body: &str) -> Result<(), String> {
-        self.begin_request(url, "POST", content_type, body, PageReqKind::Fetch, 3, true)
+        self.begin_request(url, "POST", content_type, body, PageReqKind::Fetch, 3, true, None)
     }
 
     /// 复用隐藏官方页，经 Chrome 网络上下文发送 IM 二进制 protobuf POST。
     /// body_b64 为原始请求体的 base64；响应以 bytes 形式经 PageFetchPoll::Binary 返回。
     pub fn begin_im_post(&mut self, url: String, body_b64: String) -> Result<(), String> {
-        self.begin_request(url, "POST", "application/x-protobuf", &body_b64, PageReqKind::ImBinary, 1, false)
+        self.begin_request(url, "POST", "application/x-protobuf", &body_b64, PageReqKind::ImBinary, 1, false, None)
     }
 
     /// 交互写接口统一入口（点赞/收藏/评论赞/评论发布/弹幕/稍后再看等）：
     /// 页面内 fetch + 页内重试（tries 次），retry_biz 控制是否重试非零 status_code。
     pub fn begin_write(&mut self, url: String, content_type: &str, body: &str, tries: u32, retry_biz: bool) -> Result<(), String> {
-        self.begin_request(url, "POST", content_type, body, PageReqKind::Write, tries, retry_biz)
+        self.begin_request(url, "POST", content_type, body, PageReqKind::Write, tries, retry_biz, None)
     }
 
     /// v1.0.86：经官方首页自己的关注模块发关注/取关（带完整公共参数与官方签名；
@@ -2136,6 +2144,7 @@ impl GuardPageFetch {
             PageReqKind::Follow { uid: uid.to_string(), on },
             3,
             true,
+            None,
         )
     }
 
@@ -2267,7 +2276,7 @@ impl GuardPageFetch {
         PassportPoll::Pending
     }
 
-    fn begin_request(&mut self, url: String, method: &str, ct: &str, body: &str, kind: PageReqKind, tries: u32, retry_biz: bool) -> Result<(), String> {
+    fn begin_request(&mut self, url: String, method: &str, ct: &str, body: &str, kind: PageReqKind, tries: u32, retry_biz: bool, timeout_override_ms: Option<u64>) -> Result<(), String> {
         self.set_idle_suspended(false);
         // 启动新请求前先 poll 一次实时排空 events_rx 里的旧 PageStarted/PageLoaded，防止误判为「本次 fetch 中页面导航」。
         let _ = self.poll();
@@ -2280,7 +2289,7 @@ impl GuardPageFetch {
         let tries = tries.max(1).min(4);
         self.req_tries = tries;
         self.req_retry_biz = retry_biz;
-        self.req_timeout_ms = if tries <= 1 { 12_000 } else { (tries as u64) * 13_000 + 12_000 };
+        self.req_timeout_ms = timeout_override_ms.unwrap_or(if tries <= 1 { 12_000 } else { (tries as u64) * 13_000 + 12_000 });
         self.req_kind = kind;
         self.verify_signaled = false;
         self.url = url;

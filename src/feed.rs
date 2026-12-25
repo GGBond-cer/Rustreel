@@ -1776,88 +1776,105 @@ impl FeedState {
     /// 回复接口带 ticket-guard 头单次请求（不重试、不循环变体，降低延迟与风控噪音）。
     /// - 无 guard 素材：立即返回 ERR_REPLY_GUARD_MISSING，由 shell 启动同源 Profile 刷新；
     /// - 被验证/空 200：返回 ERR_REPLY_VERIFY，由 shell 刷新后只重试一次。
+    /// Reply list with ticket-guard headers. Retries once on transient transport / 5xx failures
+    /// (fresh timestamp and query signature per attempt); verify challenges return immediately
+    /// so the caller can fall back to the same-origin in-page fetch without wasted round trips.
     fn fetch_replies_guarded(&mut self, aweme_id: &str, comment_id: &str, cursor: u64, count: u32) -> Result<Value, String> {
         if self.guard.is_none() {
             return Err(format!("{}: no guard material", crate::guard::ERR_REPLY_GUARD_MISSING));
         }
-        self.sync_from_jar();
         let path = "/aweme/v1/web/comment/list/reply/";
-        let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
-        let query = build_guard_reply_query(
-            &mut self.signer,
-            &mut self.rng,
-            aweme_id,
-            comment_id,
-            cursor,
-            count,
-            &self.ms_token.clone(),
-        );
-        let url = format!("{}{}?{}", FEED_HOST, path, query);
-        let cookie = self.cookie_header();
-        let uifid = self.uifid.clone();
-        let gh = self.guard.as_ref().unwrap().headers(path, ts);
-        let mut headers: Vec<(&str, &str)> = vec![
-            ("User-Agent", UA),
-            ("Referer", "https://www.douyin.com/"),
-            ("Cookie", cookie.as_str()),
-            ("bd-ticket-guard-client-data", gh.client_data.as_str()),
-            ("bd-ticket-guard-ree-public-key", gh.public_key.as_str()),
-            ("bd-ticket-guard-version", "2"),
-            ("bd-ticket-guard-web-version", "2"),
-            ("bd-ticket-guard-web-sign-type", "1"),
-        ];
-        // 与官方网页一致：已登录请求带 uifid / x-tt-argus，否则网关可能按匿名或验证态处理。
-        if !uifid.is_empty() {
-            headers.push(("uifid", uifid.as_str()));
-            headers.push(("x-tt-argus", "1"));
-        }
         let t0 = std::time::Instant::now();
-        match self.http.get(&url, &headers) {
-            Ok((status, resp)) => {
-                let verify_hdr = resp.header("x-vc-bdturing-parameters").is_some();
-                let body = resp.into_string().unwrap_or_default();
-                if status == 200 && !verify_hdr && !body.is_empty() {
-                    match serde_json::from_str::<Value>(&body) {
-                        Ok(v) => {
-                            let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                            if code == 0 {
-                                crate::logln!(
-                                    "[comments] reply guard ok cursor={} ms={:.0}",
-                                    cursor,
-                                    t0.elapsed().as_secs_f64() * 1000.0
-                                );
-                                return Ok(v);
+        // 瞬时传输错误 / 5xx / 限流 429 自动快速重试一次（每次新 ts 与 ticket-guard 头重新生成），其余异常交给上层换通道。
+        for attempt in 0..2u32 {
+            self.sync_from_jar();
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let query = build_guard_reply_query(
+                &mut self.signer,
+                &mut self.rng,
+                aweme_id,
+                comment_id,
+                cursor,
+                count,
+                &self.ms_token.clone(),
+            );
+            let url = format!("{}{}?{}", FEED_HOST, path, query);
+            let cookie = self.cookie_header();
+            let uifid = self.uifid.clone();
+            let gh = self.guard.as_ref().unwrap().headers(path, ts);
+            let mut headers: Vec<(&str, &str)> = vec![
+                ("User-Agent", UA),
+                ("Referer", "https://www.douyin.com/"),
+                ("Cookie", cookie.as_str()),
+                ("bd-ticket-guard-client-data", gh.client_data.as_str()),
+                ("bd-ticket-guard-ree-public-key", gh.public_key.as_str()),
+                ("bd-ticket-guard-version", "2"),
+                ("bd-ticket-guard-web-version", "2"),
+                ("bd-ticket-guard-web-sign-type", "1"),
+            ];
+            if !uifid.is_empty() {
+                headers.push(("uifid", uifid.as_str()));
+                headers.push(("x-tt-argus", "1"));
+            }
+            match self.http.get(&url, &headers) {
+                Ok((status, resp)) => {
+                    let verify_hdr = resp.header("x-vc-bdturing-parameters").is_some();
+                    let body = resp.into_string().unwrap_or_default();
+                    if status == 200 && !verify_hdr && !body.is_empty() {
+                        match serde_json::from_str::<Value>(&body) {
+                            Ok(v) => {
+                                let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+                                if code == 0 {
+                                    crate::logln!(
+                                        "[comments] reply guard ok cursor={} attempt={} ms={:.0}",
+                                        cursor,
+                                        attempt + 1,
+                                        t0.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                    return Ok(v);
+                                }
+                                let msg = format!("reply status_code={} body={}", code, body.chars().take(160).collect::<String>());
+                                crate::logln!("[comments] reply guard rejected ms={:.0} {}", t0.elapsed().as_secs_f64() * 1000.0, msg);
+                                if code == 8 || body.contains("bdturing") {
+                                    return Err(format!("{}: {}", crate::guard::ERR_REPLY_VERIFY, msg));
+                                }
+                                return Err(msg);
                             }
-                            let msg = format!("reply status_code={} body={}", code, body.chars().take(160).collect::<String>());
-                            crate::logln!("[comments] reply guard rejected ms={:.0} {}", t0.elapsed().as_secs_f64() * 1000.0, msg);
-                            return Err(msg);
-                        }
-                        Err(e) => {
-                            let msg = format!("reply bad JSON ({}): {}", e, body.chars().take(120).collect::<String>());
-                            crate::logln!("[comments] reply guard {}", msg);
-                            return Err(msg);
+                            Err(e) => {
+                                let msg = format!("reply bad JSON ({}): {}", e, body.chars().take(120).collect::<String>());
+                                crate::logln!("[comments] reply guard {}", msg);
+                                return Err(msg);
+                            }
                         }
                     }
+                    let reason = if status == 200 && verify_hdr {
+                        "verify header"
+                    } else if status == 200 && body.is_empty() {
+                        "empty 200 (ticket or signature stale)"
+                    } else {
+                        "non-200/verify"
+                    };
+                    crate::logln!(
+                        "[comments] reply guard challenged status={} verify_hdr={} empty={} attempt={} reason={} ms={:.0}",
+                        status, verify_hdr, body.is_empty(), attempt + 1, reason, t0.elapsed().as_secs_f64() * 1000.0
+                    );
+                    if (status == 429 || status >= 500) && attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    return Err(format!("{}: {} status={}", crate::guard::ERR_REPLY_VERIFY, reason, status));
                 }
-                let reason = if status == 200 && verify_hdr {
-                    "verify header"
-                } else if status == 200 && body.is_empty() {
-                    "empty 200 (ticket or signature stale)"
-                } else {
-                    "non-200/verify"
-                };
-                crate::logln!(
-                    "[comments] reply guard challenged status={} verify_hdr={} empty={} reason={} ms={:.0}",
-                    status,
-                    verify_hdr,
-                    body.is_empty(),
-                    reason,
-                    t0.elapsed().as_secs_f64() * 1000.0
-                );
-                Err(format!("{}: {} status={}", crate::guard::ERR_REPLY_VERIFY, reason, status))
+                Err(e) => {
+                    crate::logln!("[comments] reply transport error attempt={} err={}", attempt + 1, e);
+                    if attempt == 0 {
+                        std::thread::sleep(Duration::from_millis(120));
+                        continue;
+                    }
+                    return Err(format!("reply request failed: {}", e));
+                }
             }
-            Err(e) => Err(format!("reply request failed: {}", e)),
         }
+        Err("reply unreachable".into())
     }
 
     /// One feed page with 403/empty/status retry: refresh ttwid once + fresh msToken/verifyFp/a_bogus.
@@ -5555,8 +5572,8 @@ mod reply_relation_tests {
 
 /// Parse a comment-list response into (comments, total, next_cursor, has_more).
 pub fn parse_comment_page(v: &Value, now: i64, nested: bool) -> (Vec<crate::ui::CommentUi>, u64, u64, bool) {
-    let total = v.get("total").and_then(|x| x.as_u64()).unwrap_or(0);
-    let cursor = v.get("cursor").and_then(|x| x.as_u64()).unwrap_or(0);
+    let total = json_u64(v, "total");
+    let cursor = json_u64(v, "cursor");
     let has_more = v.get("has_more").and_then(|x| x.as_i64()).unwrap_or(0) != 0;
     let mut out = Vec::new();
     if let Some(arr) = v.get("comments").and_then(|x| x.as_array()) {
@@ -7303,5 +7320,26 @@ mod live_search_parse_tests {
         assert!(page.has_more);
         let rid = page.items[0].get("live_room_id").and_then(|x| x.as_str()).unwrap_or("");
         assert_eq!(rid, "7723999999999999999");
+    }
+}
+
+#[cfg(test)]
+mod reply_cursor_loose_parse_tests {
+    use super::*;
+
+    #[test]
+    fn reply_page_cursor_and_total_accept_string_and_number() {
+        let v1: Value = serde_json::from_str(r#"{"status_code":0,"cursor":"20","total":"35","has_more":1,"comments":[{"cid":"a","text":"hi","user":{"nickname":"u"},"create_time":1700000000}]}"#).unwrap();
+        let (list, total, cur, has_more) = parse_comment_page(&v1, 1700000100, false);
+        assert_eq!(list.len(), 1);
+        assert_eq!(total, 35);
+        assert_eq!(cur, 20);
+        assert!(has_more);
+
+        let v2: Value = serde_json::from_str(r#"{"status_code":0,"cursor":40,"total":35,"has_more":0,"comments":[]}"#).unwrap();
+        let (_, total2, cur2, more2) = parse_comment_page(&v2, 1700000100, false);
+        assert_eq!(total2, 35);
+        assert_eq!(cur2, 40);
+        assert!(!more2);
     }
 }

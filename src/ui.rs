@@ -267,6 +267,19 @@ pub struct CommentUi {
     pub author_digged: bool,
 }
 
+/// 楼中楼按钮文案纯逻辑：展开态（含后台续拉完成前）始终指向「收起」，加载中明确提示「加载回复中…」。
+fn reply_toggle_label_text(loading: bool, expanded: bool, has_err: bool, total: u64) -> String {
+    if loading {
+        "加载回复中…".to_string()
+    } else if expanded {
+        "收起".to_string()
+    } else if has_err {
+        "展开失败，点击重试".to_string()
+    } else {
+        format!("展开 {} 条回复", total)
+    }
+}
+
 impl CommentUi {
     pub fn reply_badge(&self) -> &'static str {
         if self.author {
@@ -280,19 +293,7 @@ impl CommentUi {
 
     /// Label for the reply expand/collapse toggle; shared by layout and drawing so hit width always matches text.
     pub fn reply_toggle_label(&self) -> String {
-        if self.reply_loading {
-            "加载回复中…".to_string()
-        } else if self.expanded {
-            if self.replies_has_more && !self.replies_loaded && self.reply_error.is_none() {
-                "展开更多回复".to_string()
-            } else {
-                "收起".to_string()
-            }
-        } else if self.reply_error.is_some() {
-            "展开失败，点击重试".to_string()
-        } else {
-            format!("展开 {} 条回复", self.reply_total.max(self.replies.len() as u64))
-        }
+        reply_toggle_label_text(self.reply_loading, self.expanded, self.reply_error.is_some(), self.reply_total)
     }
 }
 pub struct QualityOpt {
@@ -533,6 +534,8 @@ pub struct LiveRoomUi<'a> {
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏、右侧切换直播胶囊）是否显示：
     /// 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」，顶栏与侧栏常驻。
     pub ctl_show: bool,
+    /// 直播间音量条悬停弹出动画（0..=1，与主播放器音量浮层互不影响）。
+    pub vol_t: f32,
     /// 侧栏底部「屏蔽『来了』进场消息」开关是否开启
     pub hide_enter: bool,
     /// 直播间评论区字号档位：0=标准（默认）1=更大
@@ -1013,6 +1016,8 @@ pub enum UiHit {
     MenuSwallow,
     VolumeIcon,
     VolumeSlider,
+    /// 直播间底部音量喇叭悬停弹出的音量条（支持 0%–100% 点击/拖动调节）。
+    LiveVolumeSlider,
     /// 进度条下方控制条空白区：吞掉点击（不暂停、不切全屏、不显示手型）。
     ControlDead,
     Fullscreen,
@@ -4700,7 +4705,9 @@ pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout
         let mut reply_geoms = Vec::new();
         if c.reply_total > 0 || !c.replies.is_empty() || c.expanded {
             let label = c.reply_toggle_label();
-            let tw = (est_text_w(&label, 12.5) + 40.0).min(content_w + 16.0);
+            let full_label = format!("展开 {} 条回复", c.reply_total.max(1));
+            // 点击热区宽度保持恒定（不随「收起/展开/加载中」文案长短跳动），避免原地再点落空。
+            let tw = (est_text_w(&full_label, 12.5).max(est_text_w(&label, 12.5)).max(80.0) + 44.0).min(content_w + 16.0);
             let tg_y = h + 3.0 * sc;
             toggle = Some((c_main_nx_rel() - 2.0, tg_y, tw, 26.0 * sc));
             h = tg_y + 26.0 * sc + 4.0 * sc;
@@ -5996,6 +6003,46 @@ fn live_avatar_rgb(name: &str) -> (f32, f32, f32) {
 }
 
 /// D19 直播间全宽沉浸页命中测试。
+/// 直播间音量悬浮面板几何：(面板 x, y, w, h, 滑轨 x0, 滑轨中心 y, 滑轨 x1)。
+/// 位于喇叭按钮正上方，底部与底栏按钮顶边保持 8k 间距，右缘不越过视频区右边界。
+pub fn live_volume_popup_geom(cw: f32, ch: f32, panel_open: bool) -> (f32, f32, f32, f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let row = live_ctl_row(cw, ch, "", panel_open);
+    let vr = live_video_right_ex(cw, panel_open);
+    let pw = 164.0 * k;
+    let ph = 36.0 * k;
+    let cx = row.vol.0 + row.vol.2 * 0.5;
+    let px = (cx - pw * 0.5).clamp(8.0 * k, (vr - pw - 8.0 * k).max(8.0 * k));
+    let py = (row.vol.1 - 8.0 * k - ph).max(8.0 * k);
+    let x0 = px + 48.0 * k;
+    let x1 = px + pw - 14.0 * k;
+    let ty = py + ph * 0.5;
+    (px, py, pw, ph, x0, ty, x1)
+}
+
+/// 直播间音量触发区（喇叭按钮本体 + 2px 余量）。
+pub fn live_volume_trigger(cw: f32, ch: f32, panel_open: bool, mx: f32, my: f32) -> bool {
+    let row = live_ctl_row(cw, ch, "", panel_open);
+    mx >= row.vol.0 - 2.0 && mx <= row.vol.0 + row.vol.2 + 2.0 && my >= row.vol.1 - 2.0 && my <= row.vol.1 + row.vol.3 + 2.0
+}
+
+/// 直播间音量浮层保持区：面板（带 4px 余量）+ 从面板中部直通喇叭底部的竖向连接带，移动过程不断档。
+pub fn live_volume_popup_hover(cw: f32, ch: f32, panel_open: bool, mx: f32, my: f32) -> bool {
+    let (px, py, pw, ph, ..) = live_volume_popup_geom(cw, ch, panel_open);
+    let row = live_ctl_row(cw, ch, "", panel_open);
+    let in_pop = mx >= px - 4.0 && mx <= px + pw + 4.0 && my >= py - 4.0 && my <= py + ph + 4.0;
+    let sx0 = row.vol.0 - 2.0;
+    let sx1 = row.vol.0 + row.vol.2 + 2.0;
+    let in_stem = mx >= sx0 && mx <= sx1 && my >= py + ph * 0.5 && my <= row.vol.1 + row.vol.3 + 2.0;
+    in_pop || in_stem
+}
+
+/// 由鼠标 x 坐标计算直播间音量（0.0..=1.0，左右滑轨外自动截断到 0%/100%）。
+pub fn live_volume_from_x(cw: f32, ch: f32, panel_open: bool, mx: f32) -> f32 {
+    let (_, _, _, _, x0, _, x1) = live_volume_popup_geom(cw, ch, panel_open);
+    ((mx - x0) / (x1 - x0).max(1.0)).clamp(0.0, 1.0)
+}
+
 fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     let in_r = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
     if m.live_share_open {
@@ -6006,6 +6053,13 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::LiveShareToken;
         }
         return UiHit::LiveShareClose;
+    }
+    // 音量悬浮条展开时优先命中面板区域（支持点击/拖动调 0%–100%，不误触底栏其它按钮或直播双击点赞）。
+    if m.volume_open && m.live_ctl_show {
+        let (px, py, pw, ph, ..) = live_volume_popup_geom(cw, ch, m.live_panel_open);
+        if mx >= px - 4.0 && mx <= px + pw + 4.0 && my >= py - 4.0 && my <= py + ph + 4.0 {
+            return UiHit::LiveVolumeSlider;
+        }
     }
     // 清晰度下拉展开时优先命中选项；右下「原画」按钮可点。控制行隐藏（无操作自动隐藏）时不响应。
     let open = m.live_panel_open;
@@ -10875,6 +10929,34 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.icon(&self.icons.volume_waves, vcx - 13.0 * k, vcy - 13.0 * k, 26.0 * k, &self.pal.text, 1.9);
             }
         }
+        // 音量悬停浮层：弹出在喇叭正上方，带实时百分比与可拖动滑轨（0%–100%）
+        let lvt = lr.vol_t.clamp(0.0, 1.0);
+        if lvt > 0.01 {
+            let (px, py, pw, ph, x0, ty, x1) = live_volume_popup_geom(cw, ch, lr.panel_open);
+            let oy = (1.0 - lvt) * 6.0 * k;
+            let params = d2d::D2D1_LAYER_PARAMETERS1 {
+                contentBounds: d2dc::D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+                opacity: lvt,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: d2d::D2D1_LAYER_OPTIONS1_NONE,
+            };
+            let _ = self.ctx.PushLayer(&params, None::<&d2d::ID2D1Layer>);
+            self.fill_rr(px, py + oy, pw, ph, 10.0 * k, &solid(&self.ctx, 0.09, 0.10, 0.13, 0.97));
+            let vpos = model.volume.clamp(0.0, 1.0);
+            let label = format!("{}%", (vpos * 100.0).round() as i32);
+            self.text(&label, 12.5 * k, 500, 0, 1, false, px + 10.0 * k, py + oy, x0 - px - 12.0 * k, ph, &self.pal.text);
+            let track_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.24);
+            self.fill_r(x0, ty - 1.5 * k + oy, x1 - x0, 3.0 * k, &track_bg);
+            let kx = x0 + (x1 - x0) * vpos;
+            if kx > x0 {
+                self.fill_r(x0, ty - 1.5 * k + oy, kx - x0, 3.0 * k, &self.pal.text);
+            }
+            self.fill_circle(kx, ty + oy, 6.0 * k, &self.pal.text);
+            let _ = self.ctx.PopLayer();
+        }
         // 小窗（画中画）
         {
             let p = row.pip;
@@ -11351,7 +11433,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     UiHit::LiveFontSize => Some(format!("评论区字号：{}", live_chat_font_label(lr.chat_font))),
                     UiHit::DanmakuToggle => Some(if model.danmaku_on { "关闭弹幕" } else { "开启弹幕" }.to_string()),
                     UiHit::LiveGiftFx => Some(if lr.gift_fx { "关闭礼物特效" } else { "开启礼物特效" }.to_string()),
-                    UiHit::VolumeIcon => Some(if model.muted || model.volume <= 0.001 { "取消静音" } else { "静音" }.to_string()),
+                    UiHit::VolumeIcon => if lr.vol_t > 0.01 { None } else { Some(if model.muted || model.volume <= 0.001 { "取消静音" } else { "静音" }.to_string()) },
                     UiHit::Pip => Some("小窗播放".to_string()),
                     UiHit::LiveWebFull => Some(if lr.panel_open { "网页全屏" } else { "退出网页全屏" }.to_string()),
                     UiHit::Fullscreen => Some(if model.fullscreen && !model.mini { "退出全屏" } else { "全屏" }.to_string()),
@@ -12089,7 +12171,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             quality: model.quality,
             speed: model.speed,
             quality_menu_open: model.quality_menu_open,
-            volume_open: model.volume_t > 0.02,
+            volume_open: model.volume_t > 0.02 || model.live_room.vol_t > 0.02,
             quality_count: model.quality_opts.len().max(1),
             overlay: overlay_kind(&model.overlay),
             login_modal: model.login_modal,
@@ -18357,12 +18439,13 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         let ty = ry + ty_rel;
                         let label = c.reply_toggle_label();
                         let col = if c.reply_loading { &self.pal.weak } else { &self.pal.sub };
+                        let pill_w = (est_text_w(&label, 12.5) + 40.0).min(tw).max(64.0);
                         if in_rect((tx, ty, tw, th)) {
-                            self.fill_rr(tx, ty + 1.0, tw, th - 2.0, 6.0, &act_bg);
+                            self.fill_rr(tx, ty + 1.0, pill_w, th - 2.0, 6.0, &act_bg);
                         }
                         self.fill_r(tx + 4.0, ty + th * 0.5, 11.0, 1.0, &self.pal.weak);
-                        self.text(&label, 12.5, 500, 0, 1, false, tx + 20.0, ty, (tw - 32.0).max(20.0), th, col);
-                        let lw = est_text_w(&label, 12.5).min(tw - 32.0);
+                        self.text(&label, 12.5, 500, 0, 1, false, tx + 20.0, ty, (pill_w - 32.0).max(20.0), th, col);
+                        let lw = est_text_w(&label, 12.5).min(pill_w - 32.0);
                         self.icon(&self.icons.chev_down, tx + 20.0 + lw + 4.0, ty + (th - 12.0) * 0.5, 12.0, col, 1.4);
                     }
                     // expanded replies：统一头像 + 昵称 › 被回复昵称（谁回复谁） + 干净正文 + meta + 回复/点赞行
@@ -22309,4 +22392,50 @@ mod search_upgrade_tests {
             assert!(lm.card_w >= 150.0 && lm.card_w <= 420.0, "live card_w out of range: {}", lm.card_w);
         }
     }
+}
+
+
+#[cfg(test)]
+mod reply_vol_unit_tests {
+    use super::*;
+
+    #[test]
+    fn reply_toggle_label_consistent_with_expanded_state() {
+        assert_eq!(reply_toggle_label_text(false, false, false, 35), "展开 35 条回复");
+        assert_eq!(reply_toggle_label_text(false, false, true, 35), "展开失败，点击重试");
+        assert_eq!(reply_toggle_label_text(true, true, false, 35), "加载回复中…");
+        // 已展开且后台仍有更多页未拉完时：不显示「展开更多回复」，直接显示收起
+        assert_eq!(reply_toggle_label_text(false, true, false, 35), "收起");
+        // 已展开且中途续拉遇到错误：仍显示收起，不错乱成「展开失败」
+        assert_eq!(reply_toggle_label_text(false, true, true, 35), "收起");
+    }
+
+    #[test]
+    fn live_volume_geom_and_hit_consistent() {
+        for (cw, ch, open) in [(1600.0, 900.0, true), (1600.0, 900.0, false), (2560.0, 1380.0, true), (1200.0, 760.0, false)] {
+            let (px, py, pw, ph, x0, ty, x1) = live_volume_popup_geom(cw, ch, open);
+            let row = live_ctl_row(cw, ch, "", open);
+            let vr = live_video_right_ex(cw, open);
+            assert!(x1 > x0, "track must have positive width");
+            assert!(px >= 0.0 && px + pw <= vr, "panel stays inside video area");
+            assert!(py + ph < row.vol.1, "panel sits strictly above control bar icons");
+            // 滑轨两端对应 0% 与 100%，中点对应 50%，越界截断
+            assert!((live_volume_from_x(cw, ch, open, x0) - 0.0).abs() < 1e-4);
+            assert!((live_volume_from_x(cw, ch, open, x1) - 1.0).abs() < 1e-4);
+            assert!((live_volume_from_x(cw, ch, open, (x0 + x1) * 0.5) - 0.5).abs() < 1e-4);
+            assert_eq!(live_volume_from_x(cw, ch, open, px - 50.0), 0.0);
+            assert_eq!(live_volume_from_x(cw, ch, open, px + pw + 50.0), 1.0);
+            // 喇叭触发与浮层保持区连通；相邻小窗按钮中心不在保持区内
+            let vcx = row.vol.0 + row.vol.2 * 0.5;
+            let vcy = row.vol.1 + row.vol.3 * 0.5;
+            assert!(live_volume_trigger(cw, ch, open, vcx, vcy));
+            assert!(live_volume_popup_hover(cw, ch, open, vcx, vcy));
+            assert!(live_volume_popup_hover(cw, ch, open, (x0 + x1) * 0.5, ty));
+            assert!(live_volume_popup_hover(cw, ch, open, vcx, (py + ph + row.vol.1) * 0.5));
+            let pcx = row.pip.0 + row.pip.2 * 0.5;
+            assert!(!live_volume_trigger(cw, ch, open, pcx, vcy), "pip button is not volume trigger");
+            assert!(!live_volume_popup_hover(cw, ch, open, pcx, vcy), "pip button center exits volume keep zone");
+        }
+    }
+
 }

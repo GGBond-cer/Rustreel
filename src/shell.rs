@@ -4866,6 +4866,37 @@ struct SettingsConfirm {
     ok_label: String,
 }
 
+/// 楼中楼回复单页请求通道：原生 ticket-guard 直连、专用预热隐藏页 XHR、备用隐藏页 XHR。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ReplyStage {
+    Native,
+    InPage,
+    PageFetch,
+}
+
+/// 一条评论楼中楼加载任务的显式跟踪项（按 cid 唯一跟踪，杜绝 loading 标志脱离真实请求导致永久卡住）。
+#[derive(Clone)]
+struct ReplyTask {
+    aid: String,
+    cursor: u64,
+    stage: ReplyStage,
+    started: Instant,
+    /// 当前 stage 内已失败的次数（切换 stage 时归零，单向流转 Native -> InPage -> PageFetch，不来回乒乓）。
+    stage_tries: u8,
+    dup_steps: u8,
+}
+
+/// 楼中楼下一页游标推进：优先使用服务端返回的更大游标；服务端游标未前进或回 0 时按页大小递增偏移，保证严格单调。
+fn next_reply_cursor(req_cursor: u64, page_cursor: u64, page_raw_len: usize, has_more: bool) -> u64 {
+    if page_cursor > req_cursor {
+        page_cursor
+    } else if has_more {
+        req_cursor + (page_raw_len.max(20) as u64)
+    } else {
+        page_cursor.max(req_cursor)
+    }
+}
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -5243,6 +5274,7 @@ struct Shell {
     /// 评论回复专用隐藏官方页（不与写任务/IM/关注共享 reply_page_fetch，互不抢占或互相阻塞）。
     reply_pf: Option<crate::weblogin::GuardPageFetch>,
     reply_pf_pending: Option<(usize, String, String, u64, Instant)>,
+    reply_pf_inflight: Option<(String, u64)>,
     reply_pf_queue: VecDeque<(usize, String, String, u64)>,
     reply_pf_prewarm_due: Option<Instant>,
     reply_pf_prewarm_tried_at: Option<Instant>,
@@ -5251,6 +5283,8 @@ struct Shell {
     reply_pf_prefetch_count: u8,
     reply_pf_prefetch_cids: HashSet<String>,
     reply_page_cache: HashMap<(String, u64), (Instant, CommentsPage)>,
+    reply_tasks: HashMap<String, ReplyTask>,
+    reply_pf_prewarm_retry_at: Option<Instant>,
     // 1.0.20: 同源 Profile 静默刷新 ticket-guard 凭证 + 回复请求单次重试
     guard_refresh: Option<crate::weblogin::GuardRefresh>,
     /// 1:1 复刻（2026-12-20）：图文作品播放页状态（Some = 当前处于图文模式）。
@@ -9537,6 +9571,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.reply_pf_bg_warm = None;
         self.reply_pf_prefetch_aid = None;
         self.reply_page_cache.clear();
+        self.reply_tasks.clear();
         if self.guard_refresh.is_none() {
             self.reply_guard_pending = None;
         }
@@ -9618,14 +9653,78 @@ fn request_feed_more(&mut self, force: bool) {
         let _ = std::fs::write(p, expiry.to_string());
     }
 
-    fn request_comment_replies(&mut self, idx: usize, aid: String, cid: String, cursor: u64) {
-        // 去重：同一 (cid, cursor) 已在原生或页内队列在途时不重复发起。
-        let already_native = self.replies_rxs.iter().any(|(_, _, rcid, rc, _, _)| rcid == &cid && *rc == cursor);
-        let already_page = self.reply_pf_pending.as_ref().map(|(_, _, rcid, rc, _)| rcid == &cid && *rc == cursor).unwrap_or(false)
-            || self.reply_pf_queue.iter().any(|(_, _, rcid, rc)| rcid == &cid && *rc == cursor);
-        if already_native || already_page {
+    fn reply_native_in_cooldown(&self) -> bool {
+        self.reply_native_verify_until.map(|t| Instant::now() < t).unwrap_or(false)
+    }
+
+    fn reply_profile_ok(&self) -> bool {
+        crate::weblogin::profile_dir(&self.opts.state_dir).exists() && self.login_ui.web.is_none()
+    }
+
+    /// 楼中楼统一入口：只在当前行处于展开态时登记 ReplyTask 并请求；120s 页缓存命中则 0ms 先出首屏并自动续拉剩余页。
+    fn request_comment_replies(&mut self, _idx: usize, aid: String, cid: String, cursor: u64) {
+        if self.comments_for.as_deref() != Some(aid.as_str()) {
+            return;
+        }
+        let Some(pos) = self.comments.iter().position(|c| c.cid == cid) else { return };
+        if !self.comments[pos].expanded {
+            return;
+        }
+        if self.comments[pos].replies_loaded && !self.comments[pos].replies_has_more {
+            self.comments[pos].reply_loading = false;
+            self.ui_dirty = true;
+            return;
+        }
+
+        // 选择最快可用通道：缓存预热的页内 XHR 已就绪时直接走页内（稳定 ~300ms，免原生 verify 试错）；
+        // 页内未就绪且原生未处于验证冷却时走原生快通道（~120ms），失败自动切页内。
+        let pf_warm_ready = self.reply_pf.as_ref().map(|pf| pf.is_ready()).unwrap_or(false);
+        let stage = if pf_warm_ready && self.reply_profile_ok() {
+            ReplyStage::InPage
+        } else if !self.reply_native_in_cooldown() {
+            ReplyStage::Native
+        } else if self.reply_profile_ok() {
+            ReplyStage::InPage
+        } else {
+            ReplyStage::Native
+        };
+
+        self.reply_tasks.insert(cid.clone(), ReplyTask {
+            aid: aid.clone(),
+            cursor,
+            stage,
+            started: Instant::now(),
+            stage_tries: 0,
+            dup_steps: 0,
+        });
+        if let Some(c) = self.comments.get_mut(pos) {
+            c.reply_loading = true;
+            c.reply_error = None;
+        }
+
+        // 120s 页缓存命中：立即合并上屏，剩余页由 on_reply_task_ok 自动续拉
+        if let Some((at, cached)) = self.reply_page_cache.get(&(cid.clone(), cursor)).cloned() {
+            if at.elapsed() < Duration::from_secs(120) {
+                crate::logln!("[comments] replies page cache hit cid={} cursor={}", cid, cursor);
+                self.on_reply_task_ok(&cid, cursor, cached, stage);
+                self.ui_dirty = true;
+                return;
+            }
+        }
+        self.dispatch_reply_task(&cid);
+    }
+
+    /// 按 ReplyTask 当前 stage/cursor 派发一页请求；要求行仍处于展开态，否则立即撤销任务。
+    fn dispatch_reply_task(&mut self, cid: &str) {
+        let Some(task) = self.reply_tasks.get(cid).cloned() else { return };
+        let Some(idx) = self.comments.iter().position(|c| c.cid == cid) else {
+            self.reply_tasks.remove(cid);
+            return;
+        };
+        if !self.comments[idx].expanded || self.comments_for.as_deref() != Some(task.aid.as_str()) {
+            self.reply_tasks.remove(cid);
             if let Some(c) = self.comments.get_mut(idx) {
-                c.reply_loading = true;
+                if c.cid == cid { c.reply_loading = false; }
             }
             return;
         }
@@ -9634,47 +9733,273 @@ fn request_feed_more(&mut self, force: bool) {
             c.reply_error = None;
         }
 
-        // 1) 预取缓存命中（30s 内）：当帧直接出回复，零网络等待。
-        let cache_key = (cid.clone(), cursor);
-        let cache_hit = match self.reply_page_cache.get(&cache_key) {
-            Some((at, _)) if at.elapsed() < Duration::from_secs(120) => true,
-            _ => false,
+        match task.stage {
+            ReplyStage::Native => {
+                let already = self.replies_rxs.iter().any(|(_, _, c, cur, _, _)| c == cid && *cur == task.cursor);
+                if !already {
+                    let (tx, rx) = mpsc::channel();
+                    if self.reply_http_tx.send(FeedCmd::FetchReplies {
+                        aweme_id: task.aid.clone(),
+                        comment_id: cid.to_string(),
+                        cursor: task.cursor,
+                        reply: tx,
+                    }).is_ok() {
+                        self.replies_rxs.push((idx, task.aid.clone(), cid.to_string(), task.cursor, false, rx));
+                    } else {
+                        self.reply_tasks.remove(cid);
+                        if self.reply_profile_ok() {
+                            self.request_comment_replies_inpage_only(cid, &task.aid, task.cursor);
+                        } else if let Some(c) = self.comments.get_mut(idx) {
+                            c.reply_loading = false;
+                        }
+                        return;
+                    }
+                }
+            }
+            ReplyStage::InPage => {
+                // 若后台预热正在拉同一页且未失败：直接挂靠该在飞预热（回包时按 cid 在 reply_tasks 中匹配交付），
+                // 不再重复发第二个请求；看门狗负责超时兜底。
+                let attached_bg = self.reply_pf_bg_warm.as_ref()
+                    .map(|(bcid, bcur, _)| bcid == cid && *bcur == task.cursor)
+                    .unwrap_or(false);
+                if attached_bg {
+                    crate::logln!("[comments] replies attach in-flight warm cid={} cursor={}", cid, task.cursor);
+                    self.ui_dirty = true;
+                    return;
+                }
+                self.enqueue_reply_pf(idx, task.aid.clone(), cid.to_string(), task.cursor);
+            }
+            ReplyStage::PageFetch => {
+                if !self.reply_profile_ok() {
+                    self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, "profile unavailable".into());
+                    return;
+                }
+                let busy_other = self.reply_page_pending.as_ref().map(|(_, _, pc, _)| pc != cid).unwrap_or(false)
+                    || self.follow_page_pending.is_some();
+                if busy_other {
+                    self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, "page busy".into());
+                    return;
+                }
+                let already_ours = self.reply_page_pending.as_ref().map(|(_, _, pc, _)| pc == cid).unwrap_or(false);
+                self.reply_page_pending = Some((idx, task.aid.clone(), cid.to_string(), task.cursor));
+                if !already_ours {
+                    match self.start_reply_page_fetch(&task.aid, cid, task.cursor) {
+                        Ok(()) => {}
+                        Err(e) => {
+                            self.reply_page_pending = None;
+                            self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, e);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        crate::logln!("[comments] replies dispatch cid={} cursor={} stage={:?} tries={}", cid, task.cursor, task.stage, task.stage_tries);
+        self.ui_dirty = true;
+    }
+
+    fn request_comment_replies_inpage_only(&mut self, cid: &str, aid: &str, cursor: u64) {
+        if let Some(t) = self.reply_tasks.get_mut(cid) {
+            t.stage = ReplyStage::InPage;
+            t.started = Instant::now();
+            t.stage_tries = 0;
+        } else {
+            self.reply_tasks.insert(cid.to_string(), ReplyTask {
+                aid: aid.to_string(),
+                cursor,
+                stage: ReplyStage::InPage,
+                started: Instant::now(),
+                stage_tries: 0,
+                dup_steps: 0,
+            });
+        }
+        self.dispatch_reply_task(cid);
+    }
+
+    /// 楼中楼成功回包统一处理：写 120s 缓存（供再次展开秒开），合并去重并按游标自动续拉剩余页直到完成（上限 200 条）。
+    /// 仅当任务仍是当前行最新任务且行仍处于展开态时才更新 UI；用户已收起的迟到结果只入缓存、绝不重新弹开。
+    fn on_reply_task_ok(&mut self, cid: &str, cursor: u64, page: CommentsPage, from_stage: ReplyStage) {
+        self.reply_page_cache.insert((cid.to_string(), cursor), (Instant::now(), page.clone()));
+        if from_stage == ReplyStage::Native {
+            self.reply_native_verify_until = None;
+        }
+        if self.reply_page_cache.len() > 240 {
+            self.reply_page_cache.retain(|_, (at, _)| at.elapsed() < Duration::from_secs(120));
+        }
+
+        let Some(task) = self.reply_tasks.get(cid).cloned() else { return };
+        if task.cursor != cursor || task.stage != from_stage {
+            return;
+        }
+        let Some(pos) = self.comments.iter().position(|c| c.cid == cid) else {
+            self.reply_tasks.remove(cid);
+            return;
         };
-        if cache_hit {
-            let (_, _, page) = {
-                let (_, p) = self.reply_page_cache.remove(&cache_key).unwrap();
-                (0usize, 0u64, p)
-            };
-            crate::logln!("[comments] replies warm cache hit instant idx={} cid={} cursor={}", idx, cid, cursor);
-            self.apply_cached_replies_page(&cid, page);
-            return;
-        }
-        // 2) 该评论的后台预取正在飞：直接挂载到这次在途请求上，完成即上屏，不重复发请求。
-        let on_bg = matches!(self.reply_pf_bg_warm.as_ref(), Some((bcid, bcur, _)) if bcid == &cid && *bcur == cursor);
-        if on_bg {
-            crate::logln!("[comments] replies attached to in-flight warm prefetch cid={} cursor={}", cid, cursor);
+        if !self.comments[pos].expanded || self.comments_for.as_deref() != Some(task.aid.as_str()) {
+            self.reply_tasks.remove(cid);
+            if let Some(c) = self.comments.get_mut(pos) {
+                if c.cid == cid { c.reply_loading = false; }
+            }
             return;
         }
 
-        let profile_ok = crate::weblogin::profile_dir(&self.opts.state_dir).exists() && self.login_ui.web.is_none();
-        let native_cooldown = self.reply_native_verify_until.map(|t| Instant::now() < t).unwrap_or(false);
-        if native_cooldown && profile_ok {
-            // 原生近期必被 verify 拦截：直接走专用页内 fetch（不排队、不发注定失败的请求）。
-            self.enqueue_reply_pf(idx, aid, cid, cursor);
+        let raw_len = page.comments.len();
+        let has_more = page.has_more;
+        let mut added = 0usize;
+        {
+            let c = &mut self.comments[pos];
+            for nr in page.comments {
+                if nr.cid.is_empty() { continue; }
+                if !c.replies.iter().any(|x| x.cid == nr.cid) {
+                    c.replies.push(nr);
+                    added += 1;
+                }
+            }
+            let (rcid, runame) = (c.cid.clone(), c.user.clone());
+            crate::feed::normalize_comment_reply_relations(&rcid, &runame, &mut c.replies);
+            c.reply_error = None;
+        }
+
+        let next_cur = next_reply_cursor(cursor, page.cursor, raw_len, has_more);
+        let shown = self.comments[pos].replies.len();
+        let next_dup = if added == 0 { task.dup_steps + 1 } else { 0 };
+        // 有下一页且游标严格前进、条数未超上限、连续纯重复页不超过 2 次 → 继续自动续拉下一页
+        let want_more = has_more && next_cur > cursor && shown < 200 && next_dup <= 2;
+
+        if want_more {
+            if let Some(t) = self.reply_tasks.get_mut(cid) {
+                t.cursor = next_cur;
+                t.started = Instant::now();
+                t.stage_tries = 0;
+                t.dup_steps = next_dup;
+            }
+            if let Some(c) = self.comments.get_mut(pos) {
+                c.reply_loading = true;
+                c.reply_cursor = next_cur;
+                c.replies_has_more = true;
+            }
+            crate::logln!("[comments] replies auto-more cid={} added={} shown={} next_cursor={}", cid, added, shown, next_cur);
+            self.dispatch_reply_task(cid);
+        } else {
+            self.reply_tasks.remove(cid);
+            if let Some(c) = self.comments.get_mut(pos) {
+                c.reply_loading = false;
+                c.reply_cursor = next_cur;
+                c.replies_has_more = false;
+                c.replies_loaded = true;
+            }
+            crate::logln!("[comments] replies expand complete cid={} shown={}/{}", cid, self.comments[pos].replies.len(), self.comments[pos].reply_total);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 楼中楼失败统一恢复器：先自动重试/切换通道（原生快重试 1 次 → 页内 XHR 重试 → 原生补试 → 备用页兜底），
+    /// 全部用尽后才优雅收尾；中途绝不出现按钮文案在「展开回复」与「收起」之间乱跳，也绝不遗留卡死 loading。
+    fn on_reply_task_failure(&mut self, cid: &str, cursor: u64, stage: ReplyStage, reason: String) {
+        let Some(task) = self.reply_tasks.get(cid).cloned() else {
+            // 无活动任务跟踪的迟到错误：只清理该行残留 loading，绝不改动展开/收起状态
+            if let Some(c) = self.comments.iter_mut().find(|c| c.cid == cid) {
+                c.reply_loading = false;
+            }
+            return;
+        };
+        if task.cursor != cursor || task.stage != stage {
+            crate::logln!("[comments] stale reply error ignored cid={} stage={:?}", cid, stage);
+            return;
+        }
+        let expanded = self.comments.iter().find(|c| c.cid == cid).map(|c| c.expanded).unwrap_or(false);
+        if !expanded || self.comments_for.as_deref() != Some(task.aid.as_str()) {
+            self.reply_tasks.remove(cid);
             return;
         }
 
-        let (tx, rx) = mpsc::channel();
-        let was_retry = std::mem::take(&mut self.reply_guard_retry_inflight);
-        if self.reply_http_tx.send(FeedCmd::FetchReplies { aweme_id: aid.clone(), comment_id: cid.clone(), cursor, reply: tx }).is_ok() {
-            self.replies_rxs.push((idx, aid, cid.clone(), cursor, was_retry, rx));
-            crate::logln!("[comments] replies_request idx={} cid={} cursor={} via=reply-worker", idx, cid, cursor);
-        } else if profile_ok {
-            self.enqueue_reply_pf(idx, aid, cid, cursor);
-        } else if let Some(c) = self.comments.get_mut(idx) {
-            c.reply_loading = false;
-            c.reply_error = Some("worker unavailable".into());
+        let verify_like = is_reply_guard_err(&reason) || reason.contains("status_code=8");
+        if verify_like && stage == ReplyStage::Native {
+            // 单次验证只做 30s 短冷却（避免误把快速原生通道禁掉数小时），冷却期内直接优先走页内 XHR。
+            self.reply_native_verify_until = Some(Instant::now() + Duration::from_secs(30));
         }
+        crate::logln!(
+            "[comments] reply page failed cid={} cursor={} stage={:?} stage_tries={} err={}",
+            cid, cursor, stage, task.stage_tries, reason.chars().take(140).collect::<String>()
+        );
+
+        let profile_ok = self.reply_profile_ok();
+        // 单向流转：Native(最多 2 次，验证立即切) -> InPage(最多 3 次，第 2 次失败回收重建页) -> PageFetch(1 次)
+        let next: Option<(ReplyStage, u8)> = match stage {
+            ReplyStage::Native => {
+                if task.stage_tries == 0 && !verify_like {
+                    Some((ReplyStage::Native, 1))
+                } else if profile_ok {
+                    Some((ReplyStage::InPage, 0))
+                } else if task.stage_tries < 3 {
+                    Some((ReplyStage::Native, task.stage_tries + 1))
+                } else {
+                    None
+                }
+            }
+            ReplyStage::InPage => {
+                if task.stage_tries < 2 && profile_ok {
+                    // 第 2 次页内失败时回收一次 reply_pf（旧实例若有残留 captcha/挂起脚本不再影响后续请求）
+                    if task.stage_tries >= 1 {
+                        if let Some(mut old) = self.reply_pf.take() { old.destroy(); }
+                        self.reply_pf_inflight = None;
+                        self.reply_pf_pending = None;
+                        self.reply_pf_bg_warm = None;
+                        self.reply_pf_queue.retain(|(_, _, c, _)| c != cid);
+                        self.reply_pf_prewarm_tried_at = None;
+                        crate::logln!("[comments] recycled reply_pf after in-page failure cid={}", cid);
+                    }
+                    Some((ReplyStage::InPage, task.stage_tries + 1))
+                } else if profile_ok {
+                    Some((ReplyStage::PageFetch, 0))
+                } else {
+                    None
+                }
+            }
+            ReplyStage::PageFetch => None,
+        };
+
+        // 离开 InPage 阶段时清理该评论残留的 InPage 排队/待派发项（已在飞的 XHR 仍由 reply_pf_inflight 精确归属，不会串包）
+        if stage == ReplyStage::InPage {
+            self.reply_pf_queue.retain(|(_, _, qc, qcur)| !(qc == cid && *qcur == cursor));
+            if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| pc == cid && *cur == cursor).unwrap_or(false) {
+                self.reply_pf_pending = None;
+            }
+        }
+
+        match next {
+            Some((st, st_tries)) => {
+                if let Some(t) = self.reply_tasks.get_mut(cid) {
+                    t.stage = st;
+                    t.stage_tries = st_tries;
+                    t.started = Instant::now();
+                }
+                self.dispatch_reply_task(cid);
+            }
+            None => {
+                self.reply_tasks.remove(cid);
+                if let Some(c) = self.comments.iter_mut().find(|c| c.cid == cid) {
+                    c.reply_loading = false;
+                    c.reply_error = Some(reason.clone());
+                    if c.replies.is_empty() {
+                        c.expanded = false;
+                    } else {
+                        c.replies_has_more = false;
+                    }
+                }
+                let has_some = self.comments.iter().find(|c| c.cid == cid).map(|c| !c.replies.is_empty()).unwrap_or(false);
+                self.toast = Some((
+                    if has_some {
+                        "部分回复暂未加载，已展示当前回复".to_string()
+                    } else {
+                        "回复暂时加载失败，点击可重试".to_string()
+                    },
+                    Instant::now(),
+                ));
+                self.ui_dirty = true;
+            }
+        }
+        self.advance_reply_pf_queue();
     }
 
     fn handle_native_reply_result(&mut self, idx: usize, aid: String, cid: String, req_cursor: u64, _was_guard_retry: bool, r: Result<CommentsPage, String>) {
@@ -9682,82 +10007,98 @@ fn request_feed_more(&mut self, force: bool) {
             crate::logln!("[comments] stale native reply dropped cid={}", cid);
             return;
         }
-        let cur_idx = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
-        if self.comments.get(cur_idx).map(|c| c.cid != cid).unwrap_or(true) {
-            return;
-        }
         match r {
-            Ok(page) => {
-                if let Some(c) = self.comments.get_mut(cur_idx) {
-                    let mut added = 0usize;
-                    let page_latest = page.comments.iter().map(|r| r.create_time.max(r.latest_reply_time)).max().unwrap_or(0);
-                    for nr in page.comments {
-                        if !c.replies.iter().any(|x| x.cid == nr.cid) {
-                            c.replies.push(nr);
-                            added += 1;
-                        }
-                    }
-                    let (rcid, runame) = (c.cid.clone(), c.user.clone());
-                    crate::feed::normalize_comment_reply_relations(&rcid, &runame, &mut c.replies);
-                    c.latest_reply_time = c.latest_reply_time.max(c.create_time).max(page_latest);
-                    c.reply_cursor = page.cursor;
-                    c.reply_error = None;
-                    c.reply_loading = false;
-                    if added == 0 && c.replies.is_empty() {
-                        c.expanded = false;
-                        c.replies_has_more = false;
-                        c.replies_loaded = true;
-                        c.reply_error = Some("empty reply page".into());
-                        self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
-                    } else {
-                        c.expanded = true;
-                        c.replies_has_more = page.has_more && added > 0;
-                        c.replies_loaded = !c.replies_has_more;
+            Ok(page) => self.on_reply_task_ok(&cid, req_cursor, page, ReplyStage::Native),
+            Err(e) => self.on_reply_task_failure(&cid, req_cursor, ReplyStage::Native, e),
+        }
+        let _ = idx;
+    }
 
-                    }
-                }
-                // 原生成功说明当前票据可用，清除 verify 冷却让后续展开继续走 ~120ms 原生快路径。
-                self.reply_native_verify_until = None;
-                self.persist_reply_verify_cooldown(true);
-                crate::logln!("[comments] replies native ok idx={} cid={} has_more={}", cur_idx, cid, self.comments.get(cur_idx).map(|c| c.replies_has_more).unwrap_or(false));
-                self.ui_dirty = true;
+    /// 每帧任务看门狗：
+    /// 1) 清理已收起/切视频/行消失的残留任务；
+    /// 2) 超时任务（原生 12s / 页内 14s / 备用页 16s）清掉卡死在途句柄后交给自动恢复器换通道重试；
+    /// 3) 自愈孤儿 loading（行 reply_loading=true 但无任何 ReplyTask）：自动重启请求或复位 loading，绝不永久卡死。
+    fn poll_reply_task_watchdog(&mut self) {
+        let now = Instant::now();
+        let mut stale_cids: Vec<String> = Vec::new();
+        for (cid, task) in &self.reply_tasks {
+            let row_ok = self.comments.iter().find(|c| &c.cid == cid).map(|c| c.expanded).unwrap_or(false)
+                && self.comments_for.as_deref() == Some(task.aid.as_str());
+            let limit = match task.stage {
+                ReplyStage::Native => Duration::from_secs(12),
+                ReplyStage::InPage => Duration::from_secs(14),
+                ReplyStage::PageFetch => Duration::from_secs(16),
+            };
+            if !row_ok || now.saturating_duration_since(task.started) > limit {
+                stale_cids.push(cid.clone());
             }
-            Err(e) => {
-                let guard_err = is_reply_guard_err(&e);
-                let missing = e.starts_with(crate::guard::ERR_REPLY_GUARD_MISSING);
-                if guard_err && e.starts_with(crate::guard::ERR_REPLY_VERIFY) {
-                    // 原生被验证拦截：90s 内后续回复直接走预热页内 fetch（实测原生直连 15/15 被 verify 且 ~110ms 拒绝）。
-                    self.reply_native_verify_until = Some(Instant::now() + Duration::from_secs(6 * 3600));
-                    self.persist_reply_verify_cooldown(false);
-                }
-                let profile_ok = crate::weblogin::profile_dir(&self.opts.state_dir).exists() && self.login_ui.web.is_none();
-                if guard_err && profile_ok {
-                    // 不再先走 GuardRefresh 冷 WebView2 刷新票据再二次失败（双重冷启动 6s+），直接同源页内 fetch。
-                    crate::logln!("[comments] native reply guard refused; go direct reply_pf idx={} cid={} cursor={} err={}", cur_idx, cid, req_cursor, e.chars().take(80).collect::<String>());
-                    self.enqueue_reply_pf(cur_idx, aid, cid, req_cursor);
-                    self.ui_dirty = true;
-                    return;
-                }
-                if let Some(c) = self.comments.get_mut(cur_idx) {
+        }
+
+        let mut timeouts: Vec<(String, u64, ReplyStage)> = Vec::new();
+        for cid in stale_cids {
+            let Some(task) = self.reply_tasks.get(&cid).cloned() else { continue };
+            let row_ok = self.comments.iter().find(|c| c.cid == cid).map(|c| c.expanded).unwrap_or(false)
+                && self.comments_for.as_deref() == Some(task.aid.as_str());
+            if !row_ok {
+                self.reply_tasks.remove(&cid);
+                if let Some(c) = self.comments.iter_mut().find(|c| c.cid == cid) {
                     c.reply_loading = false;
-                    c.reply_error = Some(e.clone());
-                    if c.replies.is_empty() {
-                        c.expanded = false;
-                    }
-                    let has_preview = !c.replies.is_empty();
-                    self.toast = Some((
-                        if missing {
-                            "回复签名已失效，请退出后重新扫码登录一次".into()
-                        } else if has_preview {
-                            "回复接口需要验证，仅展示预览回复".into()
-                        } else {
-                            "展开回复需要完成抖音验证，请稍后重试".into()
-                        },
-                        Instant::now(),
-                    ));
                 }
-                self.ui_dirty = true;
+                continue;
             }
+            match task.stage {
+                ReplyStage::Native => {
+                    self.replies_rxs.retain(|(_, _, c, cur, _, _)| !(c == &cid && *cur == task.cursor));
+                }
+                ReplyStage::InPage => {
+                    if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| pc == &cid && *cur == task.cursor).unwrap_or(false) {
+                        self.reply_pf_pending = None;
+                    }
+                    self.reply_pf_queue.retain(|(_, _, pc, _)| pc != &cid);
+                    if self.reply_pf_bg_warm.as_ref().map(|(bc, bcursor, _)| bc == &cid && *bcursor == task.cursor).unwrap_or(false) {
+                        self.reply_pf_bg_warm = None;
+                    }
+                    // 超时说明该隐藏页内请求可能挂起，回收实例让预热重建干净页面
+                    if let Some(mut old) = self.reply_pf.take() { old.destroy(); }
+                    self.reply_pf_inflight = None;
+                    self.reply_pf_prewarm_tried_at = None;
+                }
+                ReplyStage::PageFetch => {
+                    self.reply_page_pending = None;
+                    if self.deferred_reply_page.as_ref().map(|(pa, pc, _, _)| pa == &task.aid && pc == &cid).unwrap_or(false) {
+                        self.deferred_reply_page = None;
+                    }
+                    if let Some(mut old) = self.reply_page_fetch.take() { old.destroy(); }
+                }
+            }
+            crate::logln!("[comments] reply watchdog timeout cid={} stage={:?} cursor={} — auto recovering", cid, task.stage, task.cursor);
+            timeouts.push((cid.clone(), task.cursor, task.stage));
+        }
+        for (cid, cursor, stage) in timeouts {
+            self.on_reply_task_failure(&cid, cursor, stage, "reply attempt timed out".into());
+        }
+
+        // 孤儿 loading 自愈：行在 loading 但没有任务表条目时，展开态自动补发请求、收起态复位 loading
+        let mut orphan_restart: Vec<(usize, String, String, u64)> = Vec::new();
+        let cur_aid = self.comments_for.clone();
+        for (idx, c) in self.comments.iter_mut().enumerate() {
+            if c.reply_loading && !self.reply_tasks.contains_key(&c.cid) {
+                if c.expanded {
+                    if let Some(aid) = cur_aid.clone() {
+                        c.reply_loading = false; // 先复位，request_comment_replies 内会重新置 true
+                        orphan_restart.push((idx, aid, c.cid.clone(), c.reply_cursor));
+                    } else {
+                        c.reply_loading = false;
+                    }
+                } else {
+                    c.reply_loading = false;
+                }
+            }
+        }
+        for (idx, aid, cid, cursor) in orphan_restart {
+            crate::logln!("[comments] watchdog restarting orphaned reply_loading cid={}", cid);
+            self.request_comment_replies(idx, aid, cid, cursor);
+            self.ui_dirty = true;
         }
     }
 
@@ -9766,19 +10107,23 @@ fn request_feed_more(&mut self, force: bool) {
             c.reply_loading = true;
             c.reply_error = None;
         }
-        self.reply_pf_queue.push_back((idx, aid, cid, cursor));
+        if !self.reply_pf_queue.iter().any(|(_, _, qc, qcur)| qc == &cid && *qcur == cursor) {
+            self.reply_pf_queue.push_back((idx, aid, cid, cursor));
+        }
         // 立即启动（或复用正在加载的）专用回复页加载，让加载时间与排队重叠。
         self.prewarm_reply_pf();
     }
 
     fn advance_reply_pf_queue(&mut self) {
         while self.reply_pf_pending.is_none() {
-            let Some((idx, aid, cid, cursor)) = self.reply_pf_queue.pop_front() else { break };
-            if self.comments_for.as_deref() != Some(aid.as_str()) {
+            let Some((_idx, aid, cid, cursor)) = self.reply_pf_queue.pop_front() else { break };
+            let valid = self.comments_for.as_deref() == Some(aid.as_str())
+                && self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor && t.aid == aid).unwrap_or(false);
+            if !valid {
                 continue;
             }
-            let pos = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
-            if self.comments.get(pos).map(|c| c.cid != cid).unwrap_or(true) {
+            let Some(pos) = self.comments.iter().position(|c| c.cid == cid) else { continue };
+            if !self.comments[pos].expanded || !self.comments[pos].reply_loading {
                 continue;
             }
             self.reply_pf_pending = Some((pos, aid, cid, cursor, Instant::now()));
@@ -9813,30 +10158,15 @@ fn request_feed_more(&mut self, force: bool) {
 
     fn fail_reply_pf_pending(&mut self, reason: String) {
         let pending = self.reply_pf_pending.take();
-        if let Some((idx, aid, cid, _, _)) = pending {
-            if self.comments_for.as_deref() == Some(aid.as_str()) {
-                let cur_idx = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
-                if let Some(c) = self.comments.get_mut(cur_idx) {
-                    if c.cid == cid {
-                        c.reply_loading = false;
-                        c.reply_error = Some(reason.clone());
-                        if c.replies.is_empty() {
-                            c.expanded = false;
-                        }
-                        let has_preview = !c.replies.is_empty();
-                        self.toast = Some((
-                            if has_preview {
-                                "回复接口需要验证，仅展示预览回复".into()
-                            } else {
-                                "展开回复失败，点击重试".into()
-                            },
-                            Instant::now(),
-                        ));
-                        self.ui_dirty = true;
-                    }
-                }
+        if let Some((_, _, cid, cursor, _)) = &pending {
+            if self.reply_pf_inflight.as_ref().map(|(ic, icur)| ic == cid && icur == cursor).unwrap_or(false) {
+                self.reply_pf_inflight = None;
             }
         }
+        if let Some((_, _, cid, cursor, _)) = pending {
+            self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, reason);
+        }
+        self.advance_reply_pf_queue();
     }
 
     fn apply_cached_replies_page(&mut self, cid: &str, page: CommentsPage) {
@@ -9851,7 +10181,7 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     fn kick_reply_bg_warm(&mut self) {
-        const MAX_WARM_PREFETCH: u8 = 3;
+        const MAX_WARM_PREFETCH: u8 = 8;
         if !self.comments_open || self.reply_pf_bg_warm.is_some() || self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty() {
             return;
         }
@@ -9885,7 +10215,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.reply_pf_prefetch_count += 1;
         let url = feed::reply_page_url(&aid, &cid, cursor, 20);
         if let Some(pf) = self.reply_pf.as_mut() {
-            match pf.begin_fetch(url) {
+            match pf.begin_reply_fetch(url) {
                 Ok(()) => {
                     self.reply_pf_bg_warm = Some((cid.clone(), cursor, Instant::now()));
                     crate::logln!("[reply-pf] warm prefetch started #{} cid={} cursor={}", self.reply_pf_prefetch_count, cid, cursor);
@@ -9899,9 +10229,9 @@ fn request_feed_more(&mut self, force: bool) {
 
     fn poll_comment_reply_pf(&mut self) {
         if self.comments_open && self.reply_pf.is_none() && self.reply_pf_prewarm_due.is_none() {
-            let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(20)).unwrap_or(true);
+            let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
             if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
-                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(250));
+                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(120));
             }
         }
         if let Some(due) = self.reply_pf_prewarm_due {
@@ -9915,20 +10245,17 @@ fn request_feed_more(&mut self, force: bool) {
         self.advance_reply_pf_queue();
 
         if self.reply_pf.is_none() {
-            if let Some((_, _, _, _, at)) = self.reply_pf_pending.as_ref() {
-                if at.elapsed() >= Duration::from_secs(25) {
-                    self.fail_reply_pf_pending("回复页启动超时".into());
-                    self.advance_reply_pf_queue();
-                } else if self.login_ui.web.is_none() && self.guard_refresh.is_none() {
+            let need_open = self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty();
+            if need_open && self.login_ui.web.is_none() && self.guard_refresh.is_none() {
+                let due = self.reply_pf_prewarm_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
+                if due {
                     self.prewarm_reply_pf();
-                    if self.reply_pf.is_none() {
-                        self.fail_reply_pf_pending("无可用回复页".into());
-                        self.advance_reply_pf_queue();
-                    }
+                    self.reply_pf_prewarm_retry_at = Some(Instant::now() + Duration::from_millis(700));
                 }
             }
             return;
         }
+        self.reply_pf_prewarm_retry_at = None;
 
         if let Some(pf) = self.reply_pf.as_mut() {
             pf.set_idle_suspended(false);
@@ -9942,88 +10269,105 @@ fn request_feed_more(&mut self, force: bool) {
         use crate::weblogin::PageFetchPoll;
         match status {
             PageFetchPoll::Done(text) => {
-                if let Some((idx, aid, cid, cursor, _)) = self.reply_pf_pending.take() {
-                    self.reply_pf_bg_warm = None;
-                    let still = self.comments_for.as_deref() == Some(aid.as_str());
-                    let cur_idx = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
-                    if still && self.comments.get(cur_idx).map(|c| c.cid == cid).unwrap_or(false) {
-                        self.apply_reply_json_to_row(cur_idx, &text);
-                    } else {
-                        self.ui_dirty = true;
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let parsed_ok: Option<CommentsPage> = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => {
+                        let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+                        if code == 0 {
+                            let (comments, total, next_cursor, has_more) = feed::parse_comment_page(&v, now_ts, false);
+                            Some(CommentsPage { comments, total, cursor: next_cursor, has_more })
+                        } else {
+                            None
+                        }
                     }
-                    // 去掉队列里可能排着的同一条（预取挂载场景）
-                    self.reply_pf_queue.retain(|(_, _, qc, qcur)| !(qc == &cid && *qcur == cursor));
-                    self.advance_reply_pf_queue();
-                    return;
-                } else if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
-                    // 后台预热完成：若用户已经点击了该评论（reply_loading=true）直接上屏，否则进 30s 缓存。
-                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-                        if v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0) == 0 {
-                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
-                            let (comments, _total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
-                            let user_waiting = self.comments.iter().any(|c| c.cid == cid && c.reply_loading);
-                            let page = CommentsPage { comments, total: 0, cursor: next_cursor, has_more };
-                            if user_waiting {
-                                crate::logln!("[reply-pf] warm prefetch served waiting click cid={}", cid);
-                                self.apply_cached_replies_page(&cid, page);
-                                self.reply_pf_queue.retain(|(_, _, qc, qcur)| !(qc == &cid && *qcur == cursor));
-                                self.advance_reply_pf_queue();
+                    Err(_) => None,
+                };
+                // 以 reply_pf_inflight 为该响应唯一归属（防止收起/重试中途变更 pending 后串包到其它评论）
+                let done_owner = self.reply_pf_inflight.take();
+                if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| Some((pc.clone(), *cur)) == done_owner).unwrap_or(false) {
+                    self.reply_pf_pending = None;
+                }
+                if let Some((cid, cursor)) = done_owner {
+                    match parsed_ok {
+                        Some(page) => {
+                            if self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor).unwrap_or(false) {
+                                self.on_reply_task_ok(&cid, cursor, page, ReplyStage::InPage);
                             } else {
-                                let n_parsed = page.comments.len();
-                                if self.reply_page_cache.len() >= 32 {
-                                    self.reply_page_cache.clear();
-                                }
-                                self.reply_page_cache.insert((cid.clone(), cursor), (Instant::now(), page));
-                                crate::logln!("[reply-pf] warm prefetch cached cid={} parsed={}", cid, n_parsed);
+                                // 用户已收起/切阶段：只暖缓存，不打扰当前 UI
+                                self.reply_page_cache.insert((cid, cursor), (Instant::now(), page));
+                            }
+                        }
+                        None => {
+                            let attached = self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor).unwrap_or(false);
+                            if attached {
+                                let msg = match serde_json::from_str::<serde_json::Value>(&text) {
+                                    Ok(v) => format!("reply-pf status_code={} body={}", v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(-1), text.chars().take(120).collect::<String>()),
+                                    Err(e) => format!("reply-pf bad JSON: {}", e),
+                                };
+                                self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, msg);
                             }
                         }
                     }
-                    return;
-                } else {
-                    self.ui_dirty = true;
-                    return;
+                } else if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
+                    // 后台预热页内 XHR（done_owner 为空说明非前台排队页发起）：成功暖缓存，有用户挂靠则同步交付
+                    let attached = self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor).unwrap_or(false);
+                    match parsed_ok {
+                        Some(page) => {
+                            if attached {
+                                self.on_reply_task_ok(&cid, cursor, page, ReplyStage::InPage);
+                            } else {
+                                self.reply_page_cache.insert((cid, cursor), (Instant::now(), page));
+                            }
+                        }
+                        None if attached => {
+                            self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, "warm prefetch rejected".into());
+                        }
+                        None => {}
+                    }
                 }
             }
-            PageFetchPoll::Failed(reason) => {
-                let had_bg = self.reply_pf_bg_warm.take().is_some();
+            PageFetchPoll::Failed(err) => {
+                let failed_owner = self.reply_pf_inflight.take();
+                if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| Some((pc.clone(), *cur)) == failed_owner).unwrap_or(false) {
+                    self.reply_pf_pending = None;
+                }
+                if let Some((cid, cursor)) = failed_owner {
+                    self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, err.clone());
+                }
+                if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
+                    let attached = self.reply_tasks.get(&cid)
+                        .map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor)
+                        .unwrap_or(false);
+                    if attached {
+                        self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, err);
+                    }
+                }
+            }
+            PageFetchPoll::Passport(d) => {
+                let pass_owner = self.reply_pf_inflight.take();
+                self.reply_pf_pending = None;
                 if let Some(mut old) = self.reply_pf.take() {
                     old.destroy();
                 }
                 self.reply_pf_prefetch_aid = None;
-                crate::logln!("[reply-pf] failed (bg_warm={}): {}", had_bg, reason);
-                if self.reply_pf_pending.is_some() {
-                    self.fail_reply_pf_pending(reason);
-                    self.advance_reply_pf_queue();
+                if let Some((cid, cursor)) = pass_owner {
+                    self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, format!("reply-pf passport verify: {}", d.chars().take(60).collect::<String>()));
                 }
-                return;
-            }
-            PageFetchPoll::Passport(_) => {
-                if let Some(mut old) = self.reply_pf.take() {
-                    old.destroy();
+                if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
+                    let attached = self.reply_tasks.get(&cid)
+                        .map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor)
+                        .unwrap_or(false);
+                    if attached {
+                        self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, "reply-pf passport verify".into());
+                    }
                 }
-                self.reply_pf_bg_warm = None;
-                self.reply_pf_prefetch_aid = None;
-                if self.reply_pf_pending.is_some() {
-                    self.fail_reply_pf_pending("抖音要求先完成身份验证".into());
-                    self.advance_reply_pf_queue();
-                }
-                return;
             }
             PageFetchPoll::VerifyShown | PageFetchPoll::Binary { .. } | PageFetchPoll::Pending => {}
         }
-
-        // 超时安全网
-        if let Some((_, _, _, _, at)) = self.reply_pf_pending.as_ref() {
-            if at.elapsed() >= Duration::from_secs(32) {
-                if let Some(mut old) = self.reply_pf.take() {
-                    old.destroy();
-                }
-                self.reply_pf_bg_warm = None;
-                self.fail_reply_pf_pending("回复请求超时，请重试".into());
-                self.advance_reply_pf_queue();
-                return;
-            }
-        }
+        self.advance_reply_pf_queue();
 
         let pf_ready_idle = self.reply_pf.as_ref().map(|pf| pf.is_ready() && pf.is_idle()).unwrap_or(false);
         if !pf_ready_idle {
@@ -10036,10 +10380,11 @@ fn request_feed_more(&mut self, force: bool) {
         if self.reply_pf_pending.is_some() {
             if let Some((_, aid, cid, cursor, _)) = self.reply_pf_pending.clone() {
                 let url = feed::reply_page_url(&aid, &cid, cursor, 20);
-                let begun = self.reply_pf.as_mut().map(|pf| pf.begin_fetch(url));
+                let begun = self.reply_pf.as_mut().map(|pf| pf.begin_reply_fetch(url));
                 match begun {
                     Some(Ok(())) => {
-                        crate::logln!("[reply-pf] in-page reply fetch started cursor={}", cursor);
+                        self.reply_pf_inflight = Some((cid.clone(), cursor));
+                        crate::logln!("[reply-pf] in-page reply fetch started cid={} cursor={}", cid, cursor);
                     }
                     _ => {
                         self.fail_reply_pf_pending("回复请求启动失败".into());
@@ -10059,7 +10404,7 @@ fn request_feed_more(&mut self, force: bool) {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .filter(|s| *s >= 5)
-            .unwrap_or(180);
+            .unwrap_or(600);
         if self.reply_pf.as_ref().map(|pf| pf.idle_for() >= Duration::from_secs(idle_secs)).unwrap_or(false) {
             if let Some(mut old) = self.reply_pf.take() {
                 old.destroy();
@@ -10119,44 +10464,67 @@ fn request_feed_more(&mut self, force: bool) {
     /// 上限 200 条防止异常分页死循环。配合 drain_comments / apply_replies_page 的调用点，
     /// 用户点击一次「展开 N 条回复」后按钮直接走到「收起」，不会再出现同名按钮需要二次点击。
     unsafe fn toggle_comment_replies(&mut self, idx: usize, aid: String) {
-        let (cid, reply_total, preview_len, expanded, replies_loaded, loading, has_more, had_error) = match self.comments.get(idx) {
-            Some(c) => (c.cid.clone(), c.reply_total, c.replies.len() as u64, c.expanded, c.replies_loaded, c.reply_loading, c.replies_has_more, c.reply_error.is_some()),
-            None => return,
-        };
-        if loading {
+        if self.comments_for.as_deref() != Some(aid.as_str()) {
             return;
         }
-        let cursor = self.comments[idx].reply_cursor;
-        if !expanded {
-            self.comments[idx].reply_error = None;
-            // v1.0.89：只在第一次真正展开回复时弹一次淡提示（2.6s 自动消失）；预览直接展开 / 请求回复都算
-            if !self.reply_hint_seen && !(reply_total == 0 && preview_len == 0) {
-                self.reply_hint_seen = true;
-                self.reply_hint_at = Some(Instant::now());
-                self.save_prefs();
-                self.log_ctl("\"ev\":\"reply_hint_shown\"");
+        if idx >= self.comments.len() || self.comments[idx].cid.is_empty() {
+            return;
+        }
+        let cid = self.comments[idx].cid.clone();
+        // 已展开（含加载中）：点击立即收起并撤销该楼在途请求的 UI 交付，绝不出现点击无反应
+        if self.comments[idx].expanded {
+            if let Some(c) = self.comments.get_mut(idx) {
+                if c.cid == cid {
+                    c.expanded = false;
+                    c.reply_loading = false;
+                    c.reply_error = None;
+                }
             }
-            if (reply_total > 0 && preview_len >= reply_total) || (preview_len > 0 && replies_loaded && !has_more) {
-                self.comments[idx].expanded = true;
-                self.comments[idx].replies_loaded = true;
-                self.comments[idx].reply_loading = false;
-                self.comments[idx].replies_has_more = false;
-                crate::logln!("[comments] expand_preview idx={} cid={} replies={} total={}", idx, cid, preview_len, reply_total);
-            } else if reply_total == 0 && preview_len == 0 {
-                self.comments[idx].expanded = false;
+            self.reply_tasks.remove(&cid);
+            self.replies_rxs.retain(|(_, _, c, _, _, _)| c != &cid);
+            self.reply_pf_queue.retain(|(_, _, c, _)| c != &cid);
+            if self.reply_pf_pending.as_ref().map(|(_, _, pc, _, _)| pc == &cid).unwrap_or(false) {
+                self.reply_pf_pending = None;
+            }
+            if self.reply_guard_pending.as_ref().map(|(_, _, pc, _)| pc == &cid).unwrap_or(false) {
+                self.reply_guard_pending = None;
+            }
+            if self.deferred_reply_page.as_ref().map(|(_, pc, _, _)| pc == &cid).unwrap_or(false) {
+                self.deferred_reply_page = None;
+            }
+            if self.reply_page_pending.as_ref().map(|(_, _, pc, _)| pc == &cid).unwrap_or(false) {
+                self.reply_page_pending = None;
+                // 备用隐藏页若正在拉该楼，销毁重建以保证状态干净可回收
+                if let Some(mut old) = self.reply_page_fetch.take() {
+                    old.destroy();
+                }
+            }
+            self.ui_dirty = true;
+            crate::logln!("[comments] reply collapse immediate cid={}", cid);
+            return;
+        }
+
+        // 收起态：立即展开；若已全部加载过则 0ms 直接呈现，否则走任务化加载（缓存命中 0ms / 预热页内 XHR / 原生快通道）
+        let preview_len = self.comments[idx].replies.len() as u64;
+        let total = self.comments[idx].reply_total;
+        let already_all_loaded = self.comments[idx].replies_loaded && !self.comments[idx].replies_has_more
+            || (preview_len >= total && total > 0 && !self.comments[idx].replies_has_more);
+        if let Some(c) = self.comments.get_mut(idx) {
+            c.expanded = true;
+            c.reply_error = None;
+            if already_all_loaded {
+                c.replies_loaded = true;
+                c.reply_loading = false;
             } else {
-                // 点击立即展开容器并显示「加载回复中…」（预览回复同时立即可见），不再收起等待数秒才动。
-                self.comments[idx].expanded = true;
-                self.request_comment_replies(idx, aid, cid, cursor);
+                c.reply_loading = true;
             }
-        } else if has_more && !replies_loaded && !had_error {
-            // "展开更多回复" must load the next reply page, not collapse the thread.
-            self.request_comment_replies(idx, aid, cid, cursor);
-        } else {
-            self.comments[idx].expanded = false;
         }
         self.ui_dirty = true;
-        self.log_ctl(&format!("\"ev\":\"comment_toggle\",\"idx\":{},\"expanded\":{}", idx, self.comments[idx].expanded));
+        crate::logln!("[comments] reply expand start cid={} cursor={}", cid, self.comments[idx].reply_cursor);
+        if !already_all_loaded {
+            let cursor = self.comments[idx].reply_cursor;
+            self.request_comment_replies(idx, aid, cid, cursor);
+        }
     }
 
     unsafe fn drain_comments(&mut self) {
@@ -12588,7 +12956,7 @@ fn request_feed_more(&mut self, force: bool) {
         let url = feed::reply_page_url(aid, cid, cursor, 20);
         if let Some(pf) = self.reply_page_fetch.as_mut() {
             if pf.is_ready() && pf.is_idle() {
-                pf.begin_fetch(url)?;
+                pf.begin_reply_fetch(url)?;
                 crate::logln!("[reply-page] reusing warm official page for reply cursor={}", cursor);
                 return Ok(());
             }
@@ -12659,6 +13027,12 @@ fn request_feed_more(&mut self, force: bool) {
     fn fail_reply_page(&mut self, reason: String) {
         self.deferred_reply_page = None;
         let pending = self.reply_page_pending.take();
+        if let Some((_, _, cid, cursor)) = &pending {
+            if self.reply_tasks.contains_key(cid) {
+                self.on_reply_task_failure(cid, *cursor, ReplyStage::PageFetch, reason);
+                return;
+            }
+        }
         if let Some((idx, aid, cid, _)) = pending {
             if self.comments_for.as_deref() == Some(aid.as_str()) {
                 let guard_file_missing = !crate::guard::guard_path(&self.opts.state_dir).exists();
@@ -12777,44 +13151,24 @@ fn request_feed_more(&mut self, force: bool) {
                     self.finish_or_retry_follow(key, uid, on, Ok(text));
                     return;
                 }
-                let Some((idx, aid, cid, _cursor)) = self.reply_page_pending.take() else { return };
-                let still_current = self.comments_for.as_deref() == Some(aid.as_str())
-                    && self.comments.get(idx).map(|c| c.cid == cid).unwrap_or(false);
-                if !still_current {
-                    crate::logln!("[reply-page] pending reply no longer current; result dropped");
-                    return;
-                }
+                let Some((_idx, _aid, cid, cursor)) = self.reply_page_pending.take() else { return };
                 match serde_json::from_str::<serde_json::Value>(&text) {
                     Ok(v) => {
                         let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                        if code != 0 {
-                            let msg = format!("reply-page status_code={} body={}", code, text.chars().take(120).collect::<String>());
-                            crate::logln!("[reply-page] rejected {}", msg);
-                            self.fail_reply_page(msg);
-                        } else {
+                        if code == 0 {
                             let now = std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
                                 .unwrap_or_default()
                                 .as_secs() as i64;
-                            let (comments, _total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
-                            if let Some(c) = self.comments.get_mut(idx) {
-                                c.reply_loading = false;
-                            }
+                            let (comments, total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
                             self.reply_guard_cooldown = None;
-                            crate::logln!(
-                                "[reply-page] ok idx={} cid={} parsed={} has_more={}",
-                                idx,
-                                cid,
-                                comments.len(),
-                                has_more
-                            );
-                            self.apply_replies_page(idx, CommentsPage { comments, total: 0, cursor: next_cursor, has_more }, true);
+                            self.on_reply_task_ok(&cid, cursor, CommentsPage { comments, total, cursor: next_cursor, has_more }, ReplyStage::PageFetch);
+                        } else {
+                            self.on_reply_task_failure(&cid, cursor, ReplyStage::PageFetch, format!("reply-page status_code={}", code));
                         }
                     }
                     Err(e) => {
-                        let msg = format!("reply-page bad JSON: {}", e);
-                        crate::logln!("[reply-page] {}", msg);
-                        self.fail_reply_page(msg);
+                        self.on_reply_task_failure(&cid, cursor, ReplyStage::PageFetch, format!("reply-page bad JSON: {}", e));
                     }
                 }
             }
@@ -12828,8 +13182,11 @@ fn request_feed_more(&mut self, force: bool) {
                     pf.destroy();
                 }
                 crate::logln!("[reply-page] failed: {}", reason);
-                self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(60));
-                self.fail_reply_page(reason);
+                if let Some((_, _, cid, cursor)) = self.reply_page_pending.take() {
+                    self.on_reply_task_failure(&cid, cursor, ReplyStage::PageFetch, reason);
+                } else if self.follow_page_pending.is_none() {
+                    self.fail_reply_page(reason);
+                }
             }
             crate::weblogin::PageFetchPoll::VerifyShown => {
                 // v1.0.86：官方关注模块命中二次验证，官方拦截器已在隐藏页内弹窗，显示出来让用户完成；
@@ -16468,6 +16825,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.reply_pf_bg_warm = None;
         self.reply_pf_prefetch_aid = None;
         self.reply_page_cache.clear();
+        self.reply_tasks.clear();
         self.reply_pf_prewarm_due = None;
         self.reply_native_verify_until = None;
         if let Some(mut pf) = self.reply_pf.take() {
@@ -21199,6 +21557,23 @@ unsafe fn submit_search(&mut self) {
                     }
                     // D19：直播间 / 关注页接管滚轮
                     if self.live_room.is_some() {
+                        // 悬停在音量按钮或音量浮层上时滚轮按 5% 步进微调音量（0%–100%）
+                        if self.context_menu.is_none() {
+                            if let Some((mx, my)) = self.mouse {
+                                let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                                let over_vol = ui::live_volume_trigger(cw, ch, p_open, mx, my)
+                                    || (self.volume_hover_t > 0.01 && ui::live_volume_popup_hover(cw, ch, p_open, mx, my));
+                                if over_vol {
+                                    let step = if d > 0 { 0.05 } else { -0.05 } * ((d as f32 / 120.0).abs().max(1.0));
+                                    let base = if self.muted { 0.0 } else { self.volume };
+                                    let nv = (base + step).clamp(0.0, 1.0);
+                                    self.set_volume(nv, true);
+                                    self.volume_hover_t = self.volume_hover_t.max(0.4);
+                                    self.ui_dirty = true;
+                                    continue;
+                                }
+                            }
+                        }
                         // 评论区（评论页签 + 侧栏展开）：滚轮在聊天流区域滚动查看更早评论，其余区域保持不滚动
                         if self.context_menu.is_none() {
                             if let Some((mx, my)) = self.mouse {
@@ -22219,6 +22594,14 @@ unsafe fn submit_search(&mut self) {
                             let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_open, &qd, &speed_s, x as f32);
                             self.set_volume(v, false);
                             self.log_ctl(&format!("\"ev\":\"volume_slider\",\"value\":{:.2}", self.volume));
+                        }
+                        ui::UiHit::LiveVolumeSlider => {
+                            self.volume_dragging = true;
+                            let _ = SetCapture(self.hwnd);
+                            let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                            let v = ui::live_volume_from_x(cw, ch, p_open, x as f32);
+                            self.set_volume(v, true);
+                            self.log_ctl(&format!("\"ev\":\"live_volume_slider\",\"value\":{:.2}", self.volume));
                         }
                         ui::UiHit::Fullscreen => self.toggle_fullscreen_shell(),
                         ui::UiHit::CommentIcon => {
@@ -23408,10 +23791,16 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                     }
                     if self.volume_dragging {
-                        let speed_s = fmt_speed(self.play_speed);
-                        let qd = smart_button_label(self.quality_pref.as_deref());
-                        let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_open, &qd, &speed_s, x as f32);
-                        self.set_volume(v, false);
+                        if self.live_room.is_some() {
+                            let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                            let v = ui::live_volume_from_x(cw, ch, p_open, x as f32);
+                            self.set_volume(v, false);
+                        } else {
+                            let speed_s = fmt_speed(self.play_speed);
+                            let qd = smart_button_label(self.quality_pref.as_deref());
+                            let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_open, &qd, &speed_s, x as f32);
+                            self.set_volume(v, false);
+                        }
                     }
                     self.ui_dirty = true;
                 }
@@ -23661,6 +24050,8 @@ unsafe fn submit_search(&mut self) {
                 || lr.share_open
                 || lr.input_focus
                 || self.toast.is_some()
+                || self.volume_dragging
+                || self.volume_hover_t > 0.01
                 || now.duration_since(self.last_activity) < Duration::from_millis(6000);
             if hold != self.live_ctl_show {
                 self.live_ctl_show = hold;
@@ -23723,7 +24114,18 @@ unsafe fn submit_search(&mut self) {
         let qd = smart_button_label(self.quality_pref.as_deref());
         // v1.0.92：音量滑条只由喇叭按钮本体触发；浮层展开后滑条面板/竖向连接带保持展开，
         // 不再覆盖左侧小窗按钮（修复悬停小窗按钮却弹出音量条、点不到小窗的问题）。
-        let vt_target = if self.effective_show_controls() {
+        let vt_target = if self.live_room.is_some() {
+            match self.mouse {
+                Some((mx, my)) if !self.live_room.as_ref().map(|l| l.share_open).unwrap_or(false) && self.context_menu.is_none() => {
+                    let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                    let over_trigger = ui::live_volume_trigger(cw, ch, p_open, mx, my);
+                    let keep_open = (self.volume_hover_t > 0.01 || self.volume_dragging)
+                        && ui::live_volume_popup_hover(cw, ch, p_open, mx, my);
+                    if over_trigger || keep_open || self.volume_dragging { 1.0f32 } else { 0.0f32 }
+                }
+                _ => if self.volume_dragging { 1.0 } else { 0.0 },
+            }
+        } else if self.effective_show_controls() {
             match self.mouse {
                 Some((mx, my)) => {
                     let full = self.stage_full();
@@ -24777,6 +25179,7 @@ unsafe fn submit_search(&mut self) {
                 share_qr: lr.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
                 share_url: live_share_url_owned.as_str(),
                 ctl_show: self.live_ctl_show,
+                vol_t: vol_t,
                 hide_enter: self.live_hide_enter,
                 chat_font: self.live_chat_font,
                 chat_scroll: self.live_chat_scroll,
@@ -24818,6 +25221,7 @@ unsafe fn submit_search(&mut self) {
                 share_qr: None,
                 share_url: "",
                 ctl_show: true,
+                vol_t: 0.0,
                 hide_enter: false,
                 chat_font: 0,
                 chat_scroll: 0.0,
@@ -24894,7 +25298,7 @@ unsafe fn submit_search(&mut self) {
             title_expanded,
             slide_dy,
             controls_alpha,
-            volume_t: vol_t,
+            volume_t: if self.live_room.is_some() { 0.0 } else { vol_t },
             comments_scroll: self.comments_scroll,
             comments_t: if self.comments_open { ct } else { ct },
             comments_loading_more: self.comments_loading_more || self.comments_loading,
@@ -27881,6 +28285,7 @@ unsafe fn submit_search(&mut self) {
             self.tick_image_post();
             self.poll_reply_page_fetch();
             self.poll_comment_reply_pf();
+            self.poll_reply_task_watchdog();
             self.poll_page_writes();
             self.service_im_net();
             self.poll_follow_cookie_sync();
@@ -29440,6 +29845,7 @@ pub fn cmd_shell(
             reply_native_verify_until: initial_reply_cd,
             reply_pf: None,
             reply_pf_pending: None,
+            reply_pf_inflight: None,
             reply_pf_queue: VecDeque::new(),
             reply_pf_prewarm_due: None,
             reply_pf_prewarm_tried_at: None,
@@ -29448,6 +29854,8 @@ pub fn cmd_shell(
             reply_pf_prefetch_count: 0,
             reply_pf_prefetch_cids: HashSet::new(),
             reply_page_cache: HashMap::new(),
+            reply_tasks: HashMap::new(),
+            reply_pf_prewarm_retry_at: None,
             guard_refresh: None,
             image_view: None,
             reply_guard_pending: None,
@@ -30549,3 +30957,22 @@ mod write_status_tests {
         let pub_c = crate::write_queue::WriteKind::CommentPublish { aweme_id: "1".into(), text: "x".into(), reply_id: String::new(), reply_to_reply_id: String::new(), text_extra: String::new() };
         assert!(!Shell::write_allow_native_fallback(&pub_c, "用户未登录 status_code=8", true));
     }}
+
+
+#[cfg(test)]
+mod reply_cursor_unit_tests {
+    use super::next_reply_cursor;
+
+    #[test]
+    fn reply_cursor_strictly_advances_on_string_or_zero_cursor() {
+        // 服务端正常返回更大游标时原样采用
+        assert_eq!(next_reply_cursor(0, 20, 20, true), 20);
+        assert_eq!(next_reply_cursor(20, 40, 20, true), 40);
+        // 服务端游标回 0 或字符串解析后为 0 时，按页大小递增，绝不卡在原地
+        assert_eq!(next_reply_cursor(0, 0, 20, true), 20);
+        assert_eq!(next_reply_cursor(20, 20, 18, true), 40);
+        assert_eq!(next_reply_cursor(20, 0, 3, true), 40);
+        // 无更多页时不再递增
+        assert_eq!(next_reply_cursor(40, 0, 5, false), 40);
+    }
+}
