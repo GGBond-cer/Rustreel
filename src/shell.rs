@@ -341,7 +341,7 @@ pub enum FeedCmd {
     FetchSelfProfile { reply: Sender<Result<feed::SelfProfile, String>> },
     FetchSuggest { keyword: String, reply: Sender<Result<Vec<String>, String>> },
     /// 独立搜索列表请求：走专用 search-feed-worker，彻底避开 feed-worker 慢拉流与联想队头阻塞。
-    FetchSearchPage { kw: String, sort: u8, cursor: i64, reply: Sender<Result<(Vec<Value>, i64, bool), String>> },
+    FetchSearchPage { kw: String, sort: u8, cursor: i64, opts: feed::SearchQueryOpts, cancel: Arc<AtomicBool>, reply: Sender<Result<feed::SearchPageData, String>> },
     FetchFollowLive { reply: Sender<Result<Vec<feed::FollowLiveEntry>, String>> },
     /// D19：我的关注列表分页（登录态）
     FetchFollowingList { max_time: u64, count: u32, reply: Sender<Result<crate::live::FollowingPage, String>> },
@@ -1256,6 +1256,36 @@ pub fn live_interp_bypass(is_live_item: bool, live_overlay_open: bool, live_sour
 
 /// 独立搜索请求 worker：只处理搜索分页拉取（及登录态同步），与 feed-worker 的推荐/精选拉流、
 /// 联想请求完全隔离，按下回车毫秒级直达抖音搜索接口，不排在任何慢请求后面。
+fn apply_search_worker_login(
+    st: &mut Option<feed::FeedState>,
+    state_dir: &PathBuf,
+    jar: &crate::login::CookieJar,
+    login_cookie: &mut String,
+    login_uid: &mut String,
+    cmd: &FeedCmd,
+) {
+    match cmd {
+        FeedCmd::SetLoginCookie { cookie } => {
+            *login_cookie = cookie.clone();
+            if st.is_none() {
+                *st = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()).ok();
+            }
+            if let Some(s) = st.as_mut() {
+                s.set_login_cookie(cookie.clone());
+            }
+        }
+        FeedCmd::SetLoginUid { uid } => {
+            *login_uid = uid.clone();
+            if let Some(s) = st.as_mut() {
+                s.set_login_uid(uid.clone());
+            }
+        }
+        _ => {}
+    }
+}
+
+/// 独立搜索请求 worker：只处理搜索分页拉取（及登录态同步），与 feed-worker 主队列、
+/// 联想请求完全隔离。出队时合并积压的未执行分页请求（只跑最新一条），并支持取消令牌中断重试。
 fn spawn_search_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sender<FeedCmd> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
     std::thread::Builder::new()
@@ -1271,26 +1301,28 @@ fn spawn_search_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) ->
                 };
             let mut login_cookie: String = String::new();
             let mut login_uid: String = String::new();
-            while let Ok(cmd) = cmd_rx.recv() {
+            while let Ok(mut cmd) = cmd_rx.recv() {
+                // 合并尚未开始执行的 FetchSearchPage：连续快速输入/点击时只执行最新一条，避免旧请求排满 worker。
+                loop {
+                    if !matches!(cmd, FeedCmd::FetchSearchPage { .. }) {
+                        break;
+                    }
+                    match cmd_rx.try_recv() {
+                        Ok(next) => match next {
+                            FeedCmd::FetchSearchPage { .. } => cmd = next,
+                            FeedCmd::Stop => return,
+                            ref other => apply_search_worker_login(&mut st, &state_dir, &jar, &mut login_cookie, &mut login_uid, other),
+                        },
+                        Err(_) => break,
+                    }
+                }
                 match cmd {
                     FeedCmd::Stop => break,
-                    FeedCmd::SetLoginCookie { cookie } => {
-                        login_cookie = cookie.clone();
-                        if st.is_none() {
-                            st = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()).ok();
+                    FeedCmd::FetchSearchPage { kw, sort, cursor, opts, cancel, reply } => {
+                        if cancel.load(Ordering::Relaxed) {
+                            continue;
                         }
-                        if let Some(s) = st.as_mut() {
-                            s.set_login_cookie(cookie);
-                        }
-                    }
-                    FeedCmd::SetLoginUid { uid } => {
-                        login_uid = uid.clone();
-                        if let Some(s) = st.as_mut() {
-                            s.set_login_uid(uid);
-                        }
-                    }
-                    FeedCmd::FetchSearchPage { kw, sort, cursor, reply } => {
-                        let r: Result<(Vec<Value>, i64, bool), String> = (|| {
+                        let r: Result<feed::SearchPageData, String> = (|| {
                             if st.is_none() {
                                 st = Some(feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?);
                             }
@@ -1301,30 +1333,88 @@ fn spawn_search_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) ->
                                 if !login_uid.trim().is_empty() {
                                     s.set_login_uid(login_uid.clone());
                                 }
-                                return s.fetch_search_page(&kw, cursor, sort).map(|(raw_items, next_cursor, has_more)| {
-                                    // 与主 feed-worker 一致：用标准 parse_aweme 扁平化并过滤广告/不可播项
-                                    // （VideoItem::from_value 读取扁平键 cover/author/duration_ms/play_url）。
-                                    let raw_n = raw_items.len();
-                                    let items: Vec<serde_json::Value> = raw_items
-                                        .iter()
-                                        .filter_map(|a| feed::parse_aweme(a))
-                                        .collect();
-                                    crate::logln!(
-                                        "[search] parse_aweme kw_len={} cursor={} raw={} parsed={}",
-                                        kw.len(), cursor, raw_n, items.len()
-                                    );
-                                    (items, next_cursor, has_more)
-                                });
+                                return s.fetch_search_page(&kw, cursor, sort, &opts, Some(&cancel));
                             }
                             Err("搜索会话初始化失败".into())
                         })();
+                        if cancel.load(Ordering::Relaxed) {
+                            continue;
+                        }
+                        let _ = reply.send(r);
+                    }
+                    ref other => apply_search_worker_login(&mut st, &state_dir, &jar, &mut login_cookie, &mut login_uid, other),
+                }
+            }
+        })
+        .expect("spawn search-feed-worker");
+    cmd_tx
+}
+
+/// 独立回复原生请求 worker：评论展开回复不再排在评论列表、弹幕（最多 8 页）、作者作品（2 串行请求）
+/// 或联想请求所在的 comment-worker 队列后面；被 verify 拦截时仅 ~110ms 快速返回并由上层转页内 fetch。
+fn spawn_reply_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sender<FeedCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+    std::thread::Builder::new()
+        .name("comment-reply-worker".into())
+        .spawn(move || {
+            let mut st: Option<feed::FeedState> = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()).ok();
+            let mut login_cookie: String = String::new();
+            let mut login_uid: String = String::new();
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    FeedCmd::Stop => break,
+                    FeedCmd::SetLoginCookie { cookie } => {
+                        login_cookie = cookie.clone();
+                        if let Some(s) = st.as_mut() {
+                            s.set_login_cookie(cookie);
+                        }
+                    }
+                    FeedCmd::SetLoginUid { uid } => {
+                        login_uid = uid.clone();
+                        if let Some(s) = st.as_mut() {
+                            s.set_login_uid(uid);
+                        }
+                    }
+                    FeedCmd::ReloadGuard => {
+                        if let Some(s) = st.as_mut() {
+                            s.reload_guard();
+                        }
+                    }
+                    FeedCmd::FetchReplies { aweme_id, comment_id, cursor, reply } => {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_secs() as i64;
+                        let t0 = Instant::now();
+                        let r: Result<CommentsPage, String> = (|| {
+                            if st.is_none() {
+                                st = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()).ok();
+                            }
+                            let s = st.as_mut().ok_or_else(|| "回复会话初始化失败".to_string())?;
+                            if !login_cookie.trim().is_empty() {
+                                s.set_login_cookie(login_cookie.clone());
+                            }
+                            if !login_uid.trim().is_empty() {
+                                s.set_login_uid(login_uid.clone());
+                            }
+                            let v = s.fetch_replies(&aweme_id, &comment_id, cursor, 20)?;
+                            let (comments, total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
+                            Ok(CommentsPage { comments, total, cursor: next_cursor, has_more })
+                        })();
+                        crate::logln!(
+                            "[comments] replies worker done cursor={} ok={} ms={:.0} err={}",
+                            cursor,
+                            r.is_ok(),
+                            t0.elapsed().as_secs_f64() * 1000.0,
+                            r.as_ref().err().map(|e| e.chars().take(80).collect::<String>()).unwrap_or_default()
+                        );
                         let _ = reply.send(r);
                     }
                     _ => {}
                 }
             }
         })
-        .expect("spawn search-feed-worker");
+        .expect("spawn comment-reply-worker");
     cmd_tx
 }
 
@@ -4672,7 +4762,16 @@ struct Shell {
     search_cursor: i64,
     search_has_more: bool,
     search_empty_done: bool,
-    search_page_rx: Option<(u64, bool, i64, Receiver<Result<(Vec<Value>, i64, bool), String>>)>,
+    search_page_rx: Option<(u64, bool, i64, Receiver<Result<feed::SearchPageData, String>>)>,
+    search_cancel_flag: Option<Arc<AtomicBool>>,
+    search_related_words: Vec<String>,
+    search_filter_sort_val: u8,
+    search_filter_time_val: u8,
+    search_kw_base: String,
+    search_prefetch_due: Option<Instant>,
+    search_prefetch_rx: Option<(String, Arc<AtomicBool>, Receiver<Result<feed::SearchPageData, String>>)>,
+    search_prefetch_cache: Option<(String, Instant, feed::SearchPageData)>,
+    search_last_prefetch_key_at: Option<(String, Instant)>,
     // 1.0.13: 搜索历史 / 热搜榜 / 结果分类
     search_history: Vec<String>,
     search_hot: Vec<String>,
@@ -4895,7 +4994,22 @@ struct Shell {
     comment_resize_drag: Option<f32>,
     /// 直播间右侧评论侧栏左缘拖拽拉伸状态（Some(鼠标相对侧栏左缘的偏移)）。
     live_panel_resize_drag: Option<f32>,
-    replies_rx: Option<(usize, u64, u64, Receiver<Result<CommentsPage, String>>)>, // (idx, cursor, started_ms, rx)
+    /// 在途原生回复请求：(idx, aid, cid, cursor, was_guard_retry, rx)，并发多条互不覆盖。
+    replies_rxs: Vec<(usize, String, String, u64, bool, Receiver<Result<CommentsPage, String>>)>,
+    reply_http_tx: Sender<FeedCmd>,
+    /// 原生回复被 verify 拦截后的短期冷却期（期间直接走预热页内 fetch，省掉 doomed 原生 RTT）。
+    reply_native_verify_until: Option<Instant>,
+    /// 评论回复专用隐藏官方页（不与写任务/IM/关注共享 reply_page_fetch，互不抢占或互相阻塞）。
+    reply_pf: Option<crate::weblogin::GuardPageFetch>,
+    reply_pf_pending: Option<(usize, String, String, u64, Instant)>,
+    reply_pf_queue: VecDeque<(usize, String, String, u64)>,
+    reply_pf_prewarm_due: Option<Instant>,
+    reply_pf_prewarm_tried_at: Option<Instant>,
+    reply_pf_bg_warm: Option<(String, u64, Instant)>,
+    reply_pf_prefetch_aid: Option<String>,
+    reply_pf_prefetch_count: u8,
+    reply_pf_prefetch_cids: HashSet<String>,
+    reply_page_cache: HashMap<(String, u64), (Instant, CommentsPage)>,
     // 1.0.20: 同源 Profile 静默刷新 ticket-guard 凭证 + 回复请求单次重试
     guard_refresh: Option<crate::weblogin::GuardRefresh>,
     /// 1:1 复刻（2026-12-20）：图文作品播放页状态（Some = 当前处于图文模式）。
@@ -7279,6 +7393,44 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
+    /// 当前搜索实际发给接口的 keyword（综合 tab 选中筛选胶囊时为 `原词 + 空格 + 胶囊词`，输入框仍只显示原词）。
+    fn search_query_kw(&self) -> String {
+        let base = if !self.search_kw_base.trim().is_empty() {
+            self.search_kw_base.trim().to_string()
+        } else {
+            self.search_kw_last.trim().to_string()
+        };
+        if self.search_tab == 0 && self.search_chip_active > 0 {
+            if let Some(chip) = self.search_chips.get(self.search_chip_active) {
+                let chip = chip.trim();
+                if !chip.is_empty() && chip != "全部" {
+                    return format!("{} {}", base, chip);
+                }
+            }
+        }
+        base
+    }
+
+    fn search_query_opts(&self) -> feed::SearchQueryOpts {
+        let is_general = self.search_tab == 0;
+        let fs = if is_general {
+            feed::general_filter_selected_json(self.search_filter_sort_val, self.search_filter_time_val)
+        } else {
+            String::new()
+        };
+        feed::SearchQueryOpts {
+            source: if is_general && self.search_chip_active > 0 { "guide_search".into() } else { "normal_search".into() },
+            filter_selected: fs,
+            publish_time: self.search_filter_time_val.to_string(),
+        }
+    }
+
+    fn search_cache_key(kw: &str, sort: u8, opts: &feed::SearchQueryOpts) -> String {
+        format!("{}|{}|{}|{}", kw, sort, opts.source, opts.filter_selected)
+    }
+
+    /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
+    /// 首页优先消费输入期预取缓存或挂载在途预取接收端，命中缓存时零等待当帧出结果。
     fn request_search_page(&mut self, force: bool) {
         if self.fetching && !force {
             return;
@@ -7287,7 +7439,6 @@ fn request_feed_more(&mut self, force: bool) {
             if !self.search_has_more {
                 return;
             }
-            // 存在未消除的错误时不做任何非强制自动重发（只允许用户重试/回车 force=true）。
             if self.feed_error.is_some() {
                 return;
             }
@@ -7300,18 +7451,67 @@ fn request_feed_more(&mut self, force: bool) {
         if self.search_page_rx.is_some() && !force {
             return;
         }
-        let (kw, sort) = match &self.feed_source {
-            feed::FeedSource::Search(k, s) => (k.clone(), *s),
+        let sort = match &self.feed_source {
+            feed::FeedSource::Search(_, s) => *s,
             _ => return,
         };
         let is_first = self.videos.is_empty() && self.search_cursor == 0;
         let cursor = if is_first { 0 } else { self.search_cursor };
+        let kw = self.search_query_kw();
+        let opts = self.search_query_opts();
+
+        // 取消上一个仍在飞的搜索请求（其重试/variant 切换会立即中止，不占用 worker）。
+        if let Some(f) = self.search_cancel_flag.take() {
+            f.store(true, Ordering::Relaxed);
+        }
+
+        if is_first {
+            let key = Self::search_cache_key(&kw, sort, &opts);
+            // 1) 预取已完成且在 45s 内：直接同步应用，本帧即出结果。
+            let cached_hit = match self.search_prefetch_cache.as_ref() {
+                Some((ck, at, _)) if ck == &key && at.elapsed() < Duration::from_secs(45) => true,
+                _ => false,
+            };
+            if cached_hit {
+                let (_, _, page) = self.search_prefetch_cache.take().unwrap();
+                self.fetching = false;
+                self.search_page_rx = None;
+                self.search_empty_done = false;
+                crate::logln!("[search] prefetch cache hit kw_len={} items={}", kw.len(), page.items.len());
+                self.apply_search_page_result(page, true);
+                return;
+            }
+            // 2) 预取正在飞且 key 一致：直接把它的接收端挂到当前首页 rx，复用同一请求不重复发。
+            let inflight_match = matches!(self.search_prefetch_rx.as_ref(), Some((pk, _, _)) if pk == &key);
+            if inflight_match {
+                let (_, pf_cancel, rx) = self.search_prefetch_rx.take().unwrap();
+                pf_cancel.store(false, Ordering::Relaxed);
+                self.search_cancel_flag = Some(pf_cancel);
+                let gen = self.search_gen;
+                self.fetching = true;
+                self.fetch_cooldown = None;
+                self.search_empty_done = false;
+                self.search_page_rx = Some((gen, true, 0, rx));
+                crate::logln!("[search] attached in-flight prefetch kw_len={}", kw.len());
+                self.ui_dirty = true;
+                return;
+            }
+        }
+
+        let is_prefetch_cancel_needed = self.search_prefetch_rx.take().map(|(_, pf_cancel, _)| {
+            pf_cancel.store(true, Ordering::Relaxed);
+            pf_cancel
+        });
+        let _ = is_prefetch_cancel_needed;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.search_cancel_flag = Some(cancel.clone());
         let gen = self.search_gen;
         self.fetching = true;
         self.fetch_cooldown = None;
         self.search_empty_done = false;
         let (tx, rx) = mpsc::channel();
-        if self.search_feed_tx.send(FeedCmd::FetchSearchPage { kw: kw.clone(), sort, cursor, reply: tx }).is_ok() {
+        if self.search_feed_tx.send(FeedCmd::FetchSearchPage { kw: kw.clone(), sort, cursor, opts, cancel, reply: tx }).is_ok() {
             self.search_page_rx = Some((gen, is_first, cursor, rx));
             crate::logln!("[search] dispatch page gen={} first={} cursor={} sort={} kw_len={}", gen, is_first, cursor, sort, kw.len());
         } else {
@@ -7321,13 +7521,88 @@ fn request_feed_more(&mut self, force: bool) {
         }
     }
 
+    fn apply_search_page_result(&mut self, page: feed::SearchPageData, is_first: bool) {
+        let feed::SearchPageData { items, raw_count, next_cursor, has_more, guide_words, related_words } = page;
+        self.fetching = false;
+        self.search_page_rx = None;
+        if is_first {
+            unsafe { self.clear_pref_ready(); }
+            self.pref_inflight = [None, None];
+            self.pref_started = [None, None];
+            self.pending_switch = None;
+            self.pending_advance = false;
+            self.videos.clear();
+            self.seen.clear();
+            self.startup_cache_ids.clear();
+            self.current = None;
+            self.comments_open = false;
+            self.comment_input_focus = false;
+            self.comment_input.clear();
+            self.comments.clear();
+            self.comments_for = None;
+            self.comments_error = None;
+            self.comments_available = true;
+            // 官方筛选胶囊来自 guide_search_words（短词），相关搜索卡来自 type=6 的 related_word_list。
+            if !guide_words.is_empty() && self.search_chip_active == 0 {
+                let mut chips = vec!["全部".to_string()];
+                for w in guide_words {
+                    if w != "全部" {
+                        chips.push(w);
+                    }
+                }
+                self.search_chips = chips;
+            } else if self.search_chips.is_empty() {
+                self.search_chips = vec!["全部".to_string()];
+            }
+            if self.search_chip_active >= self.search_chips.len() {
+                self.search_chip_active = 0;
+            }
+            if !related_words.is_empty() {
+                self.search_related_words = related_words;
+            }
+        }
+        self.search_cursor = next_cursor;
+        self.search_has_more = has_more;
+        let mut added = 0usize;
+        for val in &items {
+            if let Some(v) = VideoItem::from_value(val) {
+                if self.seen.insert(v.aweme_id.clone()) {
+                    self.sync_video_interaction_from_feed(&v);
+                    if v.followed {
+                        let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                        self.followed.insert(fk);
+                    }
+                    self.videos.push(v);
+                    added += 1;
+                } else {
+                    self.duplicates_skipped += 1;
+                }
+            }
+        }
+        self.log_feed(&format!("search page first={} raw_cards={} parsed={} added={} total={} has_more={}", is_first, raw_count, items.len(), added, self.videos.len(), has_more));
+        if self.videos.is_empty() {
+            // 若服务端 has_more 仍为真（该页全为非视频卡），保留 has_more 让自动铺满续拉下一页。
+            self.search_empty_done = !has_more;
+            if !has_more {
+                self.search_has_more = false;
+            }
+            self.feed_error = None;
+            self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(120));
+        } else {
+            self.search_empty_done = false;
+            self.feed_error = None;
+            self.fetch_cooldown = None;
+            self.empty_feed_pages = 0;
+        }
+        self.ui_dirty = true;
+    }
+
     fn poll_search_page(&mut self) {
         enum PRes {
             Empty,
-            Done(u64, bool, Result<(Vec<Value>, i64, bool), String>),
+            Done(u64, bool, Result<feed::SearchPageData, String>),
             Gone(u64),
         }
-        let cur_gen = self.search_page_rx.as_ref().map(|r| r.0);
         let res = match self.search_page_rx.as_ref() {
             None => PRes::Empty,
             Some((gen, is_first, _, rx)) => match rx.try_recv() {
@@ -7336,7 +7611,6 @@ fn request_feed_more(&mut self, force: bool) {
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => PRes::Gone(*gen),
             },
         };
-        let _ = cur_gen;
         match res {
             PRes::Empty => {}
             PRes::Gone(gen) => {
@@ -7347,7 +7621,6 @@ fn request_feed_more(&mut self, force: bool) {
                 }
             }
             PRes::Done(gen, is_first, r) => {
-                // 代次不匹配说明用户已发起更新的搜索或离开搜索页：绝不替换当前新请求的 rx / 列表！
                 if gen != self.search_gen || !matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
                     crate::logln!("[search] stale page ignored gen={} cur_gen={}", gen, self.search_gen);
                     return;
@@ -7355,80 +7628,147 @@ fn request_feed_more(&mut self, force: bool) {
                 self.search_page_rx = None;
                 self.fetching = false;
                 match r {
-                    Ok((items, next_cursor, has_more)) => {
-                        if is_first {
-                            unsafe { self.clear_pref_ready(); }
-                            self.pref_inflight = [None, None];
-                            self.pref_started = [None, None];
-                            self.pending_switch = None;
-                            self.pending_advance = false;
-                            self.videos.clear();
-                            self.seen.clear();
-                            self.startup_cache_ids.clear();
-                            self.current = None;
-                            self.comments_open = false;
-                            self.comment_input_focus = false;
-                            self.comment_input.clear();
-                            self.comments.clear();
-                            self.comments_for = None;
-                            self.comments_error = None;
-                            self.comments_available = true;
-                        }
-                        self.search_cursor = next_cursor;
-                        self.search_has_more = has_more;
-                        let mut added = 0usize;
-                        for val in &items {
-                            if let Some(v) = VideoItem::from_value(val) {
-                                if self.seen.insert(v.aweme_id.clone()) {
-                                    self.sync_video_interaction_from_feed(&v);
-                                    if v.followed {
-                                        let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
-                                        self.followed.insert(fk);
-                                    }
-                                    self.videos.push(v);
-                                    added += 1;
-                                } else {
-                                    self.duplicates_skipped += 1;
-                                }
-                            }
-                        }
-                        self.log_feed(&format!("search page gen={} first={} raw={} added={} total={} has_more={}", gen, is_first, items.len(), added, self.videos.len(), has_more));
-                        if self.videos.is_empty() {
-                            self.search_empty_done = true;
-                            self.search_has_more = false;
-                            self.feed_error = None;
-                            self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(600));
-                        } else {
-                            self.search_empty_done = false;
-                            self.feed_error = None;
-                            self.fetch_cooldown = None;
-                            self.empty_feed_pages = 0;
-                        }
-                        self.ui_dirty = true;
-                    }
+                    Ok(page) => self.apply_search_page_result(page, is_first),
                     Err(e) => {
-                        crate::logln!("[search] page failed gen={} first={} err={}", gen, is_first, e.chars().take(200).collect::<String>());
-                        // 友好提示且不自动重试；用户按回车或点搜索按钮（force=true）可随时手动重试。
-                        let tip = if e.contains("status_code=2483") || e.contains("请先登录") {
-                            "当前需要登录后才能搜索，请先登录后再试".to_string()
-                        } else if is_first {
-                            "搜索加载失败，请检查网络后重新搜索".to_string()
-                        } else {
-                            self.feed_error.clone().unwrap_or_else(|| "加载更多失败，请稍后重试".to_string())
-                        };
-                        if !is_first {
-                            self.feed_error = self.feed_error.clone();
-                            self.search_has_more = false;
-                        } else {
-                            self.feed_error = Some(tip);
+                        if e.contains("搜索已取消") {
+                            self.ui_dirty = true;
+                            return;
                         }
-                        self.search_empty_done = true;
-                        self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1200));
+                        crate::logln!("[search] page failed gen={} first={} err={}", gen, is_first, e.chars().take(200).collect::<String>());
+                        if is_first {
+                            let tip = if e.contains("status_code=2483") || e.contains("请先登录") {
+                                "当前需要登录后才能搜索，请先登录后再试".to_string()
+                            } else {
+                                "搜索加载失败，请检查网络后重新搜索".to_string()
+                            };
+                            self.feed_error = Some(tip);
+                            self.search_empty_done = true;
+                            self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1200));
+                        } else {
+                            // 翻页失败只冷却 1.5s，不再永久关闭 has_more，也不覆盖首屏内容。
+                            self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1500));
+                        }
                         self.ui_dirty = true;
                     }
                 }
             }
         }
+    }
+
+    /// 输入关键词停顿 420ms 后预取第一页综合搜索（官方输入期预热思路）：用户回车/点击时可直接命中缓存。
+    fn schedule_search_prefetch(&mut self) {
+        if !self.search_focus {
+            return;
+        }
+        if self.search_text.trim().chars().count() < 2 {
+            self.search_prefetch_due = None;
+            return;
+        }
+        self.search_prefetch_due = Some(Instant::now() + Duration::from_millis(420));
+    }
+
+    fn poll_search_prefetch(&mut self) {
+        if let Some((_, _, rx)) = self.search_prefetch_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(Ok(page)) => {
+                    let (key, _, _) = self.search_prefetch_rx.take().unwrap();
+                    self.search_prefetch_cache = Some((key, Instant::now(), page));
+                }
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.search_prefetch_rx = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        let Some(due) = self.search_prefetch_due else { return };
+        if Instant::now() < due {
+            return;
+        }
+        self.search_prefetch_due = None;
+        if !self.search_focus || self.help_open || self.login_ui.modal || self.settings_open {
+            return;
+        }
+        // 组字进行中不预取，避免把拼音中间态当成关键词发搜索。
+        if !render::ime_snapshot().comp.is_empty() {
+            self.search_prefetch_due = Some(Instant::now() + Duration::from_millis(300));
+            return;
+        }
+        let kw = self.search_text.trim().to_string();
+        if kw.chars().count() < 2 || kw == self.search_kw_last.trim() {
+            return;
+        }
+        if self.search_page_rx.is_some() || self.fetching || self.search_prefetch_rx.is_some() {
+            return;
+        }
+        let sort = feed::SEARCH_GENERAL_MODE;
+        let opts = feed::SearchQueryOpts::default();
+        let key = Self::search_cache_key(&kw, sort, &opts);
+        let cache_fresh = match self.search_prefetch_cache.as_ref() {
+            Some((ck, at, _)) if ck == &key && at.elapsed() < Duration::from_secs(45) => true,
+            _ => false,
+        };
+        if cache_fresh {
+            return;
+        }
+        if let Some((lk, at)) = self.search_last_prefetch_key_at.as_ref() {
+            if lk == &key && at.elapsed() < Duration::from_secs(60) {
+                return;
+            }
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = mpsc::channel();
+        if self.search_feed_tx.send(FeedCmd::FetchSearchPage {
+            kw: kw.clone(), sort, cursor: 0, opts, cancel: cancel.clone(), reply: tx,
+        }).is_ok() {
+            self.search_prefetch_rx = Some((key.clone(), cancel, rx));
+            self.search_last_prefetch_key_at = Some((key, Instant::now()));
+            crate::logln!("[search] prefetch dispatched kw_len={}", kw.len());
+        }
+    }
+
+    /// 搜索网格未铺满可视区（没有滚动条、滚轮也无法触发续拉）或已接近底部时自动续拉下一页。
+    fn auto_fill_search_grid(&mut self) {
+        if self.browse_page_kind() != ui::BROWSE_SEARCH || self.search_tab >= 2 {
+            return;
+        }
+        if !self.search_has_more || self.fetching || self.search_page_rx.is_some() || self.feed_error.is_some() {
+            return;
+        }
+        if let Some(t) = self.fetch_cooldown {
+            if Instant::now() < t {
+                return;
+            }
+        }
+        let (cw, ch) = self.logical_size();
+        let m = ui::search_grid_metrics(cw, ch, &self.search_chips, self.search_related_words.len(), self.videos.len(), self.browse_single);
+        let near_bottom = m.scroll_h <= 0.0 || (m.scroll_h - self.browse_scroll).max(0.0) < 280.0;
+        if near_bottom {
+            self.request_search_page(false);
+        }
+    }
+
+    /// 综合筛选下拉选项：原地更新 sort_type/publish_time 并重新拉取当前搜索（保持当前页签与胶囊状态）。
+    unsafe fn apply_search_filter_option(&mut self, i: usize) {
+        if i >= ui::SEARCH_FILTER_MENU_ITEMS.len() {
+            return;
+        }
+        let (sort_val, time_val) = ui::search_filter_option_apply(i, self.search_filter_sort_val, self.search_filter_time_val);
+        self.search_filter_sort_val = sort_val;
+        self.search_filter_time_val = time_val;
+        let kw = self.search_query_kw();
+        if self.search_tab == 0 {
+            self.browse_scroll = 0.0;
+            self.switch_feed_source(feed::FeedSource::Search(kw, feed::SEARCH_GENERAL_MODE), "search_filter");
+        } else {
+            self.search_sort = sort_val.min(2);
+            self.browse_scroll = 0.0;
+            let base = self.search_kw_base.trim().to_string();
+            let kw_v = if base.is_empty() { kw } else { base };
+            self.switch_feed_source(feed::FeedSource::Search(kw_v, self.search_sort.min(2)), "search_filter");
+        }
+        self.search_filter_open = true;
+        self.ui_dirty = true;
+        self.log_ctl(&json!({"ev":"search_filter_opt","i":i,"sort":sort_val,"time":time_val}).to_string());
     }
 
     fn maybe_fetch_more(&mut self) {
@@ -8916,7 +9256,12 @@ fn request_feed_more(&mut self, force: bool) {
         self.comments_error = None;
         self.comments_scroll = 0.0;
         self.comments_scroll_target = 0.0;
-        self.replies_rx = None;
+        self.replies_rxs.clear();
+        self.reply_pf_queue.clear();
+        self.reply_pf_pending = None;
+        self.reply_pf_bg_warm = None;
+        self.reply_pf_prefetch_aid = None;
+        self.reply_page_cache.clear();
         if self.guard_refresh.is_none() {
             self.reply_guard_pending = None;
         }
@@ -8980,41 +9325,524 @@ fn request_feed_more(&mut self, force: bool) {
         self.request_comments_page(aweme_id, cursor);
     }
 
+    fn reply_verify_cooldown_path(&self) -> PathBuf {
+        self.opts.state_dir.join("reply_verify_cooldown.json")
+    }
+
+    fn persist_reply_verify_cooldown(&self, clear: bool) {
+        let p = self.reply_verify_cooldown_path();
+        if clear {
+            let _ = std::fs::remove_file(p);
+            return;
+        }
+        let expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0)
+            + 6 * 3600;
+        let _ = std::fs::write(p, expiry.to_string());
+    }
+
     fn request_comment_replies(&mut self, idx: usize, aid: String, cid: String, cursor: u64) {
-        let (tx, rx) = mpsc::channel();
-        if self
-            .cmt_tx
-            .send(FeedCmd::FetchReplies { aweme_id: aid, comment_id: cid.clone(), cursor, reply: tx })
-            .is_ok()
-        {
+        // 去重：同一 (cid, cursor) 已在原生或页内队列在途时不重复发起。
+        let already_native = self.replies_rxs.iter().any(|(_, _, rcid, rc, _, _)| rcid == &cid && *rc == cursor);
+        let already_page = self.reply_pf_pending.as_ref().map(|(_, _, rcid, rc, _)| rcid == &cid && *rc == cursor).unwrap_or(false)
+            || self.reply_pf_queue.iter().any(|(_, _, rcid, rc)| rcid == &cid && *rc == cursor);
+        if already_native || already_page {
             if let Some(c) = self.comments.get_mut(idx) {
                 c.reply_loading = true;
-                c.reply_error = None;
             }
-            self.replies_rx = Some((idx, cursor, now_ms(), rx));
-            crate::logln!("[comments] replies_request idx={} cid={} cursor={}", idx, cid, cursor);
+            return;
+        }
+        if let Some(c) = self.comments.get_mut(idx) {
+            c.reply_loading = true;
+            c.reply_error = None;
+        }
+
+        // 1) 预取缓存命中（30s 内）：当帧直接出回复，零网络等待。
+        let cache_key = (cid.clone(), cursor);
+        let cache_hit = match self.reply_page_cache.get(&cache_key) {
+            Some((at, _)) if at.elapsed() < Duration::from_secs(120) => true,
+            _ => false,
+        };
+        if cache_hit {
+            let (_, _, page) = {
+                let (_, p) = self.reply_page_cache.remove(&cache_key).unwrap();
+                (0usize, 0u64, p)
+            };
+            crate::logln!("[comments] replies warm cache hit instant idx={} cid={} cursor={}", idx, cid, cursor);
+            self.apply_cached_replies_page(&cid, page);
+            return;
+        }
+        // 2) 该评论的后台预取正在飞：直接挂载到这次在途请求上，完成即上屏，不重复发请求。
+        let on_bg = matches!(self.reply_pf_bg_warm.as_ref(), Some((bcid, bcur, _)) if bcid == &cid && *bcur == cursor);
+        if on_bg {
+            crate::logln!("[comments] replies attached to in-flight warm prefetch cid={} cursor={}", cid, cursor);
+            return;
+        }
+
+        let profile_ok = crate::weblogin::profile_dir(&self.opts.state_dir).exists() && self.login_ui.web.is_none();
+        let native_cooldown = self.reply_native_verify_until.map(|t| Instant::now() < t).unwrap_or(false);
+        if native_cooldown && profile_ok {
+            // 原生近期必被 verify 拦截：直接走专用页内 fetch（不排队、不发注定失败的请求）。
+            self.enqueue_reply_pf(idx, aid, cid, cursor);
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let was_retry = std::mem::take(&mut self.reply_guard_retry_inflight);
+        if self.reply_http_tx.send(FeedCmd::FetchReplies { aweme_id: aid.clone(), comment_id: cid.clone(), cursor, reply: tx }).is_ok() {
+            self.replies_rxs.push((idx, aid, cid.clone(), cursor, was_retry, rx));
+            crate::logln!("[comments] replies_request idx={} cid={} cursor={} via=reply-worker", idx, cid, cursor);
+        } else if profile_ok {
+            self.enqueue_reply_pf(idx, aid, cid, cursor);
         } else if let Some(c) = self.comments.get_mut(idx) {
             c.reply_loading = false;
             c.reply_error = Some("worker unavailable".into());
         }
     }
 
-    /// v1.0.76：回复线程展开后若服务端还有下一页（单页 20 条），自动续拉直到全部加载完，
-    /// 上限 200 条防止异常分页死循环。配合 drain_comments / apply_replies_page 的调用点，
-    /// 用户点击一次「展开 N 条回复」后按钮直接走到「收起」，不会再出现同名按钮需要二次点击。
-    fn maybe_chain_replies(&mut self, idx: usize) {
-        let (cid, cursor, more, loading, expanded, count) = match self.comments.get(idx) {
-            Some(c) => (c.cid.clone(), c.reply_cursor, c.replies_has_more, c.reply_loading, c.expanded, c.replies.len()),
-            None => return,
-        };
-        if !more || loading || !expanded || count >= 200 {
+    fn handle_native_reply_result(&mut self, idx: usize, aid: String, cid: String, req_cursor: u64, _was_guard_retry: bool, r: Result<CommentsPage, String>) {
+        if self.comments_for.as_deref() != Some(aid.as_str()) {
+            crate::logln!("[comments] stale native reply dropped cid={}", cid);
+            return;
+        }
+        let cur_idx = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
+        if self.comments.get(cur_idx).map(|c| c.cid != cid).unwrap_or(true) {
+            return;
+        }
+        match r {
+            Ok(page) => {
+                if let Some(c) = self.comments.get_mut(cur_idx) {
+                    let mut added = 0usize;
+                    let page_latest = page.comments.iter().map(|r| r.create_time.max(r.latest_reply_time)).max().unwrap_or(0);
+                    for nr in page.comments {
+                        if !c.replies.iter().any(|x| x.cid == nr.cid) {
+                            c.replies.push(nr);
+                            added += 1;
+                        }
+                    }
+                    let (rcid, runame) = (c.cid.clone(), c.user.clone());
+                    crate::feed::normalize_comment_reply_relations(&rcid, &runame, &mut c.replies);
+                    c.latest_reply_time = c.latest_reply_time.max(c.create_time).max(page_latest);
+                    c.reply_cursor = page.cursor;
+                    c.reply_error = None;
+                    c.reply_loading = false;
+                    if added == 0 && c.replies.is_empty() {
+                        c.expanded = false;
+                        c.replies_has_more = false;
+                        c.replies_loaded = true;
+                        c.reply_error = Some("empty reply page".into());
+                        self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
+                    } else {
+                        c.expanded = true;
+                        c.replies_has_more = page.has_more && added > 0;
+                        c.replies_loaded = !c.replies_has_more;
+
+                    }
+                }
+                // 原生成功说明当前票据可用，清除 verify 冷却让后续展开继续走 ~120ms 原生快路径。
+                self.reply_native_verify_until = None;
+                self.persist_reply_verify_cooldown(true);
+                crate::logln!("[comments] replies native ok idx={} cid={} has_more={}", cur_idx, cid, self.comments.get(cur_idx).map(|c| c.replies_has_more).unwrap_or(false));
+                self.ui_dirty = true;
+            }
+            Err(e) => {
+                let guard_err = is_reply_guard_err(&e);
+                let missing = e.starts_with(crate::guard::ERR_REPLY_GUARD_MISSING);
+                if guard_err && e.starts_with(crate::guard::ERR_REPLY_VERIFY) {
+                    // 原生被验证拦截：90s 内后续回复直接走预热页内 fetch（实测原生直连 15/15 被 verify 且 ~110ms 拒绝）。
+                    self.reply_native_verify_until = Some(Instant::now() + Duration::from_secs(6 * 3600));
+                    self.persist_reply_verify_cooldown(false);
+                }
+                let profile_ok = crate::weblogin::profile_dir(&self.opts.state_dir).exists() && self.login_ui.web.is_none();
+                if guard_err && profile_ok {
+                    // 不再先走 GuardRefresh 冷 WebView2 刷新票据再二次失败（双重冷启动 6s+），直接同源页内 fetch。
+                    crate::logln!("[comments] native reply guard refused; go direct reply_pf idx={} cid={} cursor={} err={}", cur_idx, cid, req_cursor, e.chars().take(80).collect::<String>());
+                    self.enqueue_reply_pf(cur_idx, aid, cid, req_cursor);
+                    self.ui_dirty = true;
+                    return;
+                }
+                if let Some(c) = self.comments.get_mut(cur_idx) {
+                    c.reply_loading = false;
+                    c.reply_error = Some(e.clone());
+                    if c.replies.is_empty() {
+                        c.expanded = false;
+                    }
+                    let has_preview = !c.replies.is_empty();
+                    self.toast = Some((
+                        if missing {
+                            "回复签名已失效，请退出后重新扫码登录一次".into()
+                        } else if has_preview {
+                            "回复接口需要验证，仅展示预览回复".into()
+                        } else {
+                            "展开回复需要完成抖音验证，请稍后重试".into()
+                        },
+                        Instant::now(),
+                    ));
+                }
+                self.ui_dirty = true;
+            }
+        }
+    }
+
+    fn enqueue_reply_pf(&mut self, idx: usize, aid: String, cid: String, cursor: u64) {
+        if let Some(c) = self.comments.get_mut(idx) {
+            c.reply_loading = true;
+            c.reply_error = None;
+        }
+        self.reply_pf_queue.push_back((idx, aid, cid, cursor));
+        // 立即启动（或复用正在加载的）专用回复页加载，让加载时间与排队重叠。
+        self.prewarm_reply_pf();
+    }
+
+    fn advance_reply_pf_queue(&mut self) {
+        while self.reply_pf_pending.is_none() {
+            let Some((idx, aid, cid, cursor)) = self.reply_pf_queue.pop_front() else { break };
+            if self.comments_for.as_deref() != Some(aid.as_str()) {
+                continue;
+            }
+            let pos = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
+            if self.comments.get(pos).map(|c| c.cid != cid).unwrap_or(true) {
+                continue;
+            }
+            self.reply_pf_pending = Some((pos, aid, cid, cursor, Instant::now()));
+        }
+    }
+
+    fn prewarm_reply_pf(&mut self) {
+        if self.reply_pf.is_some() || self.login_ui.web.is_some() || self.guard_refresh.is_some() || self.login_ui.modal {
+            return;
+        }
+        let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
+        if !profile_dir.exists() {
+            return;
+        }
+        let (cw, ch) = self.logical_size();
+        let rect = ui::login_web_rect(cw, ch, true);
+        match crate::weblogin::GuardPageFetch::open(self.hwnd, rect, ui::ui_scale(), profile_dir, String::new()) {
+            Ok(mut pf) => {
+                // 仅加载首页并做 320ms 指针热身，不自动发请求（armed=false）。
+                pf.disarm();
+                self.reply_pf = Some(pf);
+                self.reply_pf_prefetch_aid = None;
+                self.reply_pf_bg_warm = None;
+                self.reply_pf_prewarm_due = None;
+                crate::logln!("[reply-pf] dedicated reply page prewarm open");
+            }
+            Err(e) => {
+                crate::logln!("[reply-pf] prewarm open failed: {}", e);
+            }
+        }
+    }
+
+    fn fail_reply_pf_pending(&mut self, reason: String) {
+        let pending = self.reply_pf_pending.take();
+        if let Some((idx, aid, cid, _, _)) = pending {
+            if self.comments_for.as_deref() == Some(aid.as_str()) {
+                let cur_idx = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
+                if let Some(c) = self.comments.get_mut(cur_idx) {
+                    if c.cid == cid {
+                        c.reply_loading = false;
+                        c.reply_error = Some(reason.clone());
+                        if c.replies.is_empty() {
+                            c.expanded = false;
+                        }
+                        let has_preview = !c.replies.is_empty();
+                        self.toast = Some((
+                            if has_preview {
+                                "回复接口需要验证，仅展示预览回复".into()
+                            } else {
+                                "展开回复失败，点击重试".into()
+                            },
+                            Instant::now(),
+                        ));
+                        self.ui_dirty = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn apply_cached_replies_page(&mut self, cid: &str, page: CommentsPage) {
+        if let Some(pos) = self.comments.iter().position(|c| c.cid == cid) {
+            if let Some(c) = self.comments.get_mut(pos) {
+                c.reply_loading = false;
+                c.expanded = true;
+            }
+            self.apply_replies_page(pos, page, false);
+            self.ui_dirty = true;
+        }
+    }
+
+    fn kick_reply_bg_warm(&mut self) {
+        const MAX_WARM_PREFETCH: u8 = 3;
+        if !self.comments_open || self.reply_pf_bg_warm.is_some() || self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty() {
             return;
         }
         let Some(aid) = self.comments_for.clone() else { return };
-        crate::logln!("[comments] replies auto-chain idx={} cid={} cursor={} have={}", idx, cid, cursor, count);
-        self.request_comment_replies(idx, aid, cid, cursor);
+        if self.reply_pf_prefetch_aid.as_deref() != Some(aid.as_str()) {
+            self.reply_pf_prefetch_aid = Some(aid.clone());
+            self.reply_pf_prefetch_count = 0;
+            self.reply_pf_prefetch_cids.clear();
+        }
+        if self.reply_pf_prefetch_count >= MAX_WARM_PREFETCH {
+            return;
+        }
+        if self.reply_pf.as_ref().map(|pf| !pf.is_ready() || !pf.is_idle()).unwrap_or(true) {
+            return;
+        }
+        // 选前几条「收起且回复未全部预览」的评论串行预取（仅页空闲、无用户请求时触发，绝不抢占用户点击）。
+        let pick = self.comments.iter().find(|c| {
+            !c.expanded
+                && c.reply_total > c.replies.len() as u64
+                && !c.reply_loading
+                && c.reply_cursor == 0
+                && c.replies.len() < 20
+                && !self.reply_pf_prefetch_cids.contains(&c.cid)
+                && !self.reply_page_cache.get(&(c.cid.clone(), 0)).map(|(at, _)| at.elapsed() < Duration::from_secs(120)).unwrap_or(false)
+        }).map(|c| (c.cid.clone(), c.reply_cursor));
+        let Some((cid, cursor)) = pick else {
+            self.reply_pf_prefetch_count = MAX_WARM_PREFETCH;
+            return;
+        };
+        self.reply_pf_prefetch_cids.insert(cid.clone());
+        self.reply_pf_prefetch_count += 1;
+        let url = feed::reply_page_url(&aid, &cid, cursor, 20);
+        if let Some(pf) = self.reply_pf.as_mut() {
+            match pf.begin_fetch(url) {
+                Ok(()) => {
+                    self.reply_pf_bg_warm = Some((cid.clone(), cursor, Instant::now()));
+                    crate::logln!("[reply-pf] warm prefetch started #{} cid={} cursor={}", self.reply_pf_prefetch_count, cid, cursor);
+                }
+                Err(e) => {
+                    crate::logln!("[reply-pf] warm prefetch begin failed: {}", e);
+                }
+            }
+        }
     }
 
+    fn poll_comment_reply_pf(&mut self) {
+        if self.comments_open && self.reply_pf.is_none() && self.reply_pf_prewarm_due.is_none() {
+            let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(20)).unwrap_or(true);
+            if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
+                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(250));
+            }
+        }
+        if let Some(due) = self.reply_pf_prewarm_due {
+            if Instant::now() >= due {
+                self.reply_pf_prewarm_due = None;
+                self.reply_pf_prewarm_tried_at = Some(Instant::now());
+                self.prewarm_reply_pf();
+            }
+        }
+
+        self.advance_reply_pf_queue();
+
+        if self.reply_pf.is_none() {
+            if let Some((_, _, _, _, at)) = self.reply_pf_pending.as_ref() {
+                if at.elapsed() >= Duration::from_secs(25) {
+                    self.fail_reply_pf_pending("回复页启动超时".into());
+                    self.advance_reply_pf_queue();
+                } else if self.login_ui.web.is_none() && self.guard_refresh.is_none() {
+                    self.prewarm_reply_pf();
+                    if self.reply_pf.is_none() {
+                        self.fail_reply_pf_pending("无可用回复页".into());
+                        self.advance_reply_pf_queue();
+                    }
+                }
+            }
+            return;
+        }
+
+        if let Some(pf) = self.reply_pf.as_mut() {
+            pf.set_idle_suspended(false);
+        }
+
+        // 每帧统一 poll 一次：既驱动页面加载/鼠标热身、排空 events_rx，也读取在飞 fetch 结果。
+        let status = match self.reply_pf.as_mut() {
+            Some(pf) => pf.poll(),
+            None => return,
+        };
+        use crate::weblogin::PageFetchPoll;
+        match status {
+            PageFetchPoll::Done(text) => {
+                if let Some((idx, aid, cid, cursor, _)) = self.reply_pf_pending.take() {
+                    self.reply_pf_bg_warm = None;
+                    let still = self.comments_for.as_deref() == Some(aid.as_str());
+                    let cur_idx = self.comments.iter().position(|c| c.cid == cid).unwrap_or(idx);
+                    if still && self.comments.get(cur_idx).map(|c| c.cid == cid).unwrap_or(false) {
+                        self.apply_reply_json_to_row(cur_idx, &text);
+                    } else {
+                        self.ui_dirty = true;
+                    }
+                    // 去掉队列里可能排着的同一条（预取挂载场景）
+                    self.reply_pf_queue.retain(|(_, _, qc, qcur)| !(qc == &cid && *qcur == cursor));
+                    self.advance_reply_pf_queue();
+                    return;
+                } else if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
+                    // 后台预热完成：若用户已经点击了该评论（reply_loading=true）直接上屏，否则进 30s 缓存。
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                        if v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0) == 0 {
+                            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+                            let (comments, _total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
+                            let user_waiting = self.comments.iter().any(|c| c.cid == cid && c.reply_loading);
+                            let page = CommentsPage { comments, total: 0, cursor: next_cursor, has_more };
+                            if user_waiting {
+                                crate::logln!("[reply-pf] warm prefetch served waiting click cid={}", cid);
+                                self.apply_cached_replies_page(&cid, page);
+                                self.reply_pf_queue.retain(|(_, _, qc, qcur)| !(qc == &cid && *qcur == cursor));
+                                self.advance_reply_pf_queue();
+                            } else {
+                                let n_parsed = page.comments.len();
+                                if self.reply_page_cache.len() >= 32 {
+                                    self.reply_page_cache.clear();
+                                }
+                                self.reply_page_cache.insert((cid.clone(), cursor), (Instant::now(), page));
+                                crate::logln!("[reply-pf] warm prefetch cached cid={} parsed={}", cid, n_parsed);
+                            }
+                        }
+                    }
+                    return;
+                } else {
+                    self.ui_dirty = true;
+                    return;
+                }
+            }
+            PageFetchPoll::Failed(reason) => {
+                let had_bg = self.reply_pf_bg_warm.take().is_some();
+                if let Some(mut old) = self.reply_pf.take() {
+                    old.destroy();
+                }
+                self.reply_pf_prefetch_aid = None;
+                crate::logln!("[reply-pf] failed (bg_warm={}): {}", had_bg, reason);
+                if self.reply_pf_pending.is_some() {
+                    self.fail_reply_pf_pending(reason);
+                    self.advance_reply_pf_queue();
+                }
+                return;
+            }
+            PageFetchPoll::Passport(_) => {
+                if let Some(mut old) = self.reply_pf.take() {
+                    old.destroy();
+                }
+                self.reply_pf_bg_warm = None;
+                self.reply_pf_prefetch_aid = None;
+                if self.reply_pf_pending.is_some() {
+                    self.fail_reply_pf_pending("抖音要求先完成身份验证".into());
+                    self.advance_reply_pf_queue();
+                }
+                return;
+            }
+            PageFetchPoll::VerifyShown | PageFetchPoll::Binary { .. } | PageFetchPoll::Pending => {}
+        }
+
+        // 超时安全网
+        if let Some((_, _, _, _, at)) = self.reply_pf_pending.as_ref() {
+            if at.elapsed() >= Duration::from_secs(32) {
+                if let Some(mut old) = self.reply_pf.take() {
+                    old.destroy();
+                }
+                self.reply_pf_bg_warm = None;
+                self.fail_reply_pf_pending("回复请求超时，请重试".into());
+                self.advance_reply_pf_queue();
+                return;
+            }
+        }
+
+        let pf_ready_idle = self.reply_pf.as_ref().map(|pf| pf.is_ready() && pf.is_idle()).unwrap_or(false);
+        if !pf_ready_idle {
+            // 页面仍在加载/热身，或后台预取仍在飞：pending 在队列里等待（不重叠发第二个 begin_fetch）。
+            return;
+        }
+
+        // 当前页 ready 且空闲：
+        self.advance_reply_pf_queue();
+        if self.reply_pf_pending.is_some() {
+            if let Some((_, aid, cid, cursor, _)) = self.reply_pf_pending.clone() {
+                let url = feed::reply_page_url(&aid, &cid, cursor, 20);
+                let begun = self.reply_pf.as_mut().map(|pf| pf.begin_fetch(url));
+                match begun {
+                    Some(Ok(())) => {
+                        crate::logln!("[reply-pf] in-page reply fetch started cursor={}", cursor);
+                    }
+                    _ => {
+                        self.fail_reply_pf_pending("回复请求启动失败".into());
+                        self.advance_reply_pf_queue();
+                    }
+                }
+            }
+            return;
+        }
+
+        // 没有用户排队请求：做每视频一次的预热真实回复页预取；或按空闲 TTL 回收热页。
+        self.kick_reply_bg_warm();
+        if self.reply_pf_bg_warm.is_some() {
+            return;
+        }
+        let idle_secs = std::env::var("RUSTDY_REPLY_PF_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s >= 5)
+            .unwrap_or(180);
+        if self.reply_pf.as_ref().map(|pf| pf.idle_for() >= Duration::from_secs(idle_secs)).unwrap_or(false) {
+            if let Some(mut old) = self.reply_pf.take() {
+                old.destroy();
+            }
+            crate::logln!("[reply-pf] dedicated reply page closed after {}s idle", idle_secs);
+        }
+    }
+
+    fn apply_reply_json_to_row(&mut self, cur_idx: usize, text: &str) {
+        match serde_json::from_str::<serde_json::Value>(text) {
+            Ok(v) => {
+                let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+                if code == 0 {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_secs() as i64;
+                    let (comments, _total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
+                    let cid = self.comments.get(cur_idx).map(|c| c.cid.clone()).unwrap_or_default();
+                    if let Some(c) = self.comments.get_mut(cur_idx) {
+                        c.reply_loading = false;
+                    }
+                    crate::logln!("[reply-pf] ok idx={} cid={} parsed={} has_more={}", cur_idx, cid, comments.len(), has_more);
+                    self.apply_replies_page(cur_idx, CommentsPage { comments, total: 0, cursor: next_cursor, has_more }, false);
+                } else {
+                    let cid = self.comments.get(cur_idx).map(|c| c.cid.clone()).unwrap_or_default();
+                    self.fail_reply_pf_reason_at(cur_idx, &cid, format!("status_code={}", code));
+                }
+            }
+            Err(e) => {
+                let cid = self.comments.get(cur_idx).map(|c| c.cid.clone()).unwrap_or_default();
+                self.fail_reply_pf_reason_at(cur_idx, &cid, format!("bad json: {}", e));
+            }
+        }
+    }
+
+
+
+    fn fail_reply_pf_reason_at(&mut self, idx: usize, cid: &str, reason: String) {
+        crate::logln!("[reply-pf] rejected idx={} cid={} reason={}", idx, cid, reason);
+        if let Some(c) = self.comments.get_mut(idx) {
+            if c.cid == cid {
+                c.reply_loading = false;
+                c.reply_error = Some(reason);
+                if c.replies.is_empty() {
+                    c.expanded = false;
+                    self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+
+
+    /// v1.0.76：回复线程展开后若服务端还有下一页（单页 20 条），自动续拉直到全部加载完，
+    /// 上限 200 条防止异常分页死循环。配合 drain_comments / apply_replies_page 的调用点，
+    /// 用户点击一次「展开 N 条回复」后按钮直接走到「收起」，不会再出现同名按钮需要二次点击。
     unsafe fn toggle_comment_replies(&mut self, idx: usize, aid: String) {
         let (cid, reply_total, preview_len, expanded, replies_loaded, loading, has_more, had_error) = match self.comments.get(idx) {
             Some(c) => (c.cid.clone(), c.reply_total, c.replies.len() as u64, c.expanded, c.replies_loaded, c.reply_loading, c.replies_has_more, c.reply_error.is_some()),
@@ -9042,11 +9870,8 @@ fn request_feed_more(&mut self, force: bool) {
             } else if reply_total == 0 && preview_len == 0 {
                 self.comments[idx].expanded = false;
             } else {
-                // Preview replies (if any) show immediately; without preview stay collapsed and show
-                // "加载回复中…" so an empty/failed reply page can never render as "收起" with nothing below.
-                if preview_len > 0 {
-                    self.comments[idx].expanded = true;
-                }
+                // 点击立即展开容器并显示「加载回复中…」（预览回复同时立即可见），不再收起等待数秒才动。
+                self.comments[idx].expanded = true;
                 self.request_comment_replies(idx, aid, cid, cursor);
             }
         } else if has_more && !replies_loaded && !had_error {
@@ -9060,188 +9885,21 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     unsafe fn drain_comments(&mut self) {
-        // replies channel
-        let rres = match &self.replies_rx {
-            Some((_, _, _, rx)) => match rx.try_recv() {
-                Ok(r) => Some(r),
-                Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("replies worker disconnected".into())),
-            },
-            None => None,
-        };
-        if let Some(r) = rres {
-            let (idx, req_cursor, _, _) = self.replies_rx.take().unwrap();
-            let was_guard_retry = self.reply_guard_retry_inflight;
-            if was_guard_retry {
-                self.reply_guard_retry_inflight = false;
-            }
-            let guard_err = matches!(&r, Err(e) if is_reply_guard_err(e));
-            let reply_missing = matches!(&r, Err(e) if e.starts_with(crate::guard::ERR_REPLY_GUARD_MISSING));
-            let cooldown_ok = self
-                .reply_guard_cooldown
-                .map(|t| Instant::now() >= t)
-                .unwrap_or(true);
-            // 只有「缺少 guard 素材」才值得静默刷新；已有新鲜 guard 仍被 verify 拦截时直接走同源页面内 fetch。
-            let can_refresh = guard_err
-                && reply_missing
-                && self.login_ui.logged_in
-                && !self.login_ui.expired
-                && !was_guard_retry
-                && cooldown_ok
-                && self.login_ui.web.is_none()
-                && self.guard_refresh.is_none()
-                && self.reply_page_pending.is_none()
-                && self.follow_page_pending.is_none();
-            let mut pending_start: Option<(usize, String, String, u64)> = None;
-            let mut page_start: Option<(usize, String, String, u64)> = None;
-            let mut degrade: Option<(usize, String, bool)> = None;
-            let mut chain_replies_idx: Option<usize> = None;
-            if let Some(c) = self.comments.get_mut(idx) {
-                c.reply_loading = false;
-                match r {
-                    Ok(page) => {
-                        let mut added = 0usize;
-                        let page_latest = page.comments.iter().map(|r| r.create_time.max(r.latest_reply_time)).max().unwrap_or(0);
-                        for nr in page.comments {
-                            if !c.replies.iter().any(|x| x.cid == nr.cid) {
-                                c.replies.push(nr);
-                                added += 1;
-                            }
-                        }
-                        let (rcid, runame) = (c.cid.clone(), c.user.clone());
-                        crate::feed::normalize_comment_reply_relations(&rcid, &runame, &mut c.replies);
-                        c.latest_reply_time = c.latest_reply_time.max(c.create_time).max(page_latest);
-                        c.reply_cursor = page.cursor;
-                        c.reply_error = None;
-                        if added == 0 && c.replies.is_empty() {
-                            // Empty reply page: do not leave expanded=true with zero rows (blank "收起").
-                            c.expanded = false;
-                            c.replies_has_more = false;
-                            c.replies_loaded = true;
-                            c.reply_error = Some("empty reply page".into());
-                            crate::logln!("[comments] replies empty idx={} cid={} has_more={}", idx, c.cid, page.has_more);
-                            self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
-                        } else {
-                            c.expanded = true;
-                            c.replies_has_more = page.has_more && added > 0;
-                            c.replies_loaded = !c.replies_has_more;
-                            // v1.0.76：已展开且服务端还有下一页时自动续拉（由下方 maybe_chain_replies 发起），
-                            // 一次点击「展开 N 条回复」即可加载完整线程并显示「收起」，不再停留在同名按钮。
-                            if c.replies_has_more && c.replies.len() < 200 {
-                                chain_replies_idx = Some(idx);
-                            }
-                            crate::logln!(
-                                "[comments] replies ok idx={} cid={} added={} total_replies={} has_more={} retry={}",
-                                idx,
-                                c.cid,
-                                added,
-                                c.replies.len(),
-                                page.has_more,
-                                was_guard_retry
-                            );
-                        }
-                        self.ui_dirty = true;
-                    }
-                    Err(e) => {
-                        let missing = e.starts_with(crate::guard::ERR_REPLY_GUARD_MISSING);
-                        let can_page = guard_err
-                            && self.login_ui.logged_in
-                            && !self.login_ui.expired
-                            && self.login_ui.web.is_none()
-                            && self.guard_refresh.is_none()
-                            && self.reply_page_pending.is_none()
-                            && self.follow_page_pending.is_none()
-                            && (was_guard_retry || !missing);
-                        if can_refresh {
-                            let aid = self.comments_for.clone().unwrap_or_default();
-                            let cid = c.cid.clone();
-                            pending_start = Some((idx, aid, cid, req_cursor));
-                            c.reply_loading = true;
-                            c.reply_error = None;
-                            crate::logln!(
-                                "[comments] replies need guard refresh idx={} cid={} cursor={} err={}",
-                                idx,
-                                c.cid,
-                                req_cursor,
-                                e.chars().take(110).collect::<String>()
-                            );
-                        } else if can_page {
-                            let aid = self.comments_for.clone().unwrap_or_default();
-                            let cid = c.cid.clone();
-                            page_start = Some((idx, aid, cid, req_cursor));
-                            c.reply_loading = true;
-                            c.reply_error = None;
-                            crate::logln!(
-                                "[comments] replies native guard challenged ({}); trying same-profile page fetch idx={} cid={} cursor={}",
-                                if was_guard_retry { "after refresh" } else { "fresh guard" },
-                                idx,
-                                c.cid,
-                                req_cursor
-                            );
-                        } else {
-                            if guard_err && was_guard_retry && cooldown_ok {
-                                self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(60));
-                            }
-                            degrade = Some((idx, e, missing));
-                        }
-                    }
+        // replies channel（多并发原生请求：收集本轮所有已完成结果逐个处理，互不覆盖）
+        let mut ready: Vec<(usize, String, String, u64, bool, Result<CommentsPage, String>)> = Vec::new();
+        let mut keep: Vec<(usize, String, String, u64, bool, Receiver<Result<CommentsPage, String>>)> = Vec::with_capacity(self.replies_rxs.len());
+        for (idx, aid, cid, cursor, was_retry, rx) in std::mem::take(&mut self.replies_rxs) {
+            match rx.try_recv() {
+                Ok(r) => ready.push((idx, aid, cid, cursor, was_retry, r)),
+                Err(mpsc::TryRecvError::Empty) => keep.push((idx, aid, cid, cursor, was_retry, rx)),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    ready.push((idx, aid, cid, cursor, was_retry, Err("replies worker disconnected".into())));
                 }
             }
-            if let Some(ci) = chain_replies_idx {
-                self.maybe_chain_replies(ci);
-            }
-            if let Some((idx, aid, cid, cursor)) = pending_start {
-                self.reply_guard_pending = Some((idx, aid.clone(), cid.clone(), cursor));
-                if let Err(reason) = self.start_guard_refresh() {
-                    crate::logln!("[guard-refresh] start failed: {}", reason);
-                    self.reply_guard_pending = None;
-                    self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(30));
-                    degrade = Some((
-                        idx,
-                        format!("{}: {}", crate::guard::ERR_REPLY_VERIFY, reason),
-                        reason.contains("no persistent login profile"),
-                    ));
-                }
-            }
-            if let Some((idx, aid, cid, cursor)) = page_start {
-                self.reply_page_pending = Some((idx, aid.clone(), cid.clone(), cursor));
-                if let Err(reason) = self.start_reply_page_fetch(&aid, &cid, cursor) {
-                    crate::logln!("[reply-page] start failed: {}", reason);
-                    self.reply_page_pending = None;
-                    self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(30));
-                    degrade = Some((
-                        idx,
-                        format!("{}: {}", crate::guard::ERR_REPLY_VERIFY, reason),
-                        reason.contains("no persistent login profile"),
-                    ));
-                }
-            }
-            if let Some((idx, e, missing)) = degrade {
-                let trunc: String = e.chars().take(140).collect();
-                let mut has_preview = false;
-                if let Some(c) = self.comments.get_mut(idx) {
-                    c.reply_loading = false;
-                    c.reply_error = Some(e.clone());
-                    if c.replies.is_empty() {
-                        // Nothing to show: keep the row collapsed and turn the toggle into a retry action.
-                        c.expanded = false;
-                    }
-                    has_preview = !c.replies.is_empty();
-                    crate::logln!("[comments] replies unavailable idx={} cid={} preview={} err={}", idx, c.cid, has_preview, trunc);
-                }
-                self.toast = Some((
-                    if missing {
-                        "回复签名已失效，请退出后重新扫码登录一次"
-                    } else if has_preview {
-                        "回复接口需要验证，仅展示预览回复"
-                    } else {
-                        "展开回复需要完成抖音验证，请稍后重试"
-                    }
-                    .into(),
-                    Instant::now(),
-                ));
-                self.ui_dirty = true;
-            }
+        }
+        self.replies_rxs = keep;
+        for (idx, aid, cid, cursor, was_retry, r) in ready {
+            self.handle_native_reply_result(idx, aid, cid, cursor, was_retry, r);
         }
         let res = match &self.comments_rx {
             Some(rx) => match rx.try_recv() {
@@ -10572,12 +11230,12 @@ fn request_feed_more(&mut self, force: bool) {
         self.panel_error = None;
         let hdr = sess.cookie_header();
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr });
         let _ = self.cmd_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard);
+        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard); let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
         let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
         let _ = self.write_tx.send(FeedCmd::ReloadGuard);
         self.reply_guard_cooldown = None;
@@ -10881,7 +11539,7 @@ fn request_feed_more(&mut self, force: bool) {
         let _ = crate::weblogin::reset_persistent_profile(&profile_dir);
         self.login_ui.guard_pending_cookies = None;
         self.login_ui.guard_started_at = None;
-        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard);
+        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard); let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
         self.login_ui.logged_in = false;
         self.comments_first_cache.clear(); // v1.0.74：登出清空评论首页缓存
         self.login_ui.expired = false;
@@ -10903,10 +11561,10 @@ fn request_feed_more(&mut self, force: bool) {
         self.login_ui.status_bad = false;
         self.reset_write_channel_state();
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
         let _ = self.cmd_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: String::new() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginUid { uid: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
         let _ = self.write_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
         self.followed.clear();
         self.liked.clear();
@@ -11692,10 +12350,6 @@ fn request_feed_more(&mut self, force: bool) {
                 );
             }
         }
-        // v1.0.76：页面兜底 fetch 拿到的一页若有下一页，同样自动续拉（与 drain_comments 行为一致）。
-        if self.comments.get(idx).map(|c| c.expanded && c.replies_has_more).unwrap_or(false) {
-            self.maybe_chain_replies(idx);
-        }
         if toast_empty {
             self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
         }
@@ -12070,7 +12724,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.login_ui.cookies = snapshot.clone();
         let hdr = crate::login::cookie_header(&snapshot);
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
-        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr });
         // 只记录变化的键名，不记录值（避免日志泄露会话凭据）。
         crate::logln!(
@@ -12316,7 +12970,7 @@ fn request_feed_more(&mut self, force: bool) {
                 match crate::guard::save_guard(&self.opts.state_dir, &mat) {
                     Ok(()) => {
                         crate::logln!("[guard-refresh] guard material saved (DPAPI); reloading comment worker signer");
-                        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard);
+                        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard); let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
                         let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
                         self.reply_guard_cooldown = None;
                         self.reply_guard_retry_inflight = false;
@@ -12965,6 +13619,7 @@ fn request_feed_more(&mut self, force: bool) {
             browse_single: self.browse_single,
             search_filter_open: self.search_filter_open,
             search_chips: &self.search_chips,
+            search_related: &self.search_related_words,
             live_chan: self.live_chan,
             live_sub: self.live_sub,
             live_feat_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().0.len().min(4) } else { 0 },
@@ -13245,7 +13900,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.feed_source = source.clone();
         // 搜索代次递增 + 清空在途接收器：任何新切源都会作废旧的搜索回包。
         self.search_gen = self.search_gen.wrapping_add(1);
+        if let Some(f) = self.search_cancel_flag.take() {
+            f.store(true, Ordering::Relaxed);
+        }
         self.search_page_rx = None;
+        if !matches!(source, feed::FeedSource::Search(_, _)) {
+            if let Some((_, pf_cancel, _)) = self.search_prefetch_rx.take() {
+                pf_cancel.store(true, Ordering::Relaxed);
+            }
+            self.search_prefetch_due = None;
+        }
         self.search_chip_sug_rx = None;
         self.search_cursor = 0;
         self.search_has_more = true;
@@ -15486,6 +16150,17 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.follow_verify_for_write = false;
         self.deferred_follows.clear();
         self.deferred_reply_page = None;
+        self.replies_rxs.clear();
+        self.reply_pf_queue.clear();
+        self.reply_pf_pending = None;
+        self.reply_pf_bg_warm = None;
+        self.reply_pf_prefetch_aid = None;
+        self.reply_page_cache.clear();
+        self.reply_pf_prewarm_due = None;
+        self.reply_native_verify_until = None;
+        if let Some(mut pf) = self.reply_pf.take() {
+            pf.destroy();
+        }
         self.write_prewarm_done = false;
         self.write_prewarm_not_before = Instant::now() + Duration::from_secs(4);
         if self.follow_page_pending.is_none() && self.reply_page_pending.is_none() {
@@ -18499,11 +19174,16 @@ unsafe fn submit_search(&mut self) {
                 self.search_back = Some((feed::FeedSource::Recommend, 1));
             }
         }
-        // 胶囊只取属于当前词 kw 的联想词（sugs_kw 校验），旧词联想与无关历史一概不混用（图5串词根因）。
         self.search_sug_due = None;
+        self.search_prefetch_due = None;
         self.search_chip_sug_rx = None;
-        self.search_chips = build_search_chips(&kw, &self.search_sugs_kw, &self.search_sugs);
+        // 新关键词搜索：重置胶囊与筛选状态，胶囊词由综合响应 guide_search_words 填充。
+        self.search_kw_base = kw.clone();
+        self.search_chips = vec!["全部".to_string()];
         self.search_chip_active = 0;
+        self.search_related_words.clear();
+        self.search_filter_sort_val = 0;
+        self.search_filter_time_val = 0;
         self.search_focus = false;
         self.search_filter_open = false;
         self.close_search_drawer();
@@ -18523,16 +19203,8 @@ unsafe fn submit_search(&mut self) {
         self.search_users_rx = None;
         self.search_users_loading = false;
         self.nav_sel = 99;
-        self.log_ctl("\"ev\":\"search_submit\"");
+        self.log_ctl(r#"{"ev":"search_submit"}"#);
         self.switch_feed_source(feed::FeedSource::Search(kw, feed::SEARCH_GENERAL_MODE), "search");
-        // 若提交瞬间当前词的联想还没回来（sugs_kw != kw），立刻为当前词异步拉取一次联想刷新胶囊。
-        if self.search_chips.len() <= 1 {
-            let kw2 = self.search_kw_last.clone();
-            let (tx, rx) = mpsc::channel();
-            if self.cmt_tx.send(FeedCmd::FetchSuggest { keyword: kw2.clone(), reply: tx }).is_ok() {
-                self.search_chip_sug_rx = Some((kw2, rx));
-            }
-        }
     }
 
     /// 点击相关搜索 / 分类胶囊时发起一次新的搜索。
@@ -19131,7 +19803,7 @@ unsafe fn submit_search(&mut self) {
                         self.search_text.push(c);
                     }
                 }
-                self.schedule_suggest(false);
+                { self.schedule_suggest(false); self.schedule_search_prefetch(); }
                 self.ui_dirty = true;
             } else if self.comment_input_focus {
                 if self.comment_sel_all {
@@ -19324,7 +19996,7 @@ unsafe fn submit_search(&mut self) {
                     80,
                 ) {
                     if changed {
-                        self.schedule_suggest(false);
+                        { self.schedule_suggest(false); self.schedule_search_prefetch(); }
                         self.ui_dirty = true;
                     }
                     continue;
@@ -19348,7 +20020,7 @@ unsafe fn submit_search(&mut self) {
                         } else {
                             self.search_text.pop();
                         }
-                        self.schedule_suggest(false);
+                        { self.schedule_suggest(false); self.schedule_search_prefetch(); }
                         self.ui_dirty = true;
                     }
                     render::VK_UP => {
@@ -19996,7 +20668,7 @@ unsafe fn submit_search(&mut self) {
                                     continue;
                                 }
                                 let n_s = if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { self.videos.len() };
-                                let max_s = ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.browse_single);
+                                let max_s = ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.search_related_words.len(), self.browse_single);
                                 let before = self.browse_scroll;
                                 self.browse_scroll = (self.browse_scroll - d as f32 * 0.85).clamp(0.0, max_s);
                                 if (self.browse_scroll - before).abs() > 0.01 {
@@ -21288,7 +21960,13 @@ unsafe fn submit_search(&mut self) {
                         }
                         // 1:1 复刻：联想面板右上角「收起」。
                         ui::UiHit::SearchSugCollapse => self.blur_search(),
-                        ui::UiHit::SearchSort(i) => self.apply_search_sort(i),
+                        ui::UiHit::SearchSort(i) => {
+                            if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                                self.apply_search_filter_option(i as usize);
+                            } else {
+                                self.apply_search_sort(i);
+                            }
+                        }
                         ui::UiHit::SearchSwallow => {}
                         ui::UiHit::BackArrow => {
                             if self.browse_detail {
@@ -21427,12 +22105,13 @@ unsafe fn submit_search(&mut self) {
                                 let kw = self.search_kw_last.trim().to_string();
                                 if !kw.is_empty() {
                                     let want = if t == 0 { feed::SEARCH_GENERAL_MODE } else { self.search_sort.min(2) };
+                                    let qkw = self.search_query_kw();
                                     let cur_mode = match &self.feed_source {
                                         feed::FeedSource::Search(_, m) => Some(*m),
                                         _ => None,
                                     };
-                                    if cur_mode != Some(want) {
-                                        self.switch_feed_source(feed::FeedSource::Search(kw, want), "search_tab");
+                                    if cur_mode != Some(want) || t == 0 {
+                                        self.switch_feed_source(feed::FeedSource::Search(qkw, want), "search_tab");
                                     }
                                 }
                             }
@@ -21465,16 +22144,20 @@ unsafe fn submit_search(&mut self) {
                             self.log_ctl(&format!("\"ev\":\"search_filter\",\"open\":{}", self.search_filter_open));
                         }
                         ui::UiHit::BrowseChip(i) => {
-                            if i == 0 {
-                                self.search_chip_active = 0;
-                                self.search_filter_open = false;
-                                self.ui_dirty = true;
-                            } else if let Some(t) = self.search_chips.get(i).cloned() {
-                                self.search_term(&t);
+                            self.search_filter_open = false;
+                            if i < self.search_chips.len() {
+                                self.search_chip_active = i;
+                                self.search_tab = 0;
+                                self.browse_scroll = 0.0;
+                                let qkw = self.search_query_kw();
+                                self.log_ctl(&format!("\"ev\":\"search_chip\",\"i\":{}", i));
+                                self.switch_feed_source(feed::FeedSource::Search(qkw, feed::SEARCH_GENERAL_MODE), "search_chip");
                             }
+                            self.ui_dirty = true;
                         }
                         ui::UiHit::BrowseRelated(i) => {
-                            if let Some(t) = self.search_chips.get(i + 1).cloned() {
+                            self.search_filter_open = false;
+                            if let Some(t) = self.search_related_words.get(i).cloned() {
                                 self.search_term(&t);
                             }
                         }
@@ -22723,7 +23406,7 @@ unsafe fn submit_search(&mut self) {
         let live_plaza = if browse_visible == ui::BROWSE_LIVE { Some(self.live_plaza_lists()) } else { None };
         if browse_visible != ui::BROWSE_NONE {
             let n_scroll = match &live_plaza { Some((_, grid)) => grid.len(), None => self.videos.len() };
-            let max_s = ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.browse_single);
+            let max_s = ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.search_related_words.len(), self.browse_single);
             self.browse_scroll = self.browse_scroll.clamp(0.0, max_s);
         }
         let browse_cards: Vec<ui::BrowseCardUi> = if browse_visible != ui::BROWSE_NONE && browse_visible != ui::BROWSE_LIVE {
@@ -23649,7 +24332,10 @@ unsafe fn submit_search(&mut self) {
             search_tab: self.search_tab,
             search_filter_open: self.search_filter_open,
             search_chips: &self.search_chips,
+            search_related: &self.search_related_words,
             search_chip_active: self.search_chip_active,
+            search_filter_sort_val: self.search_filter_sort_val,
+            search_filter_time_val: self.search_filter_time_val,
             immersive,
             nav_drawer_open: self.nav_drawer_open,
             search_drawer_open: self.search_drawer_open && browse_visible == ui::BROWSE_SEARCH,
@@ -26347,6 +27033,7 @@ unsafe fn submit_search(&mut self) {
             self.poll_guard_refresh();
             self.tick_image_post();
             self.poll_reply_page_fetch();
+            self.poll_comment_reply_pf();
             self.poll_page_writes();
             self.service_im_net();
             self.poll_follow_cookie_sync();
@@ -26376,6 +27063,8 @@ unsafe fn submit_search(&mut self) {
             self.poll_profile_backfill();
             self.poll_search_suggest();
             self.poll_search_page();
+            self.poll_search_prefetch();
+            self.auto_fill_search_grid();
             self.sync_interp_live_bypass();
             self.poll_search_hot();
             self.poll_download();
@@ -27561,6 +28250,15 @@ pub fn cmd_shell(
         let (cmd_tx, msg_rx, im_net_tx, im_net_rx) = spawn_feed_worker(opts.state_dir.clone(), jar.clone());
         let cmt_tx = spawn_comments_worker(opts.state_dir.clone(), jar.clone());
         let search_feed_tx = spawn_search_feed_worker(opts.state_dir.clone(), jar.clone());
+        let reply_http_tx = spawn_reply_worker(opts.state_dir.clone(), jar.clone());
+        let initial_reply_cd = {
+            let p = opts.state_dir.join("reply_verify_cooldown.json");
+            std::fs::read_to_string(p).ok().and_then(|txt| {
+                let expiry: u64 = txt.trim().parse().ok()?;
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+                if expiry > now { Some(Instant::now() + Duration::from_secs((expiry - now).min(6 * 3600))) } else { None }
+            })
+        };
         let write_tx = spawn_write_worker(opts.state_dir.clone(), jar.clone());
         let pkt = (f.av_packet_alloc)();
         let frame = (f.av_frame_alloc)();
@@ -27695,6 +28393,15 @@ pub fn cmd_shell(
             search_has_more: true,
             search_empty_done: false,
             search_page_rx: None,
+            search_cancel_flag: None,
+            search_related_words: Vec::new(),
+            search_filter_sort_val: 0,
+            search_filter_time_val: 0,
+            search_kw_base: String::new(),
+            search_prefetch_due: None,
+            search_prefetch_rx: None,
+            search_prefetch_cache: None,
+            search_last_prefetch_key_at: None,
             search_history: search_history0,
             search_guess_shift: 0,
             search_hot: Vec::new(),
@@ -27881,7 +28588,19 @@ pub fn cmd_shell(
             comments_anim_t: 0.0,
             comment_resize_drag: None,
             live_panel_resize_drag: None,
-            replies_rx: None,
+            replies_rxs: Vec::new(),
+            reply_http_tx,
+            reply_native_verify_until: initial_reply_cd,
+            reply_pf: None,
+            reply_pf_pending: None,
+            reply_pf_queue: VecDeque::new(),
+            reply_pf_prewarm_due: None,
+            reply_pf_prewarm_tried_at: None,
+            reply_pf_bg_warm: None,
+            reply_pf_prefetch_aid: None,
+            reply_pf_prefetch_count: 0,
+            reply_pf_prefetch_cids: HashSet::new(),
+            reply_page_cache: HashMap::new(),
             guard_refresh: None,
             image_view: None,
             reply_guard_pending: None,

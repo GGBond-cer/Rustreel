@@ -126,8 +126,9 @@ const FAIL_COOLDOWN_SECS: u64 = 6;
 
 const CAP: u64 = 256 * 1024 * 1024;
 const PRUNE_TO: u64 = 220 * 1024 * 1024;
-/// 图片并发下载 worker 数：原 1 个串行 worker 遇到慢头像/慢大图会队头阻塞所有封面。
-const IMG_WORKERS: usize = 4;
+/// 图片并发下载 worker 数：原 1 个串行 worker 遇到慢头像/慢大图会队头阻塞所有封面；
+/// 8 路并发让搜索首屏 ~17 张封面与头像在 2 批内完成加载，减少封面逐张慢出观感。
+const IMG_WORKERS: usize = 8;
 const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 struct ImgJob {

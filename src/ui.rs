@@ -787,7 +787,10 @@ pub struct UiModel<'a> {
     pub search_tab: u8,
     pub search_filter_open: bool,
     pub search_chips: &'a [String],
+    pub search_related: &'a [String],
     pub search_chip_active: usize,
+    pub search_filter_sort_val: u8,
+    pub search_filter_time_val: u8,
     /// 1.0.34：官方沉浸式推荐页布局（无左侧导航/顶栏，视频区=整窗-底部控制条）
     pub immersive: bool,
     /// 1.0.34：点击左上返回箭头打开的导航抽屉
@@ -2400,20 +2403,26 @@ pub fn search_rect_ex(cw: f32, logged_in: bool, search_page: bool) -> (f32, f32,
         let w = 278.0f32.min((cw - x - right_reserve).max(160.0));
         return (x, 42.0, w, 38.0);
     }
-    // Legacy main UI: centered top search bar right of the left nav (v1.0.33 behavior).
-    let left = if search_page { 72.0 } else { NAV_W + 16.0 };
+    // 搜索完成页：对齐官方居中 500×35 搜索框（左上 y=5.5）；主界面沿用 520×44。
+    let left = if search_page { 96.0 } else { NAV_W + 16.0 };
     let right = top_icons_start(cw, logged_in) - 16.0;
-    let want: f32 = if search_page { 568.0 } else { 520.0 };
-    let w = want.min((right - left).max(160.0));
+    if search_page {
+        let w = 500.0f32.min((right - left).max(200.0));
+        let x = ((cw - w) * 0.5).clamp(left, (right - w).max(left));
+        return (x, 5.5, w, 35.0);
+    }
+    let w = 520.0f32.min((right - left).max(160.0));
     let x = ((cw - w) * 0.5).clamp(left, (right - w).max(left));
     (x, (TOP_H - 44.0) * 0.5, w, 44.0)
 }
 
 /// Clear (×) button inside the focused search box, left of the divider/search button.
 pub fn search_clear_rect(cw: f32, logged_in: bool, search_page: bool) -> (f32, f32, f32, f32) {
-    let (qx, qy, qw, _) = search_rect_ex(cw, logged_in, search_page);
-    let dx = qx + qw - 88.0;
-    (dx - 30.0, qy + 8.0, 24.0, 24.0)
+    let (qx, qy, qw, qh) = search_rect_ex(cw, logged_in, search_page);
+    let dx = qx + qw - if search_page { 82.0 } else { 88.0 };
+    let cy = if search_page { qy + (qh - 20.0) * 0.5 } else { qy + 8.0 };
+    let sz = if search_page { 20.0 } else { 24.0 };
+    (dx - if search_page { 24.0 } else { 30.0 }, cy, sz, sz)
 }
 
 /// 1:1 复刻（2026-12-20）：搜索联想面板行高 27、最多 10 条（对齐官方 8.8.1 实测）。
@@ -5938,6 +5947,7 @@ pub struct HitCtx<'a> {
     pub browse_single: bool,
     pub search_filter_open: bool,
     pub search_chips: &'a [String],
+    pub search_related: &'a [String],
     // 直播广场（BROWSE_LIVE）：频道 / 子标签 / 精选区卡片数（≤4）/ 网格卡片数 / 我的关注头像数
     pub live_chan: usize,
     pub live_sub: usize,
@@ -6015,14 +6025,13 @@ fn browse_inner(cw: f32, page: u8) -> ((f32, f32), (f32, f32)) {
         let right = (cw - 22.0).max(left + 120.0);
         ((left, right - left), (NAV_W, cw))
     } else {
-        let w = (cw - 64.0).clamp(300.0, 1536.0);
-        let x = (cw - w) * 0.5;
+        let (x, w) = search_multi_inner(cw);
         ((x, w), (0.0, cw))
     }
 }
 
 pub fn browse_search_back_rect() -> (f32, f32, f32, f32) {
-    (16.0, (TOP_H - 32.0) * 0.5, 32.0, 32.0)
+    (16.0, 6.0, 34.0, 34.0)
 }
 
 /// D9：搜索页顶栏左上第二个按钮（与返回钮同尺寸 32×32、圆角 10、间距 6）。
@@ -6041,60 +6050,102 @@ pub const SEARCH_TABS: [&str; 4] = ["综合", "视频", "用户", "直播"];
 pub const SEARCH_WIDE_TAB_W: f32 = 64.0;
 pub const SEARCH_WIDE_TAB_GAP: f32 = 22.0;
 
-pub fn browse_search_tab_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
-    let ((ix, _), _) = browse_inner(cw, BROWSE_SEARCH);
-    (ix + i as f32 * (SEARCH_WIDE_TAB_W + SEARCH_WIDE_TAB_GAP) - 8.0, TOP_H + 8.0, SEARCH_WIDE_TAB_W, 36.0)
+/// 综合筛选下拉 7 个选项（前 3 为排序，后 4 为发布时间；文案自解释无需分组表头）。
+pub const SEARCH_FILTER_MENU_ITEMS: [&str; 7] = ["综合排序", "最新发布", "最多点赞", "不限时间", "一天内", "一周内", "半年内"];
+/// 官方 sort_type 值：0=综合排序 2=最新发布 1=最多点赞（与 SEARCH_FILTER_MENU_ITEMS[0..3] 一一对应）。
+pub const SEARCH_FILTER_SORT_VALUES: [u8; 3] = [0, 2, 1];
+/// 官方 publish_time 值：0=不限 1=一天 7=一周 180=半年（与 SEARCH_FILTER_MENU_ITEMS[3..7] 一一对应）。
+pub const SEARCH_FILTER_TIME_VALUES: [u8; 4] = [0, 1, 7, 180];
+
+pub fn search_filter_option_selected(i: usize, sort_val: u8, time_val: u8) -> bool {
+    if i < 3 {
+        SEARCH_FILTER_SORT_VALUES[i] == sort_val
+    } else if i < 7 {
+        SEARCH_FILTER_TIME_VALUES[i - 3] == time_val
+    } else {
+        false
+    }
 }
 
-/// 搜索页右侧「多列 / 单列 / 筛选」控件。
+/// 返回选择第 `i` 个下拉项后的新 (sort_val, time_val)。
+pub fn search_filter_option_apply(i: usize, sort_val: u8, time_val: u8) -> (u8, u8) {
+    if i < 3 {
+        (SEARCH_FILTER_SORT_VALUES[i], time_val)
+    } else if i < 7 {
+        (sort_val, SEARCH_FILTER_TIME_VALUES[i - 3])
+    } else {
+        (sort_val, time_val)
+    }
+}
+
+pub fn search_multi_cols(cw: f32) -> usize {
+    (((cw - 48.0) / 262.0).floor() as usize).clamp(2, 5)
+}
+
+/// 官方多列网格固定逻辑卡宽 240、列间距 22，整格居中（cw=1706.67 时 x0≈209.33，5 列 grid_w=1288）。
+fn search_multi_inner(cw: f32) -> (f32, f32) {
+    let cols = search_multi_cols(cw);
+    let card_w = 240.0f32;
+    let gap = 22.0f32;
+    let grid_w = cols as f32 * card_w + (cols as f32 - 1.0) * gap;
+    ((cw - grid_w) * 0.5, grid_w)
+}
+
+pub fn browse_search_tab_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
+    let ((ix, _), _) = browse_inner(cw, BROWSE_SEARCH);
+    (ix + i as f32 * 90.0, 54.0, 76.0, 24.0)
+}
+
+/// 搜索页右侧「多列 / 单列」分段按钮（与 tabs 同一行，右对齐到网格右缘）。
 pub fn search_cols_rect(cw: f32, single_btn: bool) -> (f32, f32, f32, f32) {
     let ((ix, iw), _) = browse_inner(cw, BROWSE_SEARCH);
     let right = ix + iw;
-    let filter_w = 74.0;
-    let seg_w = 62.0;
+    let filter_w = 56.0;
+    let seg_w = 56.0;
     if single_btn {
-        (right - filter_w - 10.0 - seg_w, TOP_H + 12.0, seg_w, 30.0)
+        (right - filter_w - 8.0 - seg_w, 54.0, seg_w, 24.0)
     } else {
-        (right - filter_w - 10.0 - seg_w * 2.0, TOP_H + 12.0, seg_w, 30.0)
+        (right - filter_w - 8.0 - seg_w * 2.0, 54.0, seg_w, 24.0)
     }
 }
 
 pub fn search_filter_rect(cw: f32) -> (f32, f32, f32, f32) {
     let ((ix, iw), _) = browse_inner(cw, BROWSE_SEARCH);
-    (ix + iw - 74.0, TOP_H + 12.0, 74.0, 30.0)
+    (ix + iw - 56.0, 54.0, 56.0, 24.0)
 }
 
 pub fn search_filter_menu_rect(cw: f32) -> (f32, f32, f32, f32) {
     let (fx, fy, fw, fh) = search_filter_rect(cw);
-    (fx + fw - 132.0, fy + fh + 6.0, 132.0, 4.0 + 3.0 * 36.0 + 4.0)
+    (fx + fw - 176.0, fy + fh + 6.0, 176.0, 7.0 * 32.0 + 12.0)
 }
 
 pub fn search_filter_option_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
     let (x, y, w, _) = search_filter_menu_rect(cw);
-    (x + 4.0, y + 4.0 + i as f32 * 36.0, w - 8.0, 34.0)
+    (x + 6.0, y + 6.0 + i as f32 * 32.0, w - 12.0, 30.0)
 }
 
+/// 筛选胶囊：单行排列不换行，超出右缘即截断后续胶囊，保证网格顶部位置恒定。
 pub fn search_chip_rects(cw: f32, chips: &[String]) -> Vec<(f32, f32, f32, f32)> {
     let mut out = Vec::new();
     if chips.is_empty() { return out; }
     let ((ix, iw), _) = browse_inner(cw, BROWSE_SEARCH);
     let max_x = ix + iw;
     let mut x = ix;
-    let mut y = TOP_H + 52.0;
+    let y = 92.0;
     for s in chips {
-        let w = (est_text_w(s, 13.5) + 26.0).clamp(56.0, 190.0);
-        if x + w > max_x && x > ix {
-            x = ix;
-            y += 38.0;
+        let w = (est_text_w(s, 12.0) + 20.0).clamp(44.0, 150.0);
+        if x + w > max_x {
+            break;
         }
-        out.push((x, y, w, 30.0));
-        x += w + 8.0;
+        out.push((x, y, w, 24.0));
+        x += w + 10.0;
     }
     out
 }
 
 fn search_chips_bottom(cw: f32, chips: &[String]) -> f32 {
-    search_chip_rects(cw, chips).iter().map(|r| r.1 + r.3).fold(TOP_H + 86.0, f32::max) + 12.0
+    let last_b = search_chip_rects(cw, chips).iter().map(|r| r.1 + r.3).fold(116.0, f32::max);
+    last_b + 18.0
 }
 
 // ---- v1.0.72 U09：合集剧集面板（浮在播放器左下、合集胶囊上方）
@@ -6157,19 +6208,30 @@ pub struct SearchGridMetrics {
     pub scroll_h: f32,
 }
 
-pub fn search_grid_metrics(cw: f32, ch: f32, chips: &[String], n: usize, single: bool) -> SearchGridMetrics {
-    let ((x0, w), _) = browse_inner(cw, BROWSE_SEARCH);
+pub fn search_grid_metrics(cw: f32, ch: f32, chips: &[String], related_n: usize, n: usize, single: bool) -> SearchGridMetrics {
     let top = search_chips_bottom(cw, chips);
-    let gap = 16.0;
-    let cols = if single { 1 } else if w >= 1220.0 { 5 } else if w >= 1000.0 { 4 } else if w >= 760.0 { 3 } else { 2 };
-    let card_w = if single { w } else { ((w - gap * (cols as f32 - 1.0)) / cols as f32).max(120.0) };
-    let thumb_h = if single { 132.0 } else { (card_w * 0.64).clamp(88.0, 210.0) };
-    let card_h = if single { 148.0 } else { thumb_h + 78.0 };
-    let related_slot = if !single && n >= 8 && chips.len() > 1 { Some(7) } else { None };
+    if single {
+        let w = (cw - 64.0).clamp(300.0, 1536.0);
+        let x0 = (cw - w) * 0.5;
+        let card_h = 148.0;
+        let gap = 16.0;
+        let rows = n;
+        let content_h = rows as f32 * (card_h + gap);
+        let view_h = (ch - top - 10.0).max(60.0);
+        let scroll_h = (content_h - view_h + 16.0).max(0.0);
+        return SearchGridMetrics { x0, top, w, gap, cols: 1, card_w: w, thumb_h: 132.0, card_h, single, related_slot: None, slots: n, scroll_h };
+    }
+    let (x0, w) = search_multi_inner(cw);
+    let cols = search_multi_cols(cw);
+    let card_w = 240.0f32;
+    let gap = 22.0f32;
+    let thumb_h = (card_w * 4.0 / 3.0).round();
+    let card_h = thumb_h + 84.0;
+    let related_slot = if related_n > 0 && n >= 8 { Some(7) } else { None };
     let slots = n + usize::from(related_slot.is_some());
     let rows = if slots == 0 { 0 } else { (slots + cols - 1) / cols };
-    let content_h = rows as f32 * (card_h + gap);
-    let view_h = (ch - top - 10.0).max(60.0);
+    let content_h = if rows == 0 { 0.0 } else { (rows as f32 - 1.0) * (card_h + gap) + card_h };
+    let view_h = (ch - top - 12.0).max(60.0);
     let scroll_h = (content_h - view_h + 16.0).max(0.0);
     SearchGridMetrics { x0, top, w, gap, cols, card_w, thumb_h, card_h, single, related_slot, slots, scroll_h }
 }
@@ -6195,8 +6257,8 @@ pub fn search_slot_video_idx(m: &SearchGridMetrics, slot: usize) -> Option<usize
 /// 相关搜索面板每一行的矩形。
 pub fn search_related_row_rect(m: &SearchGridMetrics, slot: usize, i: usize) -> (f32, f32, f32, f32) {
     let (x, y, w, h) = search_slot_rect(m, slot);
-    let row_h = (h - 54.0 - 12.0) / 8.0_f32.max(1.0);
-    (x + 8.0, y + 48.0 + i as f32 * row_h, w - 16.0, row_h)
+    let row_h = ((h - 58.0) / 8.0_f32.max(1.0)).max(20.0);
+    (x + 10.0, y + 48.0 + i as f32 * row_h, w - 20.0, (row_h - 2.0).max(16.0))
 }
 
 pub struct PicksCardRect {
@@ -6423,10 +6485,10 @@ pub fn live_plaza_card_rects(cw: f32, ch: f32, feat_len: usize, grid_len: usize)
 
 /// 任意浏览页当前最大可滚动距离。
 /// 注意：BROWSE_LIVE 的 `n` 传「更多直播」网格卡片数。
-pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String], single: bool) -> f32 {
+pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String], related_n: usize, single: bool) -> f32 {
     match page {
         BROWSE_PICKS => picks_scroll_max(cw, ch, n),
-        BROWSE_SEARCH => search_grid_metrics(cw, ch, chips, n, single).scroll_h,
+        BROWSE_SEARCH => search_grid_metrics(cw, ch, chips, related_n, n, single).scroll_h,
         BROWSE_LIVE => live_plaza_scroll_max(cw, ch, n),
         _ => 0.0,
     }
@@ -6891,7 +6953,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::SearchSidebar;
         }
         if model.search_filter_open {
-            for i in 0..3usize {
+            for i in 0..SEARCH_FILTER_MENU_ITEMS.len() {
                 if in_r(search_filter_option_rect(cw, i)) {
                     return UiHit::SearchSort(i as u8);
                 }
@@ -6938,7 +7000,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             if model.search_tab >= 2 {
                 return UiHit::BrowseSwallow;
             }
-            let m = search_grid_metrics(cw, ch, chips, model.browse_cards_len, model.browse_single);
+            let m = search_grid_metrics(cw, ch, chips, model.search_related.len(), model.browse_cards_len, model.browse_single);
             if mx >= m.x0 && mx <= m.x0 + m.w && my >= m.top && my <= ch - 6.0 {
                 let rel = my + model.browse_scroll - m.top;
                 if rel >= 0.0 {
@@ -6962,7 +7024,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
                                 let slot = row * m.cols + col;
                                 if slot < m.slots {
                                     if m.related_slot == Some(slot) {
-                                        for i in 0..8usize {
+                                        for i in 0..model.search_related.len().min(8usize) {
                                             let rr = search_related_row_rect(&m, slot, i);
                                             let rr = (rr.0, rr.1 - model.browse_scroll, rr.2, rr.3);
                                             if in_r(rr) { return UiHit::BrowseRelated(i); }
@@ -8210,6 +8272,7 @@ pub struct Ui {
     icons: Icons,
     formats: RefCell<HashMap<FmtKey, dw::IDWriteTextFormat>>,
     texts: RefCell<HashMap<(String, u32, i32, u8, u8, bool, u32, u32), dw::IDWriteTextLayout>>,
+    trim_texts: RefCell<HashMap<(String, i32, u32, u32, u32), dw::IDWriteTextLayout>>,
     imgs: RefCell<HashMap<String, Option<d2d::ID2D1Bitmap1>>>,
     brushes: RefCell<HashMap<String, Option<CachedAvatar>>>,
     dm_plan: RefCell<DmPlan>,
@@ -8303,6 +8366,7 @@ impl Ui {
             icons,
             formats: RefCell::new(HashMap::new()),
             texts: RefCell::new(HashMap::new()),
+            trim_texts: RefCell::new(HashMap::new()),
             imgs: RefCell::new(HashMap::new()),
             brushes: RefCell::new(HashMap::new()),
             dm_plan: RefCell::new(DmPlan::empty()),
@@ -8999,7 +9063,7 @@ impl Ui {
             // 启动页是纯静态画面：动态层（进度条/控制条/弹幕等）全部不画。
             return;
         }
-        if !model.follow_page.open {
+        if !model.follow_page.open && !model.mine_open && !model.live_room.open && (model.browse_page == BROWSE_NONE || model.browse_detail) {
             self.draw_danmaku(model, cw, ch, full, comments_open);
         }
         // D17+：图文作品左右翻页圆钮（固定在动态层，不随卡片滑动）。
@@ -10862,23 +10926,23 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
     /// D9：搜索页顶栏左上两枚圆角方钮（返回 ‹ + 侧栏/弹出图标），静态顶栏与抽屉遮罩之上复用同一绘制。
     unsafe fn draw_search_top_buttons(&self, model: &UiModel) {
+        // 对齐官方搜索页左上两枚 #272933 圆角方钮（34×34，r=8）。
+        let btn_bg = solid(&self.ctx, 39.0 / 255.0, 41.0 / 255.0, 51.0 / 255.0, 1.0);
+        let btn_hot = solid(&self.ctx, 52.0 / 255.0, 54.0 / 255.0, 66.0 / 255.0, 1.0);
         let br = browse_search_back_rect();
         let hot = hover(model.mouse, br);
-        let bgb = if hot { solid(&self.ctx, 1.0, 1.0, 1.0, 0.12) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.07) };
-        self.fill_rr(br.0, br.1, br.2, br.3, 10.0, &bgb);
+        self.fill_rr(br.0, br.1, br.2, br.3, 8.0, if hot { &btn_hot } else { &btn_bg });
         let cx = br.0 + br.2 * 0.5 + 1.0;
         let cy = br.1 + br.3 * 0.5;
         let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
         let ccol = if hot { &self.pal.text } else { &self.pal.sub };
-        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx + 4.0, y: cy - 6.0 }, d2dc::D2D_POINT_2F { x: cx - 2.0, y: cy }, ccol, 1.8, &st);
-        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx - 2.0, y: cy }, d2dc::D2D_POINT_2F { x: cx + 4.0, y: cy + 6.0 }, ccol, 1.8, &st);
-        // D9：第二个按钮（与返回钮同尺寸 32×32、圆角 10、间距 6），图标按 Suzuki 视频帧绘制。
+        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx + 4.2, y: cy - 6.0 }, d2dc::D2D_POINT_2F { x: cx - 1.8, y: cy }, ccol, 1.8, &st);
+        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx - 1.8, y: cy }, d2dc::D2D_POINT_2F { x: cx + 4.2, y: cy + 6.0 }, ccol, 1.8, &st);
         let sr = browse_search_sidebar_rect();
         let shot = hover(model.mouse, sr);
-        let sbg = if shot { solid(&self.ctx, 1.0, 1.0, 1.0, 0.12) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.07) };
-        self.fill_rr(sr.0, sr.1, sr.2, sr.3, 10.0, &sbg);
+        self.fill_rr(sr.0, sr.1, sr.2, sr.3, 8.0, if shot { &btn_hot } else { &btn_bg });
         let scol = if shot { &self.pal.text } else { &self.pal.sub };
-        self.draw_sidebar_pop_icon(sr.0 + 6.9, sr.1 + 5.6, scol, 1.7);
+        self.draw_sidebar_pop_icon(sr.0 + 7.6, sr.1 + 6.5, scol, 1.7);
     }
 
     /// D9：侧栏/弹出按钮图标——叠放圆角方框（左下后方 L 形 + 右上圆角方框）+ 指向右上方的箭头，
@@ -10978,10 +11042,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 .unwrap_or(false)
         };
         if !model.search_focus && in_r((qx, qy, qw, qh)) {
-            self.fill_rr(qx, qy, qw, qh, 12.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.055));
+            self.fill_rr(qx, qy, qw, qh, if sp { 10.0 } else { 12.0 }, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.055));
         }
-        if in_r((qx + qw - 88.0, qy, 88.0, qh)) && !model.search_focus {
-            self.fill_rr(qx + qw - 86.0, qy + 2.0, 84.0, qh - 4.0, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+        let sp_btn_w = if sp { 78.0 } else { 88.0 };
+        if in_r((qx + qw - sp_btn_w, qy, sp_btn_w, qh)) && !model.search_focus {
+            self.fill_rr(qx + qw - sp_btn_w + 2.0, qy + 2.0, sp_btn_w - 4.0, qh - 4.0, if sp { 8.0 } else { 10.0 }, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
         }
         if model.search_focus && !model.search_text.is_empty() {
             let cr = search_clear_rect(cw, model.logged_in, sp);
@@ -11354,6 +11419,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             browse_single: model.browse_single,
             search_filter_open: model.search_filter_open,
             search_chips: model.search_chips,
+            search_related: model.search_related,
             immersive: model.immersive,
             nav_drawer_open: model.nav_drawer_open,
             search_drawer_open: model.search_drawer_open,
@@ -12066,6 +12132,59 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.text(&like, 11.5, 500, 0, 1, false, x + 27.0, y + h - 25.0, lw - 28.0, 18.0, &self.pal.text);
     }
 
+    /// 严格两行自动换行 + DirectWrite 字符级省略号截断（SetTrimming）：不会多出第 3 行残边。
+    /// 独立 trim_texts 缓存，避免污染共享 cached_layout（无 SetTrimming 的普通文本不受影响）。
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn text_2line_ellipsis(&self, s: &str, size: f32, weight: i32, x: f32, y: f32, w: f32, h: f32, brush: &d2d::ID2D1SolidColorBrush) {
+        if s.is_empty() || w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        let eff_size = size * font_scale();
+        let key = (s.to_string(), weight, (eff_size * 100.0).round() as u32, (w * 2.0).round() as u32, (h * 2.0).round() as u32);
+        let mut cache = self.trim_texts.borrow_mut();
+        let layout = if let Some(l) = cache.get(&key) {
+            Some(l.clone())
+        } else {
+            let fmt = self.fmt(eff_size, weight, 0, 0, true);
+            let trim = dw::DWRITE_TRIMMING {
+                granularity: dw::DWRITE_TRIMMING_GRANULARITY_CHARACTER,
+                delimiter: 0x2026, // '…'
+                delimiterCount: 1,
+            };
+            let wide: Vec<u16> = s.encode_utf16().collect();
+            match self.dwrite.CreateTextLayout(&wide, &fmt, w.max(1.0), h.max(1.0)) {
+                Ok(l) => {
+                    let _ = l.SetTrimming(&trim, None::<&dw::IDWriteInlineObject>);
+                    if cache.len() >= 512 {
+                        if let Some(k) = cache.keys().next().cloned() {
+                            cache.remove(&k);
+                        }
+                    }
+                    cache.insert(key, l.clone());
+                    Some(l)
+                }
+                Err(_) => None,
+            }
+        };
+        if let Some(l) = layout {
+            let _ = self.ctx.DrawTextLayout(d2dc::D2D_POINT_2F { x, y }, &l, brush, d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP);
+        }
+    }
+
+    /// 搜索页卡片角标（对齐官方图二）：底部轻压暗 + 左下心形点赞（无药丸底）+ 右下黑底 mm:ss 时长胶囊。
+    unsafe fn search_card_badges(&self, x: f32, y: f32, w: f32, h: f32, digg: u64, dur_ms: i64) {
+        if w < 80.0 || h < 50.0 { return; }
+        self.fill_bottom_scrim(x, w, y + h - 50.0, y + h);
+        let ds = fmt_time_pad((dur_ms / 1000).max(0) as f64);
+        let dw = est_text_w(&ds, 11.5) + 12.0;
+        self.fill_rr(x + w - dw - 10.0, y + h - 29.0, dw, 19.0, 4.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.58));
+        self.text(&ds, 11.5, 500, 1, 1, false, x + w - dw - 10.0, y + h - 29.0, dw, 19.0, &self.pal.text);
+        let like = fmt_count(digg);
+        let lw = est_text_w(&like, 12.0) + 2.0;
+        self.icon(&self.icons.heart, x + 12.0, y + h - 28.0, 14.0, &self.pal.text, 1.4);
+        self.text_shadow(&like, 12.0, 500, 0, 1, false, x + 29.0, y + h - 30.0, lw.max(20.0), 20.0, &self.pal.text);
+    }
+
     unsafe fn draw_browse_page(&self, model: &UiModel, cw: f32, ch: f32) {
         match model.browse_page {
             BROWSE_SEARCH => self.draw_browse_search(model, cw, ch),
@@ -12076,103 +12195,65 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     unsafe fn draw_browse_search(&self, model: &UiModel, cw: f32, ch: f32) {
-        // 1:1 复刻：官方搜索结果页整页底色与下拉面板同为 #242430。
-        let page_bg = solid(&self.ctx, 0.141, 0.141, 0.188, 1.0);
+        // 对齐官方图二：搜索页整页与顶栏同为 #161823 底色。
+        let page_bg = self.pal.bg0.clone();
         self.fill_r(0.0, TOP_H, cw, (ch - TOP_H).max(0.0), &page_bg);
         let in_r = |r: (f32, f32, f32, f32)| {
             model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
         };
-        // ---- tabs: 综合 / 视频 / 用户 / 直播
+        let tab_inactive_col = solid(&self.ctx, 197.0 / 255.0, 197.0 / 255.0, 200.0 / 255.0, 1.0);
+        // ---- tabs: 综合 / 视频 / 用户 / 直播（选中红字 #FE2C55 无下划线，左对齐网格左缘）
         for (i, label) in SEARCH_TABS.iter().enumerate() {
             let r = browse_search_tab_rect(cw, i);
             let sel = model.search_tab as usize == i;
             let hot = in_r(r);
-            if hot && !sel {
-                self.fill_rr(r.0 + 4.0, r.1 + 2.0, r.2 - 8.0, r.3 - 4.0, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
-            }
-            let col = if sel { &self.pal.text } else { &self.pal.sub };
-            self.text(label, 15.5, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, col);
-            if sel {
-                let lw = est_text_w(label, 15.5).min(r.2 - 12.0);
-                self.fill_rr(r.0 + (r.2 - lw) * 0.5, r.1 + r.3 - 4.0, lw, 3.0, 1.5, &self.pal.red);
-            }
+            let col = if sel { &self.pal.red } else if hot { &self.pal.text } else { &tab_inactive_col };
+            self.text(label, 15.0, if sel { 600 } else { 400 }, 0, 1, false, r.0, r.1, r.2, r.3, col);
         }
-        // ---- 多列 / 单列 segmented toggle + 筛选
+        // ---- 多列 / 单列 segmented toggle + 筛选（与 tabs 同行右对齐到网格右缘）
         let r_multi = search_cols_rect(cw, false);
         let r_single = search_cols_rect(cw, true);
-        let seg_bg = solid(&self.ctx, 0.180, 0.185, 0.235, 1.0);
-        self.fill_rr(r_multi.0 - 2.0, r_multi.1, (r_single.0 + r_single.2) - r_multi.0 + 4.0, r_multi.3, 9.0, &seg_bg);
+        let seg_bg = solid(&self.ctx, 30.0 / 255.0, 31.0 / 255.0, 41.0 / 255.0, 1.0);
+        self.fill_rr(r_multi.0, r_multi.1, (r_single.0 + r_single.2) - r_multi.0, r_multi.3, 6.0, &seg_bg);
         for (r, label, is_single) in [(&r_multi, "多列", false), (&r_single, "单列", true)] {
             let sel = model.browse_single == is_single;
             let hot = in_r(*r);
             if sel {
-                self.fill_rr(r.0, r.1 + 2.0, r.2, r.3 - 4.0, 7.0, &solid(&self.ctx, 0.27, 0.28, 0.34, 1.0));
+                self.fill_rr(r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0, 5.0, &solid(&self.ctx, 57.0 / 255.0, 58.0 / 255.0, 68.0 / 255.0, 1.0));
             } else if hot {
-                self.fill_rr(r.0, r.1 + 2.0, r.2, r.3 - 4.0, 7.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                self.fill_rr(r.0 + 1.0, r.1 + 1.0, r.2 - 2.0, r.3 - 2.0, 5.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
             }
-            self.text(label, 13.0, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, if sel { &self.pal.text } else { &self.pal.sub });
+            self.text(label, 12.0, if sel { 500 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, if sel || hot { &self.pal.text } else { &self.pal.sub });
         }
         let fr = search_filter_rect(cw);
         let fhot = in_r(fr) || model.search_filter_open;
-        self.fill_rr(fr.0, fr.1, fr.2, fr.3, 9.0, if fhot { &self.pal.pill } else { &seg_bg });
-        self.text("筛选", 13.0, if model.search_filter_open { 600 } else { 400 }, 0, 1, false, fr.0 + 14.0, fr.1, 36.0, fr.3, &self.pal.text);
+        self.fill_rr(fr.0, fr.1, fr.2, fr.3, 6.0, if fhot { &self.pal.search_bg } else { &seg_bg });
+        self.text("筛选", 12.0, 400, 0, 1, false, fr.0 + 10.0, fr.1, 28.0, fr.3, if fhot { &self.pal.text } else { &tab_inactive_col });
         {
             let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
-            let cx = fr.0 + fr.2 - 18.0;
-            let cy = fr.1 + fr.3 * 0.5 + 1.0;
-            let d = if model.search_filter_open { -2.0 } else { 2.0 };
-            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx - 4.0, y: cy - d }, d2dc::D2D_POINT_2F { x: cx, y: cy + d }, &self.pal.sub, 1.4, &st);
-            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx, y: cy + d }, d2dc::D2D_POINT_2F { x: cx + 4.0, y: cy - d }, &self.pal.sub, 1.4, &st);
+            let cx = fr.0 + fr.2 - 11.0;
+            let cy = fr.1 + fr.3 * 0.5 + 0.5;
+            let d = if model.search_filter_open { -1.5 } else { 1.5 };
+            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx - 3.2, y: cy - d }, d2dc::D2D_POINT_2F { x: cx, y: cy + d }, &self.pal.sub, 1.3, &st);
+            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: cx, y: cy + d }, d2dc::D2D_POINT_2F { x: cx + 3.2, y: cy - d }, &self.pal.sub, 1.3, &st);
         }
-        // ---- 分类胶囊
+        // ---- 筛选胶囊（guide_search_words 短词；选中暗红底 #2E1A28 + 红字 #FE2C55，未选中 #393A44 + 白字）
         let chips = model.search_chips;
         for (i, r) in search_chip_rects(cw, chips).into_iter().enumerate() {
+            if i >= chips.len() { break; }
             let sel = i == model.search_chip_active;
             let hot = in_r(r);
-            if sel {
-                // 1:1 复刻：选中胶囊为品牌红底 + 白字（官方 #FE2C55）。
-                self.fill_rr(r.0, r.1, r.2, r.3, 15.0, &solid(&self.ctx, 0.996, 0.173, 0.333, 1.0));
+            let bg = if sel {
+                solid(&self.ctx, 46.0 / 255.0, 26.0 / 255.0, 40.0 / 255.0, 1.0)
             } else if hot {
-                self.fill_rr(r.0, r.1, r.2, r.3, 15.0, &solid(&self.ctx, 0.25, 0.255, 0.31, 1.0));
+                solid(&self.ctx, 70.0 / 255.0, 71.0 / 255.0, 84.0 / 255.0, 1.0)
             } else {
-                self.fill_rr(r.0, r.1, r.2, r.3, 15.0, &solid(&self.ctx, 0.188, 0.192, 0.243, 1.0));
-            }
-            let col = if sel || hot { &self.pal.text } else { &self.pal.sub };
-            let label = if est_text_w(&chips[i], 13.5) > r.2 - 16.0 {
-                fit_text(&chips[i], r.2 - 16.0, 13.5)
-            } else {
-                chips[i].clone()
+                solid(&self.ctx, 57.0 / 255.0, 58.0 / 255.0, 68.0 / 255.0, 1.0)
             };
-            self.text(&label, 13.5, if sel { 600 } else { 400 }, 1, 1, false, r.0 + 4.0, r.1, r.2 - 8.0, r.3, col);
+            self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &bg);
+            let col = if sel { &self.pal.red } else { &self.pal.text };
+            self.text(&chips[i], 12.0, if sel { 500 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, col);
         }
-        // ---- 筛选下拉
-        if model.search_filter_open {
-            let (mx0, my0, mw0, mh0) = search_filter_menu_rect(cw);
-            self.fill_rr(mx0 + 1.0, my0 + 3.0, mw0, mh0, 12.0, &self.pal.black_a);
-            self.fill_rr(mx0, my0, mw0, mh0, 12.0, &solid(&self.ctx, 0.118, 0.126, 0.170, 1.0));
-            let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
-            let rr = d2d::D2D1_ROUNDED_RECT {
-                rect: d2dc::D2D_RECT_F { left: mx0 + 0.5, top: my0 + 0.5, right: mx0 + mw0 - 0.5, bottom: my0 + mh0 - 0.5 },
-                radiusX: 12.0, radiusY: 12.0,
-            };
-            let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
-            for i in 0..3usize {
-                let r = search_filter_option_rect(cw, i);
-                let sel = model.search_sort as usize == i;
-                let hot = in_r(r);
-                if sel {
-                    self.fill_rr(r.0, r.1, r.2, r.3, 8.0, &self.pal.hover);
-                } else if hot {
-                    self.fill_rr(r.0, r.1, r.2, r.3, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
-                }
-                let col = if sel { &self.pal.red } else { &self.pal.text };
-                self.text(SEARCH_SORT_TABS[i], 13.5, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 10.0, r.1, r.2 - 16.0, r.3, col);
-                if sel {
-                    self.icon(&self.icons.check, r.0 + r.2 - 24.0, r.1 + 9.0, 14.0, &self.pal.red, 1.8);
-                }
-            }
-        }
-        // ---- 卡片网格 / 单列列表 + 相关搜索
         if model.search_tab == 2 {
             // v1.0.72 U08：用户搜索结果列表
             let top = search_users_top(cw, chips);
@@ -12243,40 +12324,57 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 }
             }
             let _ = self.ctx.PopAxisAlignedClip();
+            self.draw_search_filter_dropdown(model, cw);
             return;
         }
         if model.search_tab == 3 {
             self.text("直播搜索暂未接入，先看看综合 / 视频结果", 14.0, 400, 1, 1, true, 0.0, TOP_H + 180.0, cw, 40.0, &self.pal.weak);
+            self.draw_search_filter_dropdown(model, cw);
             return;
         }
         let n = model.browse_cards.len();
-        let m = search_grid_metrics(cw, ch, chips, n, model.browse_single);
-        let clip_top = m.top.max(TOP_H + 52.0);
+        let m = search_grid_metrics(cw, ch, chips, model.search_related.len(), n, model.browse_single);
+        let clip_top = m.top;
         let _ = self.ctx.PushAxisAlignedClip(
             &d2dc::D2D_RECT_F { left: 0.0, top: clip_top, right: cw, bottom: ch },
             d2d::D2D1_ANTIALIAS_MODE_ALIASED,
         );
+        let card_bg = solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 50.0 / 255.0, 1.0);
+        let card_bg_hot = solid(&self.ctx, 45.0 / 255.0, 46.0 / 255.0, 60.0 / 255.0, 1.0);
+        let author_col = solid(&self.ctx, 168.0 / 255.0, 168.0 / 255.0, 173.0 / 255.0, 1.0);
         if n == 0 {
-            let (msg, col) = if let Some(e) = model.browse_error {
-                (e.to_string(), &self.pal.sub)
-            } else if model.browse_loading {
-                ("正在搜索…".to_string(), &self.pal.sub)
-            } else if model.search_tab == 0 {
-                ("没有找到相关结果，试试切换「视频」或「用户」页签".to_string(), &self.pal.weak)
+            if model.browse_loading && model.browse_error.is_none() {
+                // 官方 skeletonNum 骨架屏：点击搜索立即出现 2 行竖版骨架卡片，取代空白等待。
+                for slot in 0..(m.cols * 2) {
+                    let (rx, ry0, rw, rh) = search_slot_rect(&m, slot);
+                    let ry = ry0 - model.browse_scroll;
+                    if ry > ch + 2.0 { continue; }
+                    self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
+                    let sk = solid(&self.ctx, 48.0 / 255.0, 50.0 / 255.0, 62.0 / 255.0, 1.0);
+                    self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &sk);
+                    self.fill_rr(rx + 12.0, ry + m.thumb_h + 12.0, rw * 0.82, 11.0, 4.0, &sk);
+                    self.fill_rr(rx + 12.0, ry + m.thumb_h + 29.0, rw * 0.58, 11.0, 4.0, &sk);
+                    self.fill_rr(rx + 12.0, ry + m.card_h - 22.0, rw * 0.45, 10.0, 4.0, &sk);
+                }
             } else {
-                ("没有找到相关视频".to_string(), &self.pal.weak)
-            };
-            self.text(&msg, 14.0, 400, 1, 1, true, m.x0, ch * 0.45, m.w, 40.0, col);
+                let (msg, col) = if let Some(e) = model.browse_error {
+                    (e.to_string(), &self.pal.sub)
+                } else if model.search_tab == 0 {
+                    ("没有找到相关结果，试试切换「视频」或「用户」页签".to_string(), &self.pal.weak)
+                } else {
+                    ("没有找到相关视频".to_string(), &self.pal.weak)
+                };
+                self.text(&msg, 14.0, 400, 1, 1, true, m.x0, ch * 0.42, m.w, 40.0, &col);
+            }
         } else {
             for slot in 0..m.slots {
                 let (rx, ry0, rw, rh) = search_slot_rect(&m, slot);
                 let ry = ry0 - model.browse_scroll;
                 if ry + rh < clip_top - 2.0 || ry > ch + 2.0 { continue; }
                 if m.related_slot == Some(slot) {
-                    // 相关搜索面板
-                    self.fill_rr(rx, ry, rw, rh, 10.0, &solid(&self.ctx, 0.114, 0.122, 0.165, 1.0));
-                    self.text("相关搜索", 15.0, 600, 0, 1, false, rx + 14.0, ry + 12.0, rw - 28.0, 24.0, &self.pal.text);
-                    let terms = chips.len().saturating_sub(1).min(8);
+                    self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
+                    self.text("相关搜索", 14.0, 500, 0, 1, false, rx + 14.0, ry + 12.0, rw - 28.0, 26.0, &self.pal.text);
+                    let terms = model.search_related.len().min(8);
                     for i in 0..terms {
                         let r0 = search_related_row_rect(&m, slot, i);
                         let r = (r0.0, r0.1 - model.browse_scroll, r0.2, r0.3);
@@ -12284,10 +12382,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         if hot {
                             self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
                         }
-                        let iy = r.1 + (r.3 - 15.0) * 0.5;
-                        self.icon(&self.icons.search, r.0 + 6.0, iy, 15.0, &self.pal.weak, 1.4);
-                        let term = fit_text(&chips[i + 1], r.2 - 34.0, 13.5);
-                        self.text(&term, 13.5, 400, 0, 1, false, r.0 + 28.0, r.1, r.2 - 32.0, r.3, if hot { &self.pal.text } else { &self.pal.sub });
+                        let iy = r.1 + (r.3 - 14.0) * 0.5;
+                        self.icon(&self.icons.search, r.0 + 8.0, iy, 14.0, &self.pal.weak, 1.4);
+                        self.text(&model.search_related[i], 12.5, 400, 0, 1, false, r.0 + 28.0, r.1, (r.2 - 34.0).max(20.0), r.3, if hot { &self.pal.text } else { &self.pal.sub });
                     }
                     continue;
                 }
@@ -12296,52 +12393,78 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let c = &model.browse_cards[idx];
                 let hot = in_r((rx, ry, rw, rh));
                 if m.single {
-                    let card_bg = if hot { solid(&self.ctx, 0.145, 0.155, 0.205, 1.0) } else { solid(&self.ctx, 0.114, 0.122, 0.165, 1.0) };
-                    self.fill_rr(rx, ry, rw, rh, 10.0, &card_bg);
+                    let bg = if hot { &card_bg_hot } else { &card_bg };
+                    self.fill_rr(rx, ry, rw, rh, 10.0, bg);
                     let tw = (m.card_w * 0.24).clamp(150.0, 260.0);
                     let tx = rx + 8.0;
                     let ty = ry + 8.0;
                     let th = rh - 16.0;
                     self.fill_rr(tx, ty, tw, th, 8.0, &self.pal.input);
-                    let _ = self.draw_image_rect(&c.cover, tx, ty, tw, th);
+                    let _ = self.draw_image_cover(&c.cover, tx, ty, tw, th);
                     self.browse_thumb_badges(tx, ty, tw, th, c.digg, c.duration_ms);
                     let ox = tx + tw + 14.0;
                     let ow = (rx + rw - ox - 14.0).max(60.0);
-                    let title = fit_title_two(&c.title, 15.5, ow);
-                    self.text(&title, 15.5, 500, 0, 0, true, ox, ry + 12.0, ow, 44.0, &self.pal.text);
+                    self.text_2line_ellipsis(&c.title, 15.0, 500, ox, ry + 12.0, ow, 44.0, &self.pal.text);
                     let meta = format!("@{} · {}", c.author, c.meta);
-                    let meta = fit_text(&meta, ow, 12.5);
-                    self.text(&meta, 12.5, 400, 0, 1, false, ox, ry + rh - 34.0, ow, 20.0, &self.pal.sub);
+                    self.text(&meta, 12.5, 400, 0, 1, false, ox, ry + rh - 34.0, (ow).min(est_text_w(&meta, 12.5) + 4.0), 20.0, &author_col);
                 } else {
-                    // 1:1 复刻：卡片无独立底色，封面圆角 8 直接浮在页面底色上，悬停封面提亮 + 中央播放钮。
+                    // 官方竖版 3:4 封面全幅 center-crop（无黑边）+ #252632 圆角卡底文字区。
+                    self.fill_rr(rx, ry, rw, rh, 8.0, if hot { &card_bg_hot } else { &card_bg });
                     self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &self.pal.input);
-                    let _ = self.draw_image_rect(&c.cover, rx, ry, rw, m.thumb_h);
+                    let _ = self.draw_image_cover(&c.cover, rx, ry, rw, m.thumb_h);
                     if hot {
-                        self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.08));
-                        let pcx = rx + rw * 0.5;
-                        let pcy = ry + m.thumb_h * 0.5;
-                        self.fill_circle(pcx, pcy, 20.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.92));
-                        self.icon_fill(&self.icons.play, pcx - 8.0, pcy - 9.0, 20.0, &self.pal.red);
+                        self.fill_rr(rx, ry, rw, m.thumb_h, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
                     }
-                    self.browse_thumb_badges(rx, ry, rw, m.thumb_h, c.digg, c.duration_ms);
-                    let title = fit_title_two(&c.title, 14.5, rw - 24.0);
-                    self.text(&title, 14.5, 500, 0, 0, true, rx + 12.0, ry + m.thumb_h + 8.0, rw - 24.0, 42.0, &self.pal.text);
-                    let meta = format!("@{} · {}", c.author, c.meta);
-                    let meta = fit_text(&meta, rw - 24.0, 12.0);
-                    self.text(&meta, 12.0, 400, 0, 1, false, rx + 12.0, ry + m.card_h - 26.0, rw - 24.0, 18.0, &self.pal.sub);
+                    self.search_card_badges(rx, ry, rw, m.thumb_h, c.digg, c.duration_ms);
+                    self.text_2line_ellipsis(&c.title, 14.0, 500, rx + 12.0, ry + m.thumb_h + 7.0, rw - 24.0, 44.0, &self.pal.text);
+                    let meta = fit_text(&format!("@{} · {}", c.author, c.meta), rw - 24.0, 12.0);
+                    self.text(&meta, 12.0, 400, 0, 1, false, rx + 12.0, ry + m.thumb_h + 52.0, rw - 24.0, 20.0, &author_col);
                 }
             }
             if model.browse_loading && n > 0 {
-                let ty = ch - 22.0;
-                self.fill_r(0.0, ty, cw, 22.0, &page_bg);
-                self.text("正在加载更多…", 12.0, 400, 1, 1, false, m.x0, ty, m.w, 22.0, &self.pal.weak);
+                self.text("正在加载更多…", 12.0, 400, 1, 1, false, m.x0, ch - 24.0, 120.0, 20.0, &self.pal.weak);
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
-        // 滚动条
         if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_SEARCH, model.browse_scroll, m.scroll_h) {
             self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
         }
+           self.draw_search_filter_dropdown(model, cw);
+    }
+
+
+    unsafe fn draw_search_filter_dropdown(&self, model: &UiModel, cw: f32) {
+        if !model.search_filter_open {
+            return;
+        }
+        let in_r = |r: (f32, f32, f32, f32)| {
+            model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false)
+        };
+        let (mx0, my0, mw0, mh0) = search_filter_menu_rect(cw);
+        self.fill_rr(mx0 + 1.0, my0 + 4.0, mw0, mh0, 10.0, &self.pal.black_a);
+        self.fill_rr(mx0, my0, mw0, mh0, 10.0, &solid(&self.ctx, 37.0 / 255.0, 38.0 / 255.0, 50.0 / 255.0, 1.0));
+        let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10);
+        let rr = d2d::D2D1_ROUNDED_RECT {
+            rect: d2dc::D2D_RECT_F { left: mx0 + 0.5, top: my0 + 0.5, right: mx0 + mw0 - 0.5, bottom: my0 + mh0 - 0.5 },
+            radiusX: 10.0, radiusY: 10.0,
+        };
+        let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+        for i in 0..SEARCH_FILTER_MENU_ITEMS.len() {
+            let r = search_filter_option_rect(cw, i);
+            let sel = search_filter_option_selected(i, model.search_filter_sort_val, model.search_filter_time_val);
+            let hot = in_r(r);
+            if sel {
+                self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
+            } else if hot {
+                self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.05));
+            }
+            let col = if sel { &self.pal.red } else { &self.pal.text };
+            self.text(SEARCH_FILTER_MENU_ITEMS[i], 12.5, if sel { 500 } else { 400 }, 0, 1, false, r.0 + 10.0, r.1, r.2 - 28.0, r.3, col);
+            if sel {
+                self.icon(&self.icons.check, r.0 + r.2 - 24.0, r.1 + 8.0, 14.0, &self.pal.red, 1.8);
+            }
+        }
+    
     }
 
     unsafe fn draw_browse_picks(&self, model: &UiModel, cw: f32, ch: f32) {
@@ -16235,8 +16358,8 @@ if model.splash {
         // ---- top bar (official #161823 chrome, frameless custom caption buttons)
         if !full && !model.immersive {
             if sp {
-                // 1:1 复刻：搜索完成页顶栏与页面同为 #242430。
-                self.fill_r(0.0, 0.0, cw, TOP_H, &solid(&self.ctx, 0.141, 0.141, 0.188, 1.0));
+                // 官方搜索完成页顶栏与页面同为 #161823。
+                self.fill_r(0.0, 0.0, cw, TOP_H, &self.pal.bg0);
             } else {
                 self.fill_r(0.0, 0.0, cw, TOP_H, &self.pal.bg0);
             }
@@ -16247,23 +16370,40 @@ if model.splash {
                 // Rustreel 透明底艺术字（替代原官方音符图标 + 抖音字样 + Rust 小徽标）
                 self.draw_topbar_brand();
             }
-            // search box 520x40 r12, official #393A44
             let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, sp);
-            self.fill_rr(qx, qy, qw, qh, 12.0, &self.pal.search_bg);
-            if model.search_focus {
+            self.fill_rr(qx, qy, qw, qh, if sp { 10.0 } else { 12.0 }, &self.pal.search_bg);
+            if sp {
+                let bcol = if model.search_focus { solid(&self.ctx, 0.62, 0.63, 0.68, 0.95) } else { solid(&self.ctx, 89.0 / 255.0, 90.0 / 255.0, 98.0 / 255.0, 0.95) };
+                let rr = d2d::D2D1_ROUNDED_RECT { rect: d2dc::D2D_RECT_F { left: qx + 0.5, top: qy + 0.5, right: qx + qw - 0.5, bottom: qy + qh - 0.5 }, radiusX: 10.0, radiusY: 10.0 };
+                let _ = self.ctx.DrawRoundedRectangle(&rr, &bcol, 1.0, None);
+            } else if model.search_focus {
                 let edge = solid(&self.ctx, 0.98, 0.98, 0.98, 0.28);
                 let rr = d2d::D2D1_ROUNDED_RECT { rect: d2dc::D2D_RECT_F { left: qx + 0.75, top: qy + 0.75, right: qx + qw - 0.75, bottom: qy + qh - 0.75 }, radiusX: 12.0, radiusY: 12.0 };
                 let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.5, None);
             }
-            if model.search_text.is_empty() && !model.search_focus {
-                self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
+            if sp {
+                let ty = qy + (qh - 13.0) * 0.5;
+                self.icon(&self.icons.search, qx + 11.0, ty, 13.0, &self.pal.sub, 1.5);
+                let tw = (qw - 26.0 - 80.0).max(40.0);
+                if model.search_text.is_empty() && !model.search_focus {
+                    self.text("搜索你感兴趣的内容", 13.5, 400, 0, 1, false, qx + 26.0, qy, tw, qh, &self.pal.weak);
+                } else {
+                    self.draw_input_field(InputFieldId::Search, model.search_text, 13.5, qx + 26.0, qy, tw, qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
+                }
+                let dx = qx + qw - 78.0;
+                self.icon(&self.icons.search, dx + 6.0, qy + (qh - 14.0) * 0.5, 14.0, &self.pal.text, 1.5);
+                self.text("搜索", 13.5, 500, 0, 1, false, dx + 24.0, qy, 44.0, qh, &self.pal.text);
             } else {
-                self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
+                if model.search_text.is_empty() && !model.search_focus {
+                    self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
+                } else {
+                    self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
+                }
+                let dx = qx + qw - 88.0;
+                self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &self.pal.track);
+                self.icon(&self.icons.search, dx + 10.0, qy + 11.0, 20.0, &self.pal.sub, 1.6);
+                self.text("搜索", 14.0, 400, 0, 1, false, dx + 34.0, qy, 52.0, qh, &self.pal.sub);
             }
-            let dx = qx + qw - 88.0;
-            self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &self.pal.track);
-            self.icon(&self.icons.search, dx + 10.0, qy + 11.0, 20.0, &self.pal.sub, 1.6);
-            self.text("搜索", 14.0, 400, 0, 1, false, dx + 34.0, qy, 52.0, qh, &self.pal.sub);
             // right group: 通知 (bell) + 消息 (chat bubble); 投稿/充钻石按需求移除
             let geoms: [&d2d::ID2D1PathGeometry; 2] = [&self.icons.bell, &self.icons.chat];
             let labels = ["通知", "消息"];
@@ -20591,5 +20731,66 @@ mod caret_selftest_impl {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod search_layout_fix_tests {
+    use super::*;
+
+    #[test]
+    fn official_search_grid_and_top_rows_alignment() {
+        let old_imm = immersive_layout_ctx();
+        set_immersive_layout(false);
+        let cw = 2560.0f32 / 1.5; // 官方参考图逻辑宽 1706.67
+        let ch = 1379.0f32 / 1.5;
+        let chips = vec!["全部".to_string(), "开荒".to_string(), "小程序".to_string(), "配将".to_string()];
+        let m = search_grid_metrics(cw, ch, &chips, 8, 17, false);
+        assert_eq!(m.cols, 5);
+        assert!((m.card_w - 240.0).abs() < 0.5, "card_w={}", m.card_w);
+        assert!((m.gap - 22.0).abs() < 0.5);
+        assert!(m.thumb_h > m.card_w * 1.3, "封面必须是竖版 3:4 而非横版: thumb_h={} card_w={}", m.thumb_h, m.card_w);
+        assert!((m.top - 134.0).abs() < 0.5, "m.top={}", m.top);
+        assert!((m.x0 - 209.33).abs() < 1.0, "m.x0={}", m.x0);
+        // tabs 左、chips 左、网格左对齐；筛选按钮右与网格右对齐。
+        assert!((browse_search_tab_rect(cw, 0).0 - m.x0).abs() < 0.01);
+        let cr = search_chip_rects(cw, &chips);
+        assert!((cr[0].0 - m.x0).abs() < 0.01);
+        let fr = search_filter_rect(cw);
+        assert!((fr.0 + fr.2 - (m.x0 + m.w)).abs() < 0.5, "filter right={} grid right={}", fr.0 + fr.2, m.x0 + m.w);
+        // 多列/筛选与 tabs 同一行
+        assert!((fr.1 - browse_search_tab_rect(cw, 0).1).abs() < 0.01);
+        assert_eq!(m.related_slot, Some(7));
+        assert!(search_slot_video_idx(&m, 7).is_none());
+        assert_eq!(search_slot_video_idx(&m, 8), Some(7));
+
+        // 15 个短筛选词全部单行不换行
+        let many: Vec<String> = (0..15).map(|i| format!("词{}", i)).collect();
+        let mcr = search_chip_rects(cw, &many);
+        assert!(mcr.len() >= 10);
+        for r in &mcr {
+            assert_eq!(r.1, 92.0);
+            assert_eq!(r.3, 24.0);
+        }
+
+        // 搜索页顶栏搜索框 500×35；普通顶栏仍 520×44
+        let (qx, _qy, qw, qh) = search_rect_ex(cw, true, true);
+        assert!((qw - 500.0).abs() < 0.01 && (qh - 35.0).abs() < 0.01, "sp search w={} h={}", qw, qh);
+        let _ = qx;
+        let (_qx2, _qy2, qw2, qh2) = search_rect_ex(1280.0, true, false);
+        assert!((qw2 - 520.0).abs() < 0.01 && (qh2 - 44.0).abs() < 0.01);
+        set_immersive_layout(old_imm);
+    }
+
+    #[test]
+    fn search_filter_option_pure_mapping() {
+        assert_eq!(search_filter_option_apply(0, 1, 7), (0, 7));
+        assert_eq!(search_filter_option_apply(1, 0, 7), (2, 7));
+        assert_eq!(search_filter_option_apply(2, 2, 7), (1, 7));
+        assert_eq!(search_filter_option_apply(4, 1, 0), (1, 1));
+        assert_eq!(search_filter_option_apply(6, 1, 1), (1, 180));
+        assert!(search_filter_option_selected(2, 1, 180));
+        assert!(search_filter_option_selected(6, 1, 180));
+        assert!(!search_filter_option_selected(1, 1, 180));
     }
 }

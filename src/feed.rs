@@ -978,6 +978,111 @@ pub struct RawFeedPage {
     pub next_cursor: i64,
 }
 
+/// 搜索请求附加选项（来源页签与筛选参数），对齐官方网页搜索参数。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SearchQueryOpts {
+    /// normal_search / guide_search / tab_search
+    pub source: String,
+    /// JSON 字符串：{"sort_type":"0","publish_time":"7"}；空串表示未筛选（is_filter_search=0）。
+    pub filter_selected: String,
+    /// 发布时间筛选值（0=不限 1=一天 7=一周 180=半年），视频 tab 直接使用。
+    pub publish_time: String,
+}
+
+impl Default for SearchQueryOpts {
+    fn default() -> Self {
+        Self { source: "normal_search".into(), filter_selected: String::new(), publish_time: "0".into() }
+    }
+}
+
+/// search-feed-worker 单页搜索结果（items 已用 parse_aweme 扁平化并剔除广告/不可播项）。
+#[derive(Clone, Debug, Default)]
+pub struct SearchPageData {
+    pub items: Vec<Value>,
+    pub raw_count: usize,
+    pub next_cursor: i64,
+    pub has_more: bool,
+    pub guide_words: Vec<String>,
+    pub related_words: Vec<String>,
+}
+
+struct RawSearchOut {
+    raw_items: Vec<Value>,
+    next_cursor: i64,
+    has_more: bool,
+    guide_words: Vec<String>,
+    related_words: Vec<String>,
+}
+
+/// 综合筛选下拉 filter_selected JSON：官方 sort_type/publish_time 字符串值；全为默认 0 时返回空串。
+pub fn general_filter_selected_json(sort_val: u8, time_val: u8) -> String {
+    if sort_val == 0 && time_val == 0 {
+        return String::new();
+    }
+    json!({
+        "sort_type": sort_val.to_string(),
+        "publish_time": time_val.to_string(),
+    })
+    .to_string()
+}
+
+pub(crate) fn search_has_more_field(v: &Value) -> bool {
+    match v.get("has_more") {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::Number(n)) => n.as_i64().map(|x| x != 0).unwrap_or(false),
+        Some(Value::String(s)) => s == "1" || s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+fn json_i64_loose(v: Option<&Value>) -> Option<i64> {
+    v.and_then(|x| x.as_i64().or_else(|| x.as_str().and_then(|s| s.trim().parse::<i64>().ok())))
+}
+
+pub(crate) fn parse_guide_words(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(arr) = v.get("guide_search_words").and_then(|x| x.as_array()) {
+        for e in arr {
+            if let Some(w) = e.get("word").and_then(|x| x.as_str()).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+                if seen.insert(w.to_string()) {
+                    out.push(w.to_string());
+                    if out.len() >= 20 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_related_search_words(v: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    if let Some(data) = v.get("data").and_then(|x| x.as_array()) {
+        for e in data {
+            if let Some(list) = e.get("related_word_list").and_then(|x| x.as_array()) {
+                for item in list {
+                    let w = item
+                        .get("related_word")
+                        .and_then(|x| x.as_str())
+                        .or_else(|| item.get("word_record").and_then(|r| r.get("words_content")).and_then(|x| x.as_str()))
+                        .map(|s| s.trim())
+                        .unwrap_or("");
+                    if !w.is_empty() && seen.insert(w.to_string()) {
+                        out.push(w.to_string());
+                        if out.len() >= 12 {
+                            return out;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// v1.0.87 U12：作者主页「合集」条目（`/aweme/v1/web/mix/list/` → mix_infos[]）。
 #[derive(Clone, Debug, Default)]
 pub struct AuthorMix {
@@ -1901,34 +2006,34 @@ impl FeedState {
         if has_uifid { vec![true, false] } else { vec![false] }
     }
 
-    /// 搜索专用轻量请求：最多 2 次尝试（避免外层 2 variant × 内层 3 重试 = 最坏 6 次串行慢请求放大）。
-fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use_uifid: bool) -> Result<Value, String> {
+    /// 搜索专用轻量请求：仅传输层错误原地重试一次（可被新搜索取消令牌打断）；
+    /// 业务拒绝或 HTTP 403/空 200 立即返回，交给外层 uifid variant 决策，杜绝 2×2 串行慢请求放大。
+    fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use_uifid: bool, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<Value, String> {
+        let is_cancelled = || cancel.map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false);
         let mut last_err = String::new();
         for attempt in 0..2u32 {
+            if is_cancelled() {
+                return Err("搜索已取消（新搜索已发起）".into());
+            }
             match self.signed_get_raw_uifid(path, extra, referer, use_uifid) {
                 Ok((status, body, _)) => {
                     if status == 200 && !body.trim().is_empty() {
-                        let r = parse_list_json(path, status, &body);
-                        // 业务拒绝（如 2483 请先登录 / 风控）重试同一 variant 无意义，立即交给外层 variant 切换。
-                        match &r {
-                            Ok(_) => return r,
-                            Err(e) => {
-                                if e.contains("status_code=2483") || e.contains("请先登录") || e.contains("status_code=8") {
-                                    return r;
-                                }
-                                last_err = e.clone();
-                            }
-                        }
-                    } else {
-                        if status == 403 { self.invalidate_csrf(); }
-                        let short: String = body.chars().take(100).collect();
-                        last_err = format!("search HTTP {} body={}", status, if short.is_empty() { "(empty)".into() } else { short });
+                        // parse_list_json 非 0 status_code（2483/风控/业务空结果码）均为确定性结果，原地重试无意义。
+                        return parse_list_json(path, status, &body);
                     }
+                    if status == 403 {
+                        self.invalidate_csrf();
+                    }
+                    let short: String = body.chars().take(100).collect();
+                    last_err = format!("search HTTP {} body={}", status, if short.is_empty() { "(empty)".into() } else { short });
+                    return Err(last_err);
                 }
-                Err(e) => last_err = e,
+                Err(e) => {
+                    last_err = e;
+                }
             }
-            if attempt == 0 {
-                std::thread::sleep(Duration::from_millis(120));
+            if attempt == 0 && !is_cancelled() {
+                std::thread::sleep(Duration::from_millis(80));
             }
         }
         Err(last_err)
@@ -3508,17 +3613,22 @@ fn get_json_signed_search(&mut self, path: &str, extra: &str, referer: &str, use
     }
 
 fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<RawFeedPage, String> {
+        self.fetch_search_full(keyword, offset, sort_type, &SearchQueryOpts::default(), None)
+            .map(|r| RawFeedPage { items: r.raw_items, has_more: r.has_more, next_cursor: r.next_cursor })
+    }
+
+    fn fetch_search_full(&mut self, keyword: &str, offset: u64, sort_type: u8, opts: &SearchQueryOpts, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<RawSearchOut, String> {
+        let is_cancelled = || cancel.map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false);
         if sort_type >= SEARCH_GENERAL_MODE {
-            return self.fetch_general_search(keyword, offset);
+            return self.fetch_general_search(keyword, offset, opts, cancel);
         }
-        // 关键：先从共享 cookie jar 同步 uifid 到内存字段，再判断 variants（否则首次判断永远为空导致首发去掉 uifid 触发 2483）。
         self.sync_from_jar();
+        let pub_time = if opts.publish_time.trim().is_empty() { "0" } else { opts.publish_time.trim() };
         // 视频页签：对齐官方网页 tab 搜索请求（tab_search / aweme_video_web / is_filter_search=1）。
         let base = format!(
-            "search_channel=aweme_video_web&keyword={}&search_source=tab_search&query_correct_type=1&is_filter_search=1&from_group_id=&need_filter_settings=1&list_type=single&publish_time=0&sort_type={}",
-            query_escape(keyword), sort_type.min(2)
+            "search_channel=aweme_video_web&keyword={}&search_source=tab_search&query_correct_type=1&is_filter_search=1&from_group_id=&need_filter_settings=1&list_type=single&publish_time={}&sort_type={}",
+            query_escape(keyword), pub_time, sort_type.min(2)
         );
-        // 视频页签首屏（跨页签切换）沿用同一关键词综合搜索返回的 search_id：官方网页切 tab 会带上它。
         let sid0 = if self.search_sid_kw == keyword { query_escape(&self.search_sid) } else { String::new() };
         let extra = if offset == 0 {
             format!("{}&offset=0&count=20&search_id={}", base, sid0)
@@ -3529,11 +3639,13 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
         let variants = Self::search_uifid_variants(!self.uifid.is_empty());
         let mut last_err = String::new();
         for (attempt, with_uifid) in variants.into_iter().enumerate() {
-            let res = self.get_json_signed_search("/aweme/v1/web/search/item/", &extra, &referer, with_uifid);
+            if is_cancelled() {
+                return Err("搜索已取消（新搜索已发起）".into());
+            }
+            let res = self.get_json_signed_search("/aweme/v1/web/search/item/", &extra, &referer, with_uifid, cancel);
             match res {
                 Ok(v) => {
                     let items = parse_search_items(&v);
-                    // parse_list_json 已确保 status_code==0；此时空列表就是真实「无结果」，走正常空态不报错。
                     if offset == 0 {
                         self.search_sid_kw = keyword.to_string();
                         self.search_sid = v
@@ -3544,14 +3656,24 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
                             .unwrap_or("")
                             .to_string();
                     }
-                    let n = items.len() as i64;
+                    let raw_n = v.get("data").and_then(|x| x.as_array()).map(|a| a.len())
+                        .or_else(|| v.get("aweme_list").and_then(|x| x.as_array()).map(|a| a.len()))
+                        .unwrap_or(items.len()) as i64;
                     if items.is_empty() {
-                        return Ok(RawFeedPage { items, has_more: false, next_cursor: 0 });
+                        let more = search_has_more_field(&v) && raw_n > 0;
+                        let cur = json_i64_loose(v.get("cursor")).filter(|c| *c > offset as i64).unwrap_or(offset as i64 + raw_n.max(1));
+                        return Ok(RawSearchOut {
+                            raw_items: items, has_more: more, next_cursor: if more { cur } else { 0 },
+                            guide_words: parse_guide_words(&v), related_words: Vec::new(),
+                        });
                     }
-                    let api_cursor = v.get("cursor").and_then(|x| x.as_i64()).filter(|c| *c > offset as i64);
-                    let next_cursor = api_cursor.unwrap_or(offset as i64 + n);
-                    let more = v.get("has_more").and_then(|x| x.as_i64()).map(|x| x != 0).unwrap_or(n > 0);
-                    return Ok(RawFeedPage { items, has_more: more, next_cursor });
+                    let api_cursor = json_i64_loose(v.get("cursor")).filter(|c| *c > offset as i64);
+                    let next_cursor = api_cursor.unwrap_or(offset as i64 + raw_n.max(1));
+                    let more = search_has_more_field(&v);
+                    return Ok(RawSearchOut {
+                        raw_items: items, has_more: more, next_cursor,
+                        guide_words: parse_guide_words(&v), related_words: parse_related_search_words(&v),
+                    });
                 }
                 Err(e) => {
                     last_err = format!("search attempt {} (uifid={}): {}", attempt + 1, with_uifid, e);
@@ -3562,20 +3684,28 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
     }
 
     /// 综合页签搜索：`/aweme/v1/web/general/search/single/` + `search_channel=aweme_general`。
-    /// 与视频搜索 `/search/item/` 不同，综合搜索不会对无匹配关键词返回视频兜底流；
-    /// `data` 是混合卡片（视频 aweme_info / 用户 user_list / 相关词等），这里只取视频项。
-    fn fetch_general_search(&mut self, keyword: &str, offset: u64) -> Result<RawFeedPage, String> {
+    /// 对齐官方参数（count=20、enable_history=1、guide_search/filter_selected），解析 guide_search_words 与相关词卡。
+    fn fetch_general_search(&mut self, keyword: &str, offset: u64, opts: &SearchQueryOpts, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<RawSearchOut, String> {
         self.sync_from_jar();
         let search_id = if offset == 0 { String::new() } else { query_escape(&self.search_sid) };
-        let extra = format!(
-            "keyword={}&search_channel=aweme_general&search_source=normal_search&query_correct_type=1&is_filter_search=0&from_group_id=&offset={}&count=10&need_filter_settings=1&list_type=single&search_id={}",
-            query_escape(keyword), offset, search_id
+        let fs = opts.filter_selected.trim();
+        let is_filter = if fs.is_empty() { "0" } else { "1" };
+        let source_kind = if opts.source.trim().is_empty() { "normal_search" } else { opts.source.trim() };
+        let mut extra = format!(
+            "keyword={}&search_channel=aweme_general&search_source={}&query_correct_type=1&is_filter_search={}&from_group_id=&offset={}&count=20&need_filter_settings=1&list_type=single&search_id={}&enable_history=1",
+            query_escape(keyword), query_escape(source_kind), is_filter, offset, search_id
         );
+        if !fs.is_empty() {
+            extra.push_str(&format!("&filter_selected={}", query_escape(fs)));
+        }
         let referer = format!("https://www.douyin.com/search/{}", query_escape(keyword));
         let variants = Self::search_uifid_variants(!self.uifid.is_empty());
         let mut last_err = String::new();
         for (attempt, with_uifid) in variants.into_iter().enumerate() {
-            let res = self.get_json_signed_search("/aweme/v1/web/general/search/single/", &extra, &referer, with_uifid);
+            if cancel.map(|c| c.load(std::sync::atomic::Ordering::Relaxed)).unwrap_or(false) {
+                return Err("搜索已取消（新搜索已发起）".into());
+            }
+            let res = self.get_json_signed_search("/aweme/v1/web/general/search/single/", &extra, &referer, with_uifid, cancel);
             match res {
                 Ok(v) => {
                     let items = parse_search_items(&v);
@@ -3589,14 +3719,26 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
                             .unwrap_or("")
                             .to_string();
                     }
-                    let n = items.len() as i64;
+                    // 游标兜底用服务端原始卡片数（含非视频卡槽位），避免按过滤后数量推进导致翻页重叠丢结果。
+                    let raw_n = v.get("data").and_then(|x| x.as_array()).map(|a| a.len())
+                        .or_else(|| v.get("aweme_list").and_then(|x| x.as_array()).map(|a| a.len()))
+                        .unwrap_or(items.len()) as i64;
+                    let guide_words = parse_guide_words(&v);
+                    let related_words = parse_related_search_words(&v);
                     if items.is_empty() {
-                        return Ok(RawFeedPage { items, has_more: false, next_cursor: 0 });
+                        let more = search_has_more_field(&v) && raw_n > 0;
+                        let cur = json_i64_loose(v.get("cursor")).filter(|c| *c > offset as i64).unwrap_or(offset as i64 + raw_n.max(1));
+                        return Ok(RawSearchOut {
+                            raw_items: items, has_more: more, next_cursor: if more { cur } else { 0 },
+                            guide_words, related_words,
+                        });
                     }
-                    let api_cursor = v.get("cursor").and_then(|x| x.as_i64()).filter(|c| *c > offset as i64);
-                    let next_cursor = api_cursor.unwrap_or(offset as i64 + n);
-                    let more = v.get("has_more").and_then(|x| x.as_i64()).map(|x| x != 0).unwrap_or(false);
-                    return Ok(RawFeedPage { items, has_more: more, next_cursor });
+                    let api_cursor = json_i64_loose(v.get("cursor")).filter(|c| *c > offset as i64);
+                    let next_cursor = api_cursor.unwrap_or(offset as i64 + raw_n.max(1));
+                    let more = search_has_more_field(&v);
+                    return Ok(RawSearchOut {
+                        raw_items: items, has_more: more, next_cursor, guide_words, related_words,
+                    });
                 }
                 Err(e) => {
                     last_err = format!("general search attempt {} (uifid={}): {}", attempt + 1, with_uifid, e);
@@ -3606,12 +3748,24 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
         Err(last_err)
     }
 
-    /// 独立搜索 worker 专用入口：直接返回原始 aweme JSON 列表、下一页游标与 has_more，
-    /// 不经过 feed-worker 串行队列，也不与推荐/精选流的 current_source 耦合。
-    pub fn fetch_search_page(&mut self, keyword: &str, cursor: i64, sort: u8) -> Result<(Vec<Value>, i64, bool), String> {
+    /// 独立搜索 worker 专用入口：返回扁平化后的可播视频、游标、has_more、筛选胶囊词与相关搜索词。
+    pub fn fetch_search_page(&mut self, keyword: &str, cursor: i64, sort: u8, opts: &SearchQueryOpts, cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<SearchPageData, String> {
         let offset = cursor.max(0) as u64;
-        let page = self.fetch_search(keyword, offset, sort)?;
-        Ok((page.items, page.next_cursor, page.has_more))
+        let out = self.fetch_search_full(keyword, offset, sort, opts, cancel)?;
+        let raw_n = out.raw_items.len();
+        let items: Vec<Value> = out.raw_items.iter().filter_map(|a| parse_aweme(a)).collect();
+        crate::logln!(
+            "[search] parse_aweme kw_len={} cursor={} raw={} parsed={} guide={} related={}",
+            keyword.len(), cursor, raw_n, items.len(), out.guide_words.len(), out.related_words.len()
+        );
+        Ok(SearchPageData {
+            items,
+            raw_count: raw_n,
+            next_cursor: out.next_cursor,
+            has_more: out.has_more,
+            guide_words: out.guide_words,
+            related_words: out.related_words,
+        })
     }
 
     /// "我的" page sources (login required): 0 = 作品, 1 = 喜欢, 2 = 收藏, 3 = 观看历史.
@@ -5999,7 +6153,7 @@ pub fn cmd_searchprobe(pos: &[String], kv: &std::collections::HashMap<String, St
     let src = FeedSource::Search(keyword.clone(), sort.clamp(0, 3) as u8);
     // 诊断用：先走一次综合搜索拿到同关键词 search_id，再验证视频页签（--warm）。
     if kv.contains_key("--warm") && sort != SEARCH_GENERAL_MODE as i32 {
-        let _ = st.fetch_search_page(&keyword, 0, SEARCH_GENERAL_MODE);
+        let _ = st.fetch_search_page(&keyword, 0, SEARCH_GENERAL_MODE, &SearchQueryOpts::default(), None);
     }
     let mut videos: Vec<Value> = Vec::new();
     let mut cursor = 0i64;
@@ -6841,5 +6995,60 @@ mod search_variant_tests {
     fn uifid_variants_always_try_with_uifid_first_when_present() {
         assert_eq!(super::FeedState::search_uifid_variants(true), vec![true, false]);
         assert_eq!(super::FeedState::search_uifid_variants(false), vec![false]);
+    }
+}
+
+#[cfg(test)]
+mod search_fix_tests {
+    use super::*;
+
+    #[test]
+    fn general_filter_selected_json_matches_official_shape() {
+        assert_eq!(general_filter_selected_json(0, 0), "");
+        let s = general_filter_selected_json(1, 7);
+        let v: Value = serde_json::from_str(&s).unwrap();
+        assert_eq!(v["sort_type"], "1");
+        assert_eq!(v["publish_time"], "7");
+        let s2 = general_filter_selected_json(2, 1);
+        let v2: Value = serde_json::from_str(&s2).unwrap();
+        assert_eq!(v2["sort_type"], "2");
+        assert_eq!(v2["publish_time"], "1");
+    }
+
+    #[test]
+    fn search_has_more_accepts_bool_and_int() {
+        assert!(search_has_more_field(&json!({"has_more": 1})));
+        assert!(!search_has_more_field(&json!({"has_more": 0})));
+        assert!(search_has_more_field(&json!({"has_more": true})));
+        assert!(!search_has_more_field(&json!({"has_more": false})));
+        assert!(search_has_more_field(&json!({"has_more": "1"})));
+        assert!(!search_has_more_field(&json!({})));
+    }
+
+    #[test]
+    fn guide_and_related_words_extract_and_dedup() {
+        let v = json!({
+            "guide_search_words": [
+                {"word": "开荒", "type": "recom"},
+                {"word": "配将"},
+                {"word": "开荒"},
+                {"word": "  "}
+            ],
+            "data": [
+                {"type": 1, "aweme_info": {"aweme_id": "1"}},
+                {"type": 6, "related_word_list": [
+                    {"related_word": "三国志战略版官网"},
+                    {"related_word": "三国志战略版兑换码"},
+                    {"related_word": "三国志战略版官网"}
+                ]}
+            ]
+        });
+        assert_eq!(parse_guide_words(&v), vec!["开荒".to_string(), "配将".to_string()]);
+        assert_eq!(
+            parse_related_search_words(&v),
+            vec!["三国志战略版官网".to_string(), "三国志战略版兑换码".to_string()]
+        );
+        assert_eq!(SearchQueryOpts::default().source, "normal_search");
+        assert!(SearchQueryOpts::default().filter_selected.is_empty());
     }
 }

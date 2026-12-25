@@ -49,6 +49,9 @@ const QR_POLL_MS: u64 = 200;
 /// 用户在看原生播放器视频时就会听到「另一个视频的声音」。这里覆盖为
 /// 需用户手势才允许自动播放，并加 `--mute-audio` 静音整个 WebView2 进程组。
 const WV_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-features=RemoveRedirectionBitmap --autoplay-policy=document-user-activation-required --mute-audio";
+/// 隐藏官方页专用 Chromium 参数：关闭后台/遮挡定时器节流与渲染器后台化，避免离屏 WebView2 把 JSVMP 签名与页内 fetch
+/// 的内部定时器压到 ~1s 粒度（实测隐藏页首 fetch 被拖到 1.8~2.2s）。宿主窗口在屏幕外负坐标，不影响桌面显示。
+const PF_BROWSER_ARGS: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,IntensiveWakeUpThrottling --enable-features=RemoveRedirectionBitmap --autoplay-policy=document-user-activation-required --mute-audio --disable-background-timer-throttling --disable-backgrounding-occluded-windows --disable-renderer-backgrounding";
 
 /// 兜底注入脚本：任何 <video>/<audio> 一旦开始播放或其音量被改，立即强制静音。
 /// 与 `--mute-audio` 双保险，确保后台 WebView2 页面永远不会发出声音。
@@ -1313,6 +1316,14 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
   to = setTimeout(() => { if (!out.done) { out.done = true; out.error = "page fetch overall timeout"; abortNow(); } stop(); }, totalTimeoutMs);
   const isPost = method !== "GET" && method !== "HEAD";
   const start = async () => {
+    if (!isPost && url.indexOf("/comment/list/reply") >= 0) {
+      // 回复 GET：确保页面安全 SDK（bdms fetch 拦截器）就绪后再发，避免首包未加签被网关挂起慢响应；
+      // 已预热就绪时循环 0 次立即通过，0ms 额外开销。
+      for (let i = 0; i < 40 && !out.done; i++) {
+        if ((document.readyState === "interactive" || document.readyState === "complete") && (window.bdms || window.ucSecureConsumerSDK)) break;
+        await sleep(50);
+      }
+    }
     if (isPost) {
       // 与参考实现 waitForSigningJS 一致：POST 前等页面签名 SDK 就绪再发，避免提前写触发账号二次验证。
       let ready = false;
@@ -1338,7 +1349,26 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
         const opt = { method: method, credentials: "include", signal: ctrl.signal };
         if (ct) opt.headers = { "content-type": ct };
         if (isPost && body && body.length > 0) opt.body = body;
-        const r = await fetch(url, opt);
+        // 回复 GET 走 XMLHttpRequest：抖音安全 SDK 专门钩住 XHR 自动加签（与官方 U2 请求助手一致），
+        // 实测裸 URL 经 XHR 稳定 ~275~440ms 返回 status_code=0；裸 fetch 未被充分加签会被网关慢响应拖到 ~1.5~2.2s。
+        const useReplyXhr = (!isPost && url.indexOf("/aweme/v1/web/comment/list/reply/") >= 0);
+        const r = useReplyXhr ? await new Promise((resolve, reject) => {
+          const xhr = new XMLHttpRequest();
+          xhr.open("GET", url, true);
+          xhr.withCredentials = true;
+          xhr.timeout = Math.min(12000, remain);
+          const onAbort = () => { try { xhr.abort(); } catch (_) {} };
+          if (ctrl.signal.aborted) { onAbort(); reject(new Error("aborted")); return; }
+          ctrl.signal.addEventListener("abort", onAbort, { once: true });
+          xhr.onload = () => {
+            ctrl.signal.removeEventListener("abort", onAbort);
+            resolve({ status: xhr.status, headers: { get: (k) => { try { return xhr.getResponseHeader(k); } catch (_) { return null; } } }, text: async () => xhr.responseText || "" });
+          };
+          xhr.onerror = () => { ctrl.signal.removeEventListener("abort", onAbort); reject(new Error("xhr network error")); };
+          xhr.ontimeout = () => { ctrl.signal.removeEventListener("abort", onAbort); reject(new Error("xhr timeout")); };
+          xhr.onabort = () => { ctrl.signal.removeEventListener("abort", onAbort); reject(new Error("aborted")); };
+          xhr.send();
+        }) : await fetch(url, opt);
         clearTimeout(at);
         const t = await r.text();
         let pp = "";
@@ -1608,6 +1638,7 @@ const PAGE_IM_BINARY_JS: &str = r##"(function () {
   return "1";
 })()"##;
 
+
 const PAGE_FETCH_STATE_JS: &str = r##"(function () {
 try {
   const o = window.__rustdyPageFetch;
@@ -1833,6 +1864,10 @@ pub enum PassportPoll {
 
 /// 同源持久化 Profile 的隐藏页：加载官方首页预热后，在页面内 fetch 指定官方接口。
 pub struct GuardPageFetch {
+    dom_probe_tx: std::sync::mpsc::Sender<String>,
+    dom_probe_rx: std::sync::mpsc::Receiver<String>,
+    dom_probe_inflight: bool,
+    dom_probe_last: Instant,
     webview: Option<WebView>,
     host: HWND,
     events_rx: Receiver<WebLoginEvent>,
@@ -1907,7 +1942,7 @@ impl GuardPageFetch {
             .with_focused(false)
             .with_background_color((0, 0, 0, 255))
             .with_autoplay(false)
-            .with_additional_browser_args(WV_BROWSER_ARGS)
+            .with_additional_browser_args(PF_BROWSER_ARGS)
             .with_initialization_script(WV_MUTE_JS)
             .with_navigation_handler(move |u: String| {
                 if is_official_url(&u) {
@@ -1948,7 +1983,12 @@ impl GuardPageFetch {
         };
         crate::logln!("[reply-page] opened hidden official home with persistent profile ({}x{} physical)", pw, ph);
         ACTIVE_PROFILES.fetch_add(1, Ordering::SeqCst);
+        let (dom_tx, dom_rx) = channel::<String>();
         Ok(GuardPageFetch {
+            dom_probe_tx: dom_tx,
+            dom_probe_rx: dom_rx,
+            dom_probe_inflight: false,
+            dom_probe_last: Instant::now(),
             webview: Some(webview),
             host,
             events_rx: rx,
@@ -2229,6 +2269,8 @@ impl GuardPageFetch {
 
     fn begin_request(&mut self, url: String, method: &str, ct: &str, body: &str, kind: PageReqKind, tries: u32, retry_biz: bool) -> Result<(), String> {
         self.set_idle_suspended(false);
+        // 启动新请求前先 poll 一次实时排空 events_rx 里的旧 PageStarted/PageLoaded，防止误判为「本次 fetch 中页面导航」。
+        let _ = self.poll();
         if self.webview.is_none() {
             return Err("reply page closed".into());
         }
@@ -2304,6 +2346,31 @@ impl GuardPageFetch {
     }
 
     pub fn poll(&mut self) -> PageFetchPoll {
+        // DOM + 安全 SDK 双就绪探测：重型首页 PageLoadEvent::Finished 可能因子资源慢/缺失延迟很久，
+        // 只要 document.readyState==complete 且 window.bdms 存在即可认定可签名，避免预热/点击无谓等待。
+        while let Ok(flag) = self.dom_probe_rx.try_recv() {
+            self.dom_probe_inflight = false;
+            if flag.contains('1') && !self.page_loaded && self.webview.is_some() {
+                self.page_loaded = true;
+                self.pointer_warmed_at = Some(Instant::now());
+                crate::logln!("[reply-page] DOM+SDK ready via probe; warming pointer");
+                if let Some(wv) = self.webview.as_ref() {
+                    let _ = wv.evaluate_script(POINTER_WARM_JS);
+                }
+            }
+        }
+        if !self.page_loaded && !self.dom_probe_inflight && self.dom_probe_last.elapsed() >= Duration::from_millis(200) {
+            if let Some(wv) = self.webview.as_ref() {
+                let tx = self.dom_probe_tx.clone();
+                self.dom_probe_last = Instant::now();
+                if wv.evaluate_script_with_callback("((document.readyState === 'interactive' || document.readyState === 'complete') && !!window.bdms) ? '1' : '0'", move |raw| {
+                    let _ = tx.send(raw);
+                }).is_ok() {
+                    self.dom_probe_inflight = true;
+                }
+            }
+        }
+
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 WebLoginEvent::PageLoaded(host) => {
