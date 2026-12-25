@@ -2,6 +2,7 @@
 // Compiled twice:
 //   fxc /T ps_5_0 /E blur_ps /Fo blur_ps.cso post.hlsl
 //   fxc /T ps_5_0 /E blit_ps /Fo blit_ps.cso post.hlsl
+//   fxc /T ps_5_0 /E bg_ps /Fo bg_ps.cso post.hlsl
 //   overlay2_ps is compiled once at runtime via D3DCompiler_47.dll (no fxc required).
 
 cbuffer PostParams : register(b0)
@@ -51,6 +52,24 @@ float4 blit_ps(VSOut i) : SV_Target
 {
     float4 c = tex.Sample(samp, i.uv);
     return float4(c.rgb * p0.x, 1.0);
+}
+
+// Stage backdrop aligned with the Douyin PC portrait-player reference (frame-by-frame measured):
+// blurred non-uniformly stretched fill -> darken x0.77 -> four-edge vignette.
+// Edge fade: each edge ramps from 0.62 at the border to 1.0 over ~15.7% of the stage height
+// (curve 1 - 0.38*(1-t)^2.5); the four edges multiply (corners darker).
+// p0.x = brightness; p0.y / p0.z = stage width / height (px); p0.w = vignette width (px, <=0 disables).
+float4 bg_ps(VSOut i) : SV_Target
+{
+    float4 c = tex.Sample(samp, i.uv);
+    float2 px = i.uv * float2(p0.y, p0.z);
+    float dx = min(px.x, p0.y - px.x);
+    float dy = min(px.y, p0.z - px.y);
+    float tx = (p0.w > 0.0) ? saturate(dx / p0.w) : 1.0;
+    float ty = (p0.w > 0.0) ? saturate(dy / p0.w) : 1.0;
+    float vx = 1.0 - 0.38 * pow(1.0 - tx, 2.5);
+    float vy = 1.0 - 0.38 * pow(1.0 - ty, 2.5);
+    return float4(c.rgb * (p0.x * vx * vy), 1.0);
 }
 
 // v1.0.87 缩放清晰度：合成插帧前景 RGBA Catmull-Rom bicubic 16-tap，与 NV12 真实帧

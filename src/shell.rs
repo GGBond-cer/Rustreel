@@ -2406,8 +2406,16 @@ struct QFrame {
     prim: i32,
 }
 
+/// 切视频转场：轻滑动 + 交叉淡化（Cero 2026-12-25 定）：新画面从下方小幅滑入并淡入，
+/// 旧画面小幅上移淡出；整屏约 160ms，保留参考的短促感又带方向感。
+const SWITCH_FADE_MS: f32 = 160.0;
+/// 转场位移幅度（相对舞台高）：新画面起始下移量 / 旧画面上移量。
+const SWITCH_SLIDE_NEW: f32 = 0.08;
+const SWITCH_SLIDE_OLD: f32 = 0.03;
+
 #[derive(Clone)]
 struct SlideAnim {
+    // 历史命名保留（slide_* 字段/日志被性能统计脚本引用）；现语义为轻滑动+交叉淡化。
     dir: i32, // +1 next (new comes from bottom, shift positive), -1 prev
     t0: Instant,
     dur_ms: f32,
@@ -3943,8 +3951,8 @@ struct SwitchEvent {
     quality: String,
     vcodec: String,
     reason: String,
-    /// v3.1: trigger (input/key) -> first frame starts sliding in. The 300 ms slide landing
-    /// is reported separately in `slide_land_ms`, never folded into this number.
+    /// v3.1: trigger (input/key) -> first frame starts the transition. The transition landing
+    /// (now ~160ms slide+fade) is reported separately in `slide_land_ms`, never folded into this number.
     latency_ms: f64,
     trigger_to_slide_ms: f64,
     slide_land_ms: f64,
@@ -5036,6 +5044,13 @@ struct Shell {
     follow_live_scroll: f32,
     follow_live_latched: bool,
     base_ui_scale: f32,
+    last_ime_seq: u64,
+    ime_comp: String,
+    ime_cursor: u32,
+    ime_owner: Option<ui::InputFieldId>,
+    caret_edit_at: Instant,
+    last_caret_on: bool,
+    last_focus_field: Option<ui::InputFieldId>,
     follow_live_last_at: Option<Instant>,
     follow_live_error_at: Option<Instant>,
     title_expanded: bool,
@@ -5568,6 +5583,7 @@ fn set_paused_audio(a: &Option<AudioEngine>, p: bool) {
 }
 
 impl Shell {
+    /// 转场期间 UI 叠加层与新画面同步位移（幅度同新画面起始下移量），随 ease-out 归位。
     fn current_slide_dy(&self) -> f32 {
         let (cw, ch) = self.logical_size();
         let comments_vis = self.comments_open || self.comments_anim_t > 0.001;
@@ -5580,7 +5596,7 @@ impl Shell {
             Some(s) => {
                 let x = (s.t0.elapsed().as_secs_f32() * 1000.0 / s.dur_ms).clamp(0.0, 1.0);
                 let e = ease_out_cubic(x);
-                s.dir as f32 * (1.0 - e) * sh
+                s.dir as f32 * (1.0 - e) * sh * SWITCH_SLIDE_NEW
             }
             None => 0.0,
         }
@@ -5612,7 +5628,7 @@ fn note_video_presented(&mut self, now: Instant) {
     }
 
     /// 1.0.30：切视频 / 转场 / 跳转后开启新的 HUD 统计窗口。
-    /// * 清空帧间隔、FPS 平滑历史与耗时峰值：300ms 转场动画不是视频帧，不应被算成
+    /// * 清空帧间隔、FPS 平滑历史与耗时峰值：转场动画（轻滑动+淡化）不是视频帧，不应被算成
     ///   一帧 318ms 的"帧间隔"，也不应把转场前的旧视频帧带入新视频的 FPS 窗口；
     /// * 重设丢帧/欠载计数基线：HUD 显示本视频片段内的新增异常，累计总计数保持不变。
     fn reset_clip_hud_stats(&mut self) {
@@ -6907,6 +6923,8 @@ fn note_video_presented(&mut self, now: Instant) {
         sent
     }
 
+    /// 切视频转场帧：轻滑动 + 交叉淡化（新画面从下方约 8% 舞台高滑入并淡入，旧画面上移约 3% 淡出）。
+    /// 旧帧（含两侧模糊背景）不透明铺底，新帧（含自己的背景）按 alpha 叠加；按 present_hz 节拍重画。
     unsafe fn draw_slide_now(&mut self) {
         if let Some(s) = self.slide.as_mut() {
             s.frames += 1;
@@ -6916,7 +6934,9 @@ fn note_video_presented(&mut self, now: Instant) {
             None => return,
         };
         let x = (s.t0.elapsed().as_secs_f32() * 1000.0 / s.dur_ms).clamp(0.0, 1.0);
+        // 位移用 ease-out cubic（起步快、落位稳），alpha 线性交叉淡化：旧 → 新。
         let e = ease_out_cubic(x);
+        let alpha = x;
         let (cw, ch) = self.logical_size();
         let sc = ui::ui_scale();
         let ct = ease_out_cubic(self.comments_anim_t);
@@ -6929,31 +6949,39 @@ fn note_video_presented(&mut self, now: Instant) {
             (a, b, c, (d - ui::CTRL_H).max(1.0))
         };
         let (sx_p, sy_p, sw_p, sh_p) = (sx * sc, sy * sc, sw * sc, sh * sc);
-        let dy_new = s.dir as f32 * (1.0 - e) * sh;
-        let dy_old = -s.dir as f32 * e * sh;
+        let dy_new = s.dir as f32 * (1.0 - e) * sh_p * SWITCH_SLIDE_NEW;
+        let dy_old = -s.dir as f32 * e * sh_p * SWITCH_SLIDE_OLD;
         let rail_safe = ui::RAIL_SAFE * sc;
         let old = self.slide_prev_held;
         let new = self.held;
         if let Some(rr) = self.rend.as_mut() {
             let mut cleared = false;
             if let Some(h) = old {
+                // 旧帧不透明铺底（清屏 + 旧视频背景 + 旧前景），随 e 向上小幅漂移。
                 let (params, _, _) = color_params(h.cs, h.cr, h.fh);
                 let (hm, hw, hf) = hdr_meta_for(h.cs, h.cr, h.trc, h.prim);
                 rr.set_hdr_meta(hm, hw, hf);
-                if let Err(er) = rr.draw_stage_ex(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx_p, sy_p + dy_old * sc, sw_p, sh_p, rail_safe, true, true, false) {
+                if let Err(er) = rr.draw_stage_ex(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx_p, sy_p + dy_old, sw_p, sh_p, rail_safe, true, true, false) {
                     self.errs += 1;
                     let _ = er;
                 }
                 cleared = true;
             }
             if let Some(h) = new {
+                // 模糊背景必须以「新视频」为准：上面 old 那趟 draw_stage_ex 会把刚被
+                // begin_switch 失效的背景按旧视频帧重建并冻结，这里再失效一次，让新视频
+                // 首帧重建背景（对齐抖音 PC：切视频时两侧背景随前景一起切换）。
+                rr.invalidate_bg();
                 let (params, _, _) = color_params(h.cs, h.cr, h.fh);
                 let (hm, hw, hf) = hdr_meta_for(h.cs, h.cr, h.trc, h.prim);
                 rr.set_hdr_meta(hm, hw, hf);
-                if let Err(er) = rr.draw_stage_ex(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx_p, sy_p + dy_new * sc, sw_p, sh_p, rail_safe, true, !cleared, false) {
+                // 新帧（背景+前景）从下方滑入并按 alpha 叠在旧画面上：轻滑动 + 交叉淡化。
+                rr.set_stage_fade(Some(alpha));
+                if let Err(er) = rr.draw_stage_ex(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx_p, sy_p + dy_new, sw_p, sh_p, rail_safe, true, !cleared, false) {
                     self.errs += 1;
                     let _ = er;
                 }
+                rr.set_stage_fade(None);
                 cleared = true;
             }
             if !cleared {
@@ -6982,7 +7010,7 @@ fn note_video_presented(&mut self, now: Instant) {
             }
         }
         let frames = self.slide.as_ref().map(|s| s.frames).unwrap_or(0);
-        // v3.1: the 300 ms slide landing is a separate metric from trigger->first-frame.
+        // v3.1: the transition landing (slide+fade) is a separate metric from trigger->first-frame.
         let slide_ms = self
             .slide
             .as_ref()
@@ -7007,7 +7035,7 @@ fn note_video_presented(&mut self, now: Instant) {
         // 转场结束进入稳态播放时重新开始干净的帧间隔/FPS/丢帧/欠载统计窗口。
         self.reset_clip_hud_stats();
         self.ui_dirty = true;
-        crate::logln!("[anim] slide done frames={} fps~{:.0} actual_ms={:.1}", frames, frames as f32 / 0.3, slide_ms);
+        crate::logln!("[anim] slide done frames={} fps~{:.0} actual_ms={:.1}", frames, frames as f32 * 1000.0 / SWITCH_FADE_MS.max(1.0), slide_ms);
     }
 
     unsafe fn free_held(&mut self) {
@@ -8335,7 +8363,7 @@ fn request_feed_more(&mut self, force: bool) {
         let prev_idx = self.current;
         let mut preserved_old: Option<HeldFrame> = None;
         let mut reap_frames: Vec<Vp> = Vec::new();
-        // 直播（含广场预览 / 关注页预览 / 清晰度切换）不走 300ms 滑动转场：直播 FLV 首帧 PTS 常
+        // 直播（含广场预览 / 关注页预览 / 清晰度切换）不走转场动画：直播 FLV 首帧 PTS 常
         // 超过 500ms，starting_slide 不会触发 → slide_prev_held 永不清除 → 音频一直被保持暂停
         // （表现为进入直播间有画面但没声音）。直播切换直接丢弃旧帧并立即恢复音频。
         let live_switch = self.videos.get(pend.idx).map(|v| v.is_live).unwrap_or(false);
@@ -8473,7 +8501,7 @@ fn request_feed_more(&mut self, force: bool) {
             a.set_speed(self.play_speed);
             // For a switch that will animate a slide, keep the endpoint paused until the slide
             // finishes (finish_slide resumes it), otherwise the first few audio frames drain
-            // before the 300 ms animation holds the decoder.
+            // before the transition animation holds the decoder.
             a.set_paused(self.paused || self.ended || (pend.kind == OpenKind::Switch && self.slide_prev_held.is_some()));
         }
         let sr_now = self.s.as_ref().map(|s| s.a_sample_rate).unwrap_or(48000).max(8000) as u32;
@@ -8517,7 +8545,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.loading_since = Some(Instant::now());
         self.await_first_for_switch = true;
         self.last_av_t = None;
-        // 新会话安装完成：切视频/切画质/重连都会开启新的统计窗口（滑动转场会在 finish_slide 再重置一次）。
+        // 新会话安装完成：切视频/切画质/重连都会开启新的统计窗口（转场会在 finish_slide 再重置一次）。
         self.reset_clip_hud_stats();
         self.ui_dirty = true;
         match pend.kind {
@@ -10375,6 +10403,82 @@ fn request_feed_more(&mut self, force: bool) {
         let (w, h) = render::client_size(self.hwnd);
         let s = ui::ui_scale().max(0.5);
         (w as f32 / s, h as f32 / s)
+    }
+
+    /// 与 handle_input 字符/按键路由完全一致的聚焦输入框判定。
+    fn focused_input_field(&self) -> Option<ui::InputFieldId> {
+        if self.help_open || self.login_ui.modal || self.settings_open {
+            return None;
+        }
+        if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_search_focus {
+            Some(ui::InputFieldId::ImSearch)
+        } else if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_input_focus {
+            Some(ui::InputFieldId::ImInput)
+        } else if self.search_focus {
+            Some(ui::InputFieldId::Search)
+        } else if self.comment_input_focus {
+            Some(ui::InputFieldId::Comment)
+        } else if self.dm_input_focus {
+            Some(ui::InputFieldId::Danmaku)
+        } else if self.mine.open && self.mine.search_focus {
+            Some(ui::InputFieldId::MineSearch)
+        } else if self.follow_page.open && self.follow_page.query_focus {
+            Some(ui::InputFieldId::FollowSearch)
+        } else if self.live_room.as_ref().map(|l| l.input_focus).unwrap_or(false) {
+            Some(ui::InputFieldId::LiveInput)
+        } else {
+            None
+        }
+    }
+
+    /// 同步 IMM 组字状态、焦点归属与 caret 闪烁相位；返回 (当前聚焦输入框, 组字内联输入框, caret_on)。
+    fn sync_ime_ui_state(&mut self) -> (Option<ui::InputFieldId>, Option<ui::InputFieldId>, bool) {
+        let cur_field = self.focused_input_field();
+        if cur_field != self.last_focus_field {
+            self.last_focus_field = cur_field;
+            self.caret_edit_at = Instant::now();
+            self.ui_dirty = true;
+        }
+        let snap = render::ime_snapshot();
+        if snap.seq != self.last_ime_seq {
+            self.last_ime_seq = snap.seq;
+            self.ime_comp = snap.comp;
+            self.ime_cursor = snap.cursor;
+            self.caret_edit_at = Instant::now();
+            self.ui_dirty = true;
+        }
+        if !self.ime_comp.is_empty() {
+            if cur_field.is_none() {
+                render::cancel_ime_composition(self.hwnd);
+                self.ime_comp.clear();
+                self.ime_cursor = 0;
+                self.ime_owner = None;
+                self.ui_dirty = true;
+            } else if let Some(owner) = self.ime_owner {
+                if Some(owner) != cur_field {
+                    // 同一 HWND 内切换输入框不会触发系统焦点变化：主动取消未上屏组字，防止串字/重复上屏。
+                    render::cancel_ime_composition(self.hwnd);
+                    self.ime_comp.clear();
+                    self.ime_cursor = 0;
+                    self.ime_owner = None;
+                    self.ui_dirty = true;
+                }
+            } else {
+                self.ime_owner = cur_field;
+            }
+        } else {
+            self.ime_owner = None;
+        }
+        let ime_field = if self.ime_comp.is_empty() { None } else { self.ime_owner };
+        let now_s = self.t_start.elapsed().as_secs_f64();
+        let caret_on = ime_field.is_some()
+            || self.caret_edit_at.elapsed() < Duration::from_millis(550)
+            || ((now_s * 1.6).floor() as i64 & 1) == 0;
+        if caret_on != self.last_caret_on {
+            self.last_caret_on = caret_on;
+            self.ui_dirty = true;
+        }
+        (cur_field, ime_field, caret_on)
     }
 
     /// 性能监测小窗矩形：使用与 ui::draw_perf_hud 相同的舞台/位置/夹取公式。
@@ -18993,6 +19097,7 @@ unsafe fn submit_search(&mut self) {
         // Text input (WM_CHAR) first, so characters produced by the same keypress that focuses a box are not inserted.
         let chars = render::drain_chars();
         if !chars.is_empty() && !self.help_open && !self.login_ui.modal && !self.settings_open {
+            self.caret_edit_at = Instant::now();
             if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in && self.im_search_focus {
                 if self.im_search_sel_all {
                     self.im_search.clear();
@@ -19096,7 +19201,13 @@ unsafe fn submit_search(&mut self) {
             }
         }
         let keys = render::drain_keys();
+        let ime_comp_active = !render::ime_snapshot().comp.is_empty();
         for ev in keys {
+            // 组字仍在进行时的非修饰键交给输入法处理（双保险；正常路径已在 pump 过滤）。
+            if ime_comp_active && !ev.ctrl && !ev.alt {
+                continue;
+            }
+            self.caret_edit_at = Instant::now();
             let k = ev.vk;
             let shift = ev.shift;
             let ctrl = ev.ctrl;
@@ -22388,7 +22499,7 @@ unsafe fn submit_search(&mut self) {
     }
 
     // ------------------------------------------------------------ playback frame handling
-    /// 1.0.30：切视频转场期间（约 300ms 滑动动画、音频暂停）读取并解码少量 packet，
+    /// 1.0.30：切视频转场期间（约 160ms 轻滑动+淡化、音频暂停）读取并解码少量 packet，
     /// 把视频队列与音频 ring 提前垫满。否则转场结束恢复音频时 ring 里只有 open worker
     /// 解出的几十毫秒 PCM，解码线程还在补队列，容易在每次切视频开头触发欠载/首帧连送。
     /// 每次主循环只处理 1 个 packet，不阻塞滑动动画；队列/ring 达标即停止。
@@ -22541,6 +22652,7 @@ unsafe fn submit_search(&mut self) {
 
     unsafe fn draw_ui_overlay(&mut self) {
         let (cw, ch) = self.logical_size();
+        let (cur_input_field, model_ime_field, caret_on) = self.sync_ime_ui_state();
         let immersive = self.immersive_layout();
         ui::set_immersive_layout(immersive);
         let cur_v = self.current.and_then(|i| self.videos.get(i));
@@ -23571,6 +23683,10 @@ unsafe fn submit_search(&mut self) {
                 emoji_error: self.im_emoji_error.as_deref(),
                 emoji_scroll: self.im_emoji_scroll,
             },
+            ime_field: model_ime_field,
+            ime_comp: &self.ime_comp,
+            ime_cursor: self.ime_cursor,
+            caret_on,
         };
         let _ = loading_active;
         if self.comments_open && title.is_empty() {}
@@ -23619,6 +23735,10 @@ unsafe fn submit_search(&mut self) {
             let _pg = ProfGuard::new(&PROF_UIDRAW_NS);
             {
                 self.ui.draw(&model, cw, ch, redraw_cache);
+                let ime_pos = ui::focused_caret_anchor()
+                    .filter(|a| Some(a.field) == cur_input_field)
+                    .map(|a| (a.x, a.bottom, a.top, a.width));
+                render::sync_ime_caret_position(self.hwnd, ime_pos);
                 if let (Some(rr), Some(ssrv), Some(dsrv)) = (self.rend.as_mut(), self.ui.overlay_srv(), self.ui.comp_srv()) {
                     if let Err(e) = rr.composite_overlay(&ssrv, &dsrv) {
                         self.errs += 1;
@@ -25750,13 +25870,13 @@ unsafe fn submit_search(&mut self) {
                 && qf.pts_us < 500_000;
             if starting_slide {
                 let dir = self.pending_slide_dir;
-                self.slide = Some(SlideAnim { dir, t0: nowp, dur_ms: 300.0, frames: 0 });
+                self.slide = Some(SlideAnim { dir, t0: nowp, dur_ms: SWITCH_FADE_MS, frames: 0 });
                 self.slide_prev_is_old = true;
                 if let Some(a) = &self.audio {
                     a.set_paused(true);
                 }
                 self.last_master = None;
-                crate::logln!("[anim] slide_start dir={} dur_ms=300 waiting_first_frame=0", dir);
+                crate::logln!("[anim] slide_start dir={} dur_ms={:.0} fade=1 slide_new={:.2} slide_old={:.2}", dir, SWITCH_FADE_MS, SWITCH_SLIDE_NEW, SWITCH_SLIDE_OLD);
                 self.free_held();
                 self.held = Some(HeldFrame {
                     frm: qf.frm,
@@ -25773,7 +25893,7 @@ unsafe fn submit_search(&mut self) {
                     prim: qf.prim,
                 });
                 self.loading_since = None;
-                // 第一帧随滑动转场持有；先清掉本段统计窗口，真正稳态首帧由 finish_slide 重新开始。
+                // 第一帧随转场持有；先清掉本段统计窗口，真正稳态首帧由 finish_slide 重新开始。
                 self.reset_clip_hud_stats();
                 self.draw_slide_now();
                 self.note_video_presented(Instant::now());
@@ -26316,7 +26436,7 @@ unsafe fn submit_search(&mut self) {
                 );
             }
 
-            // ---- slide transition (≈300ms ease-out): old frame slides out, new frame slides in ----
+            // ---- switch transition (≈130ms crossfade, aligned to Douyin PC): old frame fades out, new fades in ----
                         if self.slide.is_some() {
                 let done = self
                     .slide
@@ -26609,7 +26729,7 @@ unsafe fn submit_search(&mut self) {
                     // First frame of a switch: present it as soon as it is decoded. While the old
                     // audio engine is paused (waiting for the slide) its master clock is None and
                     // the generic path below would wait 60 ms before falling back to wall clock;
-                    // that is the entire ~69 ms M8 switch latency. The 300 ms slide animation is
+                    // that is the entire ~69 ms M8 switch latency. The transition animation is
                     // untouched and still counted separately.
                     Some(true)
                 } else if let Some(a) = &self.audio {
@@ -27876,6 +27996,13 @@ pub fn cmd_shell(
             follow_live_scroll: 0.0,
             follow_live_latched: false,
             base_ui_scale: sys_scale,
+            last_ime_seq: 0,
+            ime_comp: String::new(),
+            ime_cursor: 0,
+            ime_owner: None,
+            caret_edit_at: Instant::now(),
+            last_caret_on: true,
+            last_focus_field: None,
             follow_live_last_at: None,
             follow_live_error_at: None,
             title_expanded: false,

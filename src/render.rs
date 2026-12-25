@@ -1,4 +1,5 @@
 //! D3D11 renderer sharing the decoder's ID3D11Device + Win32 window plumbing.
+use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
@@ -28,10 +29,17 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MonitorFr
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
+use windows::Win32::UI::Input::Ime::{
+    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow,
+    ImmSetCompositionWindow, CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT, CPS_CANCEL,
+    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, NI_COMPOSITIONSTR,
+};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub static REQ_W: AtomicU32 = AtomicU32::new(0);
 const BLUR_PS_CSO: &[u8] = include_bytes!("../shaders/blur_ps.cso");
+// 抖音 PC 竖屏播放背景：模糊拉伸底图 + 压暗 0.77 + 四边暗角渐变（见 post.hlsl bg_ps）。
+const BG_PS_CSO: &[u8] = include_bytes!("../shaders/bg_ps.cso");
 const BLIT_PS_CSO: &[u8] = include_bytes!("../shaders/blit_ps.cso");
 // v1.0.87 缩放清晰度：合成插帧前景 RGBA bicubic 16-tap（与真实帧统一，消除静态呼吸）。
 const BLIT_BICUBIC_PS_CSO: &[u8] = include_bytes!("../shaders/blit_bicubic_ps.cso");
@@ -542,6 +550,175 @@ pub fn drain_chars() -> Vec<char> {
     char::decode_utf16(units.into_iter()).filter_map(|r| r.ok()).collect()
 }
 
+// ---------------------------------------------------------------- IME（输入法组字）状态
+
+#[derive(Clone, Debug)]
+pub struct ImeSnapshot {
+    /// 当前未上屏的组字串（UTF-8）；无组字时为空。
+    pub comp: String,
+    /// 组字串内光标位置（UTF-16 码元下标，来自 GCS_CURSORPOS）。
+    pub cursor: u32,
+    /// 组字状态每次变化递增，供 UI 检测脏状态。
+    pub seq: u64,
+}
+
+struct ImeShared {
+    comp: String,
+    cursor: u32,
+    seq: u64,
+}
+
+static IME_SHARED: Mutex<ImeShared> = Mutex::new(ImeShared {
+    comp: String::new(),
+    cursor: 0,
+    seq: 0,
+});
+
+thread_local! {
+    static IME_SYNC_TOUCHED: Cell<bool> = const { Cell::new(false) };
+    static KEY_FROM_IME: Cell<bool> = const { Cell::new(false) };
+    /// 最近一次锚定到 caret 的 IME 窗口物理客户区坐标 (px, py_bottom, py_top, pw)；i32::MIN 表示未锚定。
+    static LAST_IME_POS: Cell<(i32, i32, i32, i32)> = const { Cell::new((i32::MIN, 0, 0, 0)) };
+}
+
+fn snap_u16_boundary(units: &[u16], pos: u32) -> u32 {
+    let mut p = (pos as usize).min(units.len());
+    if p > 0 && p < units.len() {
+        if (0xDC00..=0xDFFF).contains(&units[p]) && (0xD800..=0xDBFF).contains(&units[p - 1]) {
+            p -= 1;
+        }
+    }
+    p as u32
+}
+
+unsafe fn imm_comp_units_read(hwnd: HWND) -> (Vec<u16>, i32) {
+    let himc = ImmGetContext(hwnd);
+    if himc.0.is_null() {
+        return (Vec::new(), 0);
+    }
+    let cur_raw = ImmGetCompositionStringW(himc, GCS_CURSORPOS, None, 0);
+    let bytes = ImmGetCompositionStringW(himc, GCS_COMPSTR, None, 0);
+    let mut out: Vec<u16> = Vec::new();
+    if bytes > 0 {
+        let cap = (bytes as usize / 2) + 4;
+        let mut buf = vec![0u16; cap];
+        let got = ImmGetCompositionStringW(
+            himc,
+            GCS_COMPSTR,
+            Some(buf.as_mut_ptr() as *mut c_void),
+            (cap * 2) as u32,
+        );
+        if got > 0 {
+            let n = (got as usize / 2).min(cap);
+            out.extend_from_slice(&buf[..n]);
+            while out.last() == Some(&0) {
+                out.pop();
+            }
+        }
+    }
+    let _ = ImmReleaseContext(hwnd, himc);
+    (out, cur_raw)
+}
+
+unsafe fn imm_comp_read(hwnd: HWND) -> (String, u32) {
+    let (units, cur_raw) = imm_comp_units_read(hwnd);
+    let cursor = if cur_raw > 0 { snap_u16_boundary(&units, cur_raw as u32) } else { 0 };
+    (String::from_utf16_lossy(&units), cursor)
+}
+
+unsafe fn sync_ime_shared_from_imm(hwnd: HWND, force_seq: bool) {
+    let (comp, cursor) = imm_comp_read(hwnd);
+    if let Ok(mut st) = IME_SHARED.lock() {
+        if force_seq || st.comp != comp || st.cursor != cursor {
+            st.comp = comp;
+            st.cursor = cursor;
+            st.seq = st.seq.wrapping_add(1);
+        }
+    }
+}
+
+pub fn ime_snapshot() -> ImeSnapshot {
+    match IME_SHARED.lock() {
+        Ok(st) => ImeSnapshot { comp: st.comp.clone(), cursor: st.cursor, seq: st.seq },
+        Err(_) => ImeSnapshot { comp: String::new(), cursor: 0, seq: 0 },
+    }
+}
+
+pub fn cancel_ime_composition(hwnd: HWND) {
+    unsafe {
+        let himc = ImmGetContext(hwnd);
+        if !himc.0.is_null() {
+            let _ = ImmNotifyIME(himc, NI_COMPOSITIONSTR, CPS_CANCEL, 0);
+            let _ = ImmReleaseContext(hwnd, himc);
+        }
+    }
+    if let Ok(mut st) = IME_SHARED.lock() {
+        if !st.comp.is_empty() || st.cursor != 0 {
+            st.comp.clear();
+            st.cursor = 0;
+            st.seq = st.seq.wrapping_add(1);
+        }
+    }
+}
+
+/// 将 IME 组字窗/候选窗锚定到当前输入框 caret。逻辑 UI 坐标乘以 ui_scale() 换算为物理客户区像素。
+pub fn sync_ime_caret_position(hwnd: HWND, pos_logical: Option<(f32, f32, f32, f32)>) {
+    let Some((lx, lbottom, ltop, lw)) = pos_logical else {
+        LAST_IME_POS.with(|c| c.set((i32::MIN, 0, 0, 0)));
+        return;
+    };
+    let s = crate::ui::ui_scale();
+    let s = if s.is_finite() && s > 0.0 { s } else { 1.0 };
+    let px = (lx * s).round() as i32;
+    let py_bottom = (lbottom * s).round() as i32;
+    let py_top = (ltop * s).round() as i32;
+    let pw = (lw * s).round() as i32;
+    LAST_IME_POS.with(|c| {
+        if c.get() != (px, py_bottom, py_top, pw) {
+            c.set((px, py_bottom, py_top, pw));
+            unsafe { apply_imm_position(hwnd, px, py_bottom, py_top, pw) };
+        }
+    });
+}
+
+unsafe fn apply_imm_position(hwnd: HWND, px: i32, py_bottom: i32, py_top: i32, pw: i32) {
+    let himc = ImmGetContext(hwnd);
+    if himc.0.is_null() {
+        return;
+    }
+    let cf = COMPOSITIONFORM {
+        dwStyle: CFS_POINT,
+        ptCurrentPos: POINT { x: px, y: py_top },
+        rcArea: RECT { left: px, top: py_top, right: px + pw.max(1), bottom: py_bottom.max(py_top + 1) },
+    };
+    let _ = ImmSetCompositionWindow(himc, &cf);
+    let cand = CANDIDATEFORM {
+        dwIndex: 0,
+        dwStyle: CFS_CANDIDATEPOS,
+        ptCurrentPos: POINT { x: px, y: py_bottom + 2 },
+        rcArea: RECT::default(),
+    };
+    let _ = ImmSetCandidateWindow(himc, &cand);
+    let _ = ImmReleaseContext(hwnd, himc);
+}
+
+fn reapply_cached_imm_position(hwnd: HWND) {
+    let (px, py_bottom, py_top, pw) = LAST_IME_POS.with(|c| c.get());
+    if px != i32::MIN {
+        unsafe { apply_imm_position(hwnd, px, py_bottom, py_top, pw) };
+    }
+}
+
+fn clear_local_ime_state() {
+    if let Ok(mut st) = IME_SHARED.lock() {
+        if !st.comp.is_empty() || st.cursor != 0 {
+            st.comp.clear();
+            st.cursor = 0;
+            st.seq = st.seq.wrapping_add(1);
+        }
+    }
+}
+
 /// Key-up events (physical release, for long-press handling).
 static KEYUPQ: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -625,11 +802,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN => {
             let repeat = (lparam.0 & (1 << 30)) != 0;
-            if !repeat {
+            let from_ime = KEY_FROM_IME.with(|c| c.get());
+            let vk = wparam.0 as u32;
+            // VK_PROCESSKEY(0xE5) 与被 IME 组字消费的按键不进入应用快捷键/编辑队列。
+            if !repeat && !from_ime && vk != 0xE5 {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
                 let down = |vk: u32| -> bool { GetKeyState(vk as i32) < 0 };
                 let ev = KeyEv {
-                    vk: wparam.0 as u32,
+                    vk,
                     shift: down(VK_SHIFT.0 as u32),
                     ctrl: down(VK_CONTROL.0 as u32),
                     alt: down(VK_MENU.0 as u32),
@@ -639,6 +819,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             LRESULT(0)
+        }
+        WM_IME_STARTCOMPOSITION => {
+            IME_SYNC_TOUCHED.with(|c| c.set(true));
+            unsafe { sync_ime_shared_from_imm(hwnd, true) };
+            reapply_cached_imm_position(hwnd);
+            // 组字串由 UI 内联绘制，抑制系统默认组字浮窗。
+            LRESULT(0)
+        }
+        WM_IME_COMPOSITION => {
+            IME_SYNC_TOUCHED.with(|c| c.set(true));
+            unsafe { sync_ime_shared_from_imm(hwnd, false) };
+            reapply_cached_imm_position(hwnd);
+            if (lparam.0 as u32) & GCS_RESULTSTR.0 != 0 {
+                // 上屏结果串交给 DefWindowProcW 转成 WM_CHAR，沿用现有字符插入管线。
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            } else {
+                LRESULT(0)
+            }
+        }
+        WM_IME_ENDCOMPOSITION => {
+            IME_SYNC_TOUCHED.with(|c| c.set(true));
+            unsafe { sync_ime_shared_from_imm(hwnd, true) };
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KILLFOCUS => {
+            clear_local_ime_state();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_CHAR => {
             let u = wparam.0 as u32;
@@ -893,6 +1100,21 @@ pub unsafe fn pump() -> bool {
     while PeekMessageW(&mut msg, HWND(std::ptr::null_mut()), 0, 0, PM_REMOVE).as_bool() {
         if msg.message == WM_QUIT {
             return false;
+        }
+        if msg.message == WM_KEYDOWN {
+            // TranslateMessage 会同步驱动 IMM/TSF 处理按键。比较前后 HIMC 组字串与光标位置，
+            // 可识别「本次按键被组字消费」（含 Esc 取消组字、Enter 上屏导致组字清空、左右键移动组字光标），
+            // 避免 Backspace 误删已提交文本、Enter 误提交输入框、Esc 误关闭输入框。
+            let hwnd = if msg.hwnd.0.is_null() { GetForegroundWindow() } else { msg.hwnd };
+            let before = imm_comp_units_read(hwnd);
+            IME_SYNC_TOUCHED.with(|c| c.set(false));
+            let _ = TranslateMessage(&msg);
+            let touched = IME_SYNC_TOUCHED.with(|c| c.get());
+            let after = imm_comp_units_read(hwnd);
+            KEY_FROM_IME.with(|c| c.set(touched || before != after));
+            DispatchMessageW(&msg);
+            KEY_FROM_IME.with(|c| c.set(false));
+            continue;
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
@@ -1362,6 +1584,7 @@ pub struct Renderer {
     // Stage 1: per-frame HDR metadata for the P010 shader path: [mode(0 SDR/1 PQ/2 HLG), wide, full_range, 0].
     hdr_meta: [f32; 4],
     ps_blur: ID3D11PixelShader,
+    ps_bg: ID3D11PixelShader,
     ps_blit: ID3D11PixelShader,
     ps_blit_bicubic: ID3D11PixelShader,
     ps_overlay: ID3D11PixelShader,
@@ -1376,6 +1599,11 @@ pub struct Renderer {
     deband_level: u8,
     cas_log_key: Option<(u8, i32, i32)>,
     blend_overlay: ID3D11BlendState,
+    /// 切视频交叉淡化：BLEND_FACTOR / INV_BLEND_FACTOR（混合因子经 OMSetBlendState 的
+    /// BlendFactor 传入，不依赖 shader 输出 alpha）。
+    blend_fade: ID3D11BlendState,
+    /// 仅作用于下一次 draw_stage_ex / draw_stage_rgba 的舞台淡化 alpha（None = 不透明覆盖）。
+    stage_fade: Option<f32>,
     sampler: ID3D11SamplerState,
     cbuf: ID3D11Buffer,
     bg_w: u32,
@@ -1389,17 +1617,14 @@ pub struct Renderer {
     bg_b_tex: Option<ID3D11Texture2D>,
     bg_b_srv: Option<ID3D11ShaderResourceView>,
     bg_b_rtv: Option<ID3D11RenderTargetView>,
-    /// Blurred ambient background cache: recomputed at most every 100ms (10Hz) and invalidated
-    /// on scene switch / resize / texture recreation, avoiding 3 redundant GPU passes per video frame.
+    /// Blurred ambient background cache: built once per clip from its first frame (frozen for the
+    /// whole clip, matching the Douyin PC reference) and invalidated on scene switch / seek /
+    /// resize / texture recreation, avoiding 3 redundant GPU passes per video frame.
     bg_valid: bool,
-    bg_last_update: std::time::Instant,
     fb_copy: Option<ID3D11Texture2D>,
     pub cw: u32,
     pub ch: u32,
     /// 插帧管线：仅在用户开启插帧时创建（关闭 = 零资源零开销）。
-    /// 1.0.19：插帧合成帧的背景缓存键（(sx,sy,sw,sh) + 源分辨率）。
-    /// 同一对帧的多张合成帧共享同一块模糊背景，只需算一次，省掉 3 个 draw call。
-    interp_bg_key: Option<(u32, u32, u32, u32, i32, i32)>,
     /// 1.0.19：插帧 GPU 实际耗时测量（延迟一帧读，不阻塞）
     pub gpu_timer: Option<GpuTimer>,
     pub interp: Option<crate::interp::Interp>,
@@ -1556,6 +1781,12 @@ impl Renderer {
             .map_err(|e| format!("CreatePixelShader(blur): {}", e))?;
         let ps_blur = psb_opt.ok_or("CreatePixelShader(blur) returned null")?;
 
+        let mut psbg_opt: Option<ID3D11PixelShader> = None;
+        device
+            .CreatePixelShader(BG_PS_CSO, None, Some(&mut psbg_opt))
+            .map_err(|e| format!("CreatePixelShader(bg): {}", e))?;
+        let ps_bg = psbg_opt.ok_or("CreatePixelShader(bg) returned null")?;
+
         let mut psbl_opt: Option<ID3D11PixelShader> = None;
         device
             .CreatePixelShader(BLIT_PS_CSO, None, Some(&mut psbl_opt))
@@ -1588,6 +1819,22 @@ impl Renderer {
             .CreateBlendState(&bd0, Some(&mut bs_opt))
             .map_err(|e| format!("CreateBlendState(overlay): {}", e))?;
         let blend_overlay = bs_opt.ok_or("CreateBlendState(overlay) returned null")?;
+
+        // 切视频交叉淡化：新舞台按 BlendFactor=a 叠在旧舞台之上（dst = a*src + (1-a)*dst）。
+        let mut bdf = D3D11_BLEND_DESC::default();
+        bdf.RenderTarget[0].BlendEnable = BOOL(1);
+        bdf.RenderTarget[0].SrcBlend = D3D11_BLEND_BLEND_FACTOR;
+        bdf.RenderTarget[0].DestBlend = D3D11_BLEND_INV_BLEND_FACTOR;
+        bdf.RenderTarget[0].BlendOp = D3D11_BLEND_OP_ADD;
+        bdf.RenderTarget[0].SrcBlendAlpha = D3D11_BLEND_BLEND_FACTOR;
+        bdf.RenderTarget[0].DestBlendAlpha = D3D11_BLEND_INV_BLEND_FACTOR;
+        bdf.RenderTarget[0].BlendOpAlpha = D3D11_BLEND_OP_ADD;
+        bdf.RenderTarget[0].RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
+        let mut bsf_opt: Option<ID3D11BlendState> = None;
+        device
+            .CreateBlendState(&bdf, Some(&mut bsf_opt))
+            .map_err(|e| format!("CreateBlendState(fade): {}", e))?;
+        let blend_fade = bsf_opt.ok_or("CreateBlendState(fade) returned null")?;
 
         let sd = D3D11_SAMPLER_DESC {
             Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
@@ -1661,6 +1908,7 @@ impl Renderer {
             fsr_log_key: None,
             hdr_meta: [0.0; 4],
             ps_blur,
+            ps_bg,
             ps_blit,
             ps_blit_bicubic,
             ps_overlay,
@@ -1672,6 +1920,8 @@ impl Renderer {
             deband_level: crate::prefs::load().deband.min(2),
             cas_log_key: None,
             blend_overlay,
+            blend_fade,
+            stage_fade: None,
             sampler,
             cbuf,
             bg_w: 0,
@@ -1683,11 +1933,9 @@ impl Renderer {
             bg_b_srv: None,
             bg_b_rtv: None,
             bg_valid: false,
-            bg_last_update: std::time::Instant::now(),
             fb_copy: None,
             cw: w,
             ch: h,
-            interp_bg_key: None,
             gpu_timer: None,
             interp: None,
             device_lost: false,
@@ -1742,6 +1990,12 @@ impl Renderer {
     /// 自测/门控用：当前 FSR 开关状态。
     pub fn fsr_easu_enabled(&self) -> bool {
         self.fsr_easu
+    }
+
+    /// 切视频交叉淡化：设置仅作用于下一次 stage 绘制的 alpha（0..=1；None 或 >=0.999 = 不透明覆盖）。
+    /// draw_stage_ex / draw_stage_rgba 入口会 take() 掉它，只影响那一次调用。
+    pub fn set_stage_fade(&mut self, a: Option<f32>) {
+        self.stage_fade = a;
     }
 
 
@@ -2655,9 +2909,11 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         self.bg_valid = false;
     }
 
-    /// Draw one decoded NV12 frame into the video stage with Douyin-style blurred fill:
-    /// low-res (256px wide) cover pass -> separable blur -> darken x0.6 over the stage, then
-    /// the sharp frame aspect-fit on top. Does not Present (UI overlay draws next).
+    /// Draw one decoded NV12 frame into the video stage with Douyin-PC-aligned blurred fill:
+    /// low-res (256px wide) non-uniform stretch pass -> 2x separable blur (~0.0566*stage_h sigma)
+    /// -> darken x0.77 + 4-edge vignette over the stage, then the sharp frame aspect-fit on top.
+    /// The backdrop is frozen from the first frame of each clip (rebuilt only via invalidate_bg).
+    /// Does not Present (UI overlay draws next).
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn draw_stage(
         &mut self,
@@ -2698,9 +2954,13 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         clear: bool,
         crop_9_16: bool,
     ) -> Result<(), String> {
+        // 切视频交叉淡化：仅本次调用的 alpha（take 掉，避免残留到下一次绘制）。
+        let fade = self.stage_fade.take().map(|a| a.clamp(0.0, 1.0)).filter(|a| *a < 0.999);
         if sw <= 2.0 || sh <= 2.0 || fw <= 0 || fh <= 0 {
             return Ok(());
         }
+        // 进入时先归零混合状态：背景 A/B 纹理的构建（拉伸/模糊）绝不能带混合。
+        self.ctx.OMSetBlendState(None, None, 0xffffffff);
         let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
         self.ctx.PSSetShaderResources(0, Some(&[None, None]));
 
@@ -2753,34 +3013,35 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         if blur {
             self.ensure_bg(sw, sh)?;
             let a_srv = self.bg_a_srv.as_ref().unwrap().clone();
-            if !self.bg_valid || self.bg_last_update.elapsed() >= std::time::Duration::from_millis(100) {
+            if !self.bg_valid {
             let bw = self.bg_w;
             let bh = self.bg_h;
             let a_rtv = self.bg_a_rtv.as_ref().unwrap().clone();
             let b_rtv = self.bg_b_rtv.as_ref().unwrap().clone();
             let b_srv = self.bg_b_srv.as_ref().unwrap().clone();
 
-            // 1) low-res cover pass: source -> bg A
+            // 1) 全幅非等比拉伸：源画面铺满整张 bg 纹理（对齐抖音 PC 竖屏实测：画面横向拉宽，
+            //    两侧背景保留整幅画面自上而下的内容，不再等比 cover 放大裁切中心）
             self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&a_rtv, &[0.0, 0.0, 0.0, 1.0]);
-            let cs = (bw as f32 / vw).max(bh as f32 / vh);
-            let cw_ = vw * cs;
-            let ch_ = vh * cs;
-            let cvp = D3D11_VIEWPORT {
-                TopLeftX: (bw as f32 - cw_) * 0.5,
-                TopLeftY: (bh as f32 - ch_) * 0.5,
-                Width: cw_,
-                Height: ch_,
+            let full_vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: bw as f32,
+                Height: bh as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            self.ctx.RSSetViewports(Some(&[cvp]));
+            self.ctx.RSSetViewports(Some(&[full_vp]));
             // Background is blurred/darkened: never sharpen it.
             self.bind_nv12_views(&nv12, fw, fh, tex_w, tex_h, params, false, 0.0, 0.0)?;
             self.ctx.Draw(3, 0);
             self.ctx.PSSetShaderResources(0, Some(&[None, None]));
 
-            // 2) separable blur: A -> B (horizontal), B -> A (vertical)
+            // 2) 两轮 9-tap 分离模糊：A -> B (horizontal), B -> A (vertical)。
+            //    目标总 sigma ≈ 0.0566 × 舞台高（逐帧实测抖音 PC 竖屏背景）；bg 纹理高 bh 对应
+            //    舞台高，sigma_tex = 0.0566 * bh。单轮 kernel 固有 sigma≈2.534 texel，两轮叠加 ×√2，
+            //    故每轮步长倍率 k = sigma_tex / (2.534 * √2)（乘在 1/bw、1/bh 上）。
             let post_vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -2789,46 +3050,55 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
+            let blur_k = (0.0566 * bh as f32) / (2.534 * std::f32::consts::SQRT_2);
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.VSSetShader(&self.vs, None);
             self.ctx.PSSetShader(&self.ps_blur, None);
             self.ctx.PSSetSamplers(0, Some(&[Some(self.sampler.clone())]));
             self.ctx.PSSetConstantBuffers(0, Some(&[Some(self.cbuf.clone())]));
 
-            // horizontal A->B
-            self.ctx.OMSetRenderTargets(Some(&[Some(b_rtv.clone())]), None);
-            self.ctx.RSSetViewports(Some(&[post_vp]));
-            let mut cb = [0.0f32; 12];
-            cb[0] = 1.0 / bw as f32;
-            self.update_cb(cb)?;
-            self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv.clone())]));
-            self.ctx.Draw(3, 0);
-            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            for _ in 0..2 {
+                // horizontal A->B
+                self.ctx.OMSetRenderTargets(Some(&[Some(b_rtv.clone())]), None);
+                self.ctx.RSSetViewports(Some(&[post_vp]));
+                let mut cb = [0.0f32; 12];
+                cb[0] = blur_k / bw as f32;
+                self.update_cb(cb)?;
+                self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv.clone())]));
+                self.ctx.Draw(3, 0);
+                self.ctx.PSSetShaderResources(0, Some(&[None]));
 
-            // vertical B->A
-            self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
-            self.ctx.RSSetViewports(Some(&[post_vp]));
-            let mut cb2 = [0.0f32; 12];
-            cb2[1] = 1.0 / bh as f32;
-            self.update_cb(cb2)?;
-            self.ctx.PSSetShaderResources(0, Some(&[Some(b_srv.clone())]));
-            self.ctx.Draw(3, 0);
-            self.ctx.PSSetShaderResources(0, Some(&[None]));
-
-            self.bg_valid = true;
-            self.bg_last_update = std::time::Instant::now();
+                // vertical B->A
+                self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
+                self.ctx.RSSetViewports(Some(&[post_vp]));
+                let mut cb2 = [0.0f32; 12];
+                cb2[1] = blur_k / bh as f32;
+                self.update_cb(cb2)?;
+                self.ctx.PSSetShaderResources(0, Some(&[Some(b_srv.clone())]));
+                self.ctx.Draw(3, 0);
+                self.ctx.PSSetShaderResources(0, Some(&[None]));
             }
 
-            // 3) stage background: blit cached blurred cover, darkened 40%
+            self.bg_valid = true;
+            }
+
+            // 3) stage background: blurred stretched backdrop, darkened x0.77 + 4-edge vignette
             self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
             if clear {
                 self.ctx.ClearRenderTargetView(&rtv, &[0.0, 0.0, 0.0, 1.0]);
             }
+            // 交叉淡化：背景与前景都按 fade 叠在旧舞台之上（clear=false 时旧画面作底）。
+            if let Some(a) = fade {
+                self.ctx.OMSetBlendState(Some(&self.blend_fade), Some(&[a, a, a, a]), 0xffffffff);
+            }
             let bg_vp = D3D11_VIEWPORT { TopLeftX: sx, TopLeftY: sy, Width: sw, Height: sh, MinDepth: 0.0, MaxDepth: 1.0 };
             self.ctx.RSSetViewports(Some(&[bg_vp]));
-            self.ctx.PSSetShader(&self.ps_blit, None);
+            self.ctx.PSSetShader(&self.ps_bg, None);
             let mut cb3 = [0.0f32; 12];
-            cb3[0] = 0.60;
+            cb3[0] = 0.77;
+            cb3[1] = sw;
+            cb3[2] = sh;
+            cb3[3] = 0.157 * sh;
             self.update_cb(cb3)?;
             self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv)]));
             self.ctx.Draw(3, 0);
@@ -2858,6 +3128,10 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         if use_scissor {
             self.ctx.RSSetState(None);
+        }
+        // 淡化混合只覆盖背景+前景两笔；deband/CAS 读回的是已合成的 backbuffer，不透明处理。
+        if fade.is_some() {
+            self.ctx.OMSetBlendState(None, None, 0xffffffff);
         }
         // v1.0.79：deband 先于 CAS（独立于 cas_active）。
         self.apply_deband(fg_x, fg_y, fg_w, fg_h)?;
@@ -3054,9 +3328,13 @@ impl Renderer {
         rail_safe: f32,
         crop_9_16: bool,
     ) -> Result<(), String> {
+        // 切视频交叉淡化：仅本次调用的 alpha（take 掉，避免残留到下一次绘制）。
+        let fade = self.stage_fade.take().map(|a| a.clamp(0.0, 1.0)).filter(|a| *a < 0.999);
         if sw <= 2.0 || sh <= 2.0 || fw <= 0 || fh <= 0 {
             return Ok(());
         }
+        // 进入时先归零混合状态：背景 A/B 纹理的构建（拉伸/模糊）绝不能带混合。
+        self.ctx.OMSetBlendState(None, None, 0xffffffff);
         let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
         self.ctx.PSSetShaderResources(0, Some(&[None, None]));
         let vw = fw as f32;
@@ -3111,34 +3389,21 @@ impl Renderer {
         let b_rtv = self.bg_b_rtv.as_ref().unwrap().clone();
         let b_srv = self.bg_b_srv.as_ref().unwrap().clone();
 
-        // 1.0.19 性能优化：模糊背景在同一对帧的多张合成帧之间几乎不变，
-        // 缓存起来每对帧只算一次（省 3 个 draw call + 2 次 clear + 2 次 cb 更新）。
-        // 命中条件：舞台矩形与源分辨率都没变。
-        let bg_key = (
-            sx.to_bits(),
-            sy.to_bits(),
-            sw.to_bits(),
-            sh.to_bits(),
-            fw,
-            fh,
-        );
-        let bg_cached = self.interp_bg_key == Some(bg_key);
-        if !bg_cached {
-            // 1) 低分辨率 cover 填充（直接用插帧输出纹理，色彩与前景完全一致）
+        // 1.0.19 性能优化 + 对齐抖音 PC 竖屏：模糊背景每个视频只建一次（静态底图），
+        // 由 invalidate_bg 在切视频/seek/改尺寸时失效；同一视频的多张合成帧直接复用。
+        if !self.bg_valid {
+            // 1) 全幅非等比拉伸（同 NV12 路径：源画面铺满整张 bg 纹理，不裁切中心）
             self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
             self.ctx.ClearRenderTargetView(&a_rtv, &[0.0, 0.0, 0.0, 1.0]);
-            let cs = (bw as f32 / vw).max(bh as f32 / vh);
-            let cw_ = vw * cs;
-            let ch_ = vh * cs;
-            let cvp = D3D11_VIEWPORT {
-                TopLeftX: (bw as f32 - cw_) * 0.5,
-                TopLeftY: (bh as f32 - ch_) * 0.5,
-                Width: cw_,
-                Height: ch_,
+            let full_vp = D3D11_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: bw as f32,
+                Height: bh as f32,
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
-            self.ctx.RSSetViewports(Some(&[cvp]));
+            self.ctx.RSSetViewports(Some(&[full_vp]));
             self.ctx.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
             self.ctx.VSSetShader(&self.vs, None);
             self.ctx.PSSetShader(&self.ps_blit, None);
@@ -3151,7 +3416,7 @@ impl Renderer {
             self.ctx.Draw(3, 0);
             self.ctx.PSSetShaderResources(0, Some(&[None]));
 
-            // 2) 可分离模糊 A -> B（横向）-> A（纵向）
+            // 2) 两轮 9-tap 分离模糊 A -> B -> A（参数同 NV12 路径：总 sigma ≈ 0.0566 × 舞台高）
             let post_vp = D3D11_VIEWPORT {
                 TopLeftX: 0.0,
                 TopLeftY: 0.0,
@@ -3160,34 +3425,44 @@ impl Renderer {
                 MinDepth: 0.0,
                 MaxDepth: 1.0,
             };
+            let blur_k = (0.0566 * bh as f32) / (2.534 * std::f32::consts::SQRT_2);
             self.ctx.PSSetShader(&self.ps_blur, None);
-            self.ctx.OMSetRenderTargets(Some(&[Some(b_rtv.clone())]), None);
-            self.ctx.RSSetViewports(Some(&[post_vp]));
-            let mut cb = [0.0f32; 12];
-            cb[0] = 1.0 / bw as f32;
-            self.update_cb(cb)?;
-            self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv.clone())]));
-            self.ctx.Draw(3, 0);
-            self.ctx.PSSetShaderResources(0, Some(&[None]));
+            for _ in 0..2 {
+                self.ctx.OMSetRenderTargets(Some(&[Some(b_rtv.clone())]), None);
+                self.ctx.RSSetViewports(Some(&[post_vp]));
+                let mut cb = [0.0f32; 12];
+                cb[0] = blur_k / bw as f32;
+                self.update_cb(cb)?;
+                self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv.clone())]));
+                self.ctx.Draw(3, 0);
+                self.ctx.PSSetShaderResources(0, Some(&[None]));
 
-            self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
-            self.ctx.RSSetViewports(Some(&[post_vp]));
-            let mut cb2 = [0.0f32; 12];
-            cb2[1] = 1.0 / bh as f32;
-            self.update_cb(cb2)?;
-            self.ctx.PSSetShaderResources(0, Some(&[Some(b_srv)]));
-            self.ctx.Draw(3, 0);
-            self.ctx.PSSetShaderResources(0, Some(&[None]));
-            self.interp_bg_key = Some(bg_key);
+                self.ctx.OMSetRenderTargets(Some(&[Some(a_rtv.clone())]), None);
+                self.ctx.RSSetViewports(Some(&[post_vp]));
+                let mut cb2 = [0.0f32; 12];
+                cb2[1] = blur_k / bh as f32;
+                self.update_cb(cb2)?;
+                self.ctx.PSSetShaderResources(0, Some(&[Some(b_srv.clone())]));
+                self.ctx.Draw(3, 0);
+                self.ctx.PSSetShaderResources(0, Some(&[None]));
+            }
+            self.bg_valid = true;
         }
 
-        // 3) 舞台背景：模糊 cover，压暗 40%（不 clear：下面整块铺满，省一次全屏写）
+        // 3) 舞台背景：模糊拉伸底图，压暗 0.77 + 四边暗角（不 clear：下面整块铺满，省一次全屏写）
         self.ctx.OMSetRenderTargets(Some(&[Some(rtv.clone())]), None);
+        // 交叉淡化：背景与前景都按 fade 叠在旧舞台之上。
+        if let Some(a) = fade {
+            self.ctx.OMSetBlendState(Some(&self.blend_fade), Some(&[a, a, a, a]), 0xffffffff);
+        }
         let bg_vp = D3D11_VIEWPORT { TopLeftX: sx, TopLeftY: sy, Width: sw, Height: sh, MinDepth: 0.0, MaxDepth: 1.0 };
         self.ctx.RSSetViewports(Some(&[bg_vp]));
-        self.ctx.PSSetShader(&self.ps_blit, None);
+        self.ctx.PSSetShader(&self.ps_bg, None);
         let mut cb3 = [0.0f32; 12];
-        cb3[0] = 0.60;
+        cb3[0] = 0.77;
+        cb3[1] = sw;
+        cb3[2] = sh;
+        cb3[3] = 0.157 * sh;
         self.update_cb(cb3)?;
         self.ctx.PSSetShaderResources(0, Some(&[Some(a_srv)]));
         self.ctx.Draw(3, 0);
@@ -3222,6 +3497,10 @@ impl Renderer {
         self.ctx.PSSetShaderResources(0, Some(&[None]));
         if use_scissor {
             self.ctx.RSSetState(None);
+        }
+        // 淡化混合只覆盖背景+前景两笔；deband/CAS 读回的是已合成的 backbuffer，不透明处理。
+        if fade.is_some() {
+            self.ctx.OMSetBlendState(None, None, 0xffffffff);
         }
         // v1.0.79：deband 先于 CAS（独立于 cas_active）。
         self.apply_deband(fg_x, fg_y, fg_w, fg_h)?;
@@ -3459,6 +3738,17 @@ mod fsr_policy_tests {
         assert!((f(13) - 4.0 / 1080.0).abs() < 1e-9);
         assert_eq!(c[14], 0);
         assert_eq!(c[15], 0);
+    }
+
+    #[test]
+    fn snap_u16_boundary_avoids_splitting_surrogates() {
+        let units: Vec<u16> = "a😀b".encode_utf16().collect();
+        assert_eq!(crate::render::snap_u16_boundary(&units, 0), 0);
+        assert_eq!(crate::render::snap_u16_boundary(&units, 1), 1);
+        assert_eq!(crate::render::snap_u16_boundary(&units, 2), 1);
+        assert_eq!(crate::render::snap_u16_boundary(&units, 3), 3);
+        assert_eq!(crate::render::snap_u16_boundary(&units, 4), 4);
+        assert_eq!(crate::render::snap_u16_boundary(&units, 50), 4);
 
         // 纹理对齐 padding：viewport 1920x1080，纹理 1920x1088，输出 2560x1440
         let pad = fsr_easu_con(1920.0, 1080.0, 1920.0, 1088.0, 2560.0, 1440.0);

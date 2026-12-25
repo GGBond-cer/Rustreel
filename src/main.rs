@@ -427,6 +427,7 @@ fn main() {
         "scaling-selftest" => scaling_selftest::run(),
         "fsr-selftest" => fsr_selftest::run(),
         "dropdown-geom" => ui::dropdown_geometry_selftest(),
+        "caret-selftest" => ui::caret_selftest(),
         _ => Err(format!("unknown command {} (usage: Rustreel [shell|abi|probe|feed|play])", cmd)),
     };
     match res {

@@ -806,6 +806,14 @@ pub struct UiModel<'a> {
     pub live_room: LiveRoomUi<'a>,
     /// U06 私信聊天页状态。
     pub im: ImUi<'a>,
+    /// 当前正在 IME 组字的输入框；无组字时为 None。
+    pub ime_field: Option<InputFieldId>,
+    /// 未上屏的 IME 组字串（内联显示在对应输入框已提交文本之后）。
+    pub ime_comp: &'a str,
+    /// 组字串内光标位置（UTF-16 码元下标）。
+    pub ime_cursor: u32,
+    /// caret 本帧是否点亮（输入/组字后强制常亮，空闲时闪烁）。
+    pub caret_on: bool,
 }
 
 /// U06 私信聊天：会话列表 / 单聊·群聊页 / 群设置页所需的只读视图快照。
@@ -3375,6 +3383,84 @@ pub fn with_comment_layout_scale<R>(font_level: u8, avatar_level: u8, f: impl Fn
     let _fg = font_scope(font_level);
     let _ag = comment_avatar_scope(avatar_level);
     f()
+}
+
+/// 自绘输入框标识：用于把 IME 组字串、组字光标与候选窗锚定到唯一聚焦输入框。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InputFieldId {
+    Search,
+    Comment,
+    Danmaku,
+    MineSearch,
+    FollowSearch,
+    LiveInput,
+    ImSearch,
+    ImInput,
+}
+
+/// 当前聚焦输入框 caret 在逻辑 UI 坐标系中的位置（供 IMM 候选窗按物理像素锚定）。
+#[derive(Clone, Copy, Debug)]
+pub struct CaretAnchor {
+    pub field: InputFieldId,
+    pub x: f32,
+    pub bottom: f32,
+    pub top: f32,
+    pub width: f32,
+}
+
+thread_local! {
+    static CARET_ANCHOR: Cell<Option<CaretAnchor>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct InputCaretGeom {
+    pub caret_x: f32,
+    pub bar_top: f32,
+    pub bar_h: f32,
+    pub scroll_x: f32,
+    pub caret_rel: f32,
+    pub caret_u16: u32,
+    pub inner_w: f32,
+    pub box_x: f32,
+}
+
+impl<'a> UiModel<'a> {
+    pub(crate) fn ime_for(&self, field: InputFieldId) -> Option<(&'a str, u32)> {
+        if self.ime_field == Some(field) {
+            Some((self.ime_comp, self.ime_cursor))
+        } else {
+            None
+        }
+    }
+}
+
+pub fn focused_caret_anchor() -> Option<CaretAnchor> {
+    CARET_ANCHOR.with(|c| c.get())
+}
+
+/// 将 UTF-16 下标夹取并吸附到合法字符边界（避免落在代理对中间）。
+pub(crate) fn snap_utf16_pos(s: &str, pos: u32) -> u32 {
+    let mut u16_acc = 0u32;
+    for c in s.chars() {
+        if u16_acc >= pos {
+            return u16_acc;
+        }
+        let next = u16_acc + c.len_utf16() as u32;
+        if next > pos {
+            return u16_acc;
+        }
+        u16_acc = next;
+    }
+    u16_acc
+}
+
+/// 输入框水平滚动偏移：文本短时偏移为 0；caret 越过右边界后让文本左移，保证 caret 始终可见。
+pub(crate) fn input_scroll_x(caret_rel: f32, inner_w: f32) -> f32 {
+    if inner_w <= 0.0 || caret_rel <= inner_w {
+        0.0
+    } else {
+        caret_rel - inner_w
+    }
 }
 
 pub(crate) fn est_text_w(s: &str, size: f32) -> f32 {
@@ -8088,6 +8174,28 @@ fn danmaku_content_hash(items: &[(u64, String)]) -> u64 {
     h
 }
 
+/// 用 DirectWrite 实测从行首到 caret（UTF-16 下标 `u16_pos` 处左边缘）的横向距离。
+/// 取前一个码元簇的 trailing hit，兼容字距调整、比例字体、CJK、尾随空格与代理对。
+unsafe fn layout_caret_x(l: &dw::IDWriteTextLayout, u16_pos: u32, total_u16: u32) -> f32 {
+    if total_u16 == 0 {
+        return 0.0;
+    }
+    let pos = u16_pos.min(total_u16);
+    let mut x = 0.0f32;
+    let mut y = 0.0f32;
+    let mut hm = dw::DWRITE_HIT_TEST_METRICS::default();
+    let r = if pos == 0 {
+        l.HitTestTextPosition(0, false, &mut x, &mut y, &mut hm)
+    } else {
+        l.HitTestTextPosition(pos - 1, true, &mut x, &mut y, &mut hm)
+    };
+    if r.is_ok() && x.is_finite() {
+        x.max(0.0)
+    } else {
+        0.0
+    }
+}
+
 pub struct Ui {
     ctx: d2d::ID2D1DeviceContext,
     /// v1.0.31: 独立于主合成上下文的离屏上下文，用于把每条弹幕一次性光栅化成小位图，
@@ -8527,6 +8635,14 @@ impl Ui {
         }
     }
 
+    pub(crate) fn comp_tex(&self) -> Option<ID3D11Texture2D> {
+        self.comp_tex.clone()
+    }
+
+    pub(crate) fn comp_bmp(&self) -> Option<d2d::ID2D1Bitmap1> {
+        self.comp_bmp.clone()
+    }
+
     /// v1.0.76：用与实际绘制同参数（字体/字号/字重/不换行）的 DWrite 布局测量单行文本真实宽度，
     /// 让 `@提及` 分段绘制时后续片段与整行绘制时落在完全相同的 x 坐标上（不依赖估算字宽）。
     /// 布局宽度给足 4096 避免溢出被夹断；布局对象统一走 `cached_layout` 缓存，稳态下不产生重建。
@@ -8538,6 +8654,93 @@ impl Ui {
             }
         }
         comment_measure_w(s, size)
+    }
+
+    /// 自绘输入框统一入口：caret 的 x 坐标由 DirectWrite `HitTestTextPosition` 实测当前文本宽度得到，
+    /// 不使用字符数×固定字宽估算，也不拼接 `"|"` 字符；支持 IME 组字内联下划线与组字光标、长文本水平滚动。
+    /// 坐标与字号参数语义与 `self.text` 完全一致（size 未乘 font_scale，ctx 已带 ui_scale 变换），
+    /// 因此逻辑坐标下的 caret 与文本在任意 DPI/ui_scale/font_scale 下同步缩放。
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn draw_input_field(
+        &self,
+        field: InputFieldId,
+        text: &str,
+        size: f32,
+        x: f32,
+        y: f32,
+        view_w: f32,
+        h: f32,
+        focused: bool,
+        ime: Option<(&str, u32)>,
+        caret_on: bool,
+    ) -> InputCaretGeom {
+        if !focused {
+            if !text.is_empty() {
+                self.text(text, size, 400, 0, 1, false, x, y, view_w.max(1.0), h, &self.pal.text);
+            }
+            return InputCaretGeom::default();
+        }
+        let (comp, comp_cursor) = ime.unwrap_or(("", 0));
+        let display = if comp.is_empty() {
+            text.to_string()
+        } else {
+            let mut s = String::with_capacity(text.len() + comp.len());
+            s.push_str(text);
+            s.push_str(comp);
+            s
+        };
+        let text_u16 = text.encode_utf16().count() as u32;
+        let comp_u16 = comp.encode_utf16().count() as u32;
+        let total_u16 = text_u16 + comp_u16;
+        let caret_u16 = if comp_u16 == 0 {
+            text_u16
+        } else {
+            text_u16 + snap_utf16_pos(comp, comp_cursor).min(comp_u16)
+        };
+        // maxWidth 给足避免换行/截断；垂直参数 va=1 与高度 h 与 self.text 相同，保证文字绘制位置一致。
+        let layout = self.cached_layout(&display, size, 400, 0, 1, false, 32768.0, h.max(1.0));
+        let caret_rel = layout
+            .as_ref()
+            .map(|l| layout_caret_x(l, caret_u16, total_u16))
+            .unwrap_or(0.0);
+        let view_w = view_w.max(8.0);
+        let inner_w = (view_w - 3.0).max(4.0);
+        let scroll_x = input_scroll_x(caret_rel, inner_w);
+        let bar_h = (size * font_scale() * 1.15).clamp(8.0, (h - 4.0).max(8.0));
+        let bar_top = y + ((h - bar_h) * 0.5).max(0.0);
+
+        let clip = d2dc::D2D_RECT_F { left: x, top: y, right: x + view_w, bottom: y + h.max(1.0) };
+        self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
+        if let Some(l) = layout.as_ref() {
+            if !display.is_empty() {
+                let _ = self.ctx.DrawTextLayout(
+                    d2dc::D2D_POINT_2F { x: x - scroll_x, y },
+                    l,
+                    &self.pal.text,
+                    d2d::D2D1_DRAW_TEXT_OPTIONS_NONE,
+                );
+            }
+            if comp_u16 > 0 {
+                let cs_rel = layout_caret_x(l, text_u16, total_u16);
+                let ce_rel = layout_caret_x(l, text_u16 + comp_u16, total_u16);
+                let ux0 = (x + cs_rel - scroll_x).max(x);
+                let ux1 = (x + ce_rel - scroll_x).min(x + view_w);
+                if ux1 > ux0 + 0.5 {
+                    let uy = (bar_top + bar_h - 1.0).clamp(y, (y + h - 1.0).max(y));
+                    self.fill_r(ux0, uy, ux1 - ux0, 1.0, &self.pal.text);
+                }
+            }
+        }
+        self.ctx.PopAxisAlignedClip();
+
+        let caret_x = (x + caret_rel - scroll_x).clamp(x, x + inner_w);
+        if caret_on {
+            self.fill_r(caret_x, bar_top, 1.5, bar_h, &self.pal.text);
+        }
+        CARET_ANCHOR.with(|c| {
+            c.set(Some(CaretAnchor { field, x: caret_x, bottom: bar_top + bar_h, top: bar_top, width: view_w }))
+        });
+        InputCaretGeom { caret_x, bar_top, bar_h, scroll_x, caret_rel, caret_u16, inner_w, box_x: x }
     }
 
     unsafe fn fill_r(&self, x: f32, y: f32, w: f32, h: f32, b: &d2d::ID2D1SolidColorBrush) {
@@ -9442,12 +9645,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         if fp.query.is_empty() && !fp.query_focus {
             self.text("搜索用户名或抖音号", 13.0, 400, 0, 1, false, qr.0 + 34.0, qr.1, qr.2 - 44.0, qr.3, &self.pal.weak);
         } else {
-            let disp = fit_text(fp.query, qr.2 - 52.0, 13.0);
-            self.text(&disp, 13.0, 400, 0, 1, false, qr.0 + 34.0, qr.1, qr.2 - 44.0, qr.3, &self.pal.text);
-            if fp.query_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
-                let cx = qr.0 + 35.0 + est_text_w(&disp, 13.0).min(qr.2 - 64.0);
-                self.fill_r(cx, qr.1 + 9.0, 1.4, qr.3 - 18.0, &self.pal.text);
-            }
+            self.draw_input_field(InputFieldId::FollowSearch, fp.query, 13.0, qr.0 + 34.0, qr.1, (qr.2 - 52.0).max(20.0), qr.3, fp.query_focus, model.ime_for(InputFieldId::FollowSearch), model.caret_on);
         }
         /***** 列表（带裁剪与滚动） *****/
         let sc = fp.list_scroll;
@@ -10269,18 +10467,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             let tx = ir.0 + 16.0 * k;
             let text_w = (ir.2 - 16.0 * k - 112.0 * k).max(30.0 * k);
-            if lr.input.is_empty() {
+            if lr.input.is_empty() && !lr.input_focus {
                 self.text("与大家互动一下...", 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &solid(&self.ctx, 0.58, 0.60, 0.64, 1.0));
-                if lr.input_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
-                    self.fill_r(tx, ir.1 + 12.0 * k, 1.8 * k, ir.3 - 24.0 * k, &self.pal.text);
-                }
             } else {
-                let disp = fit_text(lr.input, text_w, 17.0 * k);
-                self.text(&disp, 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &self.pal.text);
-                if lr.input_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
-                    let cx = tx + 1.0 + est_text_w(&disp, 17.0 * k).min(text_w);
-                    self.fill_r(cx, ir.1 + 12.0 * k, 1.8 * k, ir.3 - 24.0 * k, &self.pal.text);
-                }
+                self.draw_input_field(InputFieldId::LiveInput, lr.input, 17.0 * k, tx, ir.1, text_w - 4.0 * k, ir.3, lr.input_focus, model.ime_for(InputFieldId::LiveInput), model.caret_on);
             }
             // 表情 icon
             let er = live_emoji_rect(cw, ch);
@@ -12809,19 +12999,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             _ => "搜索我的预约",
         };
         self.icon(&self.icons.search, sr.0 + 9.0, sr.1 + 8.0, 14.0, &self.pal.weak, 1.5);
-        if model.mine_search.is_empty() {
+        if model.mine_search.is_empty() && !model.mine_search_focus {
             self.text(placeholder, 12.0, 400, 0, 1, false, sr.0 + 29.0, sr.1, sr.2 - 38.0, sr.3, &self.pal.weak);
         } else {
-            let shown = fit_text(model.mine_search, sr.2 - 62.0, 12.5);
-            self.text(&shown, 12.5, 400, 0, 1, false, sr.0 + 29.0, sr.1, sr.2 - 60.0, sr.3, &self.pal.text);
+            self.draw_input_field(InputFieldId::MineSearch, model.mine_search, 12.5, sr.0 + 29.0, sr.1, (sr.2 - 66.0).max(20.0), sr.3, model.mine_search_focus, model.ime_for(InputFieldId::MineSearch), model.caret_on);
+        }
+        if !model.mine_search.is_empty() {
             let cr2 = mine_search_clear_rect(cw, ch);
             self.fill_circle(cr2.0 + 12.0, cr2.1 + cr2.3 * 0.5, 8.0, &self.pal.track);
             self.icon(&self.icons.close, cr2.0 + 8.0, cr2.1 + cr2.3 * 0.5 - 4.0, 8.0, &self.pal.bg0, 1.6);
-        }
-        if model.mine_search_focus {
-            let shown_w = est_text_w(model.mine_search, 12.5).min(sr.2 - 64.0);
-            let caret = solid(&self.ctx, 1.0, 1.0, 1.0, 0.9);
-            self.fill_r(sr.0 + 29.0 + shown_w + 2.0, sr.1 + 7.0, 1.5, sr.3 - 14.0, &caret);
         }
         // 筛选按钮
         let fr = mine_sort_button_rect(cw, ch);
@@ -14923,19 +15109,13 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let sr = im_list_search_rect(px, py, pw);
         let search_bg = solid(&self.ctx, 69.0 / 255.0, 70.0 / 255.0, 80.0 / 255.0, 1.0);
         self.fill_rr(sr.0, sr.1, sr.2, sr.3, 12.0, &search_bg);
-        let q = im.search.trim();
-        let sicon = if im.search_focus || !q.is_empty() { &self.pal.sub } else { &self.pal.weak };
+        let sicon = if im.search_focus || !im.search.is_empty() { &self.pal.sub } else { &self.pal.weak };
         self.icon(&self.icons.search, sr.0 + 12.0, sr.1 + 11.5, 18.0, sicon, 1.5);
         let ph_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.42);
-        if q.is_empty() {
-            if im.search_focus {
-                self.text("|", 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &self.pal.text);
-            } else {
-                self.text("搜索", 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &ph_col);
-            }
+        if im.search.is_empty() && !im.search_focus {
+            self.text("搜索", 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &ph_col);
         } else {
-            let txt = if im.search_focus { format!("{}|", fit_text(q, sr.2 - 52.0, 16.0)) } else { fit_text(q, sr.2 - 48.0, 16.0) };
-            self.text(&txt, 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &self.pal.text);
+            self.draw_input_field(InputFieldId::ImSearch, im.search, 16.0, sr.0 + 38.0, sr.1, (sr.2 - 54.0).max(20.0), sr.3, im.search_focus, model.ime_for(InputFieldId::ImSearch), model.caret_on);
         }
         let pr = im_list_plus_rect(px, py, pw);
         let pcx = pr.0 + 18.0;
@@ -15465,20 +15645,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let tx = b.0 + 20.0;
         let tright = a.0 - 2.0;
         let tw = (tright - tx).max(30.0);
-        if im.input.is_empty() {
-            if im.input_focus {
-                self.text("|", 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &self.pal.text);
-            } else {
-                let phc = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
-                self.text("发送消息", 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &phc);
-            }
+        if im.input.is_empty() && !im.input_focus {
+            let phc = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
+            self.text("发送消息", 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &phc);
         } else {
-            let txt = if im.input_focus {
-                format!("{}|", fit_text(im.input, tw - 12.0, 17.0))
-            } else {
-                fit_text(im.input, tw, 17.0)
-            };
-            self.text(&txt, 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &self.pal.text);
+            self.draw_input_field(InputFieldId::ImInput, im.input, 17.0, tx, b.1, (tw - 8.0).max(20.0), b.3, im.input_focus, model.ime_for(InputFieldId::ImInput), model.caret_on);
         }
     }
 
@@ -16000,16 +16171,7 @@ if model.splash {
                 // 1:1 复刻（D17）：图文作品详情页的搜索框在未聚焦时显示作品标题实文字（如「我突然就好想你」）。
                 if let Some(ip) = model.image_post {
                     if model.search_focus {
-                        if model.search_text.is_empty() {
-                            self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
-                        } else {
-                            let wtxt: f32 = model.search_text.chars().map(|c| if c.is_ascii() { 7.5 } else { 14.5 }).sum();
-                            self.text(model.search_text, 14.0, 400, 0, 1, true, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.text);
-                            if (model.anim_s * 1.8) as i32 % 2 == 0 {
-                                let cx = (qx + 18.0 + wtxt.min(qw - 130.0)).min(qx + qw - 100.0);
-                                self.fill_r(cx, qy + 11.0, 1.5, qh - 22.0, &self.pal.text);
-                            }
-                        }
+                        self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, true, model.ime_for(InputFieldId::Search), model.caret_on);
                     } else if !ip.search_title.is_empty() {
                         let avail = (qw - 110.0 - 6.0).max(20.0);
                         let fit = fit_text_ellipsis(ip.search_title, 14.0, avail);
@@ -16023,12 +16185,7 @@ if model.splash {
                     let ph = if model.browse_detail { "搜索你感兴趣的内容" } else { "搜索" };
                     self.text(ph, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
                 } else {
-                    let wtxt: f32 = model.search_text.chars().map(|c| if c.is_ascii() { 7.5 } else { 14.5 }).sum();
-                    self.text(model.search_text, 14.0, 400, 0, 1, true, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.text);
-                    if model.search_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
-                        let cx = (qx + 18.0 + wtxt.min(qw - 130.0)).min(qx + qw - 100.0);
-                        self.fill_r(cx, qy + 11.0, 1.5, qh - 22.0, &self.pal.text);
-                    }
+                    self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
                 }
                 }
                 let dx = qx + qw - 82.0;
@@ -16101,13 +16258,7 @@ if model.splash {
             if model.search_text.is_empty() && !model.search_focus {
                 self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
             } else {
-                let wtxt: f32 = model.search_text.chars().map(|c| if c.is_ascii() { 7.5 } else { 14.5 }).sum();
-                self.text(model.search_text, 14.0, 400, 0, 1, true, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.text);
-                if model.search_focus && (model.anim_s * 1.8) as i32 % 2 == 0 {
-                    let cx = (qx + 18.0 + wtxt.min(qw - 130.0)).min(qx + qw - 100.0);
-                    self.fill_r(cx, qy + 11.0, 1.5, qh - 22.0, &self.pal.text);
-                }
-                let _ = wtxt;
+                self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
             }
             let dx = qx + qw - 88.0;
             self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &self.pal.track);
@@ -17168,24 +17319,17 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
             let has_text = !model.comment_input.is_empty();
             let (ir_img, ir_at, ir_emoji, ir_send) = comment_icon_rects(cw, ch, full, has_text);
             let text_w = (ir_img.0 - ix - 16.0).max(40.0);
-            if !has_text {
+            let prefix = if model.comment_reply_to.is_empty() { String::new() } else { format!("回复 @{}：", model.comment_reply_to) };
+            let shown = format!("{}{}", prefix, model.comment_input);
+            if shown.is_empty() && !model.comment_input_focus {
                 let ph = if model.comment_reply_to.is_empty() {
                     "留下你的精彩评论吧".to_string()
                 } else {
                     format!("回复 @{}", model.comment_reply_to)
                 };
                 self.text(&ph, 13.5, 400, 0, 1, false, ix + 16.0, iy, text_w, ih, &self.pal.weak);
-                if model.comment_input_focus && (model.anim_s * 1.6) as i32 % 2 == 0 {
-                    self.fill_r(ix + 16.0, iy + 14.0, 1.5, ih - 28.0, &self.pal.text);
-                }
             } else {
-                let prefix = if model.comment_reply_to.is_empty() { String::new() } else { format!("回复 @{}：", model.comment_reply_to) };
-                let shown = format!("{}{}", prefix, model.comment_input);
-                self.text(&shown, 13.5, 400, 0, 1, true, ix + 16.0, iy, text_w, ih, &self.pal.text);
-                if model.comment_input_focus {
-                    let tw = est_text_w(&shown, 13.5).min(text_w - 4.0);
-                    self.fill_r(ix + 17.0 + tw, iy + 14.0, 1.5, ih - 28.0, &self.pal.text);
-                }
+                self.draw_input_field(InputFieldId::Comment, &shown, 13.5, ix + 16.0, iy, (text_w - 6.0).max(20.0), ih, model.comment_input_focus, model.ime_for(InputFieldId::Comment), model.caret_on);
             }
             if model.comment_input_focus {
                 let edge = solid(&self.ctx, 0.996, 0.173, 0.333, 0.92);
@@ -17404,12 +17548,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
             if inp.2 >= 260.0 {
                 if model.dm_input_focus || !model.dm_input.is_empty() {
                     let tw = (inp.2 - 112.0).max(20.0);
-                    let shown = fit_text(model.dm_input, tw, 14.0);
-                    self.text(&shown, 14.0, 400, 0, 1, false, inp.0 + 38.0, inp.1, tw, inp.3, &self.pal.text);
-                    if model.dm_input_focus {
-                        let caret_x = inp.0 + 38.0 + est_text_w(&shown, 14.0) + 1.0;
-                        self.fill_r(caret_x, inp.1 + 8.0, 1.5, inp.3 - 16.0, &self.pal.text);
-                    }
+                    self.draw_input_field(InputFieldId::Danmaku, model.dm_input, 14.0, inp.0 + 38.0, inp.1, (tw - 4.0).max(20.0), inp.3, model.dm_input_focus, model.ime_for(InputFieldId::Danmaku), model.caret_on);
                 } else {
                     self.text("发一条友好的弹幕吧", 14.0, 400, 0, 1, false, inp.0 + 38.0, inp.1, (inp.2 - 112.0).max(20.0), inp.3, &ph_col);
                 }
@@ -19903,6 +20042,554 @@ mod login_qr_card_tests {
             assert!(by >= ty + th + 8.0, "刷新按钮不得压住二维码 {}", ch);
             assert!(by + bh <= my + mh - 30.0, "刷新按钮不得压住底部提示 {}", ch);
             assert!(cx + cw_btn <= mx + mw && cy >= my && cy + ch_btn < ty, "关闭按钮不得压住二维码");
+        }
+    }
+}
+
+#[cfg(test)]
+mod input_caret_tests {
+    use super::*;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    unsafe fn test_dwrite() -> dw::IDWriteFactory {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        dw::DWriteCreateFactory(dw::DWRITE_FACTORY_TYPE_SHARED).expect("DWriteCreateFactory")
+    }
+
+    unsafe fn test_layout(factory: &dw::IDWriteFactory, s: &str, font_size: f32) -> dw::IDWriteTextLayout {
+        let fmt = factory
+            .CreateTextFormat(
+                w!("Microsoft YaHei UI"),
+                None,
+                dw::DWRITE_FONT_WEIGHT(400),
+                dw::DWRITE_FONT_STYLE_NORMAL,
+                dw::DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                w!("zh-CN"),
+            )
+            .expect("CreateTextFormat");
+        let _ = fmt.SetWordWrapping(dw::DWRITE_WORD_WRAPPING_NO_WRAP);
+        let wide: Vec<u16> = s.encode_utf16().collect();
+        factory.CreateTextLayout(&wide, &fmt, 32768.0, 64.0).expect("CreateTextLayout")
+    }
+
+    unsafe fn dwrite_caret_x(factory: &dw::IDWriteFactory, s: &str, u16_pos: u32) -> f32 {
+        let l = test_layout(factory, s, 14.0);
+        layout_caret_x(&l, u16_pos, s.encode_utf16().count() as u32)
+    }
+
+    unsafe fn dwrite_prefix_metrics_w(factory: &dw::IDWriteFactory, s: &str) -> f32 {
+        let l = test_layout(factory, s, 14.0);
+        let mut m = dw::DWRITE_TEXT_METRICS::default();
+        l.GetMetrics(&mut m).unwrap();
+        m.widthIncludingTrailingWhitespace
+    }
+
+    #[test]
+    fn snap_utf16_pos_handles_surrogates_and_bounds() {
+        assert_eq!(snap_utf16_pos("a😀b", 0), 0);
+        assert_eq!(snap_utf16_pos("a😀b", 1), 1);
+        assert_eq!(snap_utf16_pos("a😀b", 2), 1, "代理对中间应吸附到高代理前");
+        assert_eq!(snap_utf16_pos("a😀b", 3), 3);
+        assert_eq!(snap_utf16_pos("a😀b", 4), 4);
+        assert_eq!(snap_utf16_pos("a😀b", 99), 4);
+        assert_eq!(snap_utf16_pos("", 10), 0);
+    }
+
+    #[test]
+    fn input_scroll_x_keeps_caret_in_view() {
+        assert_eq!(input_scroll_x(50.0, 200.0), 0.0);
+        assert_eq!(input_scroll_x(200.0, 200.0), 0.0);
+        assert!((input_scroll_x(260.0, 200.0) - 60.0).abs() < 1e-6);
+        // 删除字符后 caret_rel 变小，scroll_x 立即回退。
+        assert_eq!(input_scroll_x(120.0, 200.0), 0.0);
+        assert_eq!(input_scroll_x(100.0, 0.0), 0.0);
+    }
+
+    #[test]
+    fn dwrite_caret_uses_real_advances_and_trailing_space() {
+        unsafe {
+            let f = test_dwrite();
+            let x_iiii = dwrite_caret_x(&f, "iiii", 4);
+            let x_wwww = dwrite_caret_x(&f, "WWWW", 4);
+            let x_cjk = dwrite_caret_x(&f, "中文测字", 4);
+            assert!(x_iiii < x_wwww * 0.55, "比例字体 i/W 宽度必须不同: i={} W={}", x_iiii, x_wwww);
+            assert!(x_iiii < x_cjk * 0.45, "窄英文 i 应远窄于等字符数中文: i={} cjk={}", x_iiii, x_cjk);
+            // 旧字符数估算把 4 个 i 估成 4*14*0.56=31.36px，真实 DWrite 宽度相差甚远。
+            let est_old = est_text_w_raw("iiii", 14.0);
+            assert!((x_iiii - est_old).abs() > 5.0, "必须按 DWrite 实测而非固定字宽估算: real={} est={}", x_iiii, est_old);
+
+            // 尾随空格必须计入 caret 位置（GetMetrics 的 width 不含尾随空格，widthIncludingTrailingWhitespace 含）。
+            let x_nospace = dwrite_caret_x(&f, "你好", 2);
+            let x_space = dwrite_caret_x(&f, "你好 ", 3);
+            assert!(x_space > x_nospace + 2.0, "尾随空格后的 caret 应右移: {} vs {}", x_space, x_nospace);
+            assert!((x_space - dwrite_prefix_metrics_w(&f, "你好 ")).abs() < 0.5);
+        }
+    }
+
+    #[test]
+    fn dwrite_caret_matches_independent_prefix_layout() {
+        unsafe {
+            let f = test_dwrite();
+            let samples = [
+                "iIl1!WM@中文字abc中文123  ",
+                "a中b文c测d试😀后接英文XYZ",
+                "   leading and trailing  ",
+                "😀😀中文😀",
+            ];
+            for s in samples {
+                let l = test_layout(&f, s, 14.0);
+                let total_u16 = s.encode_utf16().count() as u32;
+                for u16_pos in 0..=total_u16 {
+                    let pos = snap_utf16_pos(s, u16_pos);
+                    let got = layout_caret_x(&l, pos, total_u16);
+                    // 独立按前缀文本新建 DWrite 布局测量宽度（不同代码路径交叉验证）。
+                    let mut prefix_units: Vec<u16> = s.encode_utf16().take(pos as usize).collect();
+                    while prefix_units.last() == Some(&0) {
+                        prefix_units.pop();
+                    }
+                    let prefix: String = String::from_utf16_lossy(&prefix_units);
+                    let expect = dwrite_prefix_metrics_w(&f, &prefix);
+                    assert!(
+                        (got - expect).abs() < 1.0,
+                        "prefix caret 不匹配 s={:?} u16={} got={:.3} expect={:.3}",
+                        s, pos, got, expect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn caret_tracks_last_char_through_continuous_input_delete_and_ime() {
+        unsafe {
+            let f = test_dwrite();
+            let view_x = 120.0f32;
+            let inner_w = 210.0f32; // view_w = 213
+            let mut buf = String::new();
+            let type_seq: Vec<char> = "a中b文c测d试 iiiWWW 123!😀混合Input".chars().collect();
+
+            let check = |buf: &str, comp: &str, comp_cursor: u32| {
+                let l = test_layout(&f, &format!("{}{}", buf, comp), 14.0);
+                let total_u16 = buf.encode_utf16().count() as u32 + comp.encode_utf16().count() as u32;
+                let caret_u16 = if comp.is_empty() {
+                    buf.encode_utf16().count() as u32
+                } else {
+                    buf.encode_utf16().count() as u32 + snap_utf16_pos(comp, comp_cursor)
+                };
+                let caret_rel = layout_caret_x(&l, caret_u16, total_u16);
+                let scroll_x = input_scroll_x(caret_rel, inner_w);
+                let caret_x = (view_x + caret_rel - scroll_x).clamp(view_x, view_x + inner_w);
+                assert!(caret_x >= view_x - 1e-4 && caret_x <= view_x + inner_w + 1e-4, "caret 越界 {}", caret_x);
+                if comp.is_empty() {
+                    assert_eq!(caret_u16, buf.encode_utf16().count() as u32, "无组字时 caret 必须紧跟最后一个字");
+                    let prefix_w = dwrite_prefix_metrics_w(&f, buf);
+                    assert!((caret_rel - prefix_w).abs() < 0.5, "caret_rel={} prefix_w={}", caret_rel, prefix_w);
+                }
+            };
+
+            for &c in &type_seq {
+                buf.push(c);
+                check(&buf, "", 0);
+            }
+            // 连续 Backspace 删除一半再全部删空。
+            for _ in 0..12 {
+                buf.pop();
+                check(&buf, "", 0);
+            }
+            // IME 组字：逐字母组字 -> 组字内左移光标 -> 上屏部分字继续组字 -> 结束组字提交 -> 继续删除。
+            let comp_steps = ["n", "ni", "nih", "niha", "nihao"];
+            for cs in comp_steps {
+                check(&buf, cs, cs.len() as u32);
+            }
+            check(&buf, "nihao", 2); // 组字内光标移到 ni|hao
+            check(&buf, "nihao", 99); // 越界 cursor 夹取到末尾
+            buf.push_str("你好");
+            check(&buf, "", 0);
+            buf.push('吗');
+            check(&buf, "", 0);
+            while !buf.is_empty() {
+                buf.pop();
+                check(&buf, "", 0);
+            }
+            assert_eq!(buf, "");
+        }
+    }
+}
+
+pub fn caret_selftest() -> Result<(), String> {
+    caret_selftest_impl::run()
+}
+
+mod caret_selftest_impl {
+    use super::*;
+    use windows::Win32::Foundation::HINSTANCE;
+    use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+
+    const PHYS_W: u32 = 1680;
+    const PHYS_H: u32 = 2048;
+
+    struct Case {
+        label: String,
+        text: String,
+        ime: Option<(String, u32)>,
+        size: f32,
+        view_w: f32,
+        focused: bool,
+        caret_on: bool,
+    }
+
+    impl Case {
+        fn end(label: &str, text: &str, size: f32, view_w: f32) -> Self {
+            Case { label: label.into(), text: text.into(), ime: None, size, view_w, focused: true, caret_on: true }
+        }
+        fn comp(label: &str, text: &str, c: &str, cur: u32, size: f32, view_w: f32) -> Self {
+            Case { label: label.into(), text: text.into(), ime: Some((c.into(), cur)), size, view_w, focused: true, caret_on: true }
+        }
+    }
+
+    fn build_cases() -> Vec<Case> {
+        let mut v = vec![
+            Case::end("纯中文", "中文输入法测试", 14.0, 320.0),
+            Case::end("窄字母 i", "iiii", 14.0, 320.0),
+            Case::end("宽字母 W", "WWWW", 14.0, 320.0),
+            Case::end("中英混排", "a中b文c测d试e验f123", 14.0, 320.0),
+            Case::end("尾随空格", "中文abc   ", 14.0, 320.0),
+            Case::end("Emoji代理对", "a😀中文🚀b", 14.0, 320.0),
+            Case::end("长文水平滚动", "这是一段很长很长的输入内容 mixed English Words 连续输入时光标依然紧跟最后一个字 ABCxyz", 14.0, 280.0),
+            Case::comp("组字光标在末尾", "已提交中文abc", "nihao", 5, 14.0, 320.0),
+            Case::comp("组字内移动光标", "已提交中文", "nihao", 2, 14.0, 320.0),
+            Case::end("回复前缀混排", "回复 @张三同学：hello 世界", 13.5, 280.0),
+            Case::end("小字号12.5", "搜索douyin12", 12.5, 240.0),
+            Case::end("大字号直播17", "直播互动Test中", 17.0, 300.0),
+            Case::end("空串聚焦", "", 14.0, 320.0),
+        ];
+        // 连续逐字输入 + 连续逐字删除全序列快照。
+        let type_seq: Vec<char> = "a中b文c测d试efg中文再输abc ".chars().collect();
+        let mut buf = String::new();
+        for (i, &c) in type_seq.iter().enumerate() {
+            buf.push(c);
+            v.push(Case::end(&format!("连续输入+{:02}", i + 1), &buf, 14.0, 260.0));
+        }
+        for i in 0..type_seq.len() {
+            buf.pop();
+            v.push(Case::end(&format!("连续删除-{:02}", i + 1), &buf, 14.0, 260.0));
+        }
+        // IME 组字逐字母增长 -> 取消 -> 重新组字上屏。
+        let mut prev = "";
+        for cs in ["z", "zh", "zho", "zhon", "zhong", "zhongw", "zhongwe", "zhongwen"] {
+            let label = format!("组字 {}->{}", prev, cs);
+            v.push(Case::comp(&label, "前缀中文", cs, cs.len() as u32, 14.0, 260.0));
+            prev = cs;
+        }
+        v.push(Case::end("Esc取消组字后", "前缀中文", 14.0, 260.0));
+        v.push(Case::comp("重新组字ces", "前缀中文", "ces", 3, 14.0, 260.0));
+        v.push(Case::end("上屏测试后", "前缀中文测试", 14.0, 260.0));
+        v
+    }
+
+    unsafe fn independent_rel_x(
+        dwrite: &dw::IDWriteFactory,
+        display: &str,
+        font_size: f32,
+        box_h: f32,
+        caret_u16: u32,
+    ) -> (f32, f32) {
+        let fmt = dwrite
+            .CreateTextFormat(
+                w!("Microsoft YaHei UI"),
+                None,
+                dw::DWRITE_FONT_WEIGHT(400),
+                dw::DWRITE_FONT_STYLE_NORMAL,
+                dw::DWRITE_FONT_STRETCH_NORMAL,
+                font_size,
+                w!("zh-CN"),
+            )
+            .expect("CreateTextFormat");
+        let _ = fmt.SetWordWrapping(dw::DWRITE_WORD_WRAPPING_NO_WRAP);
+        let wide: Vec<u16> = display.encode_utf16().collect();
+        let l = dwrite.CreateTextLayout(&wide, &fmt, 32768.0, box_h.max(1.0)).expect("CreateTextLayout");
+        let total = wide.len() as u32;
+        let ht = layout_caret_x(&l, caret_u16, total);
+        let mut m = dw::DWRITE_TEXT_METRICS::default();
+        l.GetMetrics(&mut m).map_err(|e| format!("GetMetrics: {}", e)).unwrap();
+        (ht, m.widthIncludingTrailingWhitespace)
+    }
+
+    unsafe fn read_comp_rgb(
+        device: &ID3D11Device,
+        ctx: &ID3D11DeviceContext,
+        tex: &ID3D11Texture2D,
+    ) -> Result<(u32, u32, Vec<u8>), String> {
+        let mut d = D3D11_TEXTURE2D_DESC::default();
+        tex.GetDesc(&mut d);
+        let sd = D3D11_TEXTURE2D_DESC {
+            Width: d.Width,
+            Height: d.Height,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: d.Format,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            MiscFlags: 0,
+        };
+        let mut st_opt: Option<ID3D11Texture2D> = None;
+        device.CreateTexture2D(&sd, None, Some(&mut st_opt)).map_err(|e| format!("staging tex: {}", e))?;
+        let st = st_opt.ok_or("staging tex null")?;
+        let src_res: ID3D11Resource = tex.cast().map_err(|e| e.to_string())?;
+        let dst_res: ID3D11Resource = st.cast().map_err(|e| e.to_string())?;
+        ctx.CopyResource(&dst_res, &src_res);
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        ctx.Map(&dst_res, 0, D3D11_MAP_READ, 0, Some(&mut mapped)).map_err(|e| format!("Map staging: {}", e))?;
+        let w = d.Width as usize;
+        let h = d.Height as usize;
+        let row_bytes = mapped.RowPitch as usize;
+        let base = mapped.pData as *const u8;
+        let mut rgb = vec![0u8; w * h * 3];
+        for y in 0..h {
+            let row = std::slice::from_raw_parts(base.add(y * row_bytes), w * 4);
+            for x in 0..w {
+                let o = (y * w + x) * 3;
+                rgb[o] = row[x * 4 + 2];
+                rgb[o + 1] = row[x * 4 + 1];
+                rgb[o + 2] = row[x * 4];
+            }
+        }
+        ctx.Unmap(&dst_res, 0);
+        Ok((d.Width, d.Height, rgb))
+    }
+
+    pub fn run() -> Result<(), String> {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let out = std::env::var("RUSTDY_CARET_OUT").unwrap_or_else(|_| "caret_report".to_string());
+            std::fs::create_dir_all(&out).map_err(|e| format!("create out dir: {}", e))?;
+            let dwrite: dw::IDWriteFactory = dw::DWriteCreateFactory(dw::DWRITE_FACTORY_TYPE_SHARED)
+                .map_err(|e| format!("DWriteCreateFactory: {}", e))?;
+
+            let hwnd = crate::render::create_window("Rustreel Caret SelfTest", PHYS_W as i32, PHYS_H as i32, false)?;
+            let mut dev_opt: Option<ID3D11Device> = None;
+            let mut ctx_opt: Option<ID3D11DeviceContext> = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HINSTANCE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut dev_opt),
+                None,
+                Some(&mut ctx_opt),
+            )
+            .map_err(|e| format!("D3D11CreateDevice: {}", e))?;
+            let device = dev_opt.ok_or("d3d device null")?;
+            let rr = crate::render::Renderer::new(
+                device.as_raw(),
+                hwnd,
+                PHYS_W,
+                PHYS_H,
+                crate::VS_CSO,
+                crate::PS_CSO,
+            )?;
+            let mut ui = Ui::new(&device, &rr.swap)?;
+            ui.recreate(&device, &rr.swap)?;
+            let comp_bmp = ui.comp_bmp().ok_or("comp_bmp null")?;
+            let comp_img: d2d::ID2D1Image = comp_bmp.cast().map_err(|e| format!("cast comp_bmp: {}", e))?;
+            let comp_tex = ui.comp_tex().ok_or("comp_tex null")?;
+            let box_bg = solid(&ui.ctx, 0.16, 0.17, 0.20, 1.0);
+            let orig_scale = ui_scale();
+            let cases = build_cases();
+            let box_h = 32.0f32;
+            let row_h = 42.0f32;
+            let box_x = 270.0f32;
+            let text_pad = 12.0f32;
+
+            let mut report = String::new();
+            report.push_str("ui_scale,font_scale,page,checked_rows,max_caret_x_err_phys_px,max_right_gap_logical_px\n");
+            let mut total_checked = 0usize;
+            let mut failures: Vec<String> = Vec::new();
+
+            for (s, fs) in [(1.0f32, 1.0f32), (1.25, 1.0), (1.5, 1.0), (2.0, 1.0), (1.25, 1.2), (2.0, 1.2)] {
+                let _fg = font_scale_guard(fs);
+                set_ui_scale(s);
+                let log_h = (PHYS_H as f32) / s;
+                let rows_per_page = (((log_h - 40.0) / row_h).floor() as usize).max(1).min(cases.len());
+                let npages = (cases.len() + rows_per_page - 1) / rows_per_page;
+                for page in 0..npages {
+                    let start = page * rows_per_page;
+                    let end = ((page + 1) * rows_per_page).min(cases.len());
+                    let slice = &cases[start..end];
+
+                    ui.ctx.SetTarget(Some(&comp_img));
+                    ui.ctx.BeginDraw();
+                    let _ = ui.ctx.Clear(Some(&d2dc::D2D1_COLOR_F { r: 0.10, g: 0.11, b: 0.14, a: 1.0 }));
+                    let _ = ui.ctx.SetTransform(&Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 });
+                    let _ = ui.ctx.SetTextAntialiasMode(d2d::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+                    let mut row_geoms: Vec<(InputCaretGeom, &Case)> = Vec::new();
+                    for (i, c) in slice.iter().enumerate() {
+                        let row_y = 18.0 + i as f32 * row_h;
+                        ui.text(&c.label, 12.5, 400, 0, 1, false, 14.0, row_y, 240.0, box_h, &ui.pal.sub);
+                        ui.fill_rr(box_x, row_y, c.view_w + text_pad + 8.0, box_h, 8.0, &box_bg);
+                        let ime = c.ime.as_ref().map(|(cs, cur)| (cs.as_str(), *cur));
+                        let g = ui.draw_input_field(
+                            InputFieldId::Search,
+                            &c.text,
+                            c.size,
+                            box_x + text_pad,
+                            row_y,
+                            c.view_w,
+                            box_h,
+                            c.focused,
+                            ime,
+                            c.caret_on,
+                        );
+                        row_geoms.push((g, c));
+                    }
+                    ui.ctx.EndDraw(None, None).map_err(|e| format!("EndDraw: {}", e))?;
+                    ui.ctx.SetTarget(None::<&d2d::ID2D1Image>);
+                    rr.ctx.Flush();
+                    let (pw, ph, rgb) = read_comp_rgb(&rr.device, &rr.ctx, &comp_tex)?;
+
+                    let mut max_x_err = 0.0f32;
+                    let mut max_right_gap = 0.0f32;
+                    for (g, c) in &row_geoms {
+                        if !c.focused || !c.caret_on {
+                            continue;
+                        }
+                        let comp_s = c.ime.as_ref().map(|(s, _)| s.as_str()).unwrap_or("");
+                        let display = format!("{}{}", c.text, comp_s);
+                        let text_u16 = c.text.encode_utf16().count() as u32;
+                        let comp_u16 = comp_s.encode_utf16().count() as u32;
+                        let total_u16 = text_u16 + comp_u16;
+                        let exp_u16 = if comp_u16 == 0 {
+                            text_u16
+                        } else {
+                            text_u16 + snap_utf16_pos(comp_s, c.ime.as_ref().map(|x| x.1).unwrap_or(0)).min(comp_u16)
+                        };
+                        let (exp_ht, exp_metrics_w) = independent_rel_x(&dwrite, &display, c.size * font_scale(), box_h, exp_u16);
+                        if (g.caret_rel - exp_ht).abs() > 0.05 {
+                            failures.push(format!("{}: caret_rel {} != DWrite HitTest {}", c.label, g.caret_rel, exp_ht));
+                        }
+                        if exp_u16 == total_u16 && (g.caret_rel - exp_metrics_w).abs() > 1.0 {
+                            failures.push(format!("{}: caret_rel {} != widthIncludingTrailingWhitespace {}", c.label, g.caret_rel, exp_metrics_w));
+                        }
+
+                        // 像素级验证：期望 caret 矩形内部必须为高亮竖线（直接命中 DWrite 计算出的 x 坐标），
+                        // 且 caret 右侧到输入框右缘之间不得出现任何文字/`…`/`|` 墨迹。
+                        let phys_cx = g.caret_x * s;
+                        let cy0 = ((g.bar_top + 2.0) * s).ceil() as i32;
+                        let cy1 = ((g.bar_top + g.bar_h - 3.0) * s).floor() as i32;
+                        let bar_w_px = 1.5 * s;
+                        let r0_bar = (phys_cx.floor() as i32).max(0);
+                        let r1_bar = ((phys_cx + bar_w_px).ceil() as i32 - 1).max(r0_bar).min(pw as i32 - 1);
+                        let bg_cx = ((g.box_x - 8.0) * s).floor().max(0.0) as usize;
+                        let bg_cy = ((g.bar_top + g.bar_h * 0.5) * s).floor().max(0.0) as usize;
+                        let bg_r = rgb[(bg_cy * pw as usize + bg_cx) * 3] as f32;
+                        let mut alpha_sum = 0.0f32;
+                        let mut row_cnt = 0usize;
+                        for cy in cy0.max(0)..=cy1.min(ph as i32 - 1) {
+                            for cx in r0_bar..=r1_bar {
+                                let o = (cy as usize * pw as usize + cx as usize) * 3;
+                                let a = ((rgb[o] as f32 - bg_r) / (235.0 - 41.0)).clamp(0.0, 1.0);
+                                alpha_sum += a;
+                            }
+                            row_cnt += 1;
+                        }
+                        let fill_frac = if row_cnt > 0 { alpha_sum / (bar_w_px * row_cnt as f32) } else { 0.0 };
+                        if fill_frac < 0.88 {
+                            failures.push(format!("{}: 期望 caret 矩形 alpha 覆盖率 {:.3} 过低（caret 未精确落在 DWrite 实测位置）", c.label, fill_frac));
+                        }
+                        max_x_err = max_x_err.max((1.0 - fill_frac).abs() * bar_w_px);
+                        let box_top_phys = ((g.bar_top - (box_h - g.bar_h) * 0.5) * s).max(0.0);
+                        let full_y0 = (box_top_phys + 2.0 * s).ceil() as i32;
+                        let full_y1 = ((box_top_phys + box_h * s) - 2.0 * s).floor() as i32;
+                        if exp_u16 == total_u16 {
+                            // caret 右侧输入框内不得有任何文字/`…`/`|` 墨迹（必须全为背景色）。
+                            let r0 = ((phys_cx + 1.5 * s).ceil() as i32) + 1;
+                            let r1 = (((g.box_x + c.view_w) * s).floor() as i32).min(pw as i32 - 1);
+                            let mut extra_ink = 0usize;
+                            for cy in full_y0.max(0)..=full_y1.min(ph as i32 - 1) {
+                                for cx in r0..=r1 {
+                                    if cx < 0 {
+                                        continue;
+                                    }
+                                    let o = (cy as usize * pw as usize + cx as usize) * 3;
+                                    if rgb[o] > 100 {
+                                        extra_ink += 1;
+                                    }
+                                }
+                            }
+                            if extra_ink > 0 {
+                                failures.push(format!("{}: caret 右侧出现 {} 个非背景亮点（多余光标/省略号/越界字）", c.label, extra_ink));
+                            }
+                            let last_visible_char = if !comp_s.is_empty() {
+                                comp_s.chars().last()
+                            } else {
+                                c.text.chars().last()
+                            };
+                            if total_u16 > 0 && last_visible_char.map(|ch| !ch.is_whitespace()).unwrap_or(false) {
+                                // 末字符非空白（空格本身无墨迹）：最右侧文字墨迹与 caret 左缘间距必须很小。
+
+                                let l0 = (g.box_x * s).floor() as i32;
+                                let l1 = phys_cx.floor() as i32 - 1;
+                                let mut last_ink_x: Option<i32> = None;
+                                for cx in l0..=l1 {
+                                    let mut found = false;
+                                    for cy in cy0..=cy1 {
+                                        if cy < 0 || cy >= ph as i32 || cx < 0 {
+                                            continue;
+                                        }
+                                        let o = (cy as usize * pw as usize + cx as usize) * 3;
+                                        if rgb[o] > 100 {
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                    if found {
+                                        last_ink_x = Some(cx);
+                                    }
+                                }
+                                match last_ink_x {
+                                    Some(lx) => {
+                                        let gap = (phys_cx - lx as f32) / s;
+                                        max_right_gap = max_right_gap.max(gap);
+                                        if gap > 12.0 {
+                                            failures.push(format!("{}: 最后一字与 caret 间距过大 {:.2} 逻辑px", c.label, gap));
+                                        }
+                                    }
+                                    None => {
+                                        failures.push(format!("{}: 未在 caret 左侧找到最后一个字的墨迹", c.label));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let file = format!("caret_s{:03}_f{:03}_p{}.png", (s * 100.0).round() as u32, (fs * 100.0).round() as u32, page + 1);
+                    crate::png::write_rgb_png(&format!("{}/{}", out, file), pw, ph, &rgb)?;
+                    report.push_str(&format!(
+                        "{:.2},{:.2},{},{},{:.3},{:.3}\n",
+                        s, fs, file, slice.len(), max_x_err, max_right_gap
+                    ));
+                    println!("[caret-selftest] scale={:.2} fs={:.2} page={} rows={} checked -> max_x_err={:.2}px max_gap={:.2}dip", s, fs, page + 1, slice.len(), max_x_err, max_right_gap);
+                    total_checked += slice.len();
+                }
+            }
+            set_ui_scale(orig_scale);
+            std::fs::write(format!("{}/summary.csv", out), &report).map_err(|e| format!("write summary: {}", e))?;
+            println!("[caret-selftest] total_cases={} failures={} out={}", total_checked, failures.len(), out);
+            crate::logln!("[caret-selftest] total_cases={} failures={}", total_checked, failures.len());
+            if !failures.is_empty() {
+                for f in failures.iter().take(20) {
+                    eprintln!("[caret-selftest FAIL] {}", f);
+                }
+                return Err(format!("caret-selftest failed with {} error(s)", failures.len()));
+            }
+            Ok(())
         }
     }
 }
