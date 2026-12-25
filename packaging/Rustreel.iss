@@ -3,7 +3,7 @@
 ; 不做代码签名，不启用 UPX 压缩。
 
 #define MyAppName "Rustreel"
-#define MyAppVersion "1.1.10"
+#define MyAppVersion "1.1.11"
 #define MyAppExeName "Rustreel.exe"
 
 [Setup]
