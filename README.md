@@ -1,8 +1,8 @@
 # Rustreel
 
 <p align="center"><img src="icons/rustreel-wordmark.png" width="520" alt="Rustreel"></p>
-<img width="1560" height="874" alt="448f20a7-c0ca-4700-b5de-7c0d2e72e09a" src="https://github.com/user-attachments/assets/dbbd5140-b28e-4a70-879d-c586880f130d" />
-<img width="960" height="688" alt="d808adff-e043-42f7-999f-eed522cda75a" src="https://github.com/user-attachments/assets/ab291cb3-98fd-4b2e-90f8-f7ec0a5572c4" />
+<img width="2133" height="1149" alt="主界面演示图片" src="https://github.com/user-attachments/assets/04f1925b-4bf2-44c8-bf88-8c042e489767" />
+<img width="951" height="681" alt="image" src="https://github.com/user-attachments/assets/cc944118-83c4-48d7-9deb-fb42bde676ec" />
 
 使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染，仅在登录期间启用 WebView2 完成官方扫码登录。
 
