@@ -14439,6 +14439,14 @@ fn request_feed_more(&mut self, force: bool) {
         self.fullscreen || self.web_full || self.mini
     }
 
+    /// 右侧消息/通知抽屉展开时，让舞台（视频/控制条/rail）右缘左移等宽，避免面板压住画面。
+    /// 与评论区抽屉一致采用挤压式布局，抽屉宽度随当前窗口宽度自适应。
+    fn set_side_dock_geom(&self) {
+        let (cw, _) = self.logical_size();
+        let shown = self.side_panel != ui::PANEL_NONE && !self.comments_open && !self.stage_full() && self.live_room.is_none();
+        ui::set_side_dock(if shown { ui::side_panel_width_for(cw) } else { 0.0 });
+    }
+
     /// 1.0.36：沉浸式布局只用于二级视频详情页（browse_detail）；主推荐页恢复左侧导航 + 居中置顶搜索栏。
     fn immersive_layout(&self) -> bool {
         // D19：直播间全宽沉浸页同二级详情页一样占满整窗（视频层铺满）。
@@ -21694,7 +21702,7 @@ unsafe fn submit_search(&mut self) {
                             );
                             let max_s = (total - 404.0).max(0.0);
                             self.upd_notes_scroll_target =
-                                (self.upd_notes_scroll_target.clamp(0.0, max_s) - d as f32 * 48.0).clamp(0.0, max_s);
+                                (self.upd_notes_scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 48.0).clamp(0.0, max_s);
                             self.ui_dirty = true;
                             continue;
                         }
@@ -21704,7 +21712,7 @@ unsafe fn submit_search(&mut self) {
                                 ui::settings_layout(cw, ch, &s).max_scroll
                             };
                             self.settings_scroll_target =
-                                (self.settings_scroll_target.clamp(0.0, max_s) - d as f32 * 56.0).clamp(0.0, max_s);
+                                (self.settings_scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 56.0).clamp(0.0, max_s);
                         }
                         self.ui_dirty = true;
                         continue;
@@ -21753,7 +21761,7 @@ unsafe fn submit_search(&mut self) {
                                 let n_users = self.follow_page_user_indices().len();
                                 let max_s = ui::follow_list_max_scroll(ch, n_live, n_users);
                                 self.follow_page.scroll_target =
-                                    (self.follow_page.scroll_target.clamp(0.0, max_s) - d as f32 * 48.0).clamp(0.0, max_s);
+                                    (self.follow_page.scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 48.0).clamp(0.0, max_s);
                                 // 滚到列表底部自动翻页「我的关注」
                                 if max_s - self.follow_page.scroll_target < 160.0 {
                                     self.request_following_page(false);
@@ -21769,7 +21777,7 @@ unsafe fn submit_search(&mut self) {
                     if !self.follow_live.is_empty() && self.follow_live_hover_open() {
                         let max_s = ui::follow_live_max_scroll(self.follow_live.len());
                         self.follow_live_scroll_target = (self.follow_live_scroll_target.clamp(0.0, max_s)
-                            - d as f32 * ui::FOLLOW_LIVE_ROW_H)
+                            - (d as f32 / 120.0) * ui::FOLLOW_LIVE_ROW_H)
                             .clamp(0.0, max_s);
                         self.ui_dirty = true;
                         crate::logln!("[followlive] scroll target={:.1}/{:.1}", self.follow_live_scroll_target, max_s);
@@ -21785,7 +21793,7 @@ unsafe fn submit_search(&mut self) {
                                         let list_h = (ph - ui::IM_LIST_TOP_OFF - 6.0).max(1.0);
                                         let max_scroll = (n as f32 * ui::IM_ROW_H - list_h).max(0.0);
                                         self.panel_scroll_target =
-                                            (self.panel_scroll_target.clamp(0.0, max_scroll) - d as f32 * 60.0).clamp(0.0, max_scroll);
+                                            (self.panel_scroll_target.clamp(0.0, max_scroll) - (d as f32 / 120.0) * 60.0).clamp(0.0, max_scroll);
                                         self.ui_dirty = true;
                                         continue;
                                     }
@@ -21807,7 +21815,7 @@ unsafe fn submit_search(&mut self) {
                                         let total = ui::im_settings_total_h(pw, self.im_members.len());
                                         let max_s = (total - vh).max(0.0);
                                         self.im_setting_scroll_target =
-                                            (self.im_setting_scroll_target.clamp(0.0, max_s) - d as f32 * 56.0).clamp(0.0, max_s);
+                                            (self.im_setting_scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 56.0).clamp(0.0, max_s);
                                         self.ui_dirty = true;
                                         continue;
                                     }
@@ -21816,7 +21824,7 @@ unsafe fn submit_search(&mut self) {
                                     }
                                     let max_s = ui::im_chat_max_scroll(&self.im_ui(), pw, ph, is_group);
                                     let before = self.im_scroll_target;
-                                    self.im_scroll_target = (self.im_scroll_target.clamp(0.0, max_s) + d as f32 * 64.0).clamp(0.0, max_s);
+                                    self.im_scroll_target = (self.im_scroll_target.clamp(0.0, max_s) + (d as f32 / 120.0) * 64.0).clamp(0.0, max_s);
                                     if max_s - self.im_scroll_target < 90.0 && self.im_has_more && !self.im_loading_more && self.im_scroll_target > before + 0.5 {
                                         self.request_im_more();
                                     }
@@ -23106,19 +23114,16 @@ unsafe fn submit_search(&mut self) {
                                 self.nav_sel = 1;
                                 self.switch_feed_source(feed::FeedSource::Recommend, if already { "nav_refresh" } else { "nav_recommend" });
                             }
-                            3 | 4 => {
+                            3 => {
                                 if !self.login_ui.logged_in {
                                     self.open_login_modal();
                                     self.toast_msg("请先登录后查看");
                                 } else if self.login_ui.expired {
                                     self.toast_msg("登录已过期，请重新登录");
                                     self.open_login_modal();
-                                } else if i == 3 {
+                                } else {
                                     // D19：关注 nav → 关注页三栏（左导航 + 关注列表栏 + 内容区）
                                     self.open_follow_page(if self.follow_page.open { "nav_following_refresh" } else { "nav_following" });
-                                } else {
-                                    self.nav_sel = i;
-                                    self.switch_feed_source(feed::FeedSource::Friends, "nav_friends");
                                 }
                             }
                             5 => {
@@ -23131,7 +23136,6 @@ unsafe fn submit_search(&mut self) {
                                     self.open_mine_page(self.mine.tab);
                                 }
                             }
-                            2 => self.toast_msg("AI抖音暂未开放"),
                             6 => {
                                 self.nav_sel = 6;
                                 self.switch_feed_source(feed::FeedSource::Live, "nav_live");
@@ -23915,14 +23919,7 @@ unsafe fn submit_search(&mut self) {
                         // 导航 hover 仅在左导航实际可见时生效（统一走 nav_layout_now 判据）：
                         // 搜索页抽屉关闭 / 沉浸详情页抽屉关闭时左边缘是空白区，不再误触「关注」悬停。
                         let layout = self.nav_layout_now();
-                        let mut nh = None;
-                        for i in 0..7 {
-                            if let Some(r) = ui::nav_item_rect_in(layout, i) {
-                                if x as f32 >= r.0 && x as f32 <= r.0 + r.2 && y as f32 >= r.1 && y as f32 <= r.1 + r.3 {
-                                    nh = Some(i);
-                                }
-                            }
-                        }
+                        let nh = ui::nav_hit_at(layout, x as f32, y as f32);
                         if nh != self.nav_hover {
                             self.nav_hover = nh;
                             self.ui_dirty = true;
@@ -24146,6 +24143,7 @@ unsafe fn submit_search(&mut self) {
             self.ui_dirty = true;
         }
         ui::set_immersive_layout(self.immersive_layout());
+        self.set_side_dock_geom();
         let dt = self.perf.last_now.map(|p| now.duration_since(p).as_secs_f32()).unwrap_or(0.016).clamp(0.0, 0.1);
         self.perf.last_now = Some(now);
         // deferred single click on the video
@@ -24877,6 +24875,7 @@ unsafe fn submit_search(&mut self) {
         let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
         let ct = ease_out_cubic(self.anims.value(AnimKey::Comments));
         ui::set_comment_t(if self.comments_open { ct } else { ct });
+        self.set_side_dock_geom();
         let slide_dy = self.current_slide_dy();
         let controls_alpha = if self.effective_show_controls() { ease_out_cubic(self.anims.value(AnimKey::Controls)) } else { 1.0 - ease_out_cubic(self.anims.value(AnimKey::Controls)) };
         let vol_t = ease_out_cubic(self.anims.value(AnimKey::Volume));
@@ -25798,6 +25797,7 @@ unsafe fn submit_search(&mut self) {
             || self.volume_dragging
             || self.speed_holding
             || self.anims.any_active()
+            || self.ui.nav_static_anim_active()
             || self.flash.is_some()
             || self.toast.as_ref().map(|(_, t)| t.elapsed() < Duration::from_millis(3200)).unwrap_or(false)
             || self.reply_hint_at.map(|t| t.elapsed() < Duration::from_millis(2600)).unwrap_or(false)
@@ -28229,6 +28229,7 @@ unsafe fn submit_search(&mut self) {
             }
             self.resizes += 1;
             self.ui_dirty = true;
+            self.set_side_dock_geom();
             let (cw, ch) = self.logical_size();
             let verify = self.login_ui.verify;
             if let Some(w) = self.login_ui.web.as_mut() {

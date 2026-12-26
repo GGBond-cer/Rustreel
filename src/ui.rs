@@ -60,6 +60,9 @@ static UI_PROF_DYN_NS: AtomicU64 = AtomicU64::new(0);
 static UI_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F800000); // 1.0f32
 static COMMENT_T_BITS: AtomicU32 = AtomicU32::new(0x3F800000); // 0..1 slide-in progress
 static COMMENT_W_BITS: AtomicU32 = AtomicU32::new(0x43B40000); // 360.0f32 default panel width
+/// 右侧消息/通知抽屉当前占用的净宽度（0 = 未打开）：与评论区抽屉一致，打开时舞台右缘
+/// 主动左移让出这块宽度，视频等比收缩而不被面板遮挡。由宿主每帧按当前窗口宽度写入。
+static SIDE_DOCK_BITS: AtomicU32 = AtomicU32::new(0);
 /// 直播间右侧评论侧栏宽度偏好（逻辑像素）：0 = 自动（随窗口缩放，默认 538×k）；>0 = 用户拖拽后的宽度。
 static LIVE_PANEL_W_BITS: AtomicU32 = AtomicU32::new(0);
 
@@ -83,6 +86,17 @@ pub fn set_comment_t(t: f32) {
 
 pub fn comment_t() -> f32 {
     f32::from_bits(COMMENT_T_BITS.load(Ordering::Relaxed))
+}
+
+/// 写入右侧消息/通知抽屉让出的宽度（逻辑像素，0 = 未打开）。
+pub fn set_side_dock(w: f32) {
+    let w = if w.is_finite() && w > 0.0 { w } else { 0.0 };
+    SIDE_DOCK_BITS.store(w.to_bits(), Ordering::Relaxed);
+}
+
+/// 当前右侧消息/通知抽屉占用的宽度；所有舞台/控制条/rail 几何统一扣除，避免遮挡视频。
+pub fn side_dock() -> f32 {
+    f32::from_bits(SIDE_DOCK_BITS.load(Ordering::Relaxed))
 }
 
 /// 评论区宽度设置（绝对限位 [300, 640]，默认 360）。返回保存的原始偏好值。
@@ -227,6 +241,8 @@ pub const AVATAR_D: f32 = 38.0;
 /// Gap between the top-right avatar and caption buttons reserved for the pin + separator.
 pub const PIN_SLOT: f32 = 36.0;
 pub const SIDE_PANEL_W: f32 = 424.0;
+/// 消息/通知抽屉的最小宽度（极小窗口下仍保留可读的列表宽度）。
+pub const SIDE_PANEL_W_MIN: f32 = 280.0;
 pub const PANEL_NONE: u8 = 0;
 pub const PANEL_NOTIFY: u8 = 1;
 pub const PANEL_MESSAGES: u8 = 2;
@@ -1245,7 +1261,7 @@ pub enum UiHit {
 
 pub fn stage_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> (f32, f32, f32, f32) {
     let ct = if comments_open { comment_t().clamp(0.0, 1.0) } else { 0.0 };
-    let cw_eff = comment_width_for(cw) * ct;
+    let cw_eff = comment_width_for(cw) * ct + side_dock();
     if fullscreen {
         let w = (cw - cw_eff).max(1.0);
         (0.0, 0.0, w, ch.max(1.0))
@@ -1262,7 +1278,7 @@ pub fn stage_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> (f
 /// 视频按 (ch - CTRL_H) 等比适配，字幕不再被控制条遮挡或裁切。
 pub fn stage_rect_imm(cw: f32, ch: f32, comments_open: bool) -> (f32, f32, f32, f32) {
     let ct = if comments_open { comment_t().clamp(0.0, 1.0) } else { 0.0 };
-    let cw_eff = comment_width_for(cw) * ct;
+    let cw_eff = comment_width_for(cw) * ct + side_dock();
     let w = (cw - cw_eff).max(1.0);
     (0.0, 0.0, w, ch.max(1.0))
 }
@@ -1309,12 +1325,6 @@ pub fn drawer_rect(_cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     (0.0, 0.0, 196.0, ch.max(1.0))
 }
 
-pub fn drawer_item_rect(i: usize) -> (f32, f32, f32, f32) {
-    let r = nav_rank(i).unwrap_or(0.0);
-    let y = 24.0 + r * 52.0 + if i == 6 { 14.0 } else { 0.0 };
-    (14.0, y, 168.0, 44.0)
-}
-
 /// 1.0.34: 左下合集胶囊（与绘制共用）。
 pub fn collection_pill_rect(cw: f32, ch: f32, full: bool, text: &str) -> (f32, f32, f32, f32) {
     let (sx, sy, _sw, sh) = if full { stage_rect(cw, ch, true, false) } else { stage_rect_layout(cw, ch, false, false) };
@@ -1331,7 +1341,7 @@ pub fn immersive_msg_rect_ex(cw: f32, comments_open: bool) -> (f32, f32, f32, f3
         let ct = comment_t().clamp(0.0, 1.0);
         cw - comment_width_for(cw) * ct - 12.0
     } else {
-        cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - 10.0
+        cw - side_dock() - WIN_BTN_COUNT as f32 * WIN_BTN_W - 10.0
     };
     (right - 76.0, 42.0, 76.0, 36.0)
 }
@@ -1388,27 +1398,68 @@ pub fn comment_resize_hit(cw: f32, ch: f32, fullscreen: bool, mx: f32, my: f32) 
     mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
 }
 
-// The AI 抖音 entry is intentionally not reproduced (out of scope for this rebuild), so the
-// nav keeps its 7 logical slots but hides slot 2; see `nav_rank`.
-pub const NAV_ITEMS: [&str; 7] = ["精选", "推荐", "", "关注", "朋友", "我的", "直播"];
-
-/// Visible row rank of a nav slot (slot 2 = AI 抖音 is not shown), `None` = hidden.
-fn nav_rank(i: usize) -> Option<f32> {
-    match i {
-        0 => Some(0.0),
-        1 => Some(1.0),
-        3 => Some(2.0),
-        4 => Some(3.0),
-        5 => Some(4.0),
-        6 => Some(5.0),
-        _ => None,
-    }
+/// 左导航图标（Iconoir, MIT；24×24 线性路径，已在 `Icons` 内转成 D2D 几何）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum NavIcon {
+    Crown,
+    Compass,
+    Group,
+    User,
+    Tv,
 }
 
+/// 左侧导航唯一数据源：绘制、命中、悬停与「关注直播」锚点全部从这里取项，避免多处枚举。
+/// `id` 沿用历史槽位编号（0/1/3/5/6），保留 `nav_sel` / `UiHit::Nav` 等既有语义；
+/// 原「朋友」(4) 与隐藏的 AI 槽位 (2) 不再列出，也无对应路由。
+#[derive(Clone, Copy)]
+pub struct NavEntry {
+    pub id: usize,
+    pub label: &'static str,
+    pub icon: NavIcon,
+}
+
+pub const NAV_ENTRIES: [NavEntry; 5] = [
+    NavEntry { id: 0, label: "精选", icon: NavIcon::Crown },
+    NavEntry { id: 1, label: "推荐", icon: NavIcon::Compass },
+    NavEntry { id: 3, label: "关注", icon: NavIcon::Group },
+    NavEntry { id: 5, label: "我的", icon: NavIcon::User },
+    NavEntry { id: 6, label: "直播", icon: NavIcon::Tv },
+];
+
+#[inline]
+pub fn nav_entry(id: usize) -> Option<&'static NavEntry> {
+    NAV_ENTRIES.iter().find(|e| e.id == id)
+}
+
+/// Visible row rank of a nav slot, `None` = not part of the visible navigation.
+fn nav_rank(i: usize) -> Option<f32> {
+    NAV_ENTRIES.iter().position(|e| e.id == i).map(|r| r as f32)
+}
+
+/// 主界面左导航项的行矩形（五项等距 52px，行高 44px，无分隔线）。
 pub fn nav_item_rect(i: usize) -> (f32, f32, f32, f32) {
     let r = nav_rank(i).unwrap_or(0.0);
-    let y = TOP_H + 12.0 + r * 48.0 + if r >= 2.0 { 8.0 } else { 0.0 } + if i == 6 { 20.0 } else { 0.0 };
-    (16.0, y, 128.0, 40.0)
+    let y = TOP_H + 12.0 + r * 52.0;
+    (16.0, y, 128.0, 44.0)
+}
+
+/// 沉浸详情页抽屉里的导航行（同样五项等距 52px，行高 44px）。
+pub fn drawer_item_rect(i: usize) -> (f32, f32, f32, f32) {
+    let r = nav_rank(i).unwrap_or(0.0);
+    (14.0, 24.0 + r * 52.0, 168.0, 44.0)
+}
+
+/// 选中白条/悬停圆角条的矩形：覆盖整行（19px 边距内，不通栏），不再留出右侧阴影区。
+pub fn nav_pill_rect(row: (f32, f32, f32, f32), _label: &str) -> (f32, f32, f32, f32) {
+    row
+}
+
+/// 给定布局下的导航命中（与绘制迭代同一张 `NAV_ENTRIES`）。
+pub fn nav_hit_at(layout: NavLayout, mx: f32, my: f32) -> Option<usize> {
+    NAV_ENTRIES.iter().find_map(|e| {
+        let r = nav_item_rect_in(layout, e.id)?;
+        (mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).then_some(e.id)
+    })
 }
 
 /// 左侧导航当前所处的布局形态。**唯一判据**：左导航绘制、命中测试、悬停高亮、「关注」悬停
@@ -1437,9 +1488,9 @@ pub fn nav_layout(fullscreen: bool, browse_search: bool, immersive: bool, nav_dr
     NavLayout::Main { ox: 0.0 }
 }
 
-/// 导航项在给定布局下的命中矩形；`Hidden` 或 AI 抖音入口（i == 2，不做）返回 None。
+/// 导航项在给定布局下的命中矩形；`Hidden` 或不在 `NAV_ENTRIES` 中的槽位返回 None。
 pub fn nav_item_rect_in(layout: NavLayout, i: usize) -> Option<(f32, f32, f32, f32)> {
-    if i == 2 || nav_rank(i).is_none() {
+    if nav_rank(i).is_none() {
         return None;
     }
     match layout {
@@ -1450,11 +1501,6 @@ pub fn nav_item_rect_in(layout: NavLayout, i: usize) -> Option<(f32, f32, f32, f
         }
         NavLayout::Drawer => Some(drawer_item_rect(i)),
     }
-}
-
-/// Official nav dividers: one below 推荐 and one between 我的 and 直播.
-pub fn nav_divider_ys() -> [f32; 2] {
-    [TOP_H + 12.0 + 48.0 + 40.0 + 2.0, TOP_H + 12.0 + 4.0 * 48.0 + 8.0 + 40.0 + 14.0]
 }
 
 /// Bottom-left small settings/help icons below the navigation list.
@@ -2646,9 +2692,22 @@ pub fn compact_chrome(cw: f32) -> bool {
     cw < 1000.0 || ui_scale() < 0.88
 }
 
+/// 消息/通知抽屉的生效宽度：按当前窗口宽度自适应（默认 424，最多占窗口 42%，
+/// 并给左侧导航 + 视频舞台至少留 280px；极小窗口下先保面板可用宽再兜底不越界）。
+pub fn side_panel_width_for(cw: f32) -> f32 {
+    if !cw.is_finite() || cw <= 1.0 {
+        return SIDE_PANEL_W;
+    }
+    let avail = (cw - NAV_W - 4.0).max(1.0);
+    let rel_max = (cw * 0.42).max(SIDE_PANEL_W_MIN);
+    let stage_max = (cw - NAV_W - 280.0).max(SIDE_PANEL_W_MIN);
+    let w = SIDE_PANEL_W.min(rel_max).min(stage_max).min(avail);
+    w.max(SIDE_PANEL_W_MIN.min(avail))
+}
+
 /// Right-side drawer below the top bar (通知 / 消息) and its close button.
 pub fn side_panel_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
-    let w = SIDE_PANEL_W.min((cw - NAV_W - 8.0).max(280.0));
+    let w = side_panel_width_for(cw);
     (cw - w, TOP_H, w, (ch - TOP_H - BOTTOM_MARGIN).max(1.0))
 }
 
@@ -5837,13 +5896,8 @@ fn follow_page_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     let theater = m.follow_theater;
     if !theater {
         // 左导航（关注页左导航始终可见）
-        for i in 0..7 {
-            if i == 2 {
-                continue;
-            }
-            if in_r(nav_item_rect(i)) {
-                return UiHit::Nav(i);
-            }
+        if let Some(i) = nav_hit_at(NavLayout::Main { ox: 0.0 }, mx, my) {
+            return UiHit::Nav(i);
         }
         if mx < NAV_W {
             return UiHit::FollowSwallow;
@@ -7535,12 +7589,9 @@ pub fn player_chrome_hits(a: &ChromeHits) -> HitTable {
     t.push_hover_only(UiHit::Settings, (s0.0 - 2.0, s0.1 - 2.0, s0.2 + 4.0, s0.3 + 4.0, 8.0));
     let h0 = help_icon_rect(ch);
     t.push_hover_only(UiHit::HelpIcon, (h0.0 - 2.0, h0.1 - 2.0, h0.2 + 4.0, h0.3 + 4.0, 8.0));
-    for i in 0..7usize {
-        if i == 2 || nav_rank(i).is_none() {
-            continue;
-        }
-        let r = nav_item_rect(i);
-        t.push_hover_only(UiHit::Nav(i), (r.0, r.1, r.2, r.3, 10.0));
+    for e in NAV_ENTRIES.iter() {
+        let r = nav_item_rect(e.id);
+        t.push_hover_only(UiHit::Nav(e.id), (r.0, r.1, r.2, r.3, 10.0));
     }
     for i in 0..TOP_ICON_COUNT {
         let r = top_icon_rect(cw, i, a.logged_in);
@@ -7745,14 +7796,8 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::BrowseBack;
         }
         let ox = model.search_drawer_x;
-        for i in 0..7usize {
-            if i == 2 {
-                continue;
-            }
-            let r = nav_item_rect(i);
-            if in_r((r.0 + ox, r.1, r.2, r.3)) {
-                return UiHit::Nav(i);
-            }
+        if let Some(i) = nav_hit_at(NavLayout::Main { ox }, mx, my) {
+            return UiHit::Nav(i);
         }
         let s = settings_icon_rect(ch);
         if in_r((s.0 + ox, s.1, s.2, s.3)) {
@@ -7931,13 +7976,8 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     }
     // 1.0.34: 沉浸页导航抽屉（点击左上返回箭头打开）。
     if !model.fullscreen && model.immersive && model.nav_drawer_open {
-        for i in 0..7usize {
-            if i == 2 {
-                continue;
-            }
-            if in_r(drawer_item_rect(i)) {
-                return UiHit::Nav(i);
-            }
+        if let Some(i) = nav_hit_at(NavLayout::Drawer, mx, my) {
+            return UiHit::Nav(i);
         }
         let (dx, dy, dw, dh) = drawer_rect(cw, ch);
         if mx >= dx && mx <= dx + dw && my >= dy && my <= dy + dh {
@@ -8127,12 +8167,8 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         if in_r(help_icon_rect(ch)) {
             return UiHit::HelpIcon;
         }
-        for i in 0..7 {
-            if let Some(r) = nav_item_rect_in(nav_lay, i) {
-                if in_r(r) {
-                    return UiHit::Nav(i);
-                }
-            }
+        if let Some(i) = nav_hit_at(nav_lay, mx, my) {
+            return UiHit::Nav(i);
         }
     }
 
@@ -8384,6 +8420,12 @@ struct Icons {
     doc: d2d::ID2D1PathGeometry,
     globe: d2d::ID2D1PathGeometry,
     swap: d2d::ID2D1PathGeometry,
+    // 左导航 Iconoir 图标（MIT）：crown / compass / group / user / tv
+    nav_crown: d2d::ID2D1PathGeometry,
+    nav_compass: d2d::ID2D1PathGeometry,
+    nav_group: d2d::ID2D1PathGeometry,
+    nav_user: d2d::ID2D1PathGeometry,
+    nav_tv: d2d::ID2D1PathGeometry,
     stroke: d2d::ID2D1StrokeStyle,
 }
 
@@ -8832,6 +8874,89 @@ const S_SWAP: &[Seg] = &[
     Seg::L(19.6, 16.4),
 ];
 
+// ---- 左导航 Iconoir 图标（MIT，见 THIRD_PARTY/iconoir）：24×24 线性路径，圆弧用三次贝塞尔近似 ----
+/// crown: `M19.2 17L21 7l-6.3 3L12 7l-2.7 3L3 7l1.8 10z`
+const S_NAV_CROWN: &[Seg] = &[
+    Seg::M(19.2, 17.0),
+    Seg::L(21.0, 7.0),
+    Seg::L(14.7, 10.0),
+    Seg::L(12.0, 7.0),
+    Seg::L(9.3, 10.0),
+    Seg::L(3.0, 7.0),
+    Seg::L(4.8, 17.0),
+    Seg::Z,
+];
+/// compass: 外圈圆 + 中心菱形指针 `M10.586 10.586L16.95 7.05l-3.536 6.364L7.05 16.95z`
+const S_NAV_COMPASS: &[Seg] = &[
+    Seg::M(12.0, 22.0),
+    Seg::C(17.523, 22.0, 22.0, 17.523, 22.0, 12.0),
+    Seg::C(22.0, 6.477, 17.523, 2.0, 12.0, 2.0),
+    Seg::C(6.477, 2.0, 2.0, 6.477, 2.0, 12.0),
+    Seg::C(2.0, 17.523, 6.477, 22.0, 12.0, 22.0),
+    Seg::Z,
+    Seg::M(10.586, 10.586),
+    Seg::L(16.95, 7.05),
+    Seg::L(13.414, 13.414),
+    Seg::L(7.05, 16.95),
+    Seg::Z,
+];
+/// group: 双人轮廓（`M1 20v-1a7 7 0 0 1 7-7...` + 第二人肩线 + 两个圆头）
+const S_NAV_GROUP: &[Seg] = &[
+    Seg::M(1.0, 20.0),
+    Seg::L(1.0, 19.0),
+    Seg::C(1.0, 15.134, 4.134, 12.0, 8.0, 12.0),
+    Seg::C(11.866, 12.0, 15.0, 15.134, 15.0, 19.0),
+    Seg::L(15.0, 20.0),
+    Seg::M(13.0, 14.0),
+    Seg::C(13.0, 11.239, 15.239, 9.0, 18.0, 9.0),
+    Seg::C(20.761, 9.0, 23.0, 11.239, 23.0, 14.0),
+    Seg::L(23.0, 14.5),
+    // 前人头 r=4 @ (8,8)
+    Seg::M(12.0, 8.0),
+    Seg::C(12.0, 10.209, 10.209, 12.0, 8.0, 12.0),
+    Seg::C(5.791, 12.0, 4.0, 10.209, 4.0, 8.0),
+    Seg::C(4.0, 5.791, 5.791, 4.0, 8.0, 4.0),
+    Seg::C(10.209, 4.0, 12.0, 5.791, 12.0, 8.0),
+    Seg::Z,
+    // 后人头 r=3 @ (18,6)
+    Seg::M(21.0, 6.0),
+    Seg::C(21.0, 7.657, 19.657, 9.0, 18.0, 9.0),
+    Seg::C(16.343, 9.0, 15.0, 7.657, 15.0, 6.0),
+    Seg::C(15.0, 4.343, 16.343, 3.0, 18.0, 3.0),
+    Seg::C(19.657, 3.0, 21.0, 4.343, 21.0, 6.0),
+    Seg::Z,
+];
+/// user: `M5 20v-1a7 7 0 0 1 7-7v0a7 7 0 0 1 7 7v1` + 圆头 r=4 @ (12,8)
+const S_NAV_USER: &[Seg] = &[
+    Seg::M(5.0, 20.0),
+    Seg::L(5.0, 19.0),
+    Seg::C(5.0, 15.134, 8.134, 12.0, 12.0, 12.0),
+    Seg::C(15.866, 12.0, 19.0, 15.134, 19.0, 19.0),
+    Seg::L(19.0, 20.0),
+    Seg::M(16.0, 8.0),
+    Seg::C(16.0, 10.209, 14.209, 12.0, 12.0, 12.0),
+    Seg::C(9.791, 12.0, 8.0, 10.209, 8.0, 8.0),
+    Seg::C(8.0, 5.791, 9.791, 4.0, 12.0, 4.0),
+    Seg::C(14.209, 4.0, 16.0, 5.791, 16.0, 8.0),
+    Seg::Z,
+];
+/// tv: 圆角电视外框 + 顶部兔耳天线 `M8.5 2.5L12 6l3.5-3.5`
+const S_NAV_TV: &[Seg] = &[
+    Seg::M(2.0, 20.0),
+    Seg::L(2.0, 9.0),
+    Seg::C(2.0, 7.895, 2.895, 7.0, 4.0, 7.0),
+    Seg::L(20.0, 7.0),
+    Seg::C(21.105, 7.0, 22.0, 7.895, 22.0, 9.0),
+    Seg::L(22.0, 20.0),
+    Seg::C(22.0, 21.105, 21.105, 22.0, 20.0, 22.0),
+    Seg::L(4.0, 22.0),
+    Seg::C(2.895, 22.0, 2.0, 21.105, 2.0, 20.0),
+    Seg::Z,
+    Seg::M(8.5, 2.5),
+    Seg::L(12.0, 6.0),
+    Seg::L(15.5, 2.5),
+];
+
 impl Icons {
     unsafe fn new(ctx: &d2d::ID2D1DeviceContext) -> Icons {
         let factory: d2d::ID2D1Factory = ctx.GetFactory().expect("GetFactory");
@@ -8934,6 +9059,11 @@ impl Icons {
             doc: build_geom(&factory, S_DOC, false),
             globe: build_geom(&factory, S_GLOBE, false),
             swap: build_geom(&factory, S_SWAP, false),
+            nav_crown: build_geom(&factory, S_NAV_CROWN, false),
+            nav_compass: build_geom(&factory, S_NAV_COMPASS, false),
+            nav_group: build_geom(&factory, S_NAV_GROUP, false),
+            nav_user: build_geom(&factory, S_NAV_USER, false),
+            nav_tv: build_geom(&factory, S_NAV_TV, false),
             stroke,
         }
     }
@@ -9069,6 +9199,132 @@ unsafe fn layout_caret_x(l: &dw::IDWriteTextLayout, u16_pos: u32, total_u16: u32
     }
 }
 
+/// 左导航选中白条切换动效状态：位置/宽度从 `from` 插值到 `to`（200ms ease-out），
+/// 同时各槽位的选中混合系数（灰字↔黑字）同步插值。快速连点时从当前绘制态 `cur`
+/// 重新起步，保证不跳变、不残留。
+#[derive(Clone, Copy)]
+struct NavPillAnim {
+    from: (f32, f32, f32, f32),
+    to: (f32, f32, f32, f32),
+    cur: (f32, f32, f32, f32),
+    fade_from: [f32; 7],
+    fade_to: [f32; 7],
+    fade_cur: [f32; 7],
+    sel: Option<usize>,
+    drawer_mode: bool,
+    start: Option<std::time::Instant>,
+    dur: f32,
+    active: bool,
+    inited: bool,
+}
+
+#[inline]
+fn nav_anim_ease(p: f32) -> f32 {
+    let u = (1.0 - p.clamp(0.0, 1.0)).max(0.0);
+    1.0 - u * u * u
+}
+
+#[inline]
+fn nav_lerp_rect(a: (f32, f32, f32, f32), b: (f32, f32, f32, f32), t: f32) -> (f32, f32, f32, f32) {
+    (a.0 + (b.0 - a.0) * t, a.1 + (b.1 - a.1) * t, a.2 + (b.2 - a.2) * t, a.3 + (b.3 - a.3) * t)
+}
+
+impl NavPillAnim {
+    const fn new() -> Self {
+        NavPillAnim {
+            from: (0.0, 0.0, 0.0, 0.0),
+            to: (0.0, 0.0, 0.0, 0.0),
+            cur: (0.0, 0.0, 0.0, 0.0),
+            fade_from: [0.0; 7],
+            fade_to: [0.0; 7],
+            fade_cur: [0.0; 7],
+            sel: None,
+            drawer_mode: false,
+            start: None,
+            dur: 0.20,
+            active: false,
+            inited: false,
+        }
+    }
+
+    fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        if !self.active {
+            return None;
+        }
+        let start = self.start?;
+        let end = start + std::time::Duration::from_secs_f32(self.dur.max(0.001));
+        Some(end.saturating_duration_since(now))
+    }
+
+    /// 每帧调用：推进已有补间，并在选中项/布局变化时建立或重定向补间。
+    fn sync(&mut self, now: std::time::Instant, sel: Option<usize>, target: Option<(f32, f32, f32, f32)>, drawer_mode: bool) {
+        let mut tf = [0.0f32; 7];
+        if let Some(id) = sel {
+            if id < 7 {
+                tf[id] = 1.0;
+            }
+        }
+        if !self.inited || self.drawer_mode != drawer_mode {
+            self.inited = true;
+            self.drawer_mode = drawer_mode;
+            self.sel = sel;
+            self.fade_from = tf;
+            self.fade_to = tf;
+            self.fade_cur = tf;
+            if let Some(r) = target {
+                self.from = r;
+                self.to = r;
+                self.cur = r;
+            }
+            self.active = false;
+            self.start = None;
+            return;
+        }
+        if self.active {
+            let elapsed = self.start.map(|s| now.saturating_duration_since(s).as_secs_f32()).unwrap_or(self.dur);
+            let p = (elapsed / self.dur.max(0.001)).clamp(0.0, 1.0);
+            if p >= 1.0 {
+                self.cur = self.to;
+                self.fade_cur = self.fade_to;
+                self.active = false;
+                crate::logln!("[nav] pill done sel={}", self.sel.map(|i| i as i32).unwrap_or(-1));
+            } else {
+                let t = nav_anim_ease(p);
+                self.cur = nav_lerp_rect(self.from, self.to, t);
+                for i in 0..7 {
+                    self.fade_cur[i] = self.fade_from[i] + (self.fade_to[i] - self.fade_from[i]) * t;
+                }
+            }
+        }
+        if self.sel != sel {
+            self.sel = sel;
+            self.from = self.cur;
+            self.to = target.unwrap_or(self.cur);
+            self.fade_from = self.fade_cur;
+            self.fade_to = tf;
+            self.dur = 0.20;
+            self.start = Some(now);
+            let rect_changed = (self.from.0 - self.to.0).abs() > 0.01
+                || (self.from.1 - self.to.1).abs() > 0.01
+                || (self.from.2 - self.to.2).abs() > 0.01
+                || (self.from.3 - self.to.3).abs() > 0.01;
+            let color_changed = (0..7).any(|i| (self.fade_from[i] - self.fade_to[i]).abs() > 1e-4);
+            self.active = rect_changed || color_changed;
+            if !self.active {
+                self.cur = self.to;
+                self.fade_cur = self.fade_to;
+            } else {
+                crate::logln!(
+                    "[nav] pill slide sel={} from=({:.1},{:.1},{:.1}) to=({:.1},{:.1},{:.1}) dur=200ms",
+                    sel.map(|i| i as i32).unwrap_or(-1),
+                    self.from.0, self.from.1, self.from.2,
+                    self.to.0, self.to.1, self.to.2
+                );
+            }
+        }
+    }
+}
+
 pub struct Ui {
     ctx: d2d::ID2D1DeviceContext,
     /// v1.0.31: 独立于主合成上下文的离屏上下文，用于把每条弹幕一次性光栅化成小位图，
@@ -9107,6 +9363,8 @@ pub struct Ui {
     qr_bmp: RefCell<Option<(String, d2d::ID2D1Bitmap1)>>,
     /// 内嵌 Rustreel 艺术字位图缓存：None=未加载，Some(None)=解码/创建失败，Some(Some)=可用。
     wordmark_bmp: RefCell<Option<Option<d2d::ID2D1Bitmap1>>>,
+    /// 左导航选中白条滑动动效状态。
+    nav_pill: RefCell<NavPillAnim>,
 }
 
 impl Ui {
@@ -9194,6 +9452,7 @@ impl Ui {
             hov_drawn_t: 0.0,
             qr_bmp: RefCell::new(None),
             wordmark_bmp: RefCell::new(None),
+            nav_pill: RefCell::new(NavPillAnim::new()),
         })
     }
 
@@ -11674,107 +11933,68 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     unsafe fn draw_nav_list(&self, model: &UiModel, ch: f32, ox: f32, drawer_mode: bool) {
                 // v1.0.89：导航栏文字使用独立字号档位
                 let _fg_nav = font_scope(model.font_nav_level);
-                for i in 0..7 {
-                    if i == 2 {
-                        continue;
-                    }
-                    let (rx, y, w, h) = if drawer_mode { drawer_item_rect(i) } else { nav_item_rect(i) };
+                // 选中白条滑动/颜色渐变状态（200ms ease-out；快速连点从当前绘制态重新起步）。
+                let now = std::time::Instant::now();
+                let (pill, fades, animating) = {
+                    let mut st = self.nav_pill.borrow_mut();
+                    let sel_now = nav_entry(model.nav_sel).map(|e| e.id);
+                    let target = nav_entry(model.nav_sel).map(|e| {
+                        let row = if drawer_mode { drawer_item_rect(e.id) } else { nav_item_rect(e.id) };
+                        nav_pill_rect(row, e.label)
+                    });
+                    st.sync(now, sel_now, target, drawer_mode);
+                    (st.cur, st.fade_cur, st.active)
+                };
+                let pill_alpha = fades.iter().copied().fold(0.0f32, f32::max).clamp(0.0, 1.0);
+                if pill_alpha > 0.01 && pill.2 > 1.0 {
+                    let white = solid(&self.ctx, 1.0, 1.0, 1.0, pill_alpha);
+                    self.fill_rr(pill.0 + ox, pill.1, pill.2, pill.3, 12.0, &white);
+                }
+                for e in NAV_ENTRIES.iter() {
+                    let row = if drawer_mode { drawer_item_rect(e.id) } else { nav_item_rect(e.id) };
+                    let (rx, y, w, h) = row;
                     let x = rx + ox;
-                    let selected = model.nav_sel == i;
-                    if selected {
-                        self.fill_rr(x, y, w, h, 10.0, &self.pal.pill);
-                    } else if model.nav_hover == Some(i) {
-                        self.fill_rr(x, y, w, h, 10.0, &self.pal.hover);
+                    // 未选中悬停：与选中白条同宽的淡色圆角条；切换动画期间不画，避免残影。
+                    if !animating && model.nav_sel != e.id && model.nav_hover == Some(e.id) {
+                        let hr = nav_pill_rect(row, e.label);
+                        self.fill_rr(hr.0 + ox, hr.1, hr.2, hr.3, 12.0, &self.pal.hover);
                     }
-                    let col = if selected { &self.pal.text } else { &self.pal.sub };
-                    let ix = x + 15.0;
+                    // 灰字 ↔ 黑字按选中混合系数同步渐变（与白条共用同一套进度）。
+                    let f = fades.get(e.id).copied().unwrap_or(0.0).clamp(0.0, 1.0);
+                    let col = solid(
+                        &self.ctx,
+                        0.72 + (0.06 - 0.72) * f,
+                        0.72 + (0.06 - 0.72) * f,
+                        0.75 + (0.07 - 0.75) * f,
+                        1.0,
+                    );
+                    let pr = nav_pill_rect(row, e.label);
+                    let ix = pr.0 + ox + 14.0;
                     let iy = y + h * 0.5 - 10.0;
-                    match i {
-                        0 => {
-                            // 精选: official rounded smile-bag glyph.
-                            let stroke: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
-                            let body = d2d::D2D1_ROUNDED_RECT {
-                                rect: d2dc::D2D_RECT_F { left: ix + 1.8, top: iy + 3.4, right: ix + 18.2, bottom: iy + 18.6 },
-                                radiusX: 6.2, radiusY: 6.2,
-                            };
-                            let _ = self.ctx.DrawRoundedRectangle(&body, col, 1.55, &stroke);
-                            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ix + 7.4, y: iy + 3.2 }, d2dc::D2D_POINT_2F { x: ix + 9.4, y: iy + 1.2 }, col, 1.55, &stroke);
-                            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ix + 12.6, y: iy + 3.2 }, d2dc::D2D_POINT_2F { x: ix + 10.6, y: iy + 1.2 }, col, 1.55, &stroke);
-                            self.fill_circle(ix + 7.6, iy + 10.0, 1.25, col);
-                            self.fill_circle(ix + 12.4, iy + 10.0, 1.25, col);
-                            let mut prev: Option<d2dc::D2D_POINT_2F> = None;
-                            for k in 0..5 {
-                                let t = (k as f32 / 4.0) * 2.0 - 1.0;
-                                let px = ix + 10.0 + t * 3.0;
-                                let py = iy + 12.2 + t * t * 2.0;
-                                if let Some(pp) = prev { let _ = self.ctx.DrawLine(pp, d2dc::D2D_POINT_2F { x: px, y: py }, col, 1.4, &stroke); }
-                                prev = Some(d2dc::D2D_POINT_2F { x: px, y: py });
-                            }
-                        }
-                        1 => {
-                            if selected {
-                                self.icon_fill(&self.icons.sparkle, ix, iy, 20.0, col);
-                            } else {
-                                self.icon(&self.icons.sparkle, ix, iy, 20.0, col, 1.5);
-                            }
-                            // official tiny secondary dot at the sparkle's upper-right
-                            self.fill_circle(ix + 16.6, iy + 3.4, 1.35, col);
-                        }
-                        2 => {
-                            // AI抖音: four-leaf clover mark (diagonal petals).
-                            let fx = ix + 10.0;
-                            let fy = iy + 10.0;
-                            for (ox, oy) in [(-3.0, -3.0), (3.0, -3.0), (-3.0, 3.0), (3.0, 3.0)] {
-                                self.stroke_circle(fx + ox, fy + oy, 3.6, 1.45, col);
-                            }
-                            self.fill_circle(fx, fy, 1.2, col);
-                        }
-                        3 => {
-                            // 关注: person outline with the official small check at the right.
-                            self.icon(&self.icons.person, ix, iy, 20.0, col, 1.5);
-                            let stroke: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
-                            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ix + 14.2, y: iy + 10.4 }, d2dc::D2D_POINT_2F { x: ix + 16.4, y: iy + 12.6 }, col, 1.65, &stroke);
-                            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ix + 16.4, y: iy + 12.6 }, d2dc::D2D_POINT_2F { x: ix + 19.8, y: iy + 7.8 }, col, 1.65, &stroke);
-                            // 1.0.12: followed account currently live -> red-ringed avatar at nav right edge
-                            if let Some(lv) = model.follow_live.first() {
-                                let acx = x + w - 23.0;
-                                let acy = y + h * 0.5;
-                                let ring = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
-                                self.fill_circle(acx, acy, 14.0, &ring);
-                                self.fill_circle(acx, acy, 11.5, &self.pal.bg0);
-                                self.draw_avatar(&lv.avatar, &lv.nickname, acx, acy, 10.5);
-                            }
-                        }
-                        5 => {
-                            self.icon(&self.icons.person, ix, iy, 20.0, col, 1.5);
-                        }
-                        4 => {
-                            self.icon(&self.icons.people, ix, iy, 20.0, col, 1.5);
-                        }
-                        _ => {
-                            // 直播: TV outline with two rabbit-ear antennas.
-                            let stroke: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
-                            let tv = d2dc::D2D_RECT_F { left: ix + 3.2, top: iy + 6.4, right: ix + 16.8, bottom: iy + 17.6 };
-                            let _ = self.ctx.DrawRoundedRectangle(
-                                &d2d::D2D1_ROUNDED_RECT { rect: tv, radiusX: 3.2, radiusY: 3.2 },
-                                col, 1.5, &stroke,
-                            );
-                            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ix + 7.4, y: iy + 6.4 }, d2dc::D2D_POINT_2F { x: ix + 5.4, y: iy + 2.6 }, col, 1.5, &stroke);
-                            let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ix + 12.6, y: iy + 6.4 }, d2dc::D2D_POINT_2F { x: ix + 14.6, y: iy + 2.6 }, col, 1.5, &stroke);
-                            // three vertical signal bars inside the TV screen (official 直播 glyph)
-                            for bx in [8.1f32, 10.0, 11.9] {
-                                let hh = if (bx - 10.0).abs() < 0.2 { 5.4 } else { 3.8 };
-                                let _ = self.ctx.DrawLine(
-                                    d2dc::D2D_POINT_2F { x: ix + bx, y: iy + 14.6 },
-                                    d2dc::D2D_POINT_2F { x: ix + bx, y: iy + 14.6 - hh },
-                                    col, 1.45, &stroke,
-                                );
-                            }
+                    match e.icon {
+                        NavIcon::Crown => self.icon(&self.icons.nav_crown, ix, iy, 20.0, &col, 1.6),
+                        NavIcon::Compass => self.icon(&self.icons.nav_compass, ix, iy, 20.0, &col, 1.6),
+                        NavIcon::Group => self.icon(&self.icons.nav_group, ix, iy, 20.0, &col, 1.6),
+                        NavIcon::User => self.icon(&self.icons.nav_user, ix, iy, 20.0, &col, 1.6),
+                        NavIcon::Tv => self.icon(&self.icons.nav_tv, ix, iy, 20.0, &col, 1.6),
+                    }
+                    if e.id == 3 {
+                        // 1.0.12: followed account currently live -> red-ringed avatar at nav right edge
+                        if let Some(lv) = model.follow_live.first() {
+                            let acx = x + w - 23.0;
+                            let acy = y + h * 0.5;
+                            let ring = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
+                            self.fill_circle(acx, acy, 14.0, &ring);
+                            self.fill_circle(acx, acy, 11.5, &self.pal.bg0);
+                            self.draw_avatar(&lv.avatar, &lv.nickname, acx, acy, 10.5);
                         }
                     }
-                    let wt = if selected { 600 } else { 400 };
-                    self.text(NAV_ITEMS[i], 15.0, wt, 0, 1, false, x + 46.0, y, w - 50.0, h, col);
-                    if i == 1 && model.nav_hover == Some(1) {
+                    // 选中态用 500 常规体（不再用 600 粗体），黑字在白底上的灰阶抗锯齿更干净。
+                    let wt = if model.nav_sel == e.id { 500 } else { 400 };
+                    let tx = pr.0 + ox + 42.0;
+                    let tw = (x + w - tx - 6.0).max(20.0);
+                    self.text(e.label, 16.0, wt, 0, 1, false, tx, y, tw, h, &col);
+                    if e.id == 1 && model.nav_hover == Some(1) {
                         // Refresh glyph only appears while hovering the recommend entry
                         // (normal/selected state shows just the 推荐 label).
                         let rx = x + w - 20.0;
@@ -11784,6 +12004,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         let sweep = std::f32::consts::TAU * 0.78;
                         let start = rot - 0.55;
                         let nst: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
+                        let rcol = solid(&self.ctx, 0.78, 0.78, 0.82, 0.95);
                         let mut prevp: Option<d2dc::D2D_POINT_2F> = None;
                         let segs = 20;
                         for k in 0..=segs {
@@ -11791,7 +12012,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                             let a = start + sweep * t;
                             let p = d2dc::D2D_POINT_2F { x: rx + a.cos() * r, y: ry + a.sin() * r };
                             if let Some(pp) = prevp {
-                                let _ = self.ctx.DrawLine(pp, p, col, 1.5, &nst);
+                                let _ = self.ctx.DrawLine(pp, p, &rcol, 1.5, &nst);
                             }
                             prevp = Some(p);
                         }
@@ -11802,16 +12023,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         let nx = a_end.cos();
                         let ny = a_end.sin();
                         let tip = d2dc::D2D_POINT_2F { x: pe.x + tx * 3.0, y: pe.y + ty * 3.0 };
-                        let _ = self.ctx.DrawLine(tip, d2dc::D2D_POINT_2F { x: pe.x + nx * 3.0, y: pe.y + ny * 3.0 }, col, 1.5, &nst);
-                        let _ = self.ctx.DrawLine(tip, d2dc::D2D_POINT_2F { x: pe.x - nx * 3.0, y: pe.y - ny * 3.0 }, col, 1.5, &nst);
+                        let _ = self.ctx.DrawLine(tip, d2dc::D2D_POINT_2F { x: pe.x + nx * 3.0, y: pe.y + ny * 3.0 }, &rcol, 1.5, &nst);
+                        let _ = self.ctx.DrawLine(tip, d2dc::D2D_POINT_2F { x: pe.x - nx * 3.0, y: pe.y - ny * 3.0 }, &rcol, 1.5, &nst);
                     }
                 }
-                // Official dividers: after AI抖音 and between 我的 / 直播.
-                if !drawer_mode {
-                    for dy_line in nav_divider_ys() {
-                        self.fill_r(22.0 + ox, dy_line, NAV_W - 44.0, 1.0, &self.pal.hairline);
-                    }
-                }
+                // 五项等距、无分隔线（原「朋友」与隐藏的 AI 槽位均不再绘制）。
                 // Bottom-left settings/help glyphs (old nav layout only).
                 if !drawer_mode {
                     let (gx0, gy, gw, gh) = settings_icon_rect(ch);
@@ -12264,12 +12480,25 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     pub fn anim_active(&self) -> bool {
         self.anims.is_animating(AnimKey::Hover)
             || (self.anims.value(AnimKey::Hover) - self.hov_drawn_t).abs() > 0.0005
+            || self.nav_pill.borrow().active
+    }
+
+    /// 左导航白条动效是否仍在跑（静态层重建判据：nav 绘制在静态 overlay 上）。
+    pub fn nav_static_anim_active(&self) -> bool {
+        self.nav_pill.borrow().active
     }
 
     /// 悬停高亮补间最早到期前还需等待的时长；None 表示当前没有在跑的补间。
     /// 主循环空闲/暂停等待时用它收紧唤醒时刻，避免睡过头拖慢淡出收尾。
     pub fn anim_wait(&self) -> Option<std::time::Duration> {
-        self.anims.next_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()))
+        let hover = self.anims.next_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
+        let nav = self.nav_pill.borrow().remaining(std::time::Instant::now());
+        match (hover, nav) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        }
     }
 
     fn hit_under(&self, model: &UiModel, cw: f32, ch: f32, mx: f32, my: f32) -> UiHit {
@@ -12525,7 +12754,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             logged_in: model.logged_in,
             mouse: model.mouse,
         });
-        let r = table.hover_of(self.hov_hit);
+        // 左导航悬停高亮已由 draw_nav_list 按内容宽度绘制（通栏 hover 盒会露出白条右侧一截）。
+        let r = if matches!(self.hov_hit, UiHit::Nav(_)) { None } else { table.hover_of(self.hov_hit) };
         if let Some((x, y, w, h, rad)) = r {
             let close = self.hov_hit == UiHit::WinClose;
             let a = if close { 0.35 } else { 0.16 } * t;
@@ -17411,6 +17641,12 @@ if model.splash {
 
         // ---- 1.0.34 immersive official top chrome (back arrow + outlined search + 消息 pill)
         if !full && model.immersive {
+            // 消息/通知抽屉展开时舞台右移让位；右上角让出的顶栏区域补底色，
+            // 避免沉浸页无整宽顶栏时残留上一帧的右上角图标。
+            let dock = side_dock();
+            if dock > 0.0 {
+                self.fill_r(cw - dock, 0.0, dock, TOP_H, &self.pal.bg0);
+            }
             let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
             if !model.nav_drawer_open {
                 // back chevron
