@@ -330,10 +330,23 @@ pub fn init() -> &'static State {
                             }
                         };
                         let is_large = job.key.starts_with("L:");
-                        let path = if is_large { cache_path_large(&wdir, &job.url) } else { cache_path(&wdir, &job.url) };
+                        let is_comment = job.key.starts_with("C:");
+                        let path = if is_large {
+                            cache_path_large(&wdir, &job.url)
+                        } else if is_comment {
+                            cache_path_comment(&wdir, &job.url)
+                        } else {
+                            cache_path(&wdir, &job.url)
+                        };
                         let mut ok = path.exists();
                         if !ok {
-                            let max_side = if is_large { LARGE_MAX_SIDE } else { DECODE_MAX_SIDE };
+                            let max_side = if is_large {
+                                LARGE_MAX_SIDE
+                            } else if is_comment {
+                                COMMENT_MAX_SIDE
+                            } else {
+                                DECODE_MAX_SIDE
+                            };
                             let max_bytes = if is_large { 12 * 1024 * 1024 } else { 3 * 1024 * 1024 };
                             match fetch_decode(&agent, &job.url, max_side, max_bytes) {
                                 Ok((w, h, px)) => {
@@ -463,6 +476,37 @@ pub fn request_large(url: &str) -> Option<PathBuf> {
         return None;
     }
     let key = format!("L:{}", url);
+    if in_fail_cooldown(&st, &key) {
+        return None;
+    }
+    let should = {
+        let mut p = st.pending.lock().unwrap();
+        p.insert(key.clone())
+    };
+    if should {
+        let _ = st.tx.send(ImgJob { url: url.to_string(), key });
+    }
+    None
+}
+
+/// 评论区图片缩略图（最长边 420 解码，单独缓存 `C<fnv>.bgra`）：只服务评论区小图展示，
+/// 不占用头像/封面缓存键，也不把 591px 的中图整张常驻内存。
+/// 命中返回缓存路径；未命中则后台下载解码并返回 None（调用方先画加载占位）。
+pub fn request_comment(url: &str) -> Option<PathBuf> {
+    let canon = normalize_img_url(url);
+    let url = canon.as_str();
+    if url.is_empty() {
+        return None;
+    }
+    let st = init();
+    let path = cache_path_comment(&st.dir, url);
+    if path.exists() {
+        return Some(path);
+    }
+    if !is_allowed_host(url) {
+        return None;
+    }
+    let key = format!("C:{}", url);
     if in_fail_cooldown(&st, &key) {
         return None;
     }
@@ -682,6 +726,14 @@ fn cache_path(dir: &PathBuf, url: &str) -> PathBuf {
 /// 图文大图缓存文件（`L` 前缀 + 不同哈希，和封面缓存互不覆盖）。
 fn cache_path_large(dir: &PathBuf, url: &str) -> PathBuf {
     dir.join(format!("L{}.bgra", fnv(&format!("v2:{}", url))))
+}
+
+/// 评论图片缩略图缓存上限：列表最大显示约 134 逻辑像素、ui_scale ≤ 1.0，420 足够清晰。
+const COMMENT_MAX_SIDE: u32 = 420;
+
+/// 评论图片缩略图缓存文件（`C` 前缀，与头像/封面/图文大图缓存互不覆盖）。
+fn cache_path_comment(dir: &PathBuf, url: &str) -> PathBuf {
+    dir.join(format!("C{}.bgra", fnv(&format!("v2:{}", url))))
 }
 
 unsafe fn wic_decode_file_impl(path: &std::path::Path, maxd: u32) -> Result<(u32, u32, Vec<u8>), String> {

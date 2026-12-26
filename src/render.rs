@@ -212,11 +212,20 @@ static MINI_MODE: AtomicBool = AtomicBool::new(false);
 static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
 // 1.0.70: 评论区左缘可左右拉伸时的水平调整光标（优先级高于 hand）。
 static CURSOR_RESIZE_WE: AtomicBool = AtomicBool::new(false);
+// 评论区图片评论缩略图悬停：放大镜光标（系统无标准放大镜光标，运行时位图合成）。
+static CURSOR_ZOOM: AtomicBool = AtomicBool::new(false);
+static ZOOM_CURSOR: std::sync::OnceLock<isize> = std::sync::OnceLock::new();
 
 fn apply_cursor() {
     unsafe {
         let id = if CURSOR_RESIZE_WE.load(Ordering::Acquire) {
             IDC_SIZEWE
+        } else if CURSOR_ZOOM.load(Ordering::Acquire) {
+            if let Some(hc) = zoom_cursor_handle() {
+                let _ = SetCursor(hc);
+                return;
+            }
+            IDC_ARROW
         } else if CURSOR_HAND.load(Ordering::Acquire) {
             IDC_HAND
         } else {
@@ -225,6 +234,147 @@ fn apply_cursor() {
         if let Ok(hc) = LoadCursorW(None, id) {
             let _ = SetCursor(hc);
         }
+    }
+}
+
+fn zoom_cursor_handle() -> Option<HCURSOR> {
+    let raw = *ZOOM_CURSOR.get_or_init(|| unsafe { build_zoom_cursor().unwrap_or(0) });
+    if raw == 0 {
+        None
+    } else {
+        Some(HCURSOR(raw as *mut c_void))
+    }
+}
+
+/// 运行时合成 32x32 放大镜光标（白色镜片圆环 + 加号 + 斜柄，深色外轮廓保证深浅背景都可辨认）。
+unsafe fn build_zoom_cursor() -> Option<isize> {
+    use windows::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+        DIB_RGB_COLORS,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{CreateIconIndirect, ICONINFO};
+    const N: usize = 32;
+    const SS: usize = 4;
+
+    // 单个采样点：返回在该坐标处最上层可见颜色的 (r, g, b, a)。
+    fn sample(x: f32, y: f32) -> (f32, f32, f32, f32) {
+        let r = ((x - 13.0) * (x - 13.0) + (y - 13.0) * (y - 13.0)).sqrt();
+        // 斜柄：P1->P2 线段距离
+        let (p1x, p1y, p2x, p2y) = (19.8f32, 19.8f32, 28.2f32, 28.2f32);
+        let (vx, vy) = (p2x - p1x, p2y - p1y);
+        let t = (((x - p1x) * vx + (y - p1y) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+        let hd = ((x - (p1x + t * vx)).powi(2) + (y - (p1y + t * vy)).powi(2)).sqrt();
+        let plus = (x >= 9.2 && x <= 16.8 && y >= 12.05 && y <= 13.95)
+            || (y >= 9.2 && y <= 16.8 && x >= 12.05 && x <= 13.95);
+        let plus_outer = (x >= 8.3 && x <= 17.7 && y >= 11.15 && y <= 14.85)
+            || (y >= 8.3 && y <= 17.7 && x >= 11.15 && x <= 14.85);
+        const EDGE: (f32, f32, f32, f32) = (0.10, 0.10, 0.12, 0.96);
+        const WHITE: (f32, f32, f32, f32) = (1.0, 1.0, 1.0, 1.0);
+        if hd <= 3.3 {
+            return if hd <= 2.15 { WHITE } else { EDGE };
+        }
+        if (5.9..=9.9).contains(&r) {
+            return if (7.0..=9.05).contains(&r) { WHITE } else { EDGE };
+        }
+        if plus_outer {
+            return if plus { WHITE } else { EDGE };
+        }
+        if r < 5.9 {
+            // 镜片内部：极淡的白，透出下方内容
+            return (1.0, 1.0, 1.0, 0.18);
+        }
+        (0.0, 0.0, 0.0, 0.0)
+    }
+
+    let mut bgra = vec![0u8; N * N * 4];
+    for py in 0..N {
+        for px in 0..N {
+            let (mut ar, mut ag, mut ab, mut aa) = (0f32, 0f32, 0f32, 0f32);
+            for sy in 0..SS {
+                for sx in 0..SS {
+                    let fx = px as f32 + (sx as f32 + 0.5) / SS as f32;
+                    let fy = py as f32 + (sy as f32 + 0.5) / SS as f32;
+                    let (r, g, b, a) = sample(fx, fy);
+                    // 预乘后累加
+                    ar += r * a;
+                    ag += g * a;
+                    ab += b * a;
+                    aa += a;
+                }
+            }
+            let n = (SS * SS) as f32;
+            let a = (aa / n).clamp(0.0, 1.0);
+            let (r, g, b) = if a > 0.0001 {
+                ((ar / n / a).clamp(0.0, 1.0), (ag / n / a).clamp(0.0, 1.0), (ab / n / a).clamp(0.0, 1.0))
+            } else {
+                (0.0, 0.0, 0.0)
+            };
+            let o = (py * N + px) * 4;
+            bgra[o] = (b * 255.0).round() as u8;
+            bgra[o + 1] = (g * 255.0).round() as u8;
+            bgra[o + 2] = (r * 255.0).round() as u8;
+            bgra[o + 3] = (a * 255.0).round() as u8;
+        }
+    }
+
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: N as i32,
+            biHeight: -(N as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut c_void = std::ptr::null_mut();
+    let color = match CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::logln!("[ui] zoom cursor dib err={:?}", e.code());
+            return None;
+        }
+    };
+    if bits.is_null() {
+        crate::logln!("[ui] zoom cursor dib bits=null");
+        let _ = DeleteObject(color);
+        return None;
+    }
+    std::ptr::copy_nonoverlapping(bgra.as_ptr(), bits as *mut u8, bgra.len());
+    // WORD 对齐的 32x32 1bpp 掩码位图（每行 4 字节，共 128 字节）。
+    let mask_buf = [0u16; 64];
+    let mask = CreateBitmap(N as i32, N as i32, 1, 1, Some(mask_buf.as_ptr() as *const c_void));
+    if mask.0.is_null() {
+        crate::logln!("[ui] zoom cursor mask=null");
+        let _ = DeleteObject(color);
+        return None;
+    }
+    let ii = ICONINFO {
+        fIcon: false.into(),
+        xHotspot: 13,
+        yHotspot: 13,
+        hbmMask: mask,
+        hbmColor: color,
+    };
+    let hc = match CreateIconIndirect(&ii) {
+        Ok(h) => Some(h),
+        Err(e) => {
+            crate::logln!("[ui] zoom cursor icon err={:?}", e.code());
+            None
+        }
+    };
+    let _ = DeleteObject(mask);
+    let _ = DeleteObject(color);
+    hc.map(|h| h.0 as isize)
+}
+
+/// Switch the window cursor to the magnifier (comment image thumbnails).
+pub fn set_zoom_cursor(on: bool) {
+    if CURSOR_ZOOM.swap(on, Ordering::AcqRel) != on {
+        crate::logln!("[ui] cursor zoom={}", on);
+        apply_cursor();
     }
 }
 

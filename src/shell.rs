@@ -332,6 +332,8 @@ pub enum FeedCmd {
     ImHistory { conv_id: String, conv_type: i32, short_id: i64, direction: i32, anchor: i64, limit: i32, my_uid: i64, reply: Sender<Result<feed::ImHistoryPage, String>> },
     ImMembers { conv_id: String, conv_type: i32, short_id: i64, limit: i32, my_uid: i64, reply: Sender<Result<Vec<feed::ImMember>, String>> },
     ImSendText { conv_id: String, conv_type: i32, short_id: i64, ticket: String, text: String, my_uid: i64, reply: Sender<Result<feed::ImMsg, String>> },
+    /// 只读查询单聊对方已读游标（cmd=2000）：Some(idx) 已知，None 表示没有对方游标（AI 会话等）。
+    ImReadIndex { conv_id: String, conv_type: i32, short_id: i64, my_uid: i64, reply: Sender<Result<Option<i64>, String>> },
     FetchImEmojis { reply: Sender<Result<Vec<feed::ImEmoji>, String>> },
     FetchUnread { reply: Sender<Result<u32, String>> },
     RefreshAweme { aweme_id: String, reply: Sender<Result<Option<Value>, String>> },
@@ -644,6 +646,21 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                             let s = st.as_mut().unwrap();
                             s.set_im_net_tx(im_net_tx_worker.clone());
                             s.send_text(&conv_id, conv_type, short_id, &ticket, &text, my_uid)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::ImReadIndex { conv_id, conv_type, short_id, my_uid, reply } => {
+                        let r: Result<Option<i64>, String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() { s.set_login_cookie(login_cookie.clone()); }
+                                if !login_uid.trim().is_empty() { s.set_login_uid(login_uid.clone()); }
+                                st = Some(s);
+                            }
+                            let my_uid = login_uid.trim().parse::<i64>().unwrap_or(my_uid);
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx_worker.clone());
+                            s.fetch_read_index(&conv_id, conv_type, short_id, my_uid)
                         })();
                         let _ = reply.send(r);
                     }
@@ -4917,6 +4934,8 @@ enum Overlay {
     CommentSortMenu,
     CommentEmoji,
     CommentMention,
+    /// 评论图片大图预览（点击他人图片评论的缩略图后打开）。
+    CommentImageView,
 }
 
 struct Shell {
@@ -5037,6 +5056,15 @@ struct Shell {
     /// 表情面板滚轮平滑目标（`im_emoji_scroll` 每帧向它指数逼近，收敛即停）。
     im_emoji_scroll_target: f32,
     im_emojis_rx: Option<Receiver<Result<Vec<feed::ImEmoji>, String>>>,
+    /// 官方表情列表磁盘缓存的写入时间（0=无缓存）；超过 7 天会在后台静默刷新。
+    im_emojis_cache_ts: u64,
+    /// 单聊对方已读游标（消息 idx 同刻度）；None = 未知（不显示回执，避免把未读误标为已读）。
+    im_peer_read_idx: Option<i64>,
+    im_read_rx: Option<(String, Receiver<Result<Option<i64>, String>>)>,
+    im_read_poll_at: Option<Instant>,
+    /// 发送成功后的静默历史刷新（拿回服务器分配的 idx），到点后触发。
+    im_silent_at: Option<Instant>,
+    im_silent_rx: Option<(String, Receiver<Result<feed::ImHistoryPage, String>>)>,
     unread_notices: u32,
     unread_rx: Option<Receiver<Result<u32, String>>>,
     last_unread_at: Option<Instant>,
@@ -5342,6 +5370,8 @@ struct Shell {
     comment_sel_hold_at: Option<Instant>,
     comment_sel_hold_origin: Option<(f32, f32)>,
     comment_sel_menu: Option<(f32, f32)>,
+    /// 评论区图片大图预览（点击图片评论缩略图后打开，点击任意处 / Esc 关闭）。
+    comment_image_view: Option<ui::CommentImageView>,
     comment_search_kw: String,
     comment_kw_rx: Option<(String, Receiver<Result<Vec<String>, String>>)>,
     comment_kw_for: Option<String>,
@@ -9682,6 +9712,7 @@ fn request_feed_more(&mut self, force: bool) {
             return;
         }
         self.clear_comment_selection();
+        self.close_comment_image_view();
         self.comments_for = Some(aweme_id.to_string());
         self.comments_req += 1;
         self.comments.clear();
@@ -12247,6 +12278,10 @@ fn request_feed_more(&mut self, force: bool) {
 
     /// Esc 统一出口：从栈顶弹出最近打开的轻量浮层并执行它的关闭副作用；返回 true 表示已消费本次 Esc。
     fn dismiss_top_overlay(&mut self) -> bool {
+        // 评论图片预览可能因关面板/切视频被提前清掉，栈里残留项在这里懒清理，避免白吞一次 Esc。
+        if self.comment_image_view.is_none() {
+            self.overlays.retain(|x| *x != Overlay::CommentImageView);
+        }
         let Some(o) = self.top_overlay() else {
             return false;
         };
@@ -12264,12 +12299,47 @@ fn request_feed_more(&mut self, force: bool) {
                 self.ui_dirty = true;
                 self.log_ctl("\"ev\":\"report_close\"");
             }
+            Overlay::CommentImageView => {
+                self.close_overlay(o);
+                self.comment_image_view = None;
+                self.ui_dirty = true;
+                self.log_ctl("\"ev\":\"comment_image_view\",\"open\":false");
+            }
             other => {
                 self.close_overlay(other);
                 self.ui_dirty = true;
             }
         }
         true
+    }
+
+    /// 关闭评论图片大图预览（幂等）。
+    fn close_comment_image_view(&mut self) {
+        self.close_overlay(Overlay::CommentImageView);
+        if self.comment_image_view.take().is_some() {
+            self.ui_dirty = true;
+            self.log_ctl("\"ev\":\"comment_image_view\",\"open\":false");
+        }
+    }
+
+    /// 打开评论图片大图预览（主楼 / 楼中楼）。只记录展示所需的 URL 与宽高，不写日志 URL。
+    fn open_comment_image_view(&mut self, idx: usize, reply: Option<usize>, bi: usize) {
+        let img = match reply {
+            Some(ri) => self.comments.get(idx).and_then(|c| c.replies.get(ri)).and_then(|r| r.images.get(bi)),
+            None => self.comments.get(idx).and_then(|c| c.images.get(bi)),
+        }
+        .cloned();
+        let Some(img) = img else { return };
+        self.clear_comment_selection();
+        self.comment_image_view = Some(ui::CommentImageView {
+            url: img.origin.clone(),
+            thumb: img.thumb.clone(),
+            width: img.width,
+            height: img.height,
+        });
+        self.push_overlay(Overlay::CommentImageView);
+        self.ui_dirty = true;
+        self.log_ctl("\"ev\":\"comment_image_view\",\"open\":true");
     }
 
     /// 同步 IMM 组字状态、焦点归属与 caret 闪烁相位；返回 (当前聚焦输入框, 组字内联输入框, caret_on)。
@@ -12774,6 +12844,10 @@ fn request_feed_more(&mut self, force: bool) {
         self.collected.clear();
         self.notices.clear();
         self.chats.clear();
+        // 私信会话/聊天记录/用户资料缓存属于登录账号数据，退出即删（表情列表是公开数据，保留）。
+        for f in ["im_chats_cache.json", "im_hist_cache.json", "im_users_cache.json"] {
+            let _ = std::fs::remove_file(self.opts.state_dir.join(f));
+        }
         self.im_leave_chat();
         self.im_search.clear();
         self.notices_rx = None;
@@ -15247,6 +15321,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             emoji_loading: self.im_emoji_loading,
             emoji_error: self.im_emoji_error.as_deref(),
             emoji_scroll: self.im_emoji_scroll,
+            peer_read_idx: self.im_peer_read_idx,
         }
     }
 
@@ -15269,9 +15344,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.im_next_cursor = 0;
         self.im_emoji_open = false;
         self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
+        self.im_peer_read_idx = None;
+        self.im_read_rx = None;
+        self.im_read_poll_at = None;
+        self.im_silent_at = None;
+        self.im_silent_rx = None;
         self.ui_dirty = true;
     }
 
+    /// 打开会话：先同步展示本地缓存的上次聊天记录（如有）实现秒开，同时后台拉最新一页；
+    /// 单聊并行查询对方已读游标（只读），查不到时不显示回执。
     fn open_im_chat(&mut self, idx: usize) {
         let Some(c) = self.chats.get(idx).cloned() else { return; };
         self.im_cur = Some(c.clone());
@@ -15300,12 +15382,78 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.im_more_rx = None;
         self.im_members_rx = None;
         self.im_send_rx = None;
+        self.im_peer_read_idx = None;
+        self.im_read_rx = None;
+        self.im_read_poll_at = None;
+        self.im_silent_at = None;
+        self.im_silent_rx = None;
+        let uid = self.login_ui.user_uid.clone();
+        if !uid.is_empty() {
+            if let Some(page) = feed::load_im_history_cache(&self.opts.state_dir, &uid, &c.id) {
+                if !page.msgs.is_empty() {
+                    self.im_msgs = page.msgs;
+                    self.im_has_more = page.has_more;
+                    self.im_next_cursor = page.next_cursor;
+                    crate::logln!("[im] history cache hit count={}", self.im_msgs.len());
+                }
+            }
+        }
         self.request_im_history(&c, 3, 0, true);
+        if c.conv_type == 1 {
+            self.request_im_read_index(&c);
+        }
         if c.conv_type == 2 {
             self.request_im_members(&c);
         }
+        // 表情列表尚未载入或缓存过期：后台补拉（排在历史请求之后，不挡聊天首屏）。
+        if (!self.im_emojis.is_empty() && now_unix_s().saturating_sub(self.im_emojis_cache_ts) > 7 * 24 * 3600)
+            || self.im_emojis.is_empty()
+        {
+            if !self.im_emoji_loading {
+                self.request_im_emojis();
+            }
+        }
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"im_open\",\"ct\":{}", c.conv_type));
+    }
+
+    /// 查询单聊对方已读游标（只读接口，不改服务器状态）。
+    fn request_im_read_index(&mut self, c: &feed::ChatEntry) {
+        if c.conv_type != 1 || self.im_read_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cmd = FeedCmd::ImReadIndex {
+            conv_id: c.id.clone(),
+            conv_type: c.conv_type,
+            short_id: c.short_id,
+            my_uid: 0,
+            reply: tx,
+        };
+        if self.cmd_tx.send(cmd).is_ok() {
+            self.im_read_rx = Some((c.id.clone(), rx));
+        }
+    }
+
+    /// 发送成功后的静默历史刷新：取回服务器分配的 idx，用于已读回执比较（不显示加载态、不重置输入）。
+    fn request_im_history_silent(&mut self, c: &feed::ChatEntry) {
+        if self.im_silent_rx.is_some() || self.im_history_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let cmd = FeedCmd::ImHistory {
+            conv_id: c.id.clone(),
+            conv_type: c.conv_type,
+            short_id: c.short_id,
+            direction: 3,
+            anchor: 0,
+            limit: 20,
+            my_uid: 0,
+            reply: tx,
+        };
+        if self.cmd_tx.send(cmd).is_ok() {
+            self.im_silent_rx = Some((c.id.clone(), rx));
+        }
     }
 
     fn request_im_history(&mut self, c: &feed::ChatEntry, direction: i32, anchor: i64, fresh: bool) {
@@ -15420,7 +15568,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.im_loading = false;
                         self.im_error = None;
                         self.im_scroll = 0.0; self.im_scroll_target = 0.0;
+                        self.im_img_tick = Some(Instant::now());
                         self.ui_dirty = true;
+                        self.persist_im_history_cache(&cid);
                         crate::logln!("[im] history loaded count={} has_more={}", self.im_msgs.len(), self.im_has_more);
                         self.log_ctl(&format!("\"ev\":\"im_history\",\"ok\":true,\"count\":{}", self.im_msgs.len()));
                     }
@@ -15429,10 +15579,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     let same = self.im_cur.as_ref().map(|c| c.id == cid).unwrap_or(false);
                     if same {
                         self.im_loading = false;
-                        let t: String = e.chars().take(120).collect();
-                        crate::logln!("[im] history failed: {}", t);
-                        self.log_ctl("\"ev\":\"im_history\",\"ok\":false");
-                        self.im_error = Some(e);
+                        // 有本地缓存兜底时不把错误盖在已有消息上，仅记录日志。
+                        if self.im_msgs.is_empty() {
+                            let t: String = e.chars().take(120).collect();
+                            crate::logln!("[im] history failed: {}", t);
+                            self.log_ctl("\"ev\":\"im_history\",\"ok\":false");
+                            self.im_error = Some(e);
+                        } else {
+                            crate::logln!("[im] history refresh failed (cached shown): {}", e.chars().take(80).collect::<String>());
+                        }
                         self.ui_dirty = true;
                     }
                 }
@@ -15459,6 +15614,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.im_next_cursor = page.next_cursor;
                         self.im_loading_more = false;
                         self.ui_dirty = true;
+                        self.persist_im_history_cache(&cid);
                         crate::logln!("[im] older loaded total={} has_more={}", self.im_msgs.len(), self.im_has_more);
                     }
                 }
@@ -15519,6 +15675,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.im_scroll = 0.0; self.im_scroll_target = 0.0;
                         self.im_emoji_open = false;
                         self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
+                        // 新发出的消息只可能是未读：稍后静默刷新一次历史拿回服务器 idx 与已读游标。
+                        self.im_silent_at = Some(Instant::now());
+                        self.persist_im_chats_cache();
+                        self.persist_im_history_cache(&cid);
                         self.ui_dirty = true;
                         crate::logln!("[im] send ok total={}", self.im_msgs.len());
                         self.log_ctl("\"ev\":\"im_send\",\"ok\":true");
@@ -15548,6 +15708,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.im_emoji_error = None;
                     self.im_emoji_scroll = 0.0; self.im_emoji_scroll_target = 0.0;
                     self.im_emojis = list;
+                    self.im_emojis_cache_ts = now_unix_s();
+                    feed::save_im_emojis_cache(&self.opts.state_dir, &self.im_emojis);
                     self.im_img_tick = Some(Instant::now());
                     self.ui_dirty = true;
                     crate::logln!("[im] emojis loaded count={}", self.im_emojis.len());
@@ -15556,7 +15718,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.im_emoji_loading = false;
                     let t: String = e.chars().take(100).collect();
                     crate::logln!("[im] emojis failed: {}", t);
-                    self.im_emoji_error = Some(t);
+                    // 有磁盘缓存时保留可用列表，不把面板切成错误态。
+                    if self.im_emojis.is_empty() {
+                        self.im_emoji_error = Some(t);
+                    }
                     self.ui_dirty = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -15564,11 +15729,76 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.im_emoji_loading = false;
-                    self.im_emoji_error = Some("后台线程已停止".into());
+                    if self.im_emojis.is_empty() {
+                        self.im_emoji_error = Some("后台线程已停止".into());
+                    }
                     self.ui_dirty = true;
                 }
             }
         }
+        if let Some((cid, rx)) = self.im_read_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(v)) => {
+                    let same = self.im_cur.as_ref().map(|c| c.id == cid).unwrap_or(false) && self.im_view == 1;
+                    if same {
+                        self.im_peer_read_idx = v;
+                        self.ui_dirty = true;
+                        crate::logln!("[im] read_index updated known={}", v.is_some());
+                    }
+                }
+                Ok(Err(e)) => {
+                    // 查询失败保持 None：宁可暂不显示回执，也不把未读误标成已读。
+                    crate::logln!("[im] read_index failed: {}", e.chars().take(80).collect::<String>());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.im_read_rx = Some((cid, rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some((cid, rx)) = self.im_silent_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(page)) => {
+                    let same = self.im_cur.as_ref().map(|c| c.id == cid).unwrap_or(false) && self.im_view == 1;
+                    if same && self.im_scroll <= 0.5 && !self.im_loading && !self.im_loading_more && page.msgs.len() >= self.im_msgs.len().min(20) {
+                        self.im_msgs = page.msgs;
+                        self.im_has_more = page.has_more;
+                        self.im_next_cursor = page.next_cursor;
+                        self.im_img_tick = Some(Instant::now());
+                        self.persist_im_history_cache(&cid);
+                        self.ui_dirty = true;
+                        crate::logln!("[im] silent refresh count={}", self.im_msgs.len());
+                    }
+                }
+                Ok(Err(e)) => {
+                    crate::logln!("[im] silent refresh failed: {}", e.chars().take(60).collect::<String>());
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.im_silent_rx = Some((cid, rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+    }
+
+    fn persist_im_chats_cache(&self) {
+        let uid = self.login_ui.user_uid.clone();
+        if !uid.is_empty() && !self.chats.is_empty() {
+            feed::save_im_chats_cache(&self.opts.state_dir, &uid, &self.chats);
+        }
+    }
+
+    fn persist_im_history_cache(&self, cid: &str) {
+        let uid = self.login_ui.user_uid.clone();
+        if uid.is_empty() || cid.is_empty() || self.im_msgs.is_empty() {
+            return;
+        }
+        let page = feed::ImHistoryPage {
+            msgs: self.im_msgs.clone(),
+            next_cursor: self.im_next_cursor,
+            has_more: self.im_has_more,
+        };
+        feed::save_im_history_cache(&self.opts.state_dir, &uid, cid, &page);
     }
 
     fn im_net_page_busy(&self) -> bool {
@@ -15699,12 +15929,38 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.panel_error = Some("后台线程已停止".into());
             }
         } else if panel == ui::PANEL_MESSAGES {
+            // 秒开：先用上次落盘的会话列表铺底（同账号才命中），同时照常后台拉最新列表覆盖。
+            let uid = self.login_ui.user_uid.clone();
+            let mut showed_cache = false;
+            if self.chats.is_empty() && !uid.is_empty() {
+                if let Some(cached) = feed::load_im_chats_cache(&self.opts.state_dir, &uid) {
+                    if !cached.is_empty() {
+                        self.chats = cached;
+                        self.panel_loading = false;
+                        showed_cache = true;
+                        crate::logln!("[panel] chats cache hit count={}", self.chats.len());
+                    }
+                }
+            }
+            // 顺带后台预热官方表情列表（缺失或超过 7 天时），打开聊天/表情面板即刻可用。
+            if (self.im_emojis.is_empty()
+                || now_unix_s().saturating_sub(self.im_emojis_cache_ts) > 7 * 24 * 3600)
+                && !self.im_emoji_loading
+            {
+                self.request_im_emojis();
+            }
             let (tx, rx) = mpsc::channel();
             if self.cmd_tx.send(FeedCmd::FetchChats { reply: tx }).is_ok() {
                 self.chats_rx = Some(rx);
+                if showed_cache {
+                    // 已有内容可看，不再进入「正在同步」空态；结果回来直接替换。
+                    self.panel_loading = false;
+                }
             } else {
                 self.panel_loading = false;
-                self.panel_error = Some("后台线程已停止".into());
+                if self.chats.is_empty() {
+                    self.panel_error = Some("后台线程已停止".into());
+                }
             }
         }
         self.ui_dirty = true;
@@ -15746,6 +16002,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.chats = list;
                     self.panel_loading = false;
                     self.panel_error = None;
+                    self.persist_im_chats_cache();
                     self.ui_dirty = true;
                     crate::logln!("[panel] chats loaded count={}", self.chats.len());
                     self.log_ctl(&format!("\"ev\":\"chats\",\"ok\":true,\"count\":{}", self.chats.len()));
@@ -15755,7 +16012,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     let t: String = e.chars().take(120).collect();
                     crate::logln!("[panel] chats failed: {}", t);
                     self.log_ctl("\"ev\":\"chats\",\"ok\":false");
-                    self.panel_error = Some(e);
+                    if self.chats.is_empty() {
+                        self.panel_error = Some(e);
+                    }
                     self.ui_dirty = true;
                 }
                 Err(mpsc::TryRecvError::Empty) => {
@@ -15763,7 +16022,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.panel_loading = false;
-                    self.panel_error = Some("后台线程已停止".into());
+                    if self.chats.is_empty() {
+                        self.panel_error = Some("后台线程已停止".into());
+                    }
                     self.ui_dirty = true;
                 }
             }
@@ -16311,6 +16572,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     fn toggle_comments_action(&mut self, via: &str) {
         self.clear_comment_selection();
+        self.close_comment_image_view();
         if self.comments_open {
             self.comments_open = false;
             self.comment_anim.set_target(0.0);
@@ -16374,6 +16636,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         // 复用右侧评论面板容器，切到「TA的作品」页签展示作者主页；
         // 不触发评论拉取，也不改变关注状态（关注只由下方红色 + 徽标负责）。
         self.clear_comment_selection();
+        self.close_comment_image_view();
         self.comments_open = true;
         self.side_panel = ui::PANEL_NONE;
         self.comment_tab = 1;
@@ -16397,6 +16660,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.clear_comment_selection();
+        self.close_comment_image_view();
         self.comments_open = true;
         self.side_panel = ui::PANEL_NONE;
         self.comment_tab = 1;
@@ -16580,6 +16844,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 同时恢复进入作者主页前的主推荐队列与视频。
     unsafe fn close_author_profile(&mut self, via: &str) {
         self.clear_comment_selection();
+        self.close_comment_image_view();
         self.author_collection_open = false;
         if self.author_detail_home.is_some() {
             self.browse_detail = false;
@@ -21681,6 +21946,13 @@ unsafe fn submit_search(&mut self) {
                 }
                 continue;
             }
+            // 评论图片大图预览为模态层：Esc 关预览，其余快捷键一律吞掉，不作用于底层界面。
+            if self.comment_image_view.is_some() {
+                if k == render::VK_ESCAPE {
+                    self.close_comment_image_view();
+                }
+                continue;
+            }
             // 焦点吞键总闸：只要有输入框生效，按键全部交给它处理并直接 continue，
             // 既不落入下方视频/直播间快捷键，也不依赖每个输入框自己记得清焦点。
             if let Some(field) = self.active_focus() {
@@ -22007,6 +22279,10 @@ unsafe fn submit_search(&mut self) {
                     if self.login_ui.modal || self.overlay_open(Overlay::AccountMenu) {
                         continue;
                     }
+                    // 评论图片预览打开时：滚轮不滚动底层评论列表，也不触发切视频。
+                    if self.comment_image_view.is_some() {
+                        continue;
+                    }
                     // 1.0.61：设置中心滚轮滚动内容区（下拉/确认弹窗打开时不滚动）
                     if self.settings_open && !self.stage_full() {
                         if self.upd_notes_open {
@@ -22304,6 +22580,11 @@ unsafe fn submit_search(&mut self) {
                     }
                 }
                 MouseEv::LDown(x, y) => {
+                    // 评论图片大图预览打开时：点击任意处（关闭按钮 / 遮罩 / 图片本身）都先关闭预览，不穿透到底层界面。
+                    if self.comment_image_view.is_some() {
+                        self.close_comment_image_view();
+                        continue;
+                    }
                     let now = Instant::now();
                     let fx = x as f32;
                     let fy = y as f32;
@@ -22631,6 +22912,7 @@ unsafe fn submit_search(&mut self) {
                         match h {
                             ui::CommentHit::Close => {
                                 self.clear_comment_selection();
+                                self.close_comment_image_view();
                                 self.comments_open = false;
                                 self.close_overlay(Overlay::CommentEmoji);
                                 self.close_overlay(Overlay::CommentMention);
@@ -22675,6 +22957,14 @@ unsafe fn submit_search(&mut self) {
                             }
                             ui::CommentHit::ReplyLike(pidx, sidx) => {
                                 self.do_comment_like_sub(pidx, sidx);
+                                continue;
+                            }
+                            ui::CommentHit::Photo(idx, bi) => {
+                                self.open_comment_image_view(idx, None, bi);
+                                continue;
+                            }
+                            ui::CommentHit::ReplyPhoto(idx, ri, bi) => {
+                                self.open_comment_image_view(idx, Some(ri), bi);
                                 continue;
                             }
                             ui::CommentHit::Reply(idx) => {
@@ -24485,6 +24775,9 @@ unsafe fn submit_search(&mut self) {
                 }
                 MouseEv::DblClick(x, y) => {
                     self.last_activity = Instant::now();
+                    if self.comment_image_view.is_some() {
+                        continue;
+                    }
                     if self.perf_hud_on && !self.overlay_open(Overlay::Share) && self.context_menu.is_none() {
                         let hr = self.perf_hud_rect_now(cw, ch);
                         let fx = x as f32;
@@ -24501,6 +24794,9 @@ unsafe fn submit_search(&mut self) {
                 }
                 MouseEv::RDown(x, y) => {
                     self.last_activity = Instant::now();
+                    if self.comment_image_view.is_some() {
+                        continue;
+                    }
                     if self.settings_open && !self.stage_full() {
                         continue;
                     }
@@ -26169,6 +26465,7 @@ unsafe fn submit_search(&mut self) {
                 if b > a { Some(ui::CommentSelUi { idx: s.idx, start: a, end: b }) } else { None }
             }),
             comment_sel_menu: self.comment_sel_menu,
+            comment_image_view: if self.comments_open { self.comment_image_view.clone() } else { None },
             comment_search_kw: &self.comment_search_kw,
             comment_emoji_open: self.overlay_open(Overlay::CommentEmoji),
             comment_mention_open: self.overlay_open(Overlay::CommentMention),
@@ -26282,6 +26579,7 @@ unsafe fn submit_search(&mut self) {
                 emoji_loading: self.im_emoji_loading,
                 emoji_error: self.im_emoji_error.as_deref(),
                 emoji_scroll: self.im_emoji_scroll,
+                peer_read_idx: self.im_peer_read_idx,
             },
             ime_field: model_ime_field,
             ime_comp: &self.ime_comp,
@@ -28970,7 +29268,7 @@ unsafe fn submit_search(&mut self) {
             self.poll_live_room();
             self.poll_panel_responses();
             self.poll_im_responses();
-                        if self.side_panel == ui::PANEL_MESSAGES && self.im_view == 1 && self.im_tab == 0 {
+            if self.side_panel == ui::PANEL_MESSAGES && self.im_view == 1 && self.im_tab == 0 {
                 let recent = self.im_opened_at.map(|t| t.elapsed() < Duration::from_secs(20)).unwrap_or(false)
                     || self.im_emoji_open;
                 if recent {
@@ -28978,6 +29276,33 @@ unsafe fn submit_search(&mut self) {
                     if due {
                         self.im_img_tick = Some(Instant::now());
                         self.ui_dirty = true;
+                    }
+                }
+                // 发送成功约 0.7s 后静默刷新一次当前会话：取回服务器 idx，让「未读/已读」判断有据可依。
+                if let Some(t) = self.im_silent_at {
+                    if t.elapsed() >= Duration::from_millis(700) {
+                        self.im_silent_at = None;
+                        if let Some(c) = self.im_cur.clone() {
+                            self.request_im_history_silent(&c);
+                            // 新消息几乎不可能已被读，但对方读得快时也能尽快翻成「已读」。
+                            self.im_read_poll_at = Some(Instant::now());
+                        }
+                    }
+                }
+                // 单聊已读回执轮询：最后一条自己的消息仍是「未读」时每 3 秒查一次只读游标。
+                if self.im_read_rx.is_none() {
+                    if let (Some(c), Some(peer_idx)) = (self.im_cur.clone(), self.im_peer_read_idx) {
+                        if c.conv_type == 1 {
+                            let last_self = self.im_msgs.iter().rev().find(|m| m.is_self).map(|m| m.idx);
+                            let unread = matches!(last_self, Some(mi) if mi <= 0 || mi > peer_idx);
+                            if unread {
+                                let due = self.im_read_poll_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
+                                if due && !self.im_loading && self.im_history_rx.is_none() {
+                                    self.im_read_poll_at = Some(Instant::now());
+                                    self.request_im_read_index(&c);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -30209,6 +30534,11 @@ pub fn cmd_shell(
         let (upd_tx, upd_rx) = mpsc::channel::<updater::UpdateMsg>();
         let switch_mb = OpenMailbox::new();
         let pref_mb = [OpenMailbox::new(), OpenMailbox::new()];
+        // 启动即载入官方表情列表磁盘缓存（如有）：聊天页把 `[表情名]` 渲染成表情图无需等网络。
+        let (im_emojis0, im_emojis_cache_ts0) = match feed::load_im_emojis_cache(&opts.state_dir) {
+            Some((list, age)) => (list, now_unix_s().saturating_sub(age)),
+            None => (Vec::new(), 0),
+        };
         let mut shell = Shell {
             f,
             opts,
@@ -30304,13 +30634,19 @@ pub fn cmd_shell(
             im_more_rx: None,
             im_members_rx: None,
             im_send_rx: None,
-            im_emojis: Vec::new(),
+            im_emojis: im_emojis0,
             im_emoji_open: false,
             im_emoji_loading: false,
             im_emoji_error: None,
             im_emoji_scroll: 0.0,
             im_emoji_scroll_target: 0.0,
             im_emojis_rx: None,
+            im_emojis_cache_ts: im_emojis_cache_ts0,
+            im_peer_read_idx: None,
+            im_read_rx: None,
+            im_read_poll_at: None,
+            im_silent_at: None,
+            im_silent_rx: None,
             unread_notices: 0,
             unread_rx: None,
             last_unread_at: None,
@@ -30563,6 +30899,7 @@ pub fn cmd_shell(
             comment_sel_hold_at: None,
             comment_sel_hold_origin: None,
             comment_sel_menu: None,
+            comment_image_view: None,
             comment_search_kw: String::new(),
             comment_kw_rx: None,
         comment_at_users: Vec::new(),

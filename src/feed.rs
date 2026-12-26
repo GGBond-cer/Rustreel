@@ -9,7 +9,7 @@
 //! internal/sign/abogus.go、sm3.go；请求参数/头与 MyDouyin internal/dy/client.go 一致。
 
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::net::ToSocketAddrs;
@@ -1481,6 +1481,9 @@ pub struct FeedState {
     csrf_cache: Option<CsrfCache>,
     /// IM 二进制请求桥：由 shell 的隐藏官方页（Chrome TLS + 同源 Cookie）代发。
     im_net_tx: Option<std::sync::mpsc::Sender<ImNetJob>>,
+    /// sec_uid → (昵称, 头像, 写入时间秒)：私信昵称/头像缓存（首次使用时从磁盘载入）。
+    im_user_cache: HashMap<String, (String, String, u64)>,
+    im_user_cache_loaded: bool,
 }
 
 impl FeedState {
@@ -1606,6 +1609,8 @@ impl FeedState {
             log: Vec::new(),
             csrf_cache: None,
             im_net_tx: None,
+            im_user_cache: HashMap::new(),
+            im_user_cache_loaded: false,
         };
         st.reload_guard();
         st.webid = ensure_wid(&st.state_dir, "webid", &mut st.rng);
@@ -2684,14 +2689,41 @@ impl FeedState {
         Self::im_unwrap_response(cmd, status, &bytes, path)
     }
 
-    fn im_users(&mut self, sec_uids: &[String]) -> std::collections::HashMap<String, (String, String)> {
-        let mut out = std::collections::HashMap::new();
+    /// 私信昵称/头像查询（`/aweme/v1/web/im/user/info/`）。带内存 + 磁盘缓存：
+    /// 24 小时内查过的 sec_uid 直接复用，没有缺失时完全不发网络请求，这是会话列表/打开聊天提速的关键。
+    fn im_users(&mut self, sec_uids: &[String]) -> HashMap<String, (String, String)> {
+        let mut out = HashMap::new();
         if sec_uids.is_empty() {
             return out;
         }
-        let mut ids: Vec<String> = sec_uids.iter().filter(|s| !s.is_empty()).cloned().collect();
+        if !self.im_user_cache_loaded {
+            self.im_user_cache_loaded = true;
+            self.im_user_cache = load_im_users_cache(&self.state_dir);
+        }
+        let now = now_unix_s();
+        let mut ids: Vec<String> = Vec::new();
+        for sec in sec_uids.iter().filter(|s| !s.is_empty()) {
+            let hit = self
+                .im_user_cache
+                .get(sec)
+                .filter(|(_, _, at)| now.saturating_sub(*at) < IM_USER_CACHE_TTL_S)
+                .map(|(n, a, _)| (n.clone(), a.clone()));
+            match hit {
+                Some((n, a)) => {
+                    out.insert(sec.clone(), (n, a));
+                }
+                None => {
+                    if !ids.contains(sec) {
+                        ids.push(sec.clone());
+                    }
+                }
+            }
+        }
+        if ids.is_empty() {
+            return out;
+        }
         ids.sort();
-        ids.dedup();
+        let mut changed = false;
         for chunk in ids.chunks(40) {
             let list = serde_json::to_string(chunk).unwrap_or_else(|_| "[]".into());
             let body = format!("sec_user_ids={}", query_escape(&list));
@@ -2709,11 +2741,48 @@ impl FeedState {
                     let nick = u.get("nickname").and_then(|x| x.as_str()).unwrap_or("");
                     let name = if !remark.is_empty() { remark.to_string() } else { nick.to_string() };
                     let avatar = u.pointer("/avatar_thumb/url_list/0").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                    self.im_user_cache.insert(sec.clone(), (name.clone(), avatar.clone(), now));
+                    changed = true;
                     out.insert(sec, (name, avatar));
                 }
             }
         }
+        if changed {
+            save_im_users_cache(&self.state_dir, &self.im_user_cache);
+        }
         out
+    }
+
+    /// 查询单聊里对方的已读游标（只读接口 cmd=2000，不改服务器状态）。
+    /// 返回对方 read_index（与消息 idx 同为微秒刻度）；会话里没有对方游标（AI 会话/群聊等）返回 None。
+    pub fn fetch_read_index(&mut self, conv_id: &str, conv_type: i32, short_id: i64, my_uid: i64) -> Result<Option<i64>, String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        let mut body = Vec::new();
+        pb_uint(&mut body, 1, short_id.max(0) as u64);
+        pb_uint(&mut body, 2, conv_type.max(0) as u64);
+        pb_str(&mut body, 3, conv_id);
+        let resp = self.im_call("/v3/conversation/get_read_index", 2000, &body)?;
+        let fs = pb_fields(&resp)?;
+        let mut peer: Option<i64> = None;
+        for f in fs.iter().filter(|f| f.n == 1 && !f.raw.is_empty()) {
+            let Ok(inner) = pb_fields(&f.raw) else { continue };
+            let mut uid = 0i64;
+            let mut idx = 0i64;
+            for g in inner {
+                match g.n {
+                    1 => uid = g.v as i64,
+                    3 => idx = g.v as i64,
+                    _ => {}
+                }
+            }
+            if uid != 0 && uid != my_uid {
+                peer = Some(peer.map(|p| p.max(idx)).unwrap_or(idx));
+            }
+        }
+        crate::logln!("[im] read_index conv_type={} peer_known={}", conv_type, peer.is_some());
+        Ok(peer)
     }
 
     fn fetch_live(&mut self, cursor: i64) -> Result<RawFeedPage, String> {
@@ -4909,6 +4978,279 @@ pub fn msg_preview(m: &ImMsg) -> String {
     }
 }
 
+// ---------------------------------------------------------------- IM 本地缓存（只读加速）
+// 会话列表 / 最近聊天记录 / 官方表情列表 / 用户昵称头像落盘到 state_dir（默认 %LOCALAPPDATA%\douyin-rs）。
+// 用于再次打开私信页时先显示上次内容、后台请求返回后再刷新；缓存只是展示加速，不参与任何已读/未读判定。
+
+const IM_CACHE_HIST_MAX_CONVS: usize = 20;
+const IM_CACHE_HIST_KEEP_MSGS: usize = 40;
+const IM_USER_CACHE_TTL_S: u64 = 24 * 3600;
+const IM_USER_CACHE_MAX: usize = 3000;
+
+fn now_unix_s() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs()
+}
+
+fn read_cache_json(path: &Path) -> Option<Value> {
+    let raw = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_cache_json(path: &Path, v: &Value) {
+    if let Some(d) = path.parent() {
+        let _ = fs::create_dir_all(d);
+    }
+    if let Ok(s) = serde_json::to_string(v) {
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, s).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
+    }
+}
+
+fn im_kind_code(k: ImMsgKind) -> u64 {
+    match k {
+        ImMsgKind::Text => 0,
+        ImMsgKind::Image => 1,
+        ImMsgKind::VideoCard => 2,
+        ImMsgKind::LiveCard => 3,
+        ImMsgKind::Emoji => 4,
+        ImMsgKind::Notice => 5,
+        ImMsgKind::Hidden => 6,
+        ImMsgKind::Other => 7,
+    }
+}
+
+fn im_kind_from_code(c: u64) -> ImMsgKind {
+    match c {
+        0 => ImMsgKind::Text,
+        1 => ImMsgKind::Image,
+        2 => ImMsgKind::VideoCard,
+        3 => ImMsgKind::LiveCard,
+        4 => ImMsgKind::Emoji,
+        5 => ImMsgKind::Notice,
+        6 => ImMsgKind::Hidden,
+        _ => ImMsgKind::Other,
+    }
+}
+
+fn im_msg_to_json(m: &ImMsg) -> Value {
+    json!({
+        "id": m.id, "idx": m.idx, "sender_uid": m.sender_uid, "sender_sec": m.sender_sec,
+        "mtype": m.mtype, "time_ms": m.time_ms, "kind": im_kind_code(m.kind),
+        "text": m.text, "title": m.title, "author": m.author, "cover": m.cover,
+        "item_id": m.item_id, "room_id": m.room_id, "image_url": m.image_url,
+        "width": m.width, "height": m.height, "is_self": m.is_self,
+        "sender_name": m.sender_name, "sender_avatar": m.sender_avatar, "author_avatar": m.author_avatar
+    })
+}
+
+fn im_msg_from_json(v: &Value) -> ImMsg {
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    ImMsg {
+        id: json_i64(v, &["id"]),
+        idx: json_i64(v, &["idx"]),
+        sender_uid: json_i64(v, &["sender_uid"]),
+        sender_sec: s("sender_sec"),
+        mtype: json_i64(v, &["mtype"]) as i32,
+        time_ms: json_i64(v, &["time_ms"]),
+        kind: im_kind_from_code(v.get("kind").and_then(|x| x.as_u64()).unwrap_or(6)),
+        text: s("text"),
+        title: s("title"),
+        author: s("author"),
+        cover: s("cover"),
+        item_id: s("item_id"),
+        room_id: s("room_id"),
+        image_url: s("image_url"),
+        width: v.get("width").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        height: v.get("height").and_then(|x| x.as_f64()).unwrap_or(0.0) as f32,
+        is_self: v.get("is_self").and_then(|x| x.as_bool()).unwrap_or(false),
+        sender_name: s("sender_name"),
+        sender_avatar: s("sender_avatar"),
+        author_avatar: s("author_avatar"),
+    }
+}
+
+fn chat_entry_to_json(c: &ChatEntry) -> Value {
+    json!({
+        "id": c.id, "short_id": c.short_id, "conv_type": c.conv_type, "ticket": c.ticket,
+        "name": c.name, "avatar": c.avatar, "preview": c.preview,
+        "last_sender_sec": c.last_sender_sec, "time": c.time, "unread": c.unread,
+        "participants": c.participants, "muted": c.muted, "pinned": c.pinned,
+        "notice": c.notice, "desc": c.desc, "is_ai": c.is_ai,
+        "peer_uid": c.peer_uid, "peer_sec": c.peer_sec,
+        "owner_uid": c.owner_uid, "owner_sec": c.owner_sec
+    })
+}
+
+fn chat_entry_from_json(v: &Value) -> Option<ChatEntry> {
+    let id = v.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    if id.is_empty() {
+        return None;
+    }
+    let s = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").to_string();
+    Some(ChatEntry {
+        id,
+        short_id: json_i64(v, &["short_id"]),
+        conv_type: json_i64(v, &["conv_type"]) as i32,
+        ticket: s("ticket"),
+        name: s("name"),
+        avatar: s("avatar"),
+        preview: s("preview"),
+        last_sender_sec: s("last_sender_sec"),
+        time: json_i64(v, &["time"]),
+        unread: json_i64(v, &["unread"]).max(0) as u32,
+        participants: json_i64(v, &["participants"]).max(0) as u32,
+        muted: v.get("muted").and_then(|x| x.as_bool()).unwrap_or(false),
+        pinned: v.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+        notice: s("notice"),
+        desc: s("desc"),
+        is_ai: v.get("is_ai").and_then(|x| x.as_bool()).unwrap_or(false),
+        peer_uid: json_i64(v, &["peer_uid"]),
+        peer_sec: s("peer_sec"),
+        owner_uid: json_i64(v, &["owner_uid"]),
+        owner_sec: s("owner_sec"),
+    })
+}
+
+fn im_chats_cache_path(dir: &Path) -> PathBuf { dir.join("im_chats_cache.json") }
+fn im_hist_cache_path(dir: &Path) -> PathBuf { dir.join("im_hist_cache.json") }
+fn im_users_cache_path(dir: &Path) -> PathBuf { dir.join("im_users_cache.json") }
+fn im_emojis_cache_path(dir: &Path) -> PathBuf { dir.join("im_emojis_cache.json") }
+
+pub fn load_im_chats_cache(dir: &Path, uid: &str) -> Option<Vec<ChatEntry>> {
+    if uid.is_empty() {
+        return None;
+    }
+    let v = read_cache_json(&im_chats_cache_path(dir))?;
+    if v.get("uid").and_then(|x| x.as_str()).unwrap_or("") != uid {
+        return None;
+    }
+    let list = v.get("chats").and_then(|x| x.as_array())?;
+    let out: Vec<ChatEntry> = list.iter().filter_map(chat_entry_from_json).collect();
+    if out.is_empty() { None } else { Some(out) }
+}
+
+pub fn save_im_chats_cache(dir: &Path, uid: &str, chats: &[ChatEntry]) {
+    if uid.is_empty() || chats.is_empty() {
+        return;
+    }
+    let arr: Vec<Value> = chats.iter().take(60).map(chat_entry_to_json).collect();
+    write_cache_json(&im_chats_cache_path(dir), &json!({ "uid": uid, "ts": now_unix_s(), "chats": arr }));
+}
+
+/// 读取某会话上次缓存的最近一页聊天记录（按 uid 隔离）。
+pub fn load_im_history_cache(dir: &Path, uid: &str, conv_id: &str) -> Option<ImHistoryPage> {
+    if uid.is_empty() || conv_id.is_empty() {
+        return None;
+    }
+    let v = read_cache_json(&im_hist_cache_path(dir))?;
+    if v.get("uid").and_then(|x| x.as_str()).unwrap_or("") != uid {
+        return None;
+    }
+    let e = v.get("items").and_then(|x| x.as_array())?.iter().find(|e| {
+        e.get("cid").and_then(|x| x.as_str()).unwrap_or("") == conv_id
+    })?;
+    let msgs: Vec<ImMsg> = e.get("msgs").and_then(|x| x.as_array())?.iter().map(im_msg_from_json).collect();
+    if msgs.is_empty() {
+        return None;
+    }
+    Some(ImHistoryPage {
+        msgs,
+        next_cursor: json_i64(e, &["next_cursor"]),
+        has_more: e.get("has_more").and_then(|x| x.as_bool()).unwrap_or(false),
+    })
+}
+
+/// 写入某会话的最近一页聊天记录；文件内最多保留 {@link IM_CACHE_HIST_MAX_CONVS} 个最近会话。
+pub fn save_im_history_cache(dir: &Path, uid: &str, conv_id: &str, page: &ImHistoryPage) {
+    if uid.is_empty() || conv_id.is_empty() || page.msgs.is_empty() {
+        return;
+    }
+    let path = im_hist_cache_path(dir);
+    let mut items: Vec<Value> = Vec::new();
+    if let Some(v) = read_cache_json(&path) {
+        if v.get("uid").and_then(|x| x.as_str()).unwrap_or("") == uid {
+            if let Some(arr) = v.get("items").and_then(|x| x.as_array()) {
+                items = arr.iter().filter(|e| e.get("cid").and_then(|x| x.as_str()).unwrap_or("") != conv_id).cloned().collect();
+            }
+        }
+    }
+    // 输入按时间顺序（旧→新）排列；只保留最后若干条，避免缓存随翻历史无限增大（刚发出的本地回显 idx=0 也保留在末尾）。
+    let msgs: Vec<&ImMsg> = if page.msgs.len() > IM_CACHE_HIST_KEEP_MSGS {
+        page.msgs[page.msgs.len() - IM_CACHE_HIST_KEEP_MSGS..].iter().collect()
+    } else {
+        page.msgs.iter().collect()
+    };
+    let arr: Vec<Value> = msgs.iter().map(|m| im_msg_to_json(m)).collect();
+    items.insert(0, json!({
+        "cid": conv_id, "ts": now_unix_s(),
+        "next_cursor": page.next_cursor, "has_more": page.has_more, "msgs": arr
+    }));
+    items.truncate(IM_CACHE_HIST_MAX_CONVS);
+    write_cache_json(&path, &json!({ "uid": uid, "items": items }));
+}
+
+/// 官方表情列表缓存：返回 (列表, 距今秒数)。
+pub fn load_im_emojis_cache(dir: &Path) -> Option<(Vec<ImEmoji>, u64)> {
+    let v = read_cache_json(&im_emojis_cache_path(dir))?;
+    let ts = v.get("ts").and_then(|x| x.as_u64()).unwrap_or(0);
+    let list = v.get("list").and_then(|x| x.as_array())?;
+    let out: Vec<ImEmoji> = list
+        .iter()
+        .filter_map(|e| {
+            let name = e.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            let url = e.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            if name.is_empty() || url.is_empty() {
+                return None;
+            }
+            let uri = e.get("uri").and_then(|x| x.as_str()).unwrap_or("").to_string();
+            Some(ImEmoji { name, uri, url })
+        })
+        .collect();
+    if out.is_empty() { None } else { Some((out, now_unix_s().saturating_sub(ts))) }
+}
+
+pub fn save_im_emojis_cache(dir: &Path, list: &[ImEmoji]) {
+    if list.is_empty() {
+        return;
+    }
+    let arr: Vec<Value> = list
+        .iter()
+        .map(|e| json!({ "name": e.name, "uri": e.uri, "url": e.url }))
+        .collect();
+    write_cache_json(&im_emojis_cache_path(dir), &json!({ "ts": now_unix_s(), "list": arr }));
+}
+
+fn load_im_users_cache(dir: &Path) -> HashMap<String, (String, String, u64)> {
+    let mut out = HashMap::new();
+    let Some(v) = read_cache_json(&im_users_cache_path(dir)) else { return out; };
+    let Some(map) = v.get("users").and_then(|x| x.as_object()) else { return out; };
+    for (sec, u) in map {
+        let name = u.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let avatar = u.get("avatar").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let at = u.get("at").and_then(|x| x.as_u64()).unwrap_or(0);
+        if !sec.is_empty() && at > 0 {
+            out.insert(sec.clone(), (name, avatar, at));
+        }
+    }
+    out
+}
+
+fn save_im_users_cache(dir: &Path, map: &HashMap<String, (String, String, u64)>) {
+    if map.is_empty() {
+        return;
+    }
+    let mut items: Vec<(&String, &(String, String, u64))> = map.iter().collect();
+    items.sort_by(|a, b| b.1.2.cmp(&a.1.2));
+    items.truncate(IM_USER_CACHE_MAX);
+    let mut obj = serde_json::Map::new();
+    for (sec, (name, avatar, at)) in items {
+        obj.insert(sec.clone(), json!({ "name": name, "avatar": avatar, "at": at }));
+    }
+    write_cache_json(&im_users_cache_path(dir), &json!({ "users": Value::Object(obj) }));
+}
+
 fn find_play_url_in(urls: &[String]) -> String {
     for u in urls {
         if u.contains("aweme/v1/play") {
@@ -5373,6 +5715,120 @@ fn json_id_string(v: Option<&Value>) -> String {
     }
 }
 
+/// 评论图片地址节点（`image_list[i].{thumb_url,medium_url,origin_url}` / `sticker.static_url`）：
+/// 取 `url_list` 里第一条非空 URL 与原始宽高（缺失时为 0）。
+fn comment_addr_first(addr: &Value) -> (String, u32, u32) {
+    let url = addr
+        .get("url_list")
+        .and_then(|x| x.as_array())
+        .and_then(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(str::trim)
+                .find(|s| !s.is_empty())
+        })
+        .unwrap_or("")
+        .to_string();
+    let dim = |k: &str| {
+        addr.get(k)
+            .and_then(|x| x.as_u64())
+            .unwrap_or(0)
+            .min(u32::MAX as u64) as u32
+    };
+    (url, dim("width"), dim("height"))
+}
+
+/// 解析单张评论图片：缩略图优先 `medium_url`（约 2x 显示尺寸，清晰且体积小），大图优先 `origin_url`。
+fn parse_comment_image_entry(entry: &Value, sticker: bool) -> Option<crate::ui::CommentImage> {
+    let mut thumb = String::new();
+    let mut origin = String::new();
+    let mut width = 0u32;
+    let mut height = 0u32;
+    let mut take = |key: &str, set_thumb: bool, set_origin: bool| {
+        if let Some(a) = entry.get(key) {
+            if a.is_object() {
+                let (u, w, h) = comment_addr_first(a);
+                if !u.is_empty() {
+                    if set_thumb && thumb.is_empty() {
+                        thumb = u.clone();
+                    }
+                    if set_origin && origin.is_empty() {
+                        origin = u;
+                    }
+                    if width == 0 && height == 0 && w > 0 && h > 0 {
+                        width = w;
+                        height = h;
+                    }
+                }
+            }
+        }
+    };
+    if sticker {
+        // 表情贴纸：静态图优先，其次动图；都不存在时退回顶层 url_list。
+        take("static_url", true, true);
+        take("animate_url", true, true);
+        if thumb.is_empty() {
+            let (u, w, h) = comment_addr_first(entry);
+            if !u.is_empty() {
+                thumb = u.clone();
+                origin = u;
+                if width == 0 || height == 0 {
+                    width = w;
+                    height = h;
+                }
+            }
+        }
+    } else {
+        take("medium_url", true, false);
+        take("origin_url", false, true);
+        take("thumb_url", true, true);
+        if thumb.is_empty() {
+            let (u, w, h) = comment_addr_first(entry);
+            if !u.is_empty() {
+                thumb = u.clone();
+                origin = u;
+                if width == 0 || height == 0 {
+                    width = w;
+                    height = h;
+                }
+            }
+        }
+    }
+    if thumb.is_empty() && origin.is_empty() {
+        return None;
+    }
+    if origin.is_empty() {
+        origin = thumb.clone();
+    }
+    if thumb.is_empty() {
+        thumb = origin.clone();
+    }
+    Some(crate::ui::CommentImage { thumb, origin, width, height, sticker })
+}
+
+/// 解析一条评论的图片（`image_list` 多图 / `sticker` 表情贴纸），最多保留 9 张防异常数据撑爆布局。
+pub fn parse_comment_images(c: &Value) -> Vec<crate::ui::CommentImage> {
+    let mut out: Vec<crate::ui::CommentImage> = Vec::new();
+    if let Some(arr) = c.get("image_list").and_then(|x| x.as_array()) {
+        for e in arr {
+            if let Some(img) = parse_comment_image_entry(e, false) {
+                out.push(img);
+            }
+            if out.len() >= 9 {
+                break;
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Some(st) = c.get("sticker").filter(|v| v.is_object()) {
+            if let Some(img) = parse_comment_image_entry(st, true) {
+                out.push(img);
+            }
+        }
+    }
+    out
+}
+
 /// Parse one comment JSON node (main list, reply preview or reply list) into UI model.
 pub fn parse_comment(c: &Value, now: i64, nested: bool) -> crate::ui::CommentUi {
     let cid = c.get("cid").and_then(|x| x.as_str()).unwrap_or("").to_string();
@@ -5383,9 +5839,13 @@ pub fn parse_comment(c: &Value, now: i64, nested: bool) -> crate::ui::CommentUi 
         .or_else(|| c.get("nickname").and_then(|x| x.as_str()))
         .unwrap_or("")
         .to_string();
+    let images = parse_comment_images(c);
     let mut text = c.get("text").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    if text.trim().is_empty() {
-        if c.get("image_list").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+    if text.trim().is_empty() && images.is_empty() {
+        // 拿不到任何可用图片 URL（字段缺失/异常）时退回文字占位，避免这条评论在列表里凭空消失。
+        let has_image_field = c.get("image_list").and_then(|x| x.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
+            || c.get("sticker").map(|s| s.is_object()).unwrap_or(false);
+        if has_image_field {
             text = "[图片]".to_string();
         }
     }
@@ -5419,6 +5879,7 @@ pub fn parse_comment(c: &Value, now: i64, nested: bool) -> crate::ui::CommentUi 
         cid,
         user,
         text,
+        images,
         digg,
         liked,
         disliked,
@@ -5456,7 +5917,7 @@ fn collect_nested_replies(node: &Value, now: i64, depth: usize, out: &mut Vec<cr
                 rc.cid = format!("preview_nested_{}_{}", depth, out.len());
             }
             let cid_key = rc.cid.clone();
-            if !rc.text.is_empty() && !out.iter().any(|x| x.cid == cid_key) {
+            if (!rc.text.is_empty() || !rc.images.is_empty()) && !out.iter().any(|x| x.cid == cid_key) {
                 out.push(rc);
             }
             collect_nested_replies(child, now, depth + 1, out);
@@ -5508,7 +5969,7 @@ mod reply_relation_tests {
 
     fn mk_reply(cid: &str, user: &str, rtri: &str, rtu: &str) -> crate::ui::CommentUi {
         crate::ui::CommentUi {
-            cid: cid.into(), user: user.into(), text: "内容".into(), digg: 3, liked: false, disliked: false,
+            cid: cid.into(), user: user.into(), text: "内容".into(), images: vec![], digg: 3, liked: false, disliked: false,
             avatar: String::new(), time_ago: "1小时前".into(), create_time: 0, latest_reply_time: 0,
             ip: "广东".into(), author: false, pinned: false, reply_total: 0, replies: vec![], expanded: false,
             reply_loading: false, replies_loaded: true, reply_cursor: 0, replies_has_more: false, reply_error: None,
@@ -5567,6 +6028,74 @@ mod reply_relation_tests {
         });
         let c = parse_comment(&v, 1700000000, true);
         assert_eq!(c.text, "[图片]");
+        assert!(c.images.is_empty(), "没有可用 url_list 时不生成图片项");
+    }
+
+    #[test]
+    fn parse_comment_reads_image_list_without_placeholder_text() {
+        let v = serde_json::json!({
+            "cid": "c2", "text": "", "user": {"nickname": "图哥"},
+            "image_list": [{
+                "thumb_url": {"url_list": ["https://p11-sign.douyinpic.com/thumb.jpeg?x=1"], "width": 591, "height": 332},
+                "medium_url": {"url_list": ["https://p5-ex-gddgtc-sign.douyinpic.com/medium.jpeg?x=1"], "width": 591, "height": 332},
+                "origin_url": {"url_list": ["https://p26-sign.douyinpic.com/origin.jpeg?x=1"], "width": 1260, "height": 708}
+            }]
+        });
+        let c = parse_comment(&v, 1700000000, true);
+        assert_eq!(c.text, "", "能展示图片后不再塞 [图片] 占位文字");
+        assert_eq!(c.images.len(), 1);
+        let img = &c.images[0];
+        assert!(img.thumb.contains("medium.jpeg"), "缩略图优先 medium_url");
+        assert!(img.origin.contains("origin.jpeg"), "大图优先 origin_url");
+        assert_eq!((img.width, img.height, img.sticker), (591, 332, false));
+
+        // 文本 + 图片：保留原文
+        let v2 = serde_json::json!({
+            "cid": "c3", "text": "好看", "user": {"nickname": "甲"},
+            "image_list": [{"thumb_url": {"url_list": ["https://p11-sign.douyinpic.com/t.jpeg"]}}]
+        });
+        let c2 = parse_comment(&v2, 1700000000, false);
+        assert_eq!(c2.text, "好看");
+        assert_eq!(c2.images.len(), 1);
+        assert!(c2.images[0].origin.contains("t.jpeg"), "缺 origin_url 时大图回退缩略图");
+    }
+
+    #[test]
+    fn parse_comment_keeps_image_only_comment_in_page_and_nested_replies() {
+        let page = serde_json::json!({
+            "total": 2, "cursor": 20, "has_more": 1,
+            "comments": [
+                {"cid": "c1", "text": "", "user": {"nickname": "楼主"},
+                 "image_list": [{"thumb_url": {"url_list": ["https://p11-sign.douyinpic.com/a.jpeg"], "width": 400, "height": 300}}],
+                 "reply_comment": [
+                    {"cid": "r1", "text": "", "user": {"nickname": "甲"},
+                     "image_list": [{"medium_url": {"url_list": ["https://p11-sign.douyinpic.com/r.jpeg"], "width": 300, "height": 400}}]}
+                 ]},
+                {"cid": "c2", "text": "", "user": {"nickname": "空评论"}}
+            ]
+        });
+        let (list, _, _, _) = parse_comment_page(&page, 1700000000, true);
+        assert_eq!(list.len(), 1, "纯图片评论不能被空文本过滤，真正空评论仍过滤");
+        assert_eq!(list[0].images.len(), 1);
+        assert_eq!(list[0].replies.len(), 1, "纯图片的 preview 回复也要保留");
+        assert_eq!(list[0].replies[0].images.len(), 1);
+        assert!(list[0].replies[0].text.is_empty());
+    }
+
+    #[test]
+    fn parse_comment_reads_sticker_as_square_image() {
+        let v = serde_json::json!({
+            "cid": "s1", "text": "[捂脸]", "user": {"nickname": "表情哥"},
+            "sticker": {
+                "static_url": {"url_list": ["https://p3-sign.douyinpic.com/sticker.webp"], "width": 200, "height": 200},
+                "animate_url": {"url_list": ["https://p3-sign.douyinpic.com/sticker.gif"]}
+            }
+        });
+        let c = parse_comment(&v, 1700000000, false);
+        assert_eq!(c.images.len(), 1);
+        assert!(c.images[0].sticker);
+        assert!(c.images[0].thumb.contains("sticker.webp"));
+        assert_eq!((c.images[0].width, c.images[0].height), (200, 200));
     }
 }
 
@@ -5579,7 +6108,7 @@ pub fn parse_comment_page(v: &Value, now: i64, nested: bool) -> (Vec<crate::ui::
     if let Some(arr) = v.get("comments").and_then(|x| x.as_array()) {
         for c in arr {
             let cu = parse_comment(c, now, nested);
-            if !cu.text.is_empty() {
+            if !cu.text.is_empty() || !cu.images.is_empty() {
                 out.push(cu);
             }
         }
@@ -6662,6 +7191,31 @@ pub fn cmd_improbe(_pos: &[String], kv: &std::collections::HashMap<String, Strin
             pb_uint(&mut b, 5, num("--limit", 50));
             (605, "/v1/conversation/participants_list", b)
         }
+        "readindex" => {
+            let id = kv.get("--conv").cloned().ok_or("readindex 需要 --conv")?;
+            let mut b = Vec::new();
+            pb_uint(&mut b, 1, num("--short", 0));
+            pb_uint(&mut b, 2, num("--conv-type", 1));
+            pb_str(&mut b, 3, &id);
+            (2000, "/v3/conversation/get_read_index", b)
+        }
+        "batchreadindex" => {
+            let list = kv.get("--batch").cloned().ok_or("batchreadindex 需要 --batch id|short|type;...")?;
+            let mut ids: Vec<String> = Vec::new();
+            let mut shorts: Vec<u64> = Vec::new();
+            let mut b = Vec::new();
+            for one in list.split(';').filter(|s| !s.trim().is_empty()) {
+                let seg: Vec<&str> = one.split('|').collect();
+                if seg.len() < 2 { continue; }
+                ids.push(seg[0].to_string());
+                shorts.push(seg[1].parse().unwrap_or(0));
+            }
+            for id in &ids { pb_str(&mut b, 1, id); }
+            for s in &shorts { pb_uint(&mut b, 2, *s); }
+            if let Some(v) = kv.get("--from") { pb_str(&mut b, 3, v); }
+            if kv.get("--min").map(|s| s == "1").unwrap_or(false) { pb_uint(&mut b, 4, 1); }
+            (2038, "/v1/conversation/batch_get_conversation_participants_readindex", b)
+        }
         other => return Err(format!("improbe: unknown op {}", other)),
     };
     let (status, bytes) = st.im_post_raw(path, cmd, &body)?;
@@ -7061,17 +7615,23 @@ mod tests {
     #[test]
     fn im_chat_parse_roundtrip() {
         let raw = build_chat("cid-1", "你好呀", 1_700_000_000_000, false);
-        let (c, peer) = parse_chat_raw(&raw, "me_sec").expect("single chat");
+        let c = parse_chat_entry(&raw, 0).expect("single chat");
         assert_eq!(c.id, "cid-1");
+        assert_eq!(c.short_id, 100);
+        assert_eq!(c.conv_type, 1);
         assert_eq!(c.preview, "你好呀");
         assert_eq!(c.time, 1_700_000_000);
-        assert_eq!(peer, "peer_sec");
+        assert_eq!(c.peer_sec, "peer_sec");
         let raw_g = build_chat("gid-2", "群消息", 1_700_000_111_000, true);
-        let (g, peer_g) = parse_chat_raw(&raw_g, "me_sec").expect("group chat");
+        let g = parse_chat_entry(&raw_g, 0).expect("group chat");
+        assert_eq!(g.id, "gid-2");
+        assert_eq!(g.conv_type, 2);
         assert_eq!(g.name, "测试群");
-        assert!(peer_g.is_empty());
+        assert_eq!(g.preview, "群消息");
+        assert_eq!(g.time, 1_700_000_111);
+        assert!(g.peer_sec.is_empty() && g.peer_uid == 0);
         // malformed bytes must not panic
-        assert!(parse_chat_raw(&[0x0a, 0xff, 0xff], "me").is_none());
+        assert!(parse_chat_entry(&[0x0a, 0xff, 0xff], 0).is_none());
     }
 
     #[test]
@@ -7341,5 +7901,76 @@ mod reply_cursor_loose_parse_tests {
         assert_eq!(total2, 35);
         assert_eq!(cur2, 40);
         assert!(!more2);
+    }
+}
+
+#[cfg(test)]
+mod im_cache_tests {
+    use super::*;
+
+    #[test]
+    fn im_cache_roundtrip_and_uid_isolation() {
+        let dir = std::env::temp_dir().join(format!("rustreel-imcache-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let chats = vec![ChatEntry {
+            id: "0:1:1:2".into(),
+            short_id: 42,
+            conv_type: 1,
+            name: "甲".into(),
+            avatar: "a".into(),
+            preview: "hi".into(),
+            time: 100,
+            unread: 2,
+            ..Default::default()
+        }];
+        save_im_chats_cache(&dir, "u1", &chats);
+        let back = load_im_chats_cache(&dir, "u1").expect("chats cache hit");
+        assert_eq!(back.len(), 1);
+        assert_eq!(back[0].id, "0:1:1:2");
+        assert_eq!(back[0].name, "甲");
+        assert_eq!(back[0].short_id, 42);
+        assert_eq!(back[0].unread, 2);
+        assert!(load_im_chats_cache(&dir, "u2").is_none(), "不同账号不能共用缓存");
+
+        let page = ImHistoryPage {
+            msgs: vec![ImMsg {
+                id: 1,
+                idx: 1700,
+                sender_uid: 9,
+                mtype: 7,
+                kind: ImMsgKind::Text,
+                text: "[发呆]".into(),
+                time_ms: 1000,
+                is_self: true,
+                ..Default::default()
+            }],
+            next_cursor: 123,
+            has_more: true,
+        };
+        save_im_history_cache(&dir, "u1", "0:1:1:2", &page);
+        let pb = load_im_history_cache(&dir, "u1", "0:1:1:2").expect("hist cache hit");
+        assert_eq!(pb.next_cursor, 123);
+        assert!(pb.has_more);
+        assert_eq!(pb.msgs.len(), 1);
+        assert_eq!(pb.msgs[0].text, "[发呆]");
+        assert_eq!(pb.msgs[0].idx, 1700);
+        assert!(pb.msgs[0].is_self);
+        assert_eq!(pb.msgs[0].kind, ImMsgKind::Text);
+        assert!(load_im_history_cache(&dir, "u1", "other").is_none());
+
+        let emo = vec![ImEmoji {
+            name: "[发呆]".into(),
+            uri: "tos/x".into(),
+            url: "https://p3-pc-sign.douyinpic.com/x".into(),
+        }];
+        save_im_emojis_cache(&dir, &emo);
+        let (eb, _age) = load_im_emojis_cache(&dir).expect("emoji cache hit");
+        assert_eq!(eb.len(), 1);
+        assert_eq!(eb[0].name, "[发呆]");
+        assert_eq!(eb[0].url, "https://p3-pc-sign.douyinpic.com/x");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

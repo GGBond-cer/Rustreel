@@ -250,11 +250,27 @@ pub const PANEL_NONE: u8 = 0;
 pub const PANEL_NOTIFY: u8 = 1;
 pub const PANEL_MESSAGES: u8 = 2;
 
+/// 评论区图片（他人发出的图片评论 / 表情贴纸）。
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommentImage {
+    /// 列表缩略图 URL（解析时优先 medium_url，其次 thumb_url / origin_url）。
+    pub thumb: String,
+    /// 点击放大预览用的原图 URL（优先 origin_url）。
+    pub origin: String,
+    /// 原始像素宽高（0 表示接口未给出，按 1:1 处理）。
+    pub width: u32,
+    pub height: u32,
+    /// 表情贴纸：按方形小图展示。
+    pub sticker: bool,
+}
+
 #[derive(Clone)]
 pub struct CommentUi {
     pub cid: String,
     pub user: String,
     pub text: String,
+    /// 评论附带的图片（image_list / sticker）；文本为空时仅展示图片。
+    pub images: Vec<CommentImage>,
     pub digg: u64,
     /// Local optimistic like state (comment/digg API).
     pub liked: bool,
@@ -742,6 +758,8 @@ pub struct UiModel<'a> {
     pub comment_sel: Option<CommentSelUi>,
     /// 1.0.27: 选中文字后右键弹出的「复制」浮层位置
     pub comment_sel_menu: Option<(f32, f32)>,
+    /// 点击图片评论后的全窗口大图预览。
+    pub comment_image_view: Option<CommentImageView>,
     pub comment_search_kw: &'a str,
     pub comment_emoji_open: bool,
     /// v1.0.72 U04：@ 好友候选层展开 + 候选昵称
@@ -892,6 +910,8 @@ pub struct ImUi<'a> {
     pub emoji_loading: bool,
     pub emoji_error: Option<&'a str>,
     pub emoji_scroll: f32,
+    /// 单聊对方已读游标（与消息 idx 同刻度）；None = 尚未查到/无对方游标，此时不画已读回执。
+    pub peer_read_idx: Option<i64>,
 }
 
 /// Live playback telemetry snapshot shown by the in-app performance monitor
@@ -2976,6 +2996,177 @@ fn im_wrap(s: &str, size: f32, max_w: f32) -> (usize, f32) {
     (lines.max(1), maxw)
 }
 
+// ---------------------------------------------------------------- 聊天小表情（`[表情名]` 键值）
+// 内置表情以文本键值（如 `[发呆]`）随消息文本收发，由客户端在气泡里渲染成表情图。
+// 整条消息只有表情：按大表情直接画图（无气泡底色）；文本夹带表情：按行内小图（24px）与文字混排。
+
+const IM_EMOJI_INLINE: f32 = 24.0;
+const IM_EMOJI_BIG: f32 = 64.0;
+const IM_EMOJI_BIG_GAP: f32 = 4.0;
+
+#[derive(Clone)]
+pub enum ImTextPiece {
+    Text(String),
+    Emoji { url: String },
+}
+
+/// 将消息文本切成纯文本 / 表情图片段；仅当 `[xxx]` 命中官方表情列表时才视为表情。
+pub fn im_text_pieces(text: &str, emojis: &[crate::feed::ImEmoji]) -> Vec<ImTextPiece> {
+    if emojis.is_empty() || !text.contains('[') {
+        return vec![ImTextPiece::Text(text.to_string())];
+    }
+    let mut out: Vec<ImTextPiece> = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '[' {
+            let mut j = i + 1;
+            let mut hit: Option<usize> = None;
+            while j < chars.len() && j <= i + 10 {
+                let c = chars[j];
+                if c == '[' || c == '\n' { break; }
+                if c == ']' { hit = Some(j); break; }
+                j += 1;
+            }
+            if let Some(j) = hit {
+                let key: String = chars[i..=j].iter().collect();
+                if let Some(e) = emojis.iter().find(|e| e.name == key && !e.url.is_empty()) {
+                    if !buf.is_empty() {
+                        out.push(ImTextPiece::Text(std::mem::take(&mut buf)));
+                    }
+                    out.push(ImTextPiece::Emoji { url: e.url.clone() });
+                    i = j + 1;
+                    continue;
+                }
+            }
+        }
+        buf.push(chars[i]);
+        i += 1;
+    }
+    if !buf.is_empty() {
+        out.push(ImTextPiece::Text(buf));
+    }
+    out
+}
+
+/// 整条消息是否只有表情：是则返回各表情图片 URL（按发送顺序）。
+pub fn im_pure_emoji_urls(text: &str, emojis: &[crate::feed::ImEmoji]) -> Option<Vec<String>> {
+    if emojis.is_empty() || !text.contains('[') {
+        return None;
+    }
+    let pieces = im_text_pieces(text, emojis);
+    let mut urls = Vec::new();
+    for p in &pieces {
+        match p {
+            ImTextPiece::Emoji { url } => urls.push(url.clone()),
+            ImTextPiece::Text(t) => {
+                if !t.trim().is_empty() {
+                    return None;
+                }
+            }
+        }
+    }
+    if urls.is_empty() { None } else { Some(urls) }
+}
+
+/// 纯表情消息网格排版：(宽, 高, 每个表情左上角相对坐标)。
+pub fn im_emoji_grid(n: usize, max_w: f32) -> (f32, f32, Vec<(f32, f32)>) {
+    let cols = (((max_w + IM_EMOJI_BIG_GAP) / (IM_EMOJI_BIG + IM_EMOJI_BIG_GAP)).floor() as usize).max(1);
+    let cols_used = n.min(cols).max(1);
+    let rows = (n + cols - 1) / cols;
+    let mut pos = Vec::with_capacity(n);
+    for k in 0..n {
+        pos.push(((k % cols) as f32 * (IM_EMOJI_BIG + IM_EMOJI_BIG_GAP), (k / cols) as f32 * (IM_EMOJI_BIG + IM_EMOJI_BIG_GAP)));
+    }
+    let w = cols_used as f32 * IM_EMOJI_BIG + (cols_used as f32 - 1.0).max(0.0) * IM_EMOJI_BIG_GAP;
+    let h = rows as f32 * IM_EMOJI_BIG + (rows as f32 - 1.0).max(0.0) * IM_EMOJI_BIG_GAP;
+    (w, h, pos)
+}
+
+/// 文本混排表情的一行片段：行内 x 偏移 / 宽度 / 文本或表情图 URL。
+#[derive(Clone)]
+pub struct ImMixedSeg {
+    pub x: f32,
+    pub w: f32,
+    pub text: Option<String>,
+    pub emoji_url: Option<String>,
+}
+
+#[derive(Clone, Default)]
+pub struct ImMixedLine {
+    pub segs: Vec<ImMixedSeg>,
+    pub w: f32,
+}
+
+/// 文本 + 表情混排断行（断行规则与 `im_wrap` 相同，表情按方形小图占位）。
+pub fn im_mixed_layout(pieces: &[ImTextPiece], size: f32, max_w: f32) -> Vec<ImMixedLine> {
+    let mut lines: Vec<ImMixedLine> = vec![ImMixedLine::default()];
+    let mut cur = 0.0f32;
+    let mut text_buf = String::new();
+    let mut text_x = 0.0f32;
+    let mut text_w = 0.0f32;
+    for p in pieces {
+        match p {
+            ImTextPiece::Text(s) => {
+                for ch in s.chars() {
+                    if ch == '\n' {
+                        if !text_buf.is_empty() {
+                            let line = lines.last_mut().unwrap();
+                            line.segs.push(ImMixedSeg { x: text_x, w: text_w, text: Some(std::mem::take(&mut text_buf)), emoji_url: None });
+                            line.w = line.w.max(text_x + text_w);
+                        }
+                        lines.push(ImMixedLine::default());
+                        cur = 0.0;
+                        text_w = 0.0;
+                        continue;
+                    }
+                    let w = im_char_w(ch, size);
+                    if cur + w > max_w && cur > 0.0 {
+                        if !text_buf.is_empty() {
+                            let line = lines.last_mut().unwrap();
+                            line.segs.push(ImMixedSeg { x: text_x, w: text_w, text: Some(std::mem::take(&mut text_buf)), emoji_url: None });
+                            line.w = line.w.max(text_x + text_w);
+                        }
+                        lines.push(ImMixedLine::default());
+                        cur = 0.0;
+                        text_w = 0.0;
+                    }
+                    if text_buf.is_empty() {
+                        text_x = cur;
+                        text_w = 0.0;
+                    }
+                    text_buf.push(ch);
+                    text_w += w;
+                    cur += w;
+                }
+            }
+            ImTextPiece::Emoji { url } => {
+                if !text_buf.is_empty() {
+                    let line = lines.last_mut().unwrap();
+                    line.segs.push(ImMixedSeg { x: text_x, w: text_w, text: Some(std::mem::take(&mut text_buf)), emoji_url: None });
+                    line.w = line.w.max(text_x + text_w);
+                }
+                if cur + IM_EMOJI_INLINE > max_w && cur > 0.0 {
+                    lines.push(ImMixedLine::default());
+                    cur = 0.0;
+                }
+                let line = lines.last_mut().unwrap();
+                line.segs.push(ImMixedSeg { x: cur, w: IM_EMOJI_INLINE, text: None, emoji_url: Some(url.clone()) });
+                cur += IM_EMOJI_INLINE;
+                line.w = line.w.max(cur);
+                text_w = 0.0;
+            }
+        }
+    }
+    if !text_buf.is_empty() {
+        let line = lines.last_mut().unwrap();
+        line.segs.push(ImMixedSeg { x: text_x, w: text_w, text: Some(text_buf), emoji_url: None });
+        line.w = line.w.max(text_x + text_w);
+    }
+    lines
+}
+
 /// 聊天页单行排版（y 为相对消息内容顶部的坐标）。
 #[derive(Clone, Default)]
 pub struct ImRow {
@@ -3038,9 +3229,23 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
         let show_name = run_start && is_group && !m.is_self;
         let (bw, bh, _) = match m.kind {
             crate::feed::ImMsgKind::Text => {
-                let (lines, maxw) = im_wrap(&m.text, IM_BUBBLE_FONT, max_bw - IM_BUBBLE_PAD_X * 2.0);
-                let w = (maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw);
-                (w, lines as f32 * IM_BUBBLE_LINE_H + 22.0, lines)
+                if let Some(urls) = im_pure_emoji_urls(&m.text, im.emojis) {
+                    // 纯表情：大表情直接画图，无气泡底色
+                    let (w, h, _) = im_emoji_grid(urls.len(), max_bw);
+                    (w, h, 0)
+                } else {
+                    let pieces = im_text_pieces(&m.text, im.emojis);
+                    if pieces.iter().any(|p| matches!(p, ImTextPiece::Emoji { .. })) {
+                        let lines = im_mixed_layout(&pieces, IM_BUBBLE_FONT, (max_bw - IM_BUBBLE_PAD_X * 2.0).max(20.0));
+                        let maxw = lines.iter().map(|l| l.w).fold(0.0f32, f32::max);
+                        let w = (maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw);
+                        (w, lines.len() as f32 * IM_BUBBLE_LINE_H + 22.0, lines.len())
+                    } else {
+                        let (lines, maxw) = im_wrap(&m.text, IM_BUBBLE_FONT, max_bw - IM_BUBBLE_PAD_X * 2.0);
+                        let w = (maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw);
+                        (w, lines as f32 * IM_BUBBLE_LINE_H + 22.0, lines)
+                    }
+                }
             }
             crate::feed::ImMsgKind::Image => {
                 let ratio = if m.height > 1.0 && m.width > 1.0 { (m.width / m.height).clamp(0.5, 1.8) } else { 0.82 };
@@ -3073,8 +3278,9 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
         y += h;
         prev_sender = m.sender_uid;
     }
-    // 已读回执：单聊在最后一条自己发出的消息下方留出回执行（哪怕后面还有对方的消息）
-    if !is_group {
+    // 已读回执：单聊且已查到对方已读游标时，才在最后一条自己发出的消息下方留出回执行
+    //（游标未知 / AI 会话不预留、不显示，绝不把未读误标为已读）
+    if !is_group && im.peer_read_idx.is_some() {
         let last_self_row = rows.iter().rposition(|r| {
             !r.is_time && !r.is_notice && im.msgs.get(r.idx).map(|m| m.is_self).unwrap_or(false)
         });
@@ -4604,6 +4810,23 @@ pub struct CommentSelUi {
     pub end: usize,
 }
 
+/// 评论区图片大图预览状态（点击他人图片评论的缩略图后打开，全窗口展示）。
+#[derive(Clone)]
+pub struct CommentImageView {
+    /// 原图 URL（点击放大后请求的大图）。
+    pub url: String,
+    /// 列表缩略图 URL（原图加载完成前先垫底）。
+    pub thumb: String,
+    /// 原始宽高（0 表示未知，按 4:3 兜底）。
+    pub width: u32,
+    pub height: u32,
+}
+
+/// 评论图片预览的关闭按钮矩形（右上角，全窗口坐标系）。
+pub fn comment_image_view_close_rect(cw: f32, _ch: f32) -> (f32, f32, f32, f32) {
+    ((cw - 54.0).max(8.0), 14.0, 36.0, 36.0)
+}
+
 /// 评论区专用保守字宽：宁可比 DWrite 实际字形略宽，保证逐行估算换行后绘制时绝不被右裁切。
 /// 特别注意 ASCII 大写/宽字母（M/W/m/w/@）、表情符号与全角标点。
 fn comment_char_w(c: char, size: f32) -> f32 {
@@ -4753,37 +4976,142 @@ fn comment_reply_content_w(pw: f32) -> f32 {
     (pw - c_sub_cnx_rel() - C_RIGHT_PAD).max(80.0)
 }
 
+/// 评论图片缩略图尺寸（逻辑像素，不随评论区字号档位缩放）。
+const COMMENT_IMG_MAIN_MAX_W: f32 = 134.0;
+const COMMENT_IMG_MAIN_MAX_H: f32 = 164.0;
+const COMMENT_IMG_REPLY_MAX_W: f32 = 96.0;
+const COMMENT_IMG_REPLY_MAX_H: f32 = 116.0;
+const COMMENT_IMG_GAP: f32 = 6.0;
+
+/// 计算评论图片的缩略图盒（相对图片块左上角的 `(x, y, w, h)`）与图片块总高。
+/// - 保留原始宽高比（极端长图比例夹在 [0.5, 2.2]，避免单张图占满整屏）；表情贴纸固定方形；
+/// - 每行最多 2 张，内容宽度不够时自动降为单列；`max_w` 为可用内容宽度。
+pub fn comment_images_layout(images: &[CommentImage], max_w: f32, reply: bool) -> (Vec<(f32, f32, f32, f32)>, f32) {
+    if images.is_empty() {
+        return (Vec::new(), 0.0);
+    }
+    let gap = COMMENT_IMG_GAP;
+    let base_w = if reply { COMMENT_IMG_REPLY_MAX_W } else { COMMENT_IMG_MAIN_MAX_W };
+    let cell_max_w = base_w.min(max_w.max(24.0));
+    let cell_max_h = if reply { COMMENT_IMG_REPLY_MAX_H } else { COMMENT_IMG_MAIN_MAX_H };
+    let mut sizes: Vec<(f32, f32)> = Vec::with_capacity(images.len());
+    for img in images {
+        let ar = if img.sticker {
+            1.0
+        } else if img.width > 0 && img.height > 0 {
+            (img.width as f32 / img.height as f32).clamp(0.5, 2.2)
+        } else {
+            4.0 / 3.0
+        };
+        let mut w = cell_max_w;
+        let mut h = w / ar;
+        if h > cell_max_h {
+            h = cell_max_h;
+            w = h * ar;
+        }
+        sizes.push((w, h));
+    }
+    let per_row = if images.len() == 1 {
+        1
+    } else if max_w >= base_w * 2.0 + gap {
+        2
+    } else {
+        1
+    };
+    let mut boxes = Vec::with_capacity(images.len());
+    let mut y = 0.0f32;
+    let mut i = 0usize;
+    while i < sizes.len() {
+        let n = per_row.min(sizes.len() - i);
+        let row_h = sizes[i..i + n].iter().map(|s| s.1).fold(0.0f32, f32::max);
+        let mut x = 0.0f32;
+        for k in 0..n {
+            let (bw, bh) = sizes[i + k];
+            boxes.push((x, y, bw, bh));
+            x += bw + gap;
+        }
+        y += row_h + gap;
+        i += n;
+    }
+    let total_h = (y - gap).max(0.0);
+    (boxes, total_h)
+}
+
+#[inline]
+pub fn comment_images_h(images: &[CommentImage], max_w: f32, reply: bool) -> f32 {
+    if images.is_empty() {
+        0.0
+    } else {
+        comment_images_layout(images, max_w, reply).1
+    }
+}
+
 /// 主楼垂直几何（返回相对主楼行顶 row.y 的偏移，均已乘 font_scale）。
 /// 布局、绘制、操作栏命中、文本选区全部共用，保证任何字号档位下坐标一致。
 struct CommentMainGeom {
     body_y: f32,
     body_h: f32,
     lh: f32,
+    img_y: f32,
+    img_h: f32,
     meta_y: f32,
     act_y: f32,
     ah: f32,
     core_h: f32,
 }
 
-fn comment_main_geom(text: &str, content_w: f32) -> CommentMainGeom {
+/// 主楼正文行数：纯图片评论（正文为空且带图）为 0 行，不留空行占位。
+fn comment_main_text_lines(text: &str, content_w: f32, has_images: bool) -> usize {
+    if text.is_empty() && has_images {
+        0
+    } else {
+        comment_body_wrap(text, COMMENT_BODY_FONT, comment_main_wrap_w(content_w)).len().max(1)
+    }
+}
+
+fn comment_main_geom(text: &str, images: &[CommentImage], content_w: f32) -> CommentMainGeom {
     let sc = font_scale();
-    let lines = comment_body_wrap(text, COMMENT_BODY_FONT, comment_main_wrap_w(content_w)).len().max(1) as f32;
+    let has_images = !images.is_empty();
+    let lines = comment_main_text_lines(text, content_w, has_images) as f32;
     let lh = comment_body_lh();
     let body_y = 32.0 * sc;
     let body_h = lines * lh;
-    let meta_y = body_y + body_h + 6.0 * sc;
+    let img_h = comment_images_h(images, content_w, false);
+    let img_y = body_y + body_h + if img_h > 0.0 && lines > 0.0 { 6.0 * sc } else { 0.0 };
+    let content_bottom = if img_h > 0.0 { img_y + img_h } else { body_y + body_h };
+    let meta_y = content_bottom + 6.0 * sc;
     let act_y = meta_y + 18.0 * sc + 5.0 * sc;
     let ah = 28.0 * sc;
     let core_h = act_y + ah;
-    CommentMainGeom { body_y, body_h, lh, meta_y, act_y, ah, core_h }
+    CommentMainGeom { body_y, body_h, lh, img_y, img_h, meta_y, act_y, ah, core_h }
+}
+
+/// 子楼正文行数：纯图片回复（rl = 0 且带图）占 0 行。
+#[inline]
+fn comment_reply_text_lines(rl: usize, has_images: bool) -> f32 {
+    if rl == 0 && has_images { 0.0 } else { rl.max(1) as f32 }
+}
+
+/// 子楼图片块相对子楼块顶的 y（与 comment_reply_metrics 共用同一套公式）。
+fn comment_reply_img_y(rl: usize, img_h: f32) -> f32 {
+    let sc = font_scale();
+    let lines = comment_reply_text_lines(rl, img_h > 0.0);
+    let body_y = 27.0 * sc;
+    let body_h = lines * comment_reply_lh();
+    body_y + body_h + if img_h > 0.0 && lines > 0.0 { 4.0 * sc } else { 0.0 }
 }
 
 /// 子楼垂直几何（返回相对子楼块顶的 (body_y, meta_y, act_y, h)，均已乘 font_scale）。
-fn comment_reply_metrics(rl: usize) -> (f32, f32, f32, f32) {
+fn comment_reply_metrics(rl: usize, img_h: f32) -> (f32, f32, f32, f32) {
     let sc = font_scale();
     let body_y = 27.0 * sc;
-    let body_h = rl.max(1) as f32 * comment_reply_lh();
-    let meta_y = body_y + body_h + 3.0 * sc;
+    let img_y = comment_reply_img_y(rl, img_h);
+    let bottom = if img_h > 0.0 {
+        img_y + img_h
+    } else {
+        body_y + comment_reply_text_lines(rl, false) * comment_reply_lh()
+    };
+    let meta_y = bottom + 3.0 * sc;
     let act_y = meta_y + 17.0 * sc + 3.0 * sc;
     let h = act_y + 24.0 * sc + 12.0 * sc;
     (body_y, meta_y, act_y, h)
@@ -4891,11 +5219,14 @@ pub fn comment_sel_at(
     let wrap_w = comment_main_wrap_w(content_w);
     for row in &lay.rows {
         let Some(c) = comments.get(row.idx) else { continue };
+        let gm = comment_main_geom(&c.text, &c.images, content_w);
+        if gm.body_h <= 0.0 {
+            continue; // 纯图片评论没有可选正文
+        }
         let lines = comment_body_wrap(&c.text, COMMENT_BODY_FONT, wrap_w);
-        let gm = comment_main_geom(&c.text, content_w);
         let body_lh = gm.lh;
         let body_y = rows_top - scroll + row.y + gm.body_y;
-        let body_h = lines.len() as f32 * body_lh;
+        let body_h = gm.body_h;
         if mx >= nx - 6.0 && mx <= nx + content_w && my >= body_y && my <= body_y + body_h {
             let li = (((my - body_y) / body_lh).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
             let (ls, le) = lines[li];
@@ -4927,14 +5258,17 @@ pub fn comment_sel_pos_clamped(
     let wrap_w = comment_main_wrap_w(content_w);
     let lines = comment_body_wrap(&c.text, COMMENT_BODY_FONT, wrap_w);
     let chars: Vec<char> = c.text.chars().collect();
-    let gm = comment_main_geom(&c.text, content_w);
+    let gm = comment_main_geom(&c.text, &c.images, content_w);
     let body_lh = gm.lh;
     let body_y = rows_top - scroll + row.y + gm.body_y;
     let _ = (ch, ph);
+    if gm.body_h <= 0.0 {
+        return Some(0);
+    }
     if my < body_y {
         return Some(0);
     }
-    let body_h = lines.len() as f32 * body_lh;
+    let body_h = gm.body_h;
     if my >= body_y + body_h {
         return Some(chars.len());
     }
@@ -4996,10 +5330,11 @@ pub fn wrap_lines(text: &str, size: f32, max_w: f32) -> usize {
     lines
 }
 
-/// 子楼「回复」「♡」两个按钮矩形（x 相对 px，y 相对子楼块顶 sy；rl 必须为该条回复的实际换行行数）。
-fn comment_reply_buttons(rl: usize, digg: u64) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+/// 子楼「回复」「♡」两个按钮矩形（x 相对 px，y 相对子楼块顶 sy；rl 为该条回复的实际换行行数，
+/// img_h 为子楼图片块总高，纯图片回复传 rl=0）。
+fn comment_reply_buttons(rl: usize, img_h: f32, digg: u64) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
     let sc = font_scale();
-    let (_, _, act_y, _) = comment_reply_metrics(rl);
+    let (_, _, act_y, _) = comment_reply_metrics(rl, img_h);
     let ah = 24.0 * sc;
     let x0 = c_sub_cnx_rel() - 8.0;
     let rw_txt = est_text_w("回复", 11.5);
@@ -5019,7 +5354,7 @@ pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout
     let mut rows = Vec::with_capacity(comments.len());
     let mut y = 8.0f32;
     for (idx, c) in comments.iter().enumerate() {
-        let gm = comment_main_geom(&c.text, content_w);
+        let gm = comment_main_geom(&c.text, &c.images, content_w);
         let mut h = gm.core_h;
         let mut toggle = None;
         let mut reply_geoms = Vec::new();
@@ -5036,9 +5371,10 @@ pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout
             if c.expanded {
                 let rw = comment_reply_content_w(pw);
                 for (r_idx, r) in c.replies.iter().enumerate() {
-                    let rl = comment_body_wrap(&r.text, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw)).len().max(1);
-                    let (b1, b2) = comment_reply_buttons(rl, r.digg);
-                    let (_, _, _, rh) = comment_reply_metrics(rl);
+                    let rl = reply_text_lines(&r.text, comment_reply_wrap_w(rw), !r.images.is_empty());
+                    let rimg_h = comment_images_h(&r.images, rw, true);
+                    let (b1, b2) = comment_reply_buttons(rl, rimg_h, r.digg);
+                    let (_, _, _, rh) = comment_reply_metrics(rl, rimg_h);
                     let b1_rel = (b1.0, h + b1.1, b1.2, b1.3);
                     let b2_rel = (b2.0, h + b2.1, b2.2, b2.3);
                     reply_geoms.push(ReplyRowGeom { r_idx, y: h, h: rh, lines: rl, reply_btn: b1_rel, like_btn: b2_rel });
@@ -5057,12 +5393,22 @@ pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout
     CommentListLayout { rows, total_h: y + 8.0, }
 }
 
+/// 子楼正文行数（纯图片回复 = 0 行；与 comment_main_text_lines 口径一致）。
+fn reply_text_lines(text: &str, wrap_w: f32, has_images: bool) -> usize {
+    if text.is_empty() && has_images {
+        0
+    } else {
+        comment_body_wrap(text, COMMENT_REPLY_SIZE, wrap_w).len().max(1)
+    }
+}
+
 /// Geometry of a comment row's action row: (回复, 分享, 点赞, 点踩) hit rectangles.
 /// 重排：按钮宽度按文字实测宽度留白、组间留足间距不贴边；点踩固定在操作行最右侧防误触。
-pub fn comment_row_action_rects(row_y: f32, px: f32, pw: f32, text: &str, digg: u64) -> ((f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32)) {
+pub fn comment_row_action_rects(row_y: f32, px: f32, pw: f32, c: &CommentUi) -> ((f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32)) {
     let sc = font_scale();
     let content_w = comment_main_content_w(pw);
-    let gm = comment_main_geom(text, content_w);
+    let gm = comment_main_geom(&c.text, &c.images, content_w);
+    let digg = c.digg;
     let ay = row_y + gm.act_y;
     let ah = gm.ah;
     let nx = comment_main_nx(px);
@@ -5394,6 +5740,10 @@ pub enum CommentHit {
     ReplyTarget(usize, usize),
     /// 子评论点赞/取消点赞：(主楼下标, 子回复下标)。
     ReplyLike(usize, usize),
+    /// 点击主楼图片评论打开大图预览：(评论下标, 图片下标)。
+    Photo(usize, usize),
+    /// 点击楼中楼图片评论打开大图预览：(评论下标, 子回复下标, 图片下标)。
+    ReplyPhoto(usize, usize, usize),
     /// D14: 点踩（心碎图标）。
     Dislike(usize),
     Tab(usize),
@@ -5621,7 +5971,7 @@ pub fn comment_hit_at(cw: f32, ch: f32, fullscreen: bool, ctx: &CommentHitCtx, m
         let ry = rows_top - ctx.scroll + row.y;
         if my >= ry && my <= ry + row.h {
             let c = &ctx.comments[row.idx];
-            let (rr, sh, lk, dis) = comment_row_action_rects(ry, px, pw, &c.text, c.digg);
+            let (rr, sh, lk, dis) = comment_row_action_rects(ry, px, pw, c);
             if mx >= rr.0 && mx <= rr.0 + rr.2 && my >= rr.1 && my <= rr.1 + rr.3 {
                 return CommentHit::Reply(row.idx);
             }
@@ -5634,8 +5984,35 @@ pub fn comment_hit_at(cw: f32, ch: f32, fullscreen: bool, ctx: &CommentHitCtx, m
             if mx >= dis.0 && mx <= dis.0 + dis.2 && my >= dis.1 && my <= dis.1 + dis.3 {
                 return CommentHit::Dislike(row.idx);
             }
+            // 主楼图片评论：落在缩略图盒内 → 打开大图预览。
+            if !c.images.is_empty() {
+                let content_w = comment_main_content_w(pw);
+                let gm = comment_main_geom(&c.text, &c.images, content_w);
+                let (boxes, _) = comment_images_layout(&c.images, content_w, false);
+                let ix0 = comment_main_nx(px);
+                let iy0 = ry + gm.img_y;
+                for (bi, b) in boxes.iter().enumerate() {
+                    if mx >= ix0 + b.0 && mx <= ix0 + b.0 + b.2 && my >= iy0 + b.1 && my <= iy0 + b.1 + b.3 {
+                        return CommentHit::Photo(row.idx, bi);
+                    }
+                }
+            }
             if c.expanded {
+                let rw = comment_reply_content_w(pw);
                 for rg in &row.replies {
+                    if let Some(r) = c.replies.get(rg.r_idx) {
+                        if !r.images.is_empty() {
+                            let rimg_h = comment_images_h(&r.images, rw, true);
+                            let iy0 = ry + rg.y + comment_reply_img_y(rg.lines, rimg_h);
+                            let (boxes, _) = comment_images_layout(&r.images, rw, true);
+                            let ix0 = comment_reply_cnx(px);
+                            for (bi, b) in boxes.iter().enumerate() {
+                                if mx >= ix0 + b.0 && mx <= ix0 + b.0 + b.2 && my >= iy0 + b.1 && my <= iy0 + b.1 + b.3 {
+                                    return CommentHit::ReplyPhoto(row.idx, rg.r_idx, bi);
+                                }
+                            }
+                        }
+                    }
                     let rb = (px + rg.reply_btn.0, ry + rg.reply_btn.1, rg.reply_btn.2, rg.reply_btn.3);
                     if mx >= rb.0 && mx <= rb.0 + rb.2 && my >= rb.1 && my <= rb.1 + rb.3 {
                         return CommentHit::ReplyTarget(row.idx, rg.r_idx);
@@ -10531,6 +10908,14 @@ impl Ui {
             c.cid.hash(h);
             c.user.hash(h);
             c.text.hash(h);
+            c.images.len().hash(h);
+            for img in &c.images {
+                img.thumb.hash(h);
+                img.origin.hash(h);
+                img.width.hash(h);
+                img.height.hash(h);
+                img.sticker.hash(h);
+            }
             c.digg.hash(h);
             c.liked.hash(h);
             c.disliked.hash(h);
@@ -10765,7 +11150,9 @@ impl Ui {
                     && model.live_room.panel_open
                     && live_panel_resize_hit(cw, ch, mx, my);
                 let resize_cursor = edge_hover || model.comment_resizing || live_edge_hover || model.live_panel_resizing;
-                crate::render::set_hand_cursor(clickable && !resize_cursor);
+                let zoom_cursor = self.hit_zoom(hit, model, cw, ch, mx, my);
+                crate::render::set_zoom_cursor(zoom_cursor && !resize_cursor);
+                crate::render::set_hand_cursor(clickable && !resize_cursor && !zoom_cursor);
                 crate::render::set_resize_cursor(resize_cursor);
                 if self.hov_hit != hit {
                     // new hovered element: restart the fade-in from zero
@@ -10779,6 +11166,7 @@ impl Ui {
             None => {
                 self.anims.snap(AnimKey::Hover, 0.0);
                 self.hov_hit = UiHit::None;
+                crate::render::set_zoom_cursor(false);
                 crate::render::set_hand_cursor(false);
                 crate::render::set_resize_cursor(model.comment_resizing || model.live_panel_resizing);
             }
@@ -10838,6 +11226,10 @@ impl Ui {
                         }
                     }
                 }
+                // 评论图片大图预览：盖在评论面板（含离屏缓存合成结果）之上，全窗口居中展示。
+                if let Some(iv) = &model.comment_image_view {
+                    self.draw_comment_image_viewer(iv, cw, ch, model.mouse);
+                }
                 let _ = self.ctx.EndDraw(None, None);
             }
             if panel_cache_used {
@@ -10854,6 +11246,7 @@ impl Ui {
             || model.controls_alpha < 0.995
             || model.switch_loading
             || model.comments_open
+            || model.comment_image_view.is_some()
             || model.side_panel != PANEL_NONE
             || model.login_modal
             || model.help_open
@@ -10938,6 +11331,10 @@ impl Ui {
     unsafe fn draw_dynamic(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
         if model.splash {
             // 启动页是纯静态画面：动态层（进度条/控制条/弹幕等）全部不画。
+            return;
+        }
+        if model.comment_image_view.is_some() {
+            // 评论图片大图预览是模态层：弹幕/进度条/控制条等动态内容全部让位，避免压在暗遮罩和大图之上。
             return;
         }
         if !model.follow_page.open && !model.mine_open && !model.live_room.open && (model.browse_page == BROWSE_NONE || model.browse_detail) {
@@ -13515,6 +13912,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
     }
 
+    /// 评论区图片评论缩略图悬停 → 放大镜光标。
+    fn hit_zoom(&self, hit: UiHit, model: &UiModel, cw: f32, ch: f32, mx: f32, my: f32) -> bool {
+        if !matches!(hit, UiHit::CommentPanel) {
+            return false;
+        }
+        with_comment_layout_scale(model.font_comment_level, model.comment_avatar_level, || {
+            matches!(
+                comment_hit_at(cw, ch, model.fullscreen, &comment_hit_ctx(model), mx, my),
+                CommentHit::Photo(..) | CommentHit::ReplyPhoto(..)
+            )
+        })
+    }
+
     fn hover_painted(h: UiHit) -> bool {
         matches!(
             h,
@@ -15907,11 +16317,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let scrim = solid(&self.ctx, 0.0, 0.0, 0.0, 0.62);
         self.fill_r(0.0, 0.0, cw, ch, &scrim);
 
-        // 2) 弹窗阴影 + 底板 + 描边
-        let sh1 = solid(&self.ctx, 0.0, 0.0, 0.0, 0.35);
-        self.fill_rr(mx - 12.0, my + 14.0, mw + 24.0, mh, 24.0, &sh1);
-        let sh2 = solid(&self.ctx, 0.0, 0.0, 0.0, 0.65);
-        self.fill_rr(mx, my + 12.0, mw, mh, 16.0, &sh2);
+        // 2) 弹窗底板 + 描边（四周不再叠加投影层）
         grad_rr(
             mx,
             my,
@@ -17749,7 +18155,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 continue;
             }
             let Some(m) = im.msgs.get(row.idx) else { continue };
-            if !is_group && m.is_self {
+            if !is_group && m.is_self && im.peer_read_idx.is_some() {
                 last_self_row = Some(row);
             }
             let by = ry + if row.show_name { IM_NAME_ROW_H } else { 0.0 };
@@ -17786,10 +18192,43 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             };
             match m.kind {
                 crate::feed::ImMsgKind::Text | crate::feed::ImMsgKind::Other => {
+                    // 纯表情消息：按大表情直接画图，不画气泡底色
+                    if m.kind == crate::feed::ImMsgKind::Text {
+                        if let Some(urls) = im_pure_emoji_urls(&m.text, im.emojis) {
+                            let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
+                            let (_gw, _gh, pos) = im_emoji_grid(urls.len(), max_bw);
+                            for (k, u) in urls.iter().enumerate() {
+                                let (ox, oy) = pos[k];
+                                self.draw_emoji_img(u, bx + ox, by + oy, IM_EMOJI_BIG);
+                            }
+                            continue;
+                        }
+                    }
                     let bg = if m.is_self { &blue } else { &other_bg };
                     self.fill_rr(bx, by, bw, bh, 12.0, bg);
                     let t = if m.text.is_empty() { "[暂不支持的消息]" } else { m.text.as_str() };
-                    self.text(t, IM_BUBBLE_FONT, 400, 0, 1, true, bx + IM_BUBBLE_PAD_X, by, (bw - IM_BUBBLE_PAD_X * 2.0 + 10.0).max(10.0), bh, &self.pal.text);
+                    let pieces = if m.kind == crate::feed::ImMsgKind::Text && t.contains('[') {
+                        im_text_pieces(t, im.emojis)
+                    } else {
+                        vec![ImTextPiece::Text(t.to_string())]
+                    };
+                    if pieces.iter().any(|p| matches!(p, ImTextPiece::Emoji { .. })) {
+                        // 文本夹带表情：按行内 24px 表情图 + 文字分段绘制
+                        let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
+                        let lines = im_mixed_layout(&pieces, IM_BUBBLE_FONT, (max_bw - IM_BUBBLE_PAD_X * 2.0).max(20.0));
+                        for (li, line) in lines.iter().enumerate() {
+                            let ly = by + 11.0 + li as f32 * IM_BUBBLE_LINE_H;
+                            for seg in &line.segs {
+                                if let Some(s) = &seg.text {
+                                    self.text(s, IM_BUBBLE_FONT, 400, 0, 1, false, bx + IM_BUBBLE_PAD_X + seg.x, ly, seg.w + 10.0, IM_BUBBLE_LINE_H, &self.pal.text);
+                                } else if let Some(u) = &seg.emoji_url {
+                                    self.draw_emoji_img(u, bx + IM_BUBBLE_PAD_X + seg.x, ly + (IM_BUBBLE_LINE_H - IM_EMOJI_INLINE) * 0.5, IM_EMOJI_INLINE);
+                                }
+                            }
+                        }
+                    } else {
+                        self.text(t, IM_BUBBLE_FONT, 400, 0, 1, true, bx + IM_BUBBLE_PAD_X, by, (bw - IM_BUBBLE_PAD_X * 2.0 + 10.0).max(10.0), bh, &self.pal.text);
+                    }
                 }
                 crate::feed::ImMsgKind::Image => {
                     let ph_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
@@ -17799,9 +18238,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     }
                 }
                 crate::feed::ImMsgKind::Emoji => {
-                    if !self.draw_image_rect(&m.image_url, bx, by, bw, bh) {
+                    if m.image_url.is_empty() {
                         let t = if m.text.is_empty() { "[表情]" } else { m.text.as_str() };
                         self.text(t, 26.0, 400, 1, 1, false, bx, by, bw, bh, &self.pal.text);
+                    } else {
+                        self.draw_emoji_img(&m.image_url, bx, by, bw.max(bh));
                     }
                 }
                 crate::feed::ImMsgKind::VideoCard => {
@@ -17851,17 +18292,21 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 crate::feed::ImMsgKind::Notice | crate::feed::ImMsgKind::Hidden => {}
             }
         }
-        // 已读回执：单聊在最后一条自己发出的消息下方显示「已读」（即使后面还有对方的消息）
-        if !is_group {
+        // 已读回执：单聊且已查到对方已读游标时，在最后一条自己发出的消息下方显示「已读」/「未读」
+        // 判定依据：对方 read_index >= 该消息 idx（消息 idx 与已读游标同为微秒刻度）；本地刚发出、尚未拿到服务器 idx(0) 的消息按未读处理。
+        if !is_group && im.peer_read_idx.is_some() {
             if let Some(lr) = last_self_row {
-                let read_y = vy + lr.y - offset + lr.h + 5.0;
-                if read_y + 22.0 <= vy + vh && read_y >= vy - 4.0 {
-                    let s = "已读";
-                    let w = est_text_w(s, 12.5).max(24.0) + 2.0;
-                    let right = px + pw - IM_CONTENT_R_PAD;
-                    let rx = right - w;
-                    self.text(s, 12.5, 400, 2, 1, false, rx, read_y, w, 22.0, &self.pal.weak);
-                    self.draw_avatar(&cur.avatar, if cur.name.is_empty() { "用户" } else { cur.name.as_str() }, rx - 5.0 - 9.0, read_y + 11.0, 9.0);
+                if let Some(lm) = im.msgs.get(lr.idx) {
+                    let read = lm.idx > 0 && im.peer_read_idx.map(|p| p >= lm.idx).unwrap_or(false);
+                    let read_y = vy + lr.y - offset + lr.h + 5.0;
+                    if read_y + 22.0 <= vy + vh && read_y >= vy - 4.0 {
+                        let s = if read { "已读" } else { "未读" };
+                        let w = est_text_w(s, 12.5).max(24.0) + 2.0;
+                        let right = px + pw - IM_CONTENT_R_PAD;
+                        let rx = right - w;
+                        self.text(s, 12.5, 400, 2, 1, false, rx, read_y, w, 22.0, &self.pal.weak);
+                        self.draw_avatar(&cur.avatar, if cur.name.is_empty() { "用户" } else { cur.name.as_str() }, rx - 5.0 - 9.0, read_y + 11.0, 9.0);
+                    }
                 }
             }
         }
@@ -19516,14 +19961,14 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         }
                     }
                     // body
-                    let gm = comment_main_geom(&c.text, content_w);
+                    let gm = comment_main_geom(&c.text, &c.images, content_w);
                     let body_wrap = comment_body_wrap(&c.text, COMMENT_BODY_FONT, comment_main_wrap_w(content_w));
                     let body_lh = gm.lh;
                     let body_h = gm.body_h;
                     let chars: Vec<char> = c.text.chars().collect();
                     let body_y_abs = ry + gm.body_y;
                     let sel_range = model.comment_sel.and_then(|s| {
-                        if s.idx != row.idx {
+                        if s.idx != row.idx || gm.body_h <= 0.0 {
                             return None;
                         }
                         let (a, b) = if s.start <= s.end { (s.start, s.end) } else { (s.end, s.start) };
@@ -19531,31 +19976,43 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         let b = b.min(chars.len());
                         if b > a { Some((a, b)) } else { None }
                     });
-                    for (li, &(ls, le)) in body_wrap.iter().enumerate() {
-                        let ly = body_y_abs + li as f32 * body_lh;
-                        if let Some((a, b)) = sel_range {
-                            let lo = ls.max(a);
-                            let hi = le.min(b);
-                            if hi > lo {
-                                let mut x0 = nx;
-                                for &ch in chars.iter().take(lo).skip(ls) {
-                                    x0 += comment_char_w(ch, COMMENT_BODY_FONT);
+                    if gm.body_h > 0.0 {
+                        for (li, &(ls, le)) in body_wrap.iter().enumerate() {
+                            let ly = body_y_abs + li as f32 * body_lh;
+                            if let Some((a, b)) = sel_range {
+                                let lo = ls.max(a);
+                                let hi = le.min(b);
+                                if hi > lo {
+                                    let mut x0 = nx;
+                                    for &ch in chars.iter().take(lo).skip(ls) {
+                                        x0 += comment_char_w(ch, COMMENT_BODY_FONT);
+                                    }
+                                    let mut x1 = x0;
+                                    for &ch in chars.iter().take(hi).skip(lo) {
+                                        x1 += comment_char_w(ch, COMMENT_BODY_FONT);
+                                    }
+                                    self.fill_rr(
+                                        x0,
+                                        ly + 1.5 * sc,
+                                        (x1 - x0).max(1.0),
+                                        (body_lh - 3.0 * sc).max(2.0),
+                                        3.0,
+                                        &solid(&self.ctx, 0.05, 0.24, 0.68, 0.90),
+                                    );
                                 }
-                                let mut x1 = x0;
-                                for &ch in chars.iter().take(hi).skip(lo) {
-                                    x1 += comment_char_w(ch, COMMENT_BODY_FONT);
-                                }
-                                self.fill_rr(
-                                    x0,
-                                    ly + 1.5 * sc,
-                                    (x1 - x0).max(1.0),
-                                    (body_lh - 3.0 * sc).max(2.0),
-                                    3.0,
-                                    &solid(&self.ctx, 0.05, 0.24, 0.68, 0.90),
-                                );
+                            }
+                            self.comment_rich_line(&chars, ls, le, COMMENT_BODY_FONT, nx, ly, content_w, body_lh, &self.pal.text);
+                        }
+                    }
+                    // 图片评论：正文下方（纯图片评论则紧贴昵称）按网格画圆角缩略图
+                    if !c.images.is_empty() {
+                        let (boxes, _) = comment_images_layout(&c.images, content_w, false);
+                        let iy0 = ry + gm.img_y;
+                        for (bi, b) in boxes.iter().enumerate() {
+                            if let Some(img) = c.images.get(bi) {
+                                self.draw_comment_image(img, nx + b.0, iy0 + b.1, b.2, b.3, 8.0);
                             }
                         }
-                        self.comment_rich_line(&chars, ls, le, COMMENT_BODY_FONT, nx, ly, content_w, body_lh, &self.pal.text);
                     }
                     let _ = body_h;
                     // meta: 时间 · IP 属地（+ 作者赞过）
@@ -19569,7 +20026,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         }
                     }
                     // action row: 回复 / 分享 / ♡ 赞 / 右侧心碎点踩
-                    let (rr, sh, lk, dis) = comment_row_action_rects(ry, px, pw, &c.text, c.digg);
+                    let (rr, sh, lk, dis) = comment_row_action_rects(ry, px, pw, c);
                     let act_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.085);
                     for r in [rr, sh, lk, dis] {
                         if in_rect(r) {
@@ -19684,11 +20141,23 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                                     self.text(&tshow, COMMENT_REPLY_SIZE, 400, 0, 1, false, ax + 10.0, nick_y, target_max + 2.0, 20.0 * sc, &self.pal.weak);
                                 }
                             }
-                            let (body_off, meta_off, _, _) = comment_reply_metrics(rg.lines);
-                            let rlines = comment_body_wrap(&r.text, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw));
-                            let rchars: Vec<char> = r.text.chars().collect();
-                            for (li, &(ls, le)) in rlines.iter().enumerate() {
-                                self.comment_rich_line(&rchars, ls, le, COMMENT_REPLY_SIZE, cnx, sy + body_off + li as f32 * reply_lh, rw, reply_lh, &self.pal.text);
+                            let rimg_h = comment_images_h(&r.images, rw, true);
+                            let (body_off, meta_off, _, _) = comment_reply_metrics(rg.lines, rimg_h);
+                            if rg.lines > 0 {
+                                let rlines = comment_body_wrap(&r.text, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw));
+                                let rchars: Vec<char> = r.text.chars().collect();
+                                for (li, &(ls, le)) in rlines.iter().enumerate() {
+                                    self.comment_rich_line(&rchars, ls, le, COMMENT_REPLY_SIZE, cnx, sy + body_off + li as f32 * reply_lh, rw, reply_lh, &self.pal.text);
+                                }
+                            }
+                            if !r.images.is_empty() {
+                                let (boxes, _) = comment_images_layout(&r.images, rw, true);
+                                let iy0 = sy + comment_reply_img_y(rg.lines, rimg_h);
+                                for (bi, b) in boxes.iter().enumerate() {
+                                    if let Some(img) = r.images.get(bi) {
+                                        self.draw_comment_image(img, cnx + b.0, iy0 + b.1, b.2, b.3, 6.0);
+                                    }
+                                }
                             }
                             let rm = if r.ip.is_empty() { r.time_ago.clone() } else if r.time_ago.is_empty() { r.ip.clone() } else { format!("{} · {}", r.time_ago, r.ip) };
                             let meta_y = sy + meta_off;
@@ -20736,6 +21205,171 @@ impl Ui {
         made
     }
 
+    /// 评论图片缩略图位图（最长边 420 解码的轻量缓存，缓存键 `C:{url}`，与头像/封面/大图缓存隔离）。
+    unsafe fn bitmap_for_comment_img(&self, url: &str) -> Option<d2d::ID2D1Bitmap1> {
+        if url.is_empty() {
+            return None;
+        }
+        let key = format!("C:{}", url);
+        if let Some(v) = self.imgs.borrow().get(&key) {
+            return v.clone();
+        }
+        let mut made: Option<d2d::ID2D1Bitmap1> = None;
+        if let Some(path) = crate::imgcache::request_comment(url) {
+            if let Some((w, h, px)) = crate::imgcache::load_bgra(&path) {
+                let props = d2d::D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: d2dc::D2D1_PIXEL_FORMAT {
+                        format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                        alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
+                    },
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: d2d::D2D1_BITMAP_OPTIONS_NONE,
+                    colorContext: std::mem::ManuallyDrop::new(None),
+                };
+                let size = d2dc::D2D_SIZE_U { width: w, height: h };
+                if let Ok(b) = self.ctx.CreateBitmap(size, Some(px.as_ptr() as *const core::ffi::c_void), w * 4, &props) {
+                    made = Some(b);
+                }
+            }
+        }
+        if made.is_some() {
+            let mut imgs = self.imgs.borrow_mut();
+            if imgs.len() >= 256 {
+                if let Some(k) = imgs.keys().next().cloned() {
+                    imgs.remove(&k);
+                }
+            }
+            imgs.insert(key, made.clone());
+        }
+        made
+    }
+
+    /// 画一张评论图片缩略图：圆角裁切 + 加载/失败占位（居中图片小图标）。
+    unsafe fn draw_comment_image(&self, img: &CommentImage, x: f32, y: f32, w: f32, h: f32, radius: f32) {
+        if w <= 1.0 || h <= 1.0 {
+            return;
+        }
+        // 占位底：未加载 / 加载失败时都能看清这里是一张图片。
+        self.fill_rr(x, y, w, h, radius, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.07));
+        let Some(bmp1) = self.bitmap_for_comment_img(&img.thumb) else {
+            let iw = 22.0f32.min(w * 0.42);
+            let ph_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.24);
+            self.icon(&self.icons.image, x + (w - iw) * 0.5, y + (h - iw) * 0.5, iw, &ph_col, 1.4);
+            return;
+        };
+        let bmp: d2d::ID2D1Bitmap = match bmp1.cast::<d2d::ID2D1Bitmap>() {
+            Ok(b) => b,
+            Err(_) => return,
+        };
+        // 用圆角矩形几何作为图层蒙版裁切图片，四角与占位圆角一致。
+        let factory: d2d::ID2D1Factory = match self.ctx.GetFactory() {
+            Ok(f) => f,
+            Err(_) => return,
+        };
+        let rr = d2d::D2D1_ROUNDED_RECT {
+            rect: d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+            radiusX: radius,
+            radiusY: radius,
+        };
+        let geom = match factory.CreateRoundedRectangleGeometry(&rr) {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let geom: d2d::ID2D1Geometry = match geom.cast() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let params = d2d::D2D1_LAYER_PARAMETERS1 {
+            contentBounds: d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+            geometricMask: std::mem::ManuallyDrop::new(Some(geom)),
+            maskAntialiasMode: d2d::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+            maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+            opacity: 1.0,
+            opacityBrush: std::mem::ManuallyDrop::new(None),
+            layerOptions: d2d::D2D1_LAYER_OPTIONS1_NONE,
+        };
+        let _ = self.ctx.PushLayer(&params, None::<&d2d::ID2D1Layer>);
+        let dst = d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+        let _ = self.ctx.PopLayer();
+    }
+
+    /// 全窗口评论图片大图预览：暗色遮罩 + 等比居中大图 + 右上角关闭按钮。
+    /// 交互由 Shell 处理：点击任意处或 Esc 关闭。
+    unsafe fn draw_comment_image_viewer(&self, iv: &CommentImageView, cw: f32, ch: f32, mouse: Option<(f32, f32)>) {
+        self.fill_r(0.0, 0.0, cw, ch, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.86));
+        let big = self.bitmap_for_large(&iv.url);
+        let (iw, ih) = if let Some(b) = &big {
+            let sz = b.GetSize();
+            (sz.width.max(1.0), sz.height.max(1.0))
+        } else if iv.width > 0 && iv.height > 0 {
+            (iv.width as f32, iv.height as f32)
+        } else {
+            (4.0, 3.0)
+        };
+        let ar = (iw / ih).clamp(0.2, 5.0);
+        let pad_x = 56.0f32;
+        let pad_y = 52.0f32;
+        let max_w = (cw - pad_x * 2.0).max(120.0);
+        let max_h = (ch - pad_y * 2.0).max(120.0);
+        let mut w = max_w;
+        let mut h = w / ar;
+        if h > max_h {
+            h = max_h;
+            w = h * ar;
+        }
+        let x = (cw - w) * 0.5;
+        let y = (ch - h) * 0.5;
+        let dst = d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+        self.fill_rr(x - 1.0, y - 1.0, w + 2.0, h + 2.0, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+        if let Some(b1) = big {
+            if let Ok(bmp) = b1.cast::<d2d::ID2D1Bitmap>() {
+                let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+            }
+        } else {
+            // 原图尚未就绪：先用缩略图垫底，并在底部提示加载中。
+            if !iv.thumb.is_empty() {
+                if let Some(t1) = self.bitmap_for_comment_img(&iv.thumb) {
+                    if let Ok(tbmp) = t1.cast::<d2d::ID2D1Bitmap>() {
+                        let _ = self.ctx.DrawBitmap(&tbmp, Some(&dst), 0.72, d2d::D2D1_INTERPOLATION_MODE_LINEAR, None, None);
+                    }
+                }
+            }
+            let tip = "正在加载原图…";
+            let tw = 112.0f32;
+            let th = 26.0f32;
+            let tx = x + (w - tw) * 0.5;
+            let ty = (y + h - th - 14.0).max(y + 8.0);
+            self.fill_rr(tx, ty, tw, th, 13.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.62));
+            self.text(tip, 12.0, 400, 1, 1, false, tx, ty, tw, th, &self.pal.text);
+        }
+        // 右上角圆形关闭按钮
+        let cr = comment_image_view_close_rect(cw, ch);
+        let cx = cr.0 + cr.2 * 0.5;
+        let cy = cr.1 + cr.3 * 0.5;
+        let hot = mouse
+            .map(|(mx, my)| mx >= cr.0 && mx <= cr.0 + cr.2 && my >= cr.1 && my <= cr.1 + cr.3)
+            .unwrap_or(false);
+        self.fill_circle(cx, cy, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if hot { 0.22 } else { 0.12 }));
+        let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
+        let r = 6.0f32;
+        let _ = self.ctx.DrawLine(
+            d2dc::D2D_POINT_2F { x: cx - r, y: cy - r },
+            d2dc::D2D_POINT_2F { x: cx + r, y: cy + r },
+            &self.pal.text,
+            1.8,
+            &st,
+        );
+        let _ = self.ctx.DrawLine(
+            d2dc::D2D_POINT_2F { x: cx + r, y: cy - r },
+            d2dc::D2D_POINT_2F { x: cx - r, y: cy + r },
+            &self.pal.text,
+            1.8,
+            &st,
+        );
+    }
+
     /// Draw a circular real avatar from cache; returns false if not cached yet (caller draws fallback).
     /// Draw an image (cover thumbnail) into a rectangle, letterbox-cropped to fill. Returns false
     /// while the image is still being fetched (the caller's placeholder stays visible).
@@ -20791,6 +21425,29 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
         let src = d2dc::D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
         let dst = d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+        true
+    }
+
+    /// 画一枚聊天小表情（等比缩放居中、不裁切、不铺底），图片未就绪时返回 false。
+    unsafe fn draw_emoji_img(&self, url: &str, x: f32, y: f32, sz: f32) -> bool {
+        if url.is_empty() || sz <= 1.0 {
+            return false;
+        }
+        let Some(bmp1) = self.bitmap_for_url(url) else { return false };
+        let bmp: d2d::ID2D1Bitmap = match bmp1.cast::<d2d::ID2D1Bitmap>() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let (iw, ih) = unsafe {
+            let s = bmp.GetSize();
+            (s.width.max(1.0), s.height.max(1.0))
+        };
+        let scale = (sz / iw).min(sz / ih);
+        let (dw, dh) = (iw * scale, ih * scale);
+        let fx = x + (sz - dw) * 0.5;
+        let fy = y + (sz - dh) * 0.5;
+        let dst = d2dc::D2D_RECT_F { left: fx, top: fy, right: fx + dw, bottom: fy + dh };
+        let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
         true
     }
 
@@ -22235,6 +22892,7 @@ mod comment_layout_tests {
             cid: String::new(),
             user: user.to_string(),
             text: text.to_string(),
+            images: Vec::new(),
             digg: 0,
             liked: false,
             disliked: false,
@@ -22305,10 +22963,10 @@ mod comment_layout_tests {
                 for pw in [320.0f32, 360.0, 443.0, 640.0] {
                     let lay = comment_list_layout(&[c.clone()], pw);
                     let content_w = comment_main_content_w(pw);
-                    let gm = comment_main_geom(long_main, content_w);
+                    let gm = comment_main_geom(long_main, &[], content_w);
                     let rw = comment_reply_content_w(pw);
                     let rlines = comment_body_wrap(long_reply, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw)).len();
-                    let (_, _, _, rh) = comment_reply_metrics(rlines);
+                    let (_, _, _, rh) = comment_reply_metrics(rlines, 0.0);
                     let tg_y = gm.core_h + 3.0 * sc;
                     let expect_h = tg_y + 26.0 * sc + 4.0 * sc + rh + 6.0 * sc;
                     assert!(
@@ -22319,7 +22977,7 @@ mod comment_layout_tests {
                     let rg = &lay.rows[0].replies[0];
                     assert!((rg.h - rh).abs() < 0.01);
                     // 子楼正文区域必须完整落在 meta 与操作行上方，绝不与按钮重叠，且按钮偏移与实际行数一致。
-                    let (body_off, meta_off, act_off, _) = comment_reply_metrics(rg.lines);
+                    let (body_off, meta_off, act_off, _) = comment_reply_metrics(rg.lines, 0.0);
                     let body_bottom_rel_row = rg.y + body_off + rg.lines as f32 * comment_reply_lh();
                     let btn_top_rel_row = rg.reply_btn.1;
                     assert!(body_bottom_rel_row <= rg.y + meta_off + 0.01, "body overlaps meta");
@@ -22330,8 +22988,112 @@ mod comment_layout_tests {
         }
     }
 
+    fn mk_img(w: u32, h: u32) -> CommentImage {
+        CommentImage {
+            thumb: format!("https://p11-sign.douyinpic.com/t_{}x{}.jpeg", w, h),
+            origin: "https://p26-sign.douyinpic.com/o.jpeg".into(),
+            width: w,
+            height: h,
+            sticker: false,
+        }
+    }
+
+    #[test]
+    fn image_comments_render_below_text_and_hit_test() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        with_font_scale(0u8, || {
+            let pw = 424.0f32;
+            let content_w = comment_main_content_w(pw);
+            let img = mk_img(591, 332);
+            let img_tall = mk_img(300, 600);
+            // 纯图片主楼：正文 0 行，图片紧贴昵称行
+            let mut pic_only = mk_comment("图哥", "", vec![], false);
+            pic_only.images = vec![img.clone()];
+            let gm = comment_main_geom("", &pic_only.images, content_w);
+            assert_eq!(gm.body_h, 0.0, "纯图片评论不留正文空行");
+            assert!((gm.img_y - gm.body_y).abs() < 0.01, "无正文时图片从昵称行下方开始");
+            let (boxes, ih) = comment_images_layout(&pic_only.images, content_w, false);
+            assert_eq!(boxes.len(), 1);
+            assert!(ih > 50.0 && boxes[0].2 <= COMMENT_IMG_MAIN_MAX_W + 0.01);
+            assert!(gm.img_h == ih && gm.core_h > gm.img_y + gm.img_h);
+            let lay = comment_list_layout(std::slice::from_ref(&pic_only), pw);
+            assert!((lay.rows[0].h - (gm.core_h + 16.0 * font_scale())).abs() < 0.05);
+            let (r1, _r2, _r3, _r4) = comment_row_action_rects(lay.rows[0].y, 0.0, pw, &pic_only);
+            assert!(r1.1 >= lay.rows[0].y + gm.img_y + gm.img_h - 0.01, "操作栏必须在图片下方");
+
+            // 真实面板几何：点图片命中 Photo(0,0)，图片区域不触发选字
+            let (px, py, pw_real, _) = comment_panel_rect(1280.0, 900.0, false);
+            let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
+            let ctx = CommentHitCtx {
+                tab: 0, comments: std::slice::from_ref(&pic_only), scroll: 0.0,
+                author_works: &[], author_scroll: 0.0, author_loading: false, author_error: None,
+                author_subtab: 0, author_mix_open: false, author_mixes_len: 0, author_users_len: 0, author_has_more: false,
+                emoji_open: false, mention_open: false, mention_nicks: &[], search_kw: "",
+                has_input_text: false, sort_menu_open: false,
+                author_collection_available: false, author_collection_open: false, author_collection_rows: 0,
+            };
+            let lay_r = comment_list_layout(std::slice::from_ref(&pic_only), pw_real);
+            let ry = rows_top + lay_r.rows[0].y;
+            let cw_r = comment_main_content_w(pw_real);
+            let gm_r = comment_main_geom("", &pic_only.images, cw_r);
+            let (boxes_r, _) = comment_images_layout(&pic_only.images, cw_r, false);
+            let bx = comment_main_nx(px) + boxes_r[0].0 + boxes_r[0].2 * 0.5;
+            let by = ry + gm_r.img_y + boxes_r[0].1 + boxes_r[0].3 * 0.5;
+            assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx, bx, by), CommentHit::Photo(0, 0)));
+            assert!(
+                comment_sel_at(1280.0, 900.0, false, std::slice::from_ref(&pic_only), 0.0, bx, by).is_none(),
+                "图片区域不应触发正文选字"
+            );
+            let (hr1, _hr2, _hr3, _hr4) = comment_row_action_rects(ry, px, pw_real, &pic_only);
+            assert!(matches!(
+                comment_hit_at(1280.0, 900.0, false, &ctx, hr1.0 + hr1.2 * 0.5, hr1.1 + hr1.3 * 0.5),
+                CommentHit::Reply(0)
+            ));
+
+            // 多图 + 正文：正文在上、图片在下；两张图并排且各自保持宽高比
+            let mut two = mk_comment("双图", "看这两张", vec![], false);
+            two.images = vec![img.clone(), img_tall.clone()];
+            let (b2, h2) = comment_images_layout(&two.images, content_w, false);
+            assert_eq!(b2.len(), 2);
+            assert!(b2[1].0 > b2[0].0 + b2[0].2, "第二张应在右侧并留间距");
+            assert!(b2[0].0 + b2[0].2 <= content_w + 0.01 && b2[1].0 + b2[1].2 <= content_w + 0.01);
+            assert!(b2[1].3 > b2[0].3, "竖图应比横图更高");
+            assert!(h2 >= b2[0].3.max(b2[1].3));
+            let gm2 = comment_main_geom("看这两张", &two.images, content_w);
+            assert!(gm2.body_h > 0.0 && gm2.img_y > gm2.body_y + gm2.body_h + 1.0, "有正文时图片在正文下方并留间距");
+
+            // 楼中楼纯图片回复：命中 ReplyPhoto，按钮落在图片下方
+            let mut rpic = mk_comment("回复图哥", "", vec![], false);
+            rpic.images = vec![img.clone()];
+            let with_reply = mk_comment("楼主", "主评论", vec![rpic], true);
+            let lay3 = comment_list_layout(std::slice::from_ref(&with_reply), pw);
+            let rg = &lay3.rows[0].replies[0];
+            assert_eq!(rg.lines, 0, "纯图片回复不占正文行");
+            let rw = comment_reply_content_w(pw);
+            let rimg_h = comment_images_h(&with_reply.replies[0].images, rw, true);
+            let img_bottom = rg.y + comment_reply_img_y(rg.lines, rimg_h) + rimg_h;
+            assert!(rg.reply_btn.1 >= img_bottom - 0.01, "子楼按钮必须在图片下方");
+            let ctx3 = CommentHitCtx { comments: std::slice::from_ref(&with_reply), ..ctx };
+            let lay_r3 = comment_list_layout(std::slice::from_ref(&with_reply), pw_real);
+            let ry3 = rows_top + lay_r3.rows[0].y;
+            let rg3 = &lay_r3.rows[0].replies[0];
+            let rw_r = comment_reply_content_w(pw_real);
+            let rimg_hr = comment_images_h(&with_reply.replies[0].images, rw_r, true);
+            let (rbx, _) = comment_images_layout(&with_reply.replies[0].images, rw_r, true);
+            let rx = comment_reply_cnx(px) + rbx[0].0 + rbx[0].2 * 0.5;
+            let ryy = ry3 + rg3.y + comment_reply_img_y(rg3.lines, rimg_hr) + rbx[0].1 + rbx[0].3 * 0.5;
+            assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx3, rx, ryy), CommentHit::ReplyPhoto(0, 0, 0)));
+            // 子楼图片不能被主楼操作栏/主楼图片命中抢走
+            let (mr1, _, _, _) = comment_row_action_rects(ry3, px, pw_real, &with_reply);
+            let rbtn_x = px + rg3.reply_btn.0 + rg3.reply_btn.2 * 0.5;
+            let rbtn_y = ry3 + rg3.reply_btn.1 + rg3.reply_btn.3 * 0.5;
+            assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx3, rbtn_x, rbtn_y), CommentHit::ReplyTarget(0, 0)));
+            let _ = mr1;
+        });
+    }
+
     fn gm_lh_bottom(lines: usize) -> f32 {
-        comment_reply_metrics(lines).0 + lines as f32 * comment_reply_lh() + 3.0 * font_scale() + 17.0 * font_scale() + 3.0 * font_scale()
+        comment_reply_metrics(lines, 0.0).0 + lines as f32 * comment_reply_lh() + 3.0 * font_scale() + 17.0 * font_scale() + 3.0 * font_scale()
     }
 
     #[test]
@@ -22347,7 +23109,7 @@ mod comment_layout_tests {
                 for pw in [300.0f32, 360.0, 443.0] {
                     let lay = comment_list_layout(&[c.clone()], pw);
                     let ry = lay.rows[0].y;
-                    let (r1, r2, r3, r4) = comment_row_action_rects(ry, 0.0, pw, &c.text, c.digg);
+                    let (r1, r2, r3, r4) = comment_row_action_rects(ry, 0.0, pw, &c);
                     assert!(r1.0 + r1.2 < r2.0, "reply/share overlap at level={} pw={}", level, pw);
                     assert!(r2.0 + r2.2 < r3.0, "share/like overlap");
                     assert!(r3.0 + r3.2 < r4.0, "like/dislike overlap (dislike too close to count)");
@@ -22370,7 +23132,7 @@ mod comment_layout_tests {
                     let lay_r = comment_list_layout(&[c.clone()], pw_real);
                     let rr0 = lay_r.rows[0].y;
                     let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
-                    let (hr1, _hr2, hr3, hr4) = comment_row_action_rects(rows_top + rr0, px, pw_real, &c.text, c.digg);
+                    let (hr1, _hr2, hr3, hr4) = comment_row_action_rects(rows_top + rr0, px, pw_real, &c);
                     let (l1, l3, d4) = (CommentHit::Reply(0), CommentHit::Like(0), CommentHit::Dislike(0));
                     let h_rep_btn = comment_hit_at(1280.0, 900.0, false, &ctx_c, hr1.0 + hr1.2 * 0.5, hr1.1 + hr1.3 * 0.5);
                     assert!(matches!(h_rep_btn, CommentHit::Reply(0)), "main reply hit mismatch");
@@ -23961,5 +24723,54 @@ mod player_chrome_hits_tests {
         assert_eq!(t.first_hit(lp.0 + lp.2 * 0.5, lp.1 + lp.3 * 0.5), Some(UiHit::ImgPrev));
         assert_eq!(t.first_hit(rp.0 + rp.2 * 0.5, rp.1 + rp.3 * 0.5), Some(UiHit::ImgNext));
         set_immersive_layout(old);
+    }
+}
+
+#[cfg(test)]
+mod im_emoji_layout_tests {
+    use super::*;
+
+    fn emoji(name: &str, url: &str) -> crate::feed::ImEmoji {
+        crate::feed::ImEmoji { name: name.into(), uri: String::new(), url: url.into() }
+    }
+
+    #[test]
+    fn emoji_keys_split_into_image_pieces_and_unknown_brackets_stay_text() {
+        let es = vec![emoji("[发呆]", "https://x/a.png"), emoji("[微笑]", "https://x/b.png")];
+        // 纯表情消息：整条识别为表情图
+        assert_eq!(im_pure_emoji_urls("[发呆]", &es), Some(vec!["https://x/a.png".to_string()]));
+        assert_eq!(im_pure_emoji_urls("[发呆][微笑]", &es).map(|v| v.len()), Some(2));
+        // 夹带文本：不当作纯表情，但表情仍被切出来
+        let pieces = im_text_pieces("你好[发呆]啦", &es);
+        assert_eq!(pieces.len(), 3);
+        assert!(matches!(&pieces[0], ImTextPiece::Text(t) if t == "你好"));
+        assert!(matches!(&pieces[1], ImTextPiece::Emoji { url } if url == "https://x/a.png"));
+        assert!(matches!(&pieces[2], ImTextPiece::Text(t) if t == "啦"));
+        // 未收录的方括号文本原样保留为文字
+        assert_eq!(im_pure_emoji_urls("[不存在]", &es), None);
+        assert!(matches!(im_text_pieces("[不存在]", &es).as_slice(), [ImTextPiece::Text(t)] if t == "[不存在]"));
+        // 表情列表为空时全部按纯文本处理
+        assert_eq!(im_pure_emoji_urls("[发呆]", &[]), None);
+    }
+
+    #[test]
+    fn emoji_grid_and_mixed_layout_sizes() {
+        let (w, h, pos) = im_emoji_grid(1, 300.0);
+        assert_eq!((w, h), (64.0, 64.0));
+        assert_eq!(pos, vec![(0.0, 0.0)]);
+        // 每行最多 3 个：5 个表情 → 2 行，宽 3*64+2*4=200，高 2*64+4=132
+        let (w2, h2, pos2) = im_emoji_grid(5, 210.0);
+        assert_eq!(pos2.len(), 5);
+        assert_eq!(w2, 200.0);
+        assert_eq!(h2, 132.0);
+
+        let es = vec![emoji("[发呆]", "https://x/a.png")];
+        let pieces = im_text_pieces("hi[发呆]", &es);
+        // 窄容器：'hi' 占 24.18px + 表情 24px > 47px → 表情换到第二行
+        let lines = im_mixed_layout(&pieces, 19.5, 47.0);
+        assert_eq!(lines.len(), 2);
+        let total_segs: usize = lines.iter().map(|l| l.segs.len()).sum();
+        assert_eq!(total_segs, 2);
+        assert!(lines.iter().all(|l| l.w <= 47.0 + 0.01));
     }
 }
