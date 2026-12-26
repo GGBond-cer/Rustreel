@@ -4821,12 +4821,22 @@ const C_REPLY_INDENT: f32 = 12.0;
 const C_REPLY_AVATAR_TEXT_GAP: f32 = 16.0;
 const C_SUB_AVATAR_R: f32 = 14.0;
 
-/// 1.0.27: 评论正文文字选中区间（字符下标，按 `comments[idx].text`）。
+/// 1.0.27: 评论正文文字选中区间（字符下标，按 `comments[idx].text` 或对应二级回复 `text`）。
 #[derive(Clone, Copy, Debug)]
 pub struct CommentSelUi {
     pub idx: usize,
+    /// None = 一级评论正文；Some(r) = 该评论展开后的第 r 条二级回复正文。
+    pub reply_idx: Option<usize>,
     pub start: usize,
     pub end: usize,
+}
+
+/// 评论选字命中结果：一级评论或展开后的二级回复。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CommentSelHit {
+    pub idx: usize,
+    pub reply_idx: Option<usize>,
+    pub pos: usize,
 }
 
 /// 评论区图片大图预览状态（点击他人图片评论的缩略图后打开，全窗口展示）。
@@ -5296,22 +5306,22 @@ fn comment_prefix_w(chars: &[char], ls: usize, pos: usize, size: f32) -> f32 {
     w
 }
 
-fn comment_line_pos(chars: &[char], ls: usize, le: usize, rel_x: f32) -> usize {
+fn comment_line_pos(chars: &[char], ls: usize, le: usize, rel_x: f32, size: f32) -> usize {
+    let emoji_sz = comment_emoji_sz(size);
     let mut w = 0.0f32;
     let mut i = ls;
     while i < le {
         if let Some((end, _)) = comment_emoji_at(chars, i) {
             if end <= le {
-                let cw = comment_emoji_sz(14.0);
-                if rel_x < w + cw * 0.5 {
+                if rel_x < w + emoji_sz * 0.5 {
                     return i;
                 }
-                w += cw;
+                w += emoji_sz;
                 i = end;
                 continue;
             }
         }
-        let cw = comment_char_w(chars[i], 14.0);
+        let cw = comment_char_w(chars[i], size);
         if rel_x < w + cw * 0.5 {
             return i;
         }
@@ -5319,6 +5329,52 @@ fn comment_line_pos(chars: &[char], ls: usize, le: usize, rel_x: f32) -> usize {
         i += 1;
     }
     le
+}
+
+/// 二级回复正文区域命中（需该楼已展开且回复在布局内）。
+fn comment_reply_sel_hit(
+    comments: &[CommentUi],
+    row: &CommentRowLayout,
+    pw: f32,
+    px: f32,
+    rows_top: f32,
+    scroll: f32,
+    mx: f32,
+    my: f32,
+) -> Option<CommentSelHit> {
+    let c = comments.get(row.idx)?;
+    if !c.expanded {
+        return None;
+    }
+    let rw = comment_reply_content_w(pw);
+    let cnx = comment_reply_cnx(px);
+    let reply_lh = comment_reply_lh();
+    for rg in &row.replies {
+        let Some(r) = c.replies.get(rg.r_idx) else { continue };
+        if r.text.is_empty() || rg.lines == 0 {
+            continue; // 纯图片回复没有可选正文
+        }
+        if mx < cnx - 6.0 || mx > cnx + rw {
+            continue;
+        }
+        let rimg_h = comment_images_h(&r.images, rw, true);
+        let (body_off, _, _, _) = comment_reply_metrics(rg.lines, rimg_h);
+        let body_y = rows_top - scroll + row.y + rg.y + body_off;
+        let body_h = rg.lines as f32 * reply_lh;
+        if my < body_y || my > body_y + body_h {
+            continue;
+        }
+        let rlines = comment_body_wrap(&r.text, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw));
+        let chars: Vec<char> = r.text.chars().collect();
+        let li = (((my - body_y) / reply_lh).floor().max(0.0) as usize).min(rlines.len().saturating_sub(1));
+        let (ls, le) = rlines[li];
+        return Some(CommentSelHit {
+            idx: row.idx,
+            reply_idx: Some(rg.r_idx),
+            pos: comment_line_pos(&chars, ls, le, mx - cnx, COMMENT_REPLY_SIZE),
+        });
+    }
+    None
 }
 
 /// 命中的评论正文位置 -> (评论下标, 字符位置)。只在评论 tab 的正文区域内生效。
@@ -5330,7 +5386,7 @@ pub fn comment_sel_at(
     scroll: f32,
     mx: f32,
     my: f32,
-) -> Option<(usize, usize)> {
+) -> Option<CommentSelHit> {
     let (px, py, pw, ph) = comment_panel_rect(cw, ch, fullscreen);
     let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
     let list_bottom = py + ph - COMMENT_BOTTOM;
@@ -5343,25 +5399,32 @@ pub fn comment_sel_at(
     let wrap_w = comment_main_wrap_w(content_w);
     for row in &lay.rows {
         let Some(c) = comments.get(row.idx) else { continue };
+        // 一级评论正文（纯图片评论没有可选正文，但不能提前 continue，否则会漏掉该楼展开的二级回复）
         let gm = comment_main_geom(&c.text, &c.images, content_w);
-        if gm.body_h <= 0.0 {
-            continue; // 纯图片评论没有可选正文
+        if gm.body_h > 0.0 && !c.text.is_empty() {
+            let lines = comment_body_wrap(&c.text, COMMENT_BODY_FONT, wrap_w);
+            let body_lh = gm.lh;
+            let body_y = rows_top - scroll + row.y + gm.body_y;
+            let body_h = gm.body_h;
+            if mx >= nx - 6.0 && mx <= nx + content_w && my >= body_y && my <= body_y + body_h {
+                let li = (((my - body_y) / body_lh).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
+                let (ls, le) = lines[li];
+                let chars: Vec<char> = c.text.chars().collect();
+                return Some(CommentSelHit {
+                    idx: row.idx,
+                    reply_idx: None,
+                    pos: comment_line_pos(&chars, ls, le, mx - nx, COMMENT_BODY_FONT),
+                });
+            }
         }
-        let lines = comment_body_wrap(&c.text, COMMENT_BODY_FONT, wrap_w);
-        let body_lh = gm.lh;
-        let body_y = rows_top - scroll + row.y + gm.body_y;
-        let body_h = gm.body_h;
-        if mx >= nx - 6.0 && mx <= nx + content_w && my >= body_y && my <= body_y + body_h {
-            let li = (((my - body_y) / body_lh).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
-            let (ls, le) = lines[li];
-            let chars: Vec<char> = c.text.chars().collect();
-            return Some((row.idx, comment_line_pos(&chars, ls, le, mx - nx)));
+        if let Some(hit) = comment_reply_sel_hit(comments, row, pw, px, rows_top, scroll, mx, my) {
+            return Some(hit);
         }
     }
     None
 }
 
-/// 拖拽选区时把鼠标位置夹到锚定评论的正文范围（拖出正文则自动选到末尾/开头）。
+/// 拖拽选区时把鼠标位置夹到锚定评论/二级回复的正文范围（拖出正文则自动选到末尾/开头）。
 pub fn comment_sel_pos_clamped(
     cw: f32,
     ch: f32,
@@ -5369,6 +5432,7 @@ pub fn comment_sel_pos_clamped(
     comments: &[CommentUi],
     scroll: f32,
     idx: usize,
+    reply_idx: Option<usize>,
     mx: f32,
     my: f32,
 ) -> Option<usize> {
@@ -5377,6 +5441,32 @@ pub fn comment_sel_pos_clamped(
     let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
     let lay = comment_list_layout(comments, pw);
     let row = lay.rows.iter().find(|r| r.idx == idx)?;
+    let _ = (ch, ph);
+    if let Some(ri) = reply_idx {
+        let r = c.replies.get(ri)?;
+        let rg = row.replies.iter().find(|g| g.r_idx == ri)?;
+        let chars: Vec<char> = r.text.chars().collect();
+        if r.text.is_empty() || rg.lines == 0 {
+            return Some(0);
+        }
+        let rw = comment_reply_content_w(pw);
+        let cnx = comment_reply_cnx(px);
+        let reply_lh = comment_reply_lh();
+        let rimg_h = comment_images_h(&r.images, rw, true);
+        let (body_off, _, _, _) = comment_reply_metrics(rg.lines, rimg_h);
+        let body_y = rows_top - scroll + row.y + rg.y + body_off;
+        let body_h = rg.lines as f32 * reply_lh;
+        if my < body_y {
+            return Some(0);
+        }
+        if my >= body_y + body_h {
+            return Some(chars.len());
+        }
+        let rlines = comment_body_wrap(&r.text, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw));
+        let li = (((my - body_y) / reply_lh).floor().max(0.0) as usize).min(rlines.len().saturating_sub(1));
+        let (ls, le) = rlines[li];
+        return Some(comment_line_pos(&chars, ls, le, mx - cnx, COMMENT_REPLY_SIZE));
+    }
     let content_w = comment_main_content_w(pw);
     let nx = comment_main_nx(px);
     let wrap_w = comment_main_wrap_w(content_w);
@@ -5385,8 +5475,7 @@ pub fn comment_sel_pos_clamped(
     let gm = comment_main_geom(&c.text, &c.images, content_w);
     let body_lh = gm.lh;
     let body_y = rows_top - scroll + row.y + gm.body_y;
-    let _ = (ch, ph);
-    if gm.body_h <= 0.0 {
+    if gm.body_h <= 0.0 || c.text.is_empty() {
         return Some(0);
     }
     if my < body_y {
@@ -5398,7 +5487,7 @@ pub fn comment_sel_pos_clamped(
     }
     let li = (((my - body_y) / body_lh).floor().max(0.0) as usize).min(lines.len().saturating_sub(1));
     let (ls, le) = lines[li];
-    Some(comment_line_pos(&chars, ls, le, mx - nx))
+    Some(comment_line_pos(&chars, ls, le, mx - nx, COMMENT_BODY_FONT))
 }
 
 /// 选中评论后右键弹出的「复制」按钮浮层矩形。
@@ -11296,6 +11385,7 @@ impl Ui {
             Some(s) => {
                 1u8.hash(&mut h);
                 s.idx.hash(&mut h);
+                s.reply_idx.hash(&mut h);
                 s.start.hash(&mut h);
                 s.end.hash(&mut h);
             }
@@ -20327,7 +20417,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                     let chars: Vec<char> = c.text.chars().collect();
                     let body_y_abs = ry + gm.body_y;
                     let sel_range = model.comment_sel.and_then(|s| {
-                        if s.idx != row.idx || gm.body_h <= 0.0 {
+                        if s.idx != row.idx || s.reply_idx.is_some() || gm.body_h <= 0.0 {
                             return None;
                         }
                         let (a, b) = if s.start <= s.end { (s.start, s.end) } else { (s.end, s.start) };
@@ -20499,8 +20589,34 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                             if rg.lines > 0 {
                                 let rlines = comment_body_wrap(&r.text, COMMENT_REPLY_SIZE, comment_reply_wrap_w(rw));
                                 let rchars: Vec<char> = r.text.chars().collect();
+                                let rsel_range = model.comment_sel.and_then(|s| {
+                                    if s.idx != row.idx || s.reply_idx != Some(rg.r_idx) || rchars.is_empty() {
+                                        return None;
+                                    }
+                                    let (a, b) = if s.start <= s.end { (s.start, s.end) } else { (s.end, s.start) };
+                                    let a = a.min(rchars.len());
+                                    let b = b.min(rchars.len());
+                                    if b > a { Some((a, b)) } else { None }
+                                });
                                 for (li, &(ls, le)) in rlines.iter().enumerate() {
-                                    self.comment_rich_line(&rchars, ls, le, COMMENT_REPLY_SIZE, cnx, sy + body_off + li as f32 * reply_lh, rw, reply_lh, &self.pal.text);
+                                    let ly = sy + body_off + li as f32 * reply_lh;
+                                    if let Some((a, b)) = rsel_range {
+                                        let lo = ls.max(a);
+                                        let hi = le.min(b);
+                                        if hi > lo {
+                                            let x0 = cnx + comment_prefix_w(&rchars, ls, lo, COMMENT_REPLY_SIZE);
+                                            let x1 = cnx + comment_prefix_w(&rchars, ls, hi, COMMENT_REPLY_SIZE);
+                                            self.fill_rr(
+                                                x0,
+                                                ly + 1.5 * sc,
+                                                (x1 - x0).max(1.0),
+                                                (reply_lh - 3.0 * sc).max(2.0),
+                                                3.0,
+                                                &solid(&self.ctx, 0.05, 0.24, 0.68, 0.90),
+                                            );
+                                        }
+                                    }
+                                    self.comment_rich_line(&rchars, ls, le, COMMENT_REPLY_SIZE, cnx, ly, rw, reply_lh, &self.pal.text);
                                 }
                             }
                             if !r.images.is_empty() {
@@ -23468,6 +23584,54 @@ mod comment_layout_tests {
         });
     }
 
+    #[test]
+    fn reply_text_selection_hit_clamp_and_image_rows() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        for level in 0u8..=2 {
+            with_font_scale(level, || {
+                let reply = mk_comment("回复者", "回复正文一二三", vec![], false);
+                let mut pic_reply = mk_comment("图图", "", vec![], false);
+                pic_reply.images = vec![mk_img(300, 200)];
+                let mut c = mk_comment("图哥", "", vec![reply, pic_reply], true);
+                c.images = vec![mk_img(591, 332)];
+                let cs = vec![c.clone()];
+                let (px, py, pw_real, _) = comment_panel_rect(1280.0, 900.0, false);
+                let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
+                let lay = comment_list_layout(&cs, pw_real);
+                let row = &lay.rows[0];
+                let rg = &row.replies[0];
+                let rw = comment_reply_content_w(pw_real);
+                let cnx = comment_reply_cnx(px);
+                let rimg_h = comment_images_h(&c.replies[0].images, rw, true);
+                let (body_off, _, _, _) = comment_reply_metrics(rg.lines, rimg_h);
+                let body_y = rows_top + row.y + rg.y + body_off;
+                let lh = comment_reply_lh();
+                let hit = comment_sel_at(1280.0, 900.0, false, &cs, 0.0, cnx + 0.5, body_y + 0.5 * lh)
+                    .expect("回复正文应可命中选字");
+                assert_eq!((hit.idx, hit.reply_idx, hit.pos), (0, Some(0), 0), "level={}", level);
+                // 纯图片主楼的图片区域不触发选字，但下方展开的回复正文仍必须可命中（不能被 continue 跳过）
+                let content_w = comment_main_content_w(pw_real);
+                let gm = comment_main_geom("", &c.images, content_w);
+                let (boxes, _) = comment_images_layout(&c.images, content_w, false);
+                let ix = comment_main_nx(px) + boxes[0].0 + boxes[0].2 * 0.5;
+                let iy = rows_top + row.y + gm.img_y + boxes[0].1 + boxes[0].3 * 0.5;
+                assert!(comment_sel_at(1280.0, 900.0, false, &cs, 0.0, ix, iy).is_none(), "主楼图片区不可选字");
+                // 拖出回复正文自动夹到首/尾
+                let p_top = comment_sel_pos_clamped(1280.0, 900.0, false, &cs, 0.0, 0, Some(0), cnx, body_y - 30.0).unwrap();
+                assert_eq!(p_top, 0);
+                let n = c.replies[0].text.chars().count();
+                let p_end = comment_sel_pos_clamped(1280.0, 900.0, false, &cs, 0.0, 0, Some(0), cnx + rw + 40.0, body_y + lh * 5.0).unwrap();
+                assert_eq!(p_end, n);
+                // 纯图片回复没有可选正文
+                let rg2 = &row.replies[1];
+                let rimg_h2 = comment_images_h(&c.replies[1].images, rw, true);
+                let (bo2, _, _, _) = comment_reply_metrics(rg2.lines, rimg_h2);
+                let y2 = rows_top + row.y + rg2.y + bo2 + 0.5 * lh;
+                assert!(comment_sel_at(1280.0, 900.0, false, &cs, 0.0, cnx + 1.0, y2).is_none(), "纯图片回复不可选字");
+            });
+        }
+    }
+
     fn gm_lh_bottom(lines: usize) -> f32 {
         comment_reply_metrics(lines, 0.0).0 + lines as f32 * comment_reply_lh() + 3.0 * font_scale() + 17.0 * font_scale() + 3.0 * font_scale()
     }
@@ -25265,9 +25429,9 @@ mod comment_emoji_tests {
             let one = comment_emoji_sz(COMMENT_BODY_FONT);
             assert!((comment_prefix_w(&chars, 0, 4, COMMENT_BODY_FONT) - one).abs() < 0.01, "[V5] 前缀宽 = 1 个表情");
             assert!((comment_prefix_w(&chars, 0, 8, COMMENT_BODY_FONT) - 2.0 * one).abs() < 0.01, "两个表情前缀宽 = 2 个表情");
-            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one * 0.8), 4, "点在第 1 个表情右半区应落到第 2 个表情起点");
-            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one + one * 0.2), 4, "点在第 2 个表情左半区应落到第 2 个表情起点");
-            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one * 1.6), 8, "点在第 2 个表情右半区应落到第 3 个表情起点");
+            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one * 0.8, COMMENT_BODY_FONT), 4, "点在第 1 个表情右半区应落到第 2 个表情起点");
+            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one + one * 0.2, COMMENT_BODY_FONT), 4, "点在第 2 个表情左半区应落到第 2 个表情起点");
+            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one * 1.6, COMMENT_BODY_FONT), 8, "点在第 2 个表情右半区应落到第 3 个表情起点");
         });
     }
 

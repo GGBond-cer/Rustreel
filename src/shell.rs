@@ -4843,9 +4843,11 @@ struct PendingSynth {
 }
 
 /// 1.0.27: 评论区文字选区（字符下标，锚点 anchor 与当前光标 cursor 均可前后拖动）。
+/// `reply_idx = None` 选一级评论正文，`Some(r)` 选该评论展开后的第 r 条二级回复正文。
 #[derive(Clone, Copy)]
 struct CommentSel {
     idx: usize,
+    reply_idx: Option<usize>,
     anchor: usize,
     cursor: usize,
 }
@@ -10666,6 +10668,9 @@ fn request_feed_more(&mut self, force: bool) {
         let cid = self.comments[idx].cid.clone();
         // 已展开（含加载中）：点击立即收起并撤销该楼在途请求的 UI 交付，绝不出现点击无反应
         if self.comments[idx].expanded {
+            if self.comment_sel.map(|s| s.idx == idx && s.reply_idx.is_some()).unwrap_or(false) {
+                self.clear_comment_selection();
+            }
             if let Some(c) = self.comments.get_mut(idx) {
                 if c.cid == cid {
                     c.expanded = false;
@@ -10812,6 +10817,8 @@ fn request_feed_more(&mut self, force: bool) {
                     }
                     // v1.0.92：三种排序都需在每次分页追加后重排，保持当前排序语义。
                     self.apply_comment_sort();
+                    // 列表替换/追加/重排后旧下标可能指向别的评论或回复，清掉选区避免复制到错内容。
+                    self.clear_comment_selection();
                     let added = self.comments.len() - before;
                     crate::logln!(
                         "[comments] page ok aweme_id={} first={} added={} count={} total={} cursor={} has_more={}",
@@ -16557,14 +16564,26 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
+    fn comment_sel_source_text(&self, idx: usize, reply_idx: Option<usize>) -> Option<&str> {
+        let c = self.comments.get(idx)?;
+        match reply_idx {
+            Some(ri) if c.expanded => c.replies.get(ri).map(|r| r.text.as_str()),
+            Some(_) => None,
+            None => Some(c.text.as_str()),
+        }
+    }
+
     fn comment_selection_text(&self) -> Option<String> {
         let sel = self.comment_sel?;
+        if self.comment_sel_source_text(sel.idx, sel.reply_idx).is_none() {
+            return None;
+        }
         let (a, b) = sel.range();
         if b <= a {
             return None;
         }
-        let c = self.comments.get(sel.idx)?;
-        let text: String = c.text.chars().skip(a).take(b - a).collect();
+        let src = self.comment_sel_source_text(sel.idx, sel.reply_idx)?;
+        let text: String = src.chars().skip(a).take(b - a).collect();
         if text.is_empty() { None } else { Some(text) }
     }
 
@@ -22960,15 +22979,15 @@ unsafe fn submit_search(&mut self) {
                         }
                         // 1.0.27: 长按/拖拽评论正文开始选字（不触发其他点击行为）
                         if self.comment_tab == 0 {
-                            if let Some((idx, cpos)) = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_sel_at(cw, ch, self.stage_full(), &self.comments, self.comments_scroll, fx, fy)) {
-                                self.comment_sel = Some(CommentSel { idx, anchor: cpos, cursor: cpos });
+                            if let Some(hit) = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_sel_at(cw, ch, self.stage_full(), &self.comments, self.comments_scroll, fx, fy)) {
+                                self.comment_sel = Some(CommentSel { idx: hit.idx, reply_idx: hit.reply_idx, anchor: hit.pos, cursor: hit.pos });
                                 self.comment_sel_drag = true;
                                 self.comment_sel_hold_at = Some(Instant::now());
                                 self.comment_sel_hold_origin = Some((fx, fy));
                                 self.comment_sel_menu = None;
                                 self.ui_dirty = true;
                                 let _ = SetCapture(self.hwnd);
-                                crate::logln!("[comments] sel start idx={} pos={}", idx, cpos);
+                                crate::logln!("[comments] sel start idx={} reply={:?} pos={}", hit.idx, hit.reply_idx, hit.pos);
                                 continue;
                             }
                         }
@@ -24754,7 +24773,7 @@ unsafe fn submit_search(&mut self) {
                                     self.comment_sel_hold_at = None;
                                 }
                             }
-                            if let Some(p) = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_sel_pos_clamped(cw, ch, self.stage_full(), &self.comments, self.comments_scroll, sel.idx, x as f32, y as f32)) {
+                            if let Some(p) = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_sel_pos_clamped(cw, ch, self.stage_full(), &self.comments, self.comments_scroll, sel.idx, sel.reply_idx, x as f32, y as f32)) {
                                 if p != sel.cursor {
                                     self.comment_sel = Some(CommentSel { cursor: p, ..sel });
                                     self.comment_sel_menu = None;
@@ -25167,13 +25186,12 @@ unsafe fn submit_search(&mut self) {
                     self.comment_sel_hold_at = None;
                     if let Some(sel) = self.comment_sel {
                         if sel.anchor == sel.cursor {
-                            if let Some(c) = self.comments.get(sel.idx) {
-                                let n = c.text.chars().count();
+                            if let Some(n) = self.comment_sel_source_text(sel.idx, sel.reply_idx).map(|t| t.chars().count()) {
                                 if n > 0 {
                                     self.comment_sel = Some(CommentSel { cursor: n, ..sel });
                                     self.comment_sel_menu = None;
                                     self.ui_dirty = true;
-                                    crate::logln!("[comments] sel hold-all idx={} len={}", sel.idx, n);
+                                    crate::logln!("[comments] sel hold-all idx={} reply={:?} len={}", sel.idx, sel.reply_idx, n);
                                 }
                             }
                         }
@@ -26329,7 +26347,7 @@ unsafe fn submit_search(&mut self) {
                 chat_sel: if lr.panel_open && lr.panel_tab == 0 {
                     self.live_sel.and_then(|s| {
                         let (a, b) = s.range();
-                        if b > a { Some(ui::CommentSelUi { idx: s.idx, start: a, end: b }) } else { None }
+                        if b > a { Some(ui::CommentSelUi { idx: s.idx, reply_idx: None, start: a, end: b }) } else { None }
                     })
                 } else {
                     None
@@ -26691,7 +26709,7 @@ unsafe fn submit_search(&mut self) {
             comment_resizing: self.comment_resize_drag.is_some(),
             comment_sel: self.comment_sel.and_then(|s| {
                 let (a, b) = s.range();
-                if b > a { Some(ui::CommentSelUi { idx: s.idx, start: a, end: b }) } else { None }
+                if b > a { Some(ui::CommentSelUi { idx: s.idx, reply_idx: s.reply_idx, start: a, end: b }) } else { None }
             }),
             comment_sel_menu: self.comment_sel_menu,
             live_sel_menu: self.live_sel_menu,
