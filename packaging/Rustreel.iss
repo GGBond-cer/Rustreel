@@ -57,12 +57,22 @@ Type: files; Name: "{app}\douyin-rs.log.prev"
 #endif
 
 [Code]
+function InitializeSetup(): Boolean;
+begin
+  { 安装/更新期间持有该互斥量：若旧卸载器被 Setup 触发，它能据此识别为更新并跳过用户数据清理 }
+  CreateMutex('RustreelSetupInProgress');
+  Result := True;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
+    { 更新/覆盖安装过程中不清理数据目录，保留登录态与设置；仅在用户独立卸载时全清 }
+    if CheckForMutexes('RustreelSetupInProgress') then
+      exit;
     { 卸载时清除应用运行期在本地生成的全部用户数据（登录态、设置、缓存、更新下载缓存）；目录不存在则无操作，失败不弹窗不报错 }
     DataDir := ExpandConstant('{localappdata}\{#MyDataDirName}');
     DelTree(DataDir, True, True, True);
