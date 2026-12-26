@@ -9392,6 +9392,109 @@ impl NavPillAnim {
     }
 }
 
+/// 左导航悬停微动效（2026-12-26）：整行浅灰底淡入与图标/文字缩放共用同一进度。
+/// 每项独立 120ms ease-out 补间，鼠标快速划过时从当前值重新起步，不跳变、不残留；
+/// 选中项恒为目标 0（白条保持不变），动画结束后无活动轨道，不增加 idle 唤醒。
+const NAV_HOVER_DUR: f32 = 0.12;
+const NAV_HOVER_SCALE: f32 = 0.02;
+const NAV_HOVER_BG_ALPHA: f32 = 0.08;
+
+#[derive(Clone, Copy)]
+struct NavHoverTrack {
+    from: f32,
+    to: f32,
+    cur: f32,
+    start: Option<std::time::Instant>,
+    active: bool,
+}
+
+impl NavHoverTrack {
+    const fn idle() -> Self {
+        NavHoverTrack { from: 0.0, to: 0.0, cur: 0.0, start: None, active: false }
+    }
+}
+
+struct NavHoverAnim {
+    tracks: [NavHoverTrack; 7],
+}
+
+impl NavHoverAnim {
+    const fn new() -> Self {
+        NavHoverAnim { tracks: [NavHoverTrack::idle(); 7] }
+    }
+
+    /// 每帧调用：先推进已有补间，再按「当前悬停项（选中项除外）」更新各槽位目标。
+    fn sync(&mut self, now: std::time::Instant, hover: Option<usize>, sel: Option<usize>) {
+        for t in self.tracks.iter_mut() {
+            if !t.active {
+                continue;
+            }
+            let elapsed = t
+                .start
+                .map(|s| now.saturating_duration_since(s).as_secs_f32())
+                .unwrap_or(NAV_HOVER_DUR);
+            let p = (elapsed / NAV_HOVER_DUR).clamp(0.0, 1.0);
+            let e = nav_anim_ease(p);
+            t.cur = t.from + (t.to - t.from) * e;
+            if p >= 1.0 {
+                t.cur = t.to;
+                t.from = t.to;
+                t.active = false;
+                t.start = None;
+            }
+        }
+        for e in NAV_ENTRIES.iter() {
+            let target = if hover == Some(e.id) && sel != Some(e.id) { 1.0 } else { 0.0 };
+            let t = &mut self.tracks[e.id];
+            if (t.to - target).abs() <= 1e-6 {
+                continue;
+            }
+            t.from = t.cur;
+            t.to = target;
+            if (t.to - t.from).abs() <= 1e-4 {
+                t.from = target;
+                t.cur = target;
+                t.active = false;
+                t.start = None;
+            } else {
+                t.start = Some(now);
+                t.active = true;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn value(&self, id: usize) -> f32 {
+        self.tracks.get(id).map(|t| t.cur).unwrap_or(0.0).clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    fn snapshot(&self) -> [f32; 7] {
+        let mut v = [0.0f32; 7];
+        for (i, t) in self.tracks.iter().enumerate() {
+            v[i] = t.cur.clamp(0.0, 1.0);
+        }
+        v
+    }
+
+    #[inline]
+    fn any_active(&self) -> bool {
+        self.tracks.iter().any(|t| t.active)
+    }
+
+    fn remaining(&self, now: std::time::Instant) -> Option<std::time::Duration> {
+        let mut best: Option<std::time::Duration> = None;
+        for t in self.tracks.iter().filter(|t| t.active) {
+            let Some(start) = t.start else { continue };
+            let rem = (start + std::time::Duration::from_secs_f32(NAV_HOVER_DUR))
+                .saturating_duration_since(now);
+            best = Some(best.map_or(rem, |b| b.min(rem)));
+        }
+        best
+    }
+}
+
 pub struct Ui {
     ctx: d2d::ID2D1DeviceContext,
     /// v1.0.31: 独立于主合成上下文的离屏上下文，用于把每条弹幕一次性光栅化成小位图，
@@ -9432,6 +9535,8 @@ pub struct Ui {
     wordmark_bmp: RefCell<Option<Option<d2d::ID2D1Bitmap1>>>,
     /// 左导航选中白条滑动动效状态。
     nav_pill: RefCell<NavPillAnim>,
+    /// 左导航悬停微动效（整行浅灰底淡入 + 图标/文字同步缩放，120ms ease-out）。
+    nav_hover_anim: RefCell<NavHoverAnim>,
 }
 
 impl Ui {
@@ -9520,6 +9625,7 @@ impl Ui {
             qr_bmp: RefCell::new(None),
             wordmark_bmp: RefCell::new(None),
             nav_pill: RefCell::new(NavPillAnim::new()),
+            nav_hover_anim: RefCell::new(NavHoverAnim::new()),
         })
     }
 
@@ -10051,7 +10157,25 @@ impl Ui {
         }
         let base_s = ui_scale();
         // ---- 1.0.9 hover: hand/arrow cursor + fade state (advanced once per draw call)
-        self.anims.advance(std::time::Instant::now());
+        let now = std::time::Instant::now();
+        self.anims.advance(now);
+        // 左导航悬停进度：仅当导航实际可见且悬停项不是当前选中项时生效；
+        // 每帧在此推进/收口，导航隐藏或切换页面后自动回落 0，不残留。
+        let nav_lay = nav_layout(
+            model.fullscreen,
+            model.browse_page == BROWSE_SEARCH,
+            model.immersive,
+            model.nav_drawer_open,
+            model.search_drawer_open,
+            model.search_drawer_x,
+        );
+        let nav_sel_id = nav_entry(model.nav_sel).map(|e| e.id);
+        let nav_hover_id = if nav_lay == NavLayout::Hidden {
+            None
+        } else {
+            model.nav_hover.filter(|id| Some(*id) != nav_sel_id)
+        };
+        self.nav_hover_anim.borrow_mut().sync(now, nav_hover_id, nav_sel_id);
         match model.mouse {
             Some((mx, my)) => {
                 let hit = self.hit_under(model, cw, ch, mx, my);
@@ -12002,7 +12126,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let _fg_nav = font_scope(model.font_nav_level);
                 // 选中白条滑动/颜色渐变状态（200ms ease-out；快速连点从当前绘制态重新起步）。
                 let now = std::time::Instant::now();
-                let (pill, fades, animating) = {
+                let (pill, fades) = {
                     let mut st = self.nav_pill.borrow_mut();
                     let sel_now = nav_entry(model.nav_sel).map(|e| e.id);
                     let target = nav_entry(model.nav_sel).map(|e| {
@@ -12010,21 +12134,26 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         nav_pill_rect(row, e.label)
                     });
                     st.sync(now, sel_now, target, drawer_mode);
-                    (st.cur, st.fade_cur, st.active)
+                    (st.cur, st.fade_cur)
                 };
                 let pill_alpha = fades.iter().copied().fold(0.0f32, f32::max).clamp(0.0, 1.0);
                 if pill_alpha > 0.01 && pill.2 > 1.0 {
                     let white = solid(&self.ctx, 1.0, 1.0, 1.0, pill_alpha);
                     self.fill_rr(pill.0 + ox, pill.1, pill.2, pill.3, 12.0, &white);
                 }
+                let hover_vals = self.nav_hover_anim.borrow().snapshot();
                 for e in NAV_ENTRIES.iter() {
                     let row = if drawer_mode { drawer_item_rect(e.id) } else { nav_item_rect(e.id) };
                     let (rx, y, w, h) = row;
                     let x = rx + ox;
-                    // 未选中悬停：与选中白条同宽的淡色圆角条；切换动画期间不画，避免残影。
-                    if !animating && model.nav_sel != e.id && model.nav_hover == Some(e.id) {
+                    let sel = model.nav_sel == e.id;
+                    // 悬停微动效：整行浅灰底按进度淡入（120ms ease-out）；
+                    // 选中项白条保持不变，不叠灰底也不参与缩放。
+                    let ht = if sel { 0.0 } else { hover_vals.get(e.id).copied().unwrap_or(0.0).clamp(0.0, 1.0) };
+                    if ht > 0.001 {
                         let hr = nav_pill_rect(row, e.label);
-                        self.fill_rr(hr.0 + ox, hr.1, hr.2, hr.3, 12.0, &self.pal.hover);
+                        let hov_bg = solid(&self.ctx, 1.0, 1.0, 1.0, NAV_HOVER_BG_ALPHA * ht);
+                        self.fill_rr(hr.0 + ox, hr.1, hr.2, hr.3, 12.0, &hov_bg);
                     }
                     // 灰字 ↔ 黑字按选中混合系数同步渐变（与白条共用同一套进度）。
                     let f = fades.get(e.id).copied().unwrap_or(0.0).clamp(0.0, 1.0);
@@ -12036,14 +12165,22 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         1.0,
                     );
                     let pr = nav_pill_rect(row, e.label);
+                    let k = 1.0 + NAV_HOVER_SCALE * ht;
+                    // 图标 + 文字共用同一缩放枢轴（内容组中心），整组一起轻微放大。
+                    let (px, py) = (pr.0 + ox + 44.0, y + h * 0.5);
                     let ix = pr.0 + ox + 14.0;
                     let iy = y + h * 0.5 - 10.0;
+                    let (ix_draw, iy_draw, isz) = if ht > 0.001 {
+                        (px + (ix - px) * k, py + (iy - py) * k, 20.0 * k)
+                    } else {
+                        (ix, iy, 20.0)
+                    };
                     match e.icon {
-                        NavIcon::Crown => self.icon(&self.icons.nav_crown, ix, iy, 20.0, &col, 1.6),
-                        NavIcon::Compass => self.icon(&self.icons.nav_compass, ix, iy, 20.0, &col, 1.6),
-                        NavIcon::Group => self.icon(&self.icons.nav_group, ix, iy, 20.0, &col, 1.6),
-                        NavIcon::User => self.icon(&self.icons.nav_user, ix, iy, 20.0, &col, 1.6),
-                        NavIcon::Tv => self.icon(&self.icons.nav_tv, ix, iy, 20.0, &col, 1.6),
+                        NavIcon::Crown => self.icon(&self.icons.nav_crown, ix_draw, iy_draw, isz, &col, 1.6),
+                        NavIcon::Compass => self.icon(&self.icons.nav_compass, ix_draw, iy_draw, isz, &col, 1.6),
+                        NavIcon::Group => self.icon(&self.icons.nav_group, ix_draw, iy_draw, isz, &col, 1.6),
+                        NavIcon::User => self.icon(&self.icons.nav_user, ix_draw, iy_draw, isz, &col, 1.6),
+                        NavIcon::Tv => self.icon(&self.icons.nav_tv, ix_draw, iy_draw, isz, &col, 1.6),
                     }
                     if e.id == 3 {
                         // 1.0.12: followed account currently live -> red-ringed avatar at nav right edge
@@ -12057,10 +12194,26 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         }
                     }
                     // 选中态用 500 常规体（不再用 600 粗体），黑字在白底上的灰阶抗锯齿更干净。
-                    let wt = if model.nav_sel == e.id { 500 } else { 400 };
+                    let wt = if sel { 500 } else { 400 };
                     let tx = pr.0 + ox + 42.0;
                     let tw = (x + w - tx - 6.0).max(20.0);
-                    self.text(e.label, 16.0, wt, 0, 1, false, tx, y, tw, h, &col);
+                    if ht > 0.001 {
+                        let s = ui_scale();
+                        let m = Matrix3x2 {
+                            M11: s * k,
+                            M12: 0.0,
+                            M21: 0.0,
+                            M22: s * k,
+                            M31: s * px * (1.0 - k),
+                            M32: s * py * (1.0 - k),
+                        };
+                        let _ = self.ctx.SetTransform(&m);
+                        self.text(e.label, 16.0, wt, 0, 1, false, tx, y, tw, h, &col);
+                        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+                        let _ = self.ctx.SetTransform(&base);
+                    } else {
+                        self.text(e.label, 16.0, wt, 0, 1, false, tx, y, tw, h, &col);
+                    }
                     if e.id == 1 && model.nav_hover == Some(1) {
                         // Refresh glyph only appears while hovering the recommend entry
                         // (normal/selected state shows just the 推荐 label).
@@ -12548,24 +12701,22 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.anims.is_animating(AnimKey::Hover)
             || (self.anims.value(AnimKey::Hover) - self.hov_drawn_t).abs() > 0.0005
             || self.nav_pill.borrow().active
+            || self.nav_hover_anim.borrow().any_active()
     }
 
-    /// 左导航白条动效是否仍在跑（静态层重建判据：nav 绘制在静态 overlay 上）。
+    /// 左导航白条滑动 / 悬停微动效是否仍在跑（静态层重建判据：nav 绘制在静态 overlay 上）。
     pub fn nav_static_anim_active(&self) -> bool {
-        self.nav_pill.borrow().active
+        self.nav_pill.borrow().active || self.nav_hover_anim.borrow().any_active()
     }
 
     /// 悬停高亮补间最早到期前还需等待的时长；None 表示当前没有在跑的补间。
     /// 主循环空闲/暂停等待时用它收紧唤醒时刻，避免睡过头拖慢淡出收尾。
     pub fn anim_wait(&self) -> Option<std::time::Duration> {
-        let hover = self.anims.next_deadline().map(|d| d.saturating_duration_since(std::time::Instant::now()));
-        let nav = self.nav_pill.borrow().remaining(std::time::Instant::now());
-        match (hover, nav) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        }
+        let now = std::time::Instant::now();
+        let hover = self.anims.next_deadline().map(|d| d.saturating_duration_since(now));
+        let nav = self.nav_pill.borrow().remaining(now);
+        let nav_hover = self.nav_hover_anim.borrow().remaining(now);
+        [hover, nav, nav_hover].into_iter().flatten().min()
     }
 
     fn hit_under(&self, model: &UiModel, cw: f32, ch: f32, mx: f32, my: f32) -> UiHit {
@@ -21054,6 +21205,83 @@ mod nav_layout_tests {
         let (rx, _, rw, _) = follow_live_row_rect(1280.0, 720.0, 3, 0, NavLayout::Drawer);
         assert!((rx - (d.0 + 6.0)).abs() < 0.01);
         assert!((rw - (d.2 - 12.0)).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod nav_hover_anim_tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn hover_fades_in_120ms_ease_out_and_settles_to_exact_target() {
+        let t0 = std::time::Instant::now();
+        let mut a = NavHoverAnim::new();
+        a.sync(t0, Some(1), Some(3));
+        assert!(a.any_active());
+        assert_eq!(a.value(1), 0.0);
+        // 60ms 走到 ease-out cubic 的 87.5%，剩余时长约 60ms。
+        a.sync(t0 + Duration::from_millis(60), Some(1), Some(3));
+        let e = nav_anim_ease(0.5);
+        assert!((a.value(1) - e).abs() < 1e-4, "value={} expect={}", a.value(1), e);
+        let rem = a.remaining(t0 + Duration::from_millis(60)).expect("应仍在动画");
+        assert!(rem <= Duration::from_millis(61), "rem={:?}", rem);
+        // 120ms 精确收口到 1.0，轨道不再活动（idle 不会再被唤醒）。
+        a.sync(t0 + Duration::from_millis(120), Some(1), Some(3));
+        assert_eq!(a.value(1), 1.0);
+        assert!(!a.any_active());
+        assert!(a.remaining(t0 + Duration::from_millis(120)).is_none());
+    }
+
+    #[test]
+    fn rapid_sweep_cross_fades_from_current_without_residue() {
+        let t0 = std::time::Instant::now();
+        let mut a = NavHoverAnim::new();
+        a.sync(t0, Some(0), Some(3));
+        // 30ms 后快速划到下一项：旧项从当前值淡出，新项从 0 淡入，不跳变、不闪烁。
+        let t1 = t0 + Duration::from_millis(30);
+        a.sync(t1, Some(1), Some(3));
+        let mid0 = a.value(0);
+        assert!(mid0 > 0.0 && mid0 < 1.0, "mid0={}", mid0);
+        assert!(a.any_active());
+        assert_eq!(a.value(1), 0.0);
+        // 两项各自 120ms 后精确收口：旧项归零无残留，新项到 1。
+        a.sync(t1 + Duration::from_millis(120), Some(1), Some(3));
+        assert_eq!(a.value(0), 0.0);
+        assert_eq!(a.value(1), 1.0);
+        assert!(!a.any_active());
+        // 移出导航：从 1 平滑恢复，60ms 时仍有中间值，120ms 精确归零并停止。
+        let t2 = t1 + Duration::from_millis(120);
+        a.sync(t2, None, Some(3));
+        assert!(a.any_active());
+        a.sync(t2 + Duration::from_millis(60), None, Some(3));
+        let expect = 1.0 - nav_anim_ease(0.5);
+        assert!((a.value(1) - expect).abs() < 1e-4);
+        a.sync(t2 + Duration::from_millis(120), None, Some(3));
+        assert_eq!(a.value(1), 0.0);
+        assert!(!a.any_active());
+    }
+
+    #[test]
+    fn selected_item_never_hover_animates() {
+        let t0 = std::time::Instant::now();
+        let mut a = NavHoverAnim::new();
+        // 悬停当前选中项：目标恒为 0，不产生任何动画（白条保持不变）。
+        a.sync(t0, Some(3), Some(3));
+        assert_eq!(a.value(3), 0.0);
+        assert!(!a.any_active());
+        // 正在淡入的项一旦成为选中项，立刻平滑收回到 0 并收口。
+        a.sync(t0, Some(0), Some(3));
+        a.sync(t0 + Duration::from_millis(40), Some(0), Some(0));
+        assert!(a.any_active());
+        a.sync(t0 + Duration::from_millis(160), Some(0), Some(0));
+        assert_eq!(a.value(0), 0.0);
+        assert!(!a.any_active());
+        // 快照与取值一致。
+        let snap = a.snapshot();
+        for i in 0..7 {
+            assert_eq!(snap[i], a.value(i));
+        }
     }
 }
 

@@ -28755,8 +28755,12 @@ unsafe fn submit_search(&mut self) {
                 if self.ui_dirty || self.ui.anim_active() {
                     self.repaint_current();
                 }
-                // 暂停/结束时按悬停补间的最早到期时刻收紧等待，避免睡过头拖慢淡出收尾。
-                let paused_wait = self.ui.anim_wait().map(|d| d.min(Duration::from_millis(20))).unwrap_or(Duration::from_millis(20));
+                // 悬停高亮等补间有明确到期时刻时按最早到期唤醒（16ms 上限保证 120ms 过渡顺滑）；空闲仍 20ms。
+                let paused_wait = self
+                    .ui
+                    .anim_wait()
+                    .map(|d| d.min(Duration::from_millis(16)))
+                    .unwrap_or(Duration::from_millis(20));
                 std::thread::sleep(paused_wait);
                 continue;
             }
