@@ -408,9 +408,21 @@ pub fn default_state_dir() -> PathBuf {
         return PathBuf::from(p);
     }
     if let Ok(p) = std::env::var("LOCALAPPDATA") {
-        return PathBuf::from(p).join("douyin-rs");
+        let base = PathBuf::from(p);
+        let dir = base.join("Rustreel");
+        let legacy = base.join("douyin-rs");
+        // 旧版数据目录名为 douyin-rs，现统一为 Rustreel：
+        // 新目录尚不存在而旧目录存在时整体改名迁移，保留登录态/设置/缓存；
+        // 改名失败（如文件被占用）则本次继续沿用旧目录，下次启动再重试，避免数据丢失。
+        if !dir.exists() && legacy.is_dir() {
+            if std::fs::rename(&legacy, &dir).is_ok() {
+                return dir;
+            }
+            return legacy;
+        }
+        return dir;
     }
-    PathBuf::from(".douyin-rs-state")
+    PathBuf::from(".Rustreel-state")
 }
 
 fn agent_for(proxy: Option<&str>) -> Result<ureq::Agent, String> {
@@ -4979,7 +4991,7 @@ pub fn msg_preview(m: &ImMsg) -> String {
 }
 
 // ---------------------------------------------------------------- IM 本地缓存（只读加速）
-// 会话列表 / 最近聊天记录 / 官方表情列表 / 用户昵称头像落盘到 state_dir（默认 %LOCALAPPDATA%\douyin-rs）。
+// 会话列表 / 最近聊天记录 / 官方表情列表 / 用户昵称头像落盘到 state_dir（默认 %LOCALAPPDATA%\Rustreel）。
 // 用于再次打开私信页时先显示上次内容、后台请求返回后再刷新；缓存只是展示加速，不参与任何已读/未读判定。
 
 const IM_CACHE_HIST_MAX_CONVS: usize = 20;

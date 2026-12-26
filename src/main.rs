@@ -234,17 +234,24 @@ pub fn recent_log_lines() -> Vec<String> {
 }
 
 pub fn init_log_file() {
-    let path = std::env::var_os("DOUYIN_LOG_FILE")
-        .map(std::path::PathBuf::from)
-        .or_else(|| {
-            std::env::current_exe()
-                .ok()
-                .and_then(|p| p.parent().map(|d| d.join("douyin-rs.log")))
-        });
+    let custom = std::env::var_os("DOUYIN_LOG_FILE").map(std::path::PathBuf::from);
+    let path = custom.clone().or_else(|| {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("Rustreel.log")))
+    });
     let mut file = None;
     if let Some(p) = path {
         if let Some(par) = p.parent() {
             let _ = std::fs::create_dir_all(par);
+        }
+        if custom.is_none() {
+            // 兼容旧版日志名 douyin-rs.log：首次启动改名为 Rustreel.log 沿用内容，旧的轮转备份直接清掉。
+            let legacy = p.with_file_name("douyin-rs.log");
+            if !p.exists() && legacy.exists() {
+                let _ = std::fs::rename(&legacy, &p);
+            }
+            let _ = std::fs::remove_file(p.with_file_name("douyin-rs.log.prev"));
         }
         let prev = p.with_extension("log.prev");
         if p.exists() {

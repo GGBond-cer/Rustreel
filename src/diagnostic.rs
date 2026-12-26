@@ -1204,7 +1204,7 @@ fn log_sections(inp: &DiagInput) -> String {
         out.push_str(&omitted_note(&tail_om));
     }
 
-    // 上次运行日志（douyin-rs.log.prev）
+    // 上次运行日志（Rustreel.log.prev）
     let prev_lines = inp
         .log_prev
         .as_ref()

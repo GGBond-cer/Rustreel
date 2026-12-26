@@ -1,7 +1,7 @@
 //! Background image cache (avatars / emoji / default images).
 //! - Downloads only from ByteDance/Douyin image CDN hosts (https, 443).
 //! - Decodes via the `image` crate in the worker, stores premultiplied BGRA + 8-byte dims header.
-//! - Cache dir: %LOCALAPPDATA%\douyin-rs\image_cache (or DOUYIN_IMG_CACHE); cap 256 MB, prune to 220 MB (throttled).
+//! - Cache dir: %LOCALAPPDATA%\Rustreel\image_cache (or DOUYIN_IMG_CACHE); cap 256 MB, prune to 220 MB (throttled).
 use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
 use std::fs;
@@ -201,7 +201,7 @@ fn cache_dir() -> PathBuf {
     }
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         if !local.is_empty() {
-            return PathBuf::from(local).join("douyin-rs").join("image_cache");
+            return PathBuf::from(local).join("Rustreel").join("image_cache");
         }
     }
     std::env::current_exe()

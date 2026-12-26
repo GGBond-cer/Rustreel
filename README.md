@@ -116,4 +116,4 @@ cargo test --offline
 ## 说明
 
 - 本仓库只包含源码与运行资源，不包含登录状态、Cookie、日志、截图及构建产物。
-- 默认状态目录为 `%LOCALAPPDATA%\douyin-rs`。
+- 默认状态目录为 `%LOCALAPPDATA%\Rustreel`。

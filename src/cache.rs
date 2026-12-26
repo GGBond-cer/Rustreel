@@ -75,7 +75,7 @@ impl CachePaths {
             .or_else(|| {
                 std::env::current_exe()
                     .ok()
-                    .and_then(|p| p.parent().map(|d| d.join("douyin-rs.log")))
+                    .and_then(|p| p.parent().map(|d| d.join("Rustreel.log")))
             });
         let downloads_dir = std::env::var_os("USERPROFILE")
             .map(PathBuf::from)
@@ -450,7 +450,7 @@ pub fn scan(paths: &CachePaths) -> Snapshot {
         ItemView {
             id: ID_LOG,
             name: ITEM_NAMES[6],
-            desc: "douyin-rs.log 与上一份轮转日志 · 每次启动轮转，仅保留 2 份".to_string(),
+            desc: "Rustreel.log 与上一份轮转日志 · 每次启动轮转，仅保留 2 份".to_string(),
             bytes: log_bytes,
             clearable_bytes: log_clear,
         },
@@ -723,7 +723,7 @@ mod tests {
             image_dir: base.join("image_cache"),
             webview_profile: base.join("webview2-profile"),
             downloads_dir: base.join("downloads"),
-            log_current: Some(base.join("douyin-rs.log")),
+            log_current: Some(base.join("Rustreel.log")),
             search_history: base.join("state").join("search_history.json"),
         };
         fs::create_dir_all(&paths.image_dir).unwrap();
@@ -751,8 +751,8 @@ mod tests {
         write(&paths.feed_seen(), 100);
         write(&paths.interp_cache(), 50);
         write(&paths.resume(), 20);
-        write(&base.join("douyin-rs.log"), 777);
-        write(&base.join("douyin-rs.log.prev"), 555);
+        write(&base.join("Rustreel.log"), 777);
+        write(&base.join("Rustreel.log.prev"), 555);
 
         let s = scan(&paths);
         assert_eq!(s.item(ID_IMAGE).unwrap().bytes, 3072);
@@ -775,8 +775,8 @@ mod tests {
         // 会话数据保留
         assert!(paths.webview_profile.join("EBWebView/Default/Local Storage/leveldb/ok").exists());
         // 当前日志不可删（由进程持有），上一份已删
-        assert!(base.join("douyin-rs.log").exists());
-        assert!(!base.join("douyin-rs.log.prev").exists());
+        assert!(base.join("Rustreel.log").exists());
+        assert!(!base.join("Rustreel.log.prev").exists());
         let s2 = scan(&paths);
         assert_eq!(s2.total_clearable, 0);
         assert_eq!(s2.item(ID_LOG).unwrap().bytes, 777);

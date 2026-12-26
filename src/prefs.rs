@@ -1,4 +1,4 @@
-//! 1.0.13: 用户偏好持久化（%LOCALAPPDATA%\douyin-rs\prefs.json）。
+//! 1.0.13: 用户偏好持久化（%LOCALAPPDATA%\Rustreel\prefs.json）。
 //! 1.0.61: 新增缓存管理相关字段 auto_clean / cache_cap_mb / settings_last_tab / cache_last_clean。
 //! 旧版 prefs.json 缺字段时由 `#[serde(default)]` 自动补默认值（前向兼容）。
 use serde::{Deserialize, Serialize};

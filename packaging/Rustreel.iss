@@ -44,11 +44,16 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: nowait postinstall skipifsilent
 
 [UninstallDelete]
+Type: files; Name: "{app}\Rustreel.log"
+Type: files; Name: "{app}\Rustreel.log.prev"
 Type: files; Name: "{app}\douyin-rs.log"
 Type: files; Name: "{app}\douyin-rs.log.prev"
 
 #ifndef MyDataDirName
-  #define MyDataDirName "douyin-rs"
+  #define MyDataDirName "Rustreel"
+#endif
+#ifndef MyLegacyDataDirName
+  #define MyLegacyDataDirName "douyin-rs"
 #endif
 
 [Code]
@@ -60,6 +65,9 @@ begin
   begin
     { 卸载时清除应用运行期在本地生成的全部用户数据（登录态、设置、缓存、更新下载缓存）；目录不存在则无操作，失败不弹窗不报错 }
     DataDir := ExpandConstant('{localappdata}\{#MyDataDirName}');
+    DelTree(DataDir, True, True, True);
+    { 同时清理旧版数据目录名 douyin-rs（新版本首次启动会自动改名迁移，这里兜底未启动过就卸载的情况） }
+    DataDir := ExpandConstant('{localappdata}\{#MyLegacyDataDirName}');
     DelTree(DataDir, True, True, True);
   end;
 end;
