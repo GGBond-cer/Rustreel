@@ -15710,6 +15710,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.im_emojis = list;
                     self.im_emojis_cache_ts = now_unix_s();
                     feed::save_im_emojis_cache(&self.opts.state_dir, &self.im_emojis);
+                    // 表情列表更新后同步给评论区：已打开的评论面板里的 `[表情名]` 立即重排重绘成表情图。
+                    ui::set_comment_emojis(&self.im_emojis);
                     self.im_img_tick = Some(Instant::now());
                     self.ui_dirty = true;
                     crate::logln!("[im] emojis loaded count={}", self.im_emojis.len());
@@ -28114,6 +28116,10 @@ unsafe fn submit_search(&mut self) {
                 }
             }
             ui::ST_BTN_DIAGNOSTIC => self.export_diagnostic_log(),
+            ui::ST_BTN_OPEN_PROJECT_URL => {
+                self.open_external(ui::PROJECT_URL, "已在浏览器打开项目地址");
+                self.log_ctl("\"ev\":\"about_open_project_url\"");
+            }
             _ if id >= ui::ST_BTN_CLEAR_ITEM_BASE && id < ui::ST_BTN_CLEAR_ITEM_BASE + 7 => {
                 let i = (id - ui::ST_BTN_CLEAR_ITEM_BASE) as usize;
                 let row = match self.cache_ui.rows.get(i) {
@@ -31250,6 +31256,8 @@ pub fn cmd_shell(
             last_splash: None,
             splash_done: false,
         };
+        // 评论区 `[表情名]` 内联表情与聊天共用同一份官方表情表：先把磁盘缓存的版本同步给评论布局/绘制。
+        ui::set_comment_emojis(&shell.im_emojis);
         if kv.contains_key("--volume") {
             shell.volume = shell.opts.volume;
             shell.volume_saved = if shell.volume > 0.001 { shell.volume } else { 1.0 };
@@ -31341,6 +31349,14 @@ pub fn cmd_shell(
         // 冷启动优先用磁盘缓存起播（毫秒级首帧），网络刷新在后台并行进行。
         if shell.current.is_none() && shell.pending_switch.is_none() {
             shell.seed_startup_cache();
+        }
+        // 评论区内联表情与聊天共用官方表情列表：启动时无缓存或已过期就后台预热一次，不挡首屏，
+        // 避免用户没进过消息页时评论区只显示 `[表情名]` 纯文字。
+        if (shell.im_emojis.is_empty()
+            || now_unix_s().saturating_sub(shell.im_emojis_cache_ts) > 7 * 24 * 3600)
+            && !shell.im_emoji_loading
+        {
+            shell.request_im_emojis();
         }
         // initial guest feed page
         shell.request_feed_more(true);

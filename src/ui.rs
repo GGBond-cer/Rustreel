@@ -1691,6 +1691,11 @@ pub const SETTINGS_SIDE_W: f32 = 212.0;
 
 pub const SETTINGS_TAB_COUNT: usize = 6;
 pub const SETTINGS_TAB_MAX: u8 = 5;
+/// 侧栏从上到下的显示顺序（值为内部 Tab 编号：4=关于，5=更新）。
+/// 内部编号与持久化含义保持不变，仅调整显示顺序：更新在上、关于在下。
+pub const SETTINGS_TAB_ORDER: [u8; SETTINGS_TAB_COUNT] = [0, 1, 2, 3, 5, 4];
+/// 关于页展示并在浏览器打开的项目仓库地址。
+pub const PROJECT_URL: &str = "https://github.com/GGBond-cer/Rustreel";
 pub const SETTINGS_TAB_NAMES: [&str; 6] = ["基本设置", "播放与画质", "存储与缓存", "快捷键", "关于 Rustreel", "更新"];
 pub const SETTINGS_TAB_SUBS: [&str; 6] = [
     "窗口行为与本地记录",
@@ -1754,6 +1759,8 @@ pub const ST_BTN_UPDATE_CHECK: u8 = 70;
 pub const ST_BTN_WHATS_NEW: u8 = 71;
 /// 设置 → 关于：「诊断日志」按钮（在桌面生成脱敏诊断日志并复制到剪贴板）
 pub const ST_BTN_DIAGNOSTIC: u8 = 72;
+/// 设置 → 关于：「项目地址」链接行（点击在浏览器打开 GitHub 仓库）
+pub const ST_BTN_OPEN_PROJECT_URL: u8 = 73;
 /// 字体大小五类设置行（标题 / 副标题）
 pub const ST_FONT_ROWS: [(&str, &str); 5] = [
     ("界面文字", "设置、面板与通用界面文字"),
@@ -2135,11 +2142,11 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
     let right = bx + bw;
     let scroll = s.scroll.max(0.0);
 
-    // 左侧 6 个 Tab + 右上关闭按钮（不随内容滚动）
-    for i in 0..SETTINGS_TAB_COUNT as u8 {
+    // 左侧 6 个 Tab + 右上关闭按钮（不随内容滚动）；按 SETTINGS_TAB_ORDER 排列显示顺序
+    for (slot, &tab_id) in SETTINGS_TAB_ORDER.iter().enumerate() {
         lay.elems.push(SettingsLayoutElem {
-            hit: SettingsHit::Tab(i),
-            rect: (mx + 12.0, my + 68.0 + i as f32 * 48.0, side_w - 24.0, 44.0),
+            hit: SettingsHit::Tab(tab_id),
+            rect: (mx + 12.0, my + 68.0 + slot as f32 * 48.0, side_w - 24.0, 44.0),
             in_body: false,
         });
     }
@@ -2346,13 +2353,19 @@ content_h = y;
             content_h = y;
         }
         4 => {
-            // 关于 Rustreel：字标、版本号、免责声明、「版本信息」卡片与「问题反馈（诊断日志）」卡片
+            // 关于 Rustreel：字标、版本号、免责声明、「版本信息」卡片、「项目地址」链接卡片与「问题反馈（诊断日志）」卡片
             // （去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口三项）
             let wm_w = 300.0f32;
             let wm_h = wm_w / WORDMARK_ASPECT;
             let group_y = 16.0 + wm_h + 56.0 + 24.0;
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_COPY_VERSION), group_y, ST_ROW_H);
-            let diag_y = group_y + ST_ROW_H + 12.0;
+            let proj_y = group_y + ST_ROW_H + 12.0;
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Button(ST_BTN_OPEN_PROJECT_URL),
+                (bx, body_top + proj_y - scroll, bw, ST_ROW_H)
+            );
+            let diag_y = proj_y + ST_ROW_H + 12.0;
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_DIAGNOSTIC), diag_y, 72.0);
             content_h = diag_y + 72.0 + 14.0 + 24.0;
         }
@@ -5148,23 +5161,95 @@ fn comment_fit_text(s: &str, size: f32, max_w: f32) -> (String, f32) {
     (out, (w + ell).min(max_w))
 }
 
+// ---------------------------------------------------------------- 评论内联表情
+// 评论正文 / 二级回复里的 `[表情名]`（如 `[微笑]`、`[比心]`）与聊天共用同一份官方表情列表，
+// 命中时按内联小图渲染；布局、绘制、选字/命中三处共用同一张线程本地表，保证换行与点击一致。
+
+thread_local! {
+    static COMMENT_EMOJI_TABLE: std::cell::RefCell<std::rc::Rc<std::collections::HashMap<String, String>>> =
+        std::cell::RefCell::new(std::rc::Rc::new(std::collections::HashMap::new()));
+    static COMMENT_EMOJI_GEN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// 同步评论区可用的官方表情表（UI 线程调用；表情列表载入/刷新后由 shell 写入）。
+pub fn set_comment_emojis(emojis: &[crate::feed::ImEmoji]) {
+    let mut map = std::collections::HashMap::with_capacity(emojis.len());
+    for e in emojis {
+        if !e.name.is_empty() && !e.url.is_empty() {
+            map.insert(e.name.clone(), e.url.clone());
+        }
+    }
+    let rc = std::rc::Rc::new(map);
+    COMMENT_EMOJI_TABLE.with(|t| *t.borrow_mut() = rc);
+    COMMENT_EMOJI_GEN.with(|g| g.set(g.get().wrapping_add(1)));
+}
+
+/// 评论表情表版本号（进评论面板离屏缓存指纹：表情表更新后强制重绘）。
+fn comment_emoji_gen() -> u64 {
+    COMMENT_EMOJI_GEN.with(|g| g.get())
+}
+
+/// 评论文本内联表情图边长：随字号档位缩放，约 1.28em（主楼 14pt→约 18px，落在 22px 行高内）。
+fn comment_emoji_sz(size: f32) -> f32 {
+    (size * font_scale() * 1.28).max(12.0)
+}
+
+/// 若 `chars[i]` 起是一个命中官方表情表的 `[表情名]`，返回 (结束下标(不含), 表情图 URL)。
+/// 键长上限与聊天 `im_text_pieces` 一致；不跨行、不嵌套。
+fn comment_emoji_at(chars: &[char], i: usize) -> Option<(usize, String)> {
+    if chars.get(i) != Some(&'[') {
+        return None;
+    }
+    let mut j = i + 1;
+    while j < chars.len() && j <= i + 10 {
+        let c = chars[j];
+        if c == '[' || c == '\n' {
+            return None;
+        }
+        if c == ']' {
+            let key: String = chars[i..=j].iter().collect();
+            let hit = COMMENT_EMOJI_TABLE.with(|t| t.borrow().get(&key).cloned());
+            return hit.map(|url| (j + 1, url));
+        }
+        j += 1;
+    }
+    None
+}
+
 /// 评论正文按与绘制一致的宽度逐字换行，返回每行的字符下标区间 `[start,end)`。
+/// 命中官方表情表的 `[表情名]` 整块按内联表情图占位、不可拆分（不会出现 `[比` / `心]` 被拆到两行）。
 fn comment_body_wrap(text: &str, size: f32, max_w: f32) -> Vec<(usize, usize)> {
     let chars: Vec<char> = text.chars().collect();
     if chars.is_empty() {
         return vec![(0, 0)];
     }
+    let emoji_sz = comment_emoji_sz(size);
     let mut lines: Vec<(usize, usize)> = Vec::new();
     let mut line_start = 0usize;
     let mut w = 0.0f32;
-    for (i, &ch) in chars.iter().enumerate() {
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
         if ch == '\n' {
             lines.push((line_start, i));
             line_start = i + 1;
             w = 0.0;
+            i += 1;
             continue;
         }
         if ch == '\r' {
+            i += 1;
+            continue;
+        }
+        if let Some((end, _)) = comment_emoji_at(&chars, i) {
+            if w + emoji_sz > max_w && i > line_start {
+                lines.push((line_start, i));
+                line_start = i;
+                w = emoji_sz;
+            } else {
+                w += emoji_sz;
+            }
+            i = end;
             continue;
         }
         let cw = comment_char_w(ch, size);
@@ -5175,6 +5260,7 @@ fn comment_body_wrap(text: &str, size: f32, max_w: f32) -> Vec<(usize, usize)> {
         } else {
             w += cw;
         }
+        i += 1;
     }
     if line_start <= chars.len() {
         lines.push((line_start, chars.len()));
@@ -5185,14 +5271,46 @@ fn comment_body_wrap(text: &str, size: f32, max_w: f32) -> Vec<(usize, usize)> {
     lines
 }
 
+/// 评论正文行内 `[ls, pos)` 前缀宽度（与 `comment_body_wrap` 同口径：表情按内联图块宽度计）。
+fn comment_prefix_w(chars: &[char], ls: usize, pos: usize, size: f32) -> f32 {
+    let emoji_sz = comment_emoji_sz(size);
+    let mut w = 0.0f32;
+    let mut i = ls;
+    while i < pos {
+        if let Some((end, _)) = comment_emoji_at(chars, i) {
+            if end <= pos {
+                w += emoji_sz;
+                i = end;
+                continue;
+            }
+        }
+        w += comment_char_w(chars[i], size);
+        i += 1;
+    }
+    w
+}
+
 fn comment_line_pos(chars: &[char], ls: usize, le: usize, rel_x: f32) -> usize {
     let mut w = 0.0f32;
-    for (i, &ch) in chars.iter().enumerate().take(le).skip(ls) {
-        let cw = comment_char_w(ch, 14.0);
+    let mut i = ls;
+    while i < le {
+        if let Some((end, _)) = comment_emoji_at(chars, i) {
+            if end <= le {
+                let cw = comment_emoji_sz(14.0);
+                if rel_x < w + cw * 0.5 {
+                    return i;
+                }
+                w += cw;
+                i = end;
+                continue;
+            }
+        }
+        let cw = comment_char_w(chars[i], 14.0);
         if rel_x < w + cw * 0.5 {
             return i;
         }
         w += cw;
+        i += 1;
     }
     le
 }
@@ -5403,7 +5521,7 @@ fn reply_text_lines(text: &str, wrap_w: f32, has_images: bool) -> usize {
 }
 
 /// Geometry of a comment row's action row: (回复, 分享, 点赞, 点踩) hit rectangles.
-/// 重排：按钮宽度按文字实测宽度留白、组间留足间距不贴边；点踩固定在操作行最右侧防误触。
+/// 四个操作收成一组从左排开、组内间距统一（视觉间隙约 20px），点踩紧跟点赞之后，不再单独甩到面板最右。
 pub fn comment_row_action_rects(row_y: f32, px: f32, pw: f32, c: &CommentUi) -> ((f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32), (f32, f32, f32, f32)) {
     let sc = font_scale();
     let content_w = comment_main_content_w(pw);
@@ -5417,19 +5535,21 @@ pub fn comment_row_action_rects(row_y: f32, px: f32, pw: f32, c: &CommentUi) -> 
     let w_sh = (4.0 + 15.0 + 5.0 + est_text_w("分享", 12.5) + 4.0).max(50.0);
     let like_label = fmt_count(digg);
     let w_lk = (4.0 + 16.0 + 5.0 + est_text_w(&like_label, 12.5) + 4.0).max(48.0);
-    let dw = 30.0f32;
-    let dis_x = px + pw - C_RIGHT_PAD - dw;
-    let mut gap = 20.0 * sc;
-    let avail = (dis_x - 10.0) - nx;
-    if w_rep + w_sh + w_lk + 2.0 * gap > avail {
-        gap = ((avail - w_rep - w_sh - w_lk) / 2.0).max(4.0);
+    // 点踩只有图标：24 宽内居中 16px 心碎（左右各 4px，与其余按钮图标左内边距一致，视觉间距统一）。
+    let dw = 24.0f32;
+    let total = w_rep + w_sh + w_lk + dw;
+    let avail = (px + pw - C_RIGHT_PAD) - nx;
+    let mut gap = 12.0 * sc;
+    if total + 3.0 * gap > avail {
+        gap = ((avail - total) / 3.0).max(4.0);
     }
     let r1 = (nx, ay, w_rep, ah);
     let x2 = r1.0 + r1.2 + gap;
     let r2 = (x2, ay, w_sh, ah);
     let x3 = r2.0 + r2.2 + gap;
     let r3 = (x3, ay, w_lk, ah);
-    let r4 = (dis_x, ay, dw, ah);
+    let x4 = r3.0 + r3.2 + gap;
+    let r4 = (x4, ay, dw, ah);
     (r1, r2, r3, r4)
 }
 
@@ -10579,6 +10699,7 @@ impl Ui {
     /// v1.0.76：评论/回复正文单行绘制。行内没有 `@提及` 时直接走原来的一次 `text()`（零额外开销）；
     /// 含 `@昵称` 时按片段顺序绘制，提及片段用与「大家都在搜」关键词同款的金色（1.0,0.78,0.29）+ 中等字重，
     /// 和普通评论文字（`brush` / 400）明显区分。
+    /// 命中官方表情表的内联 `[表情名]` 按表情小图与文字顺序混排（图片未就绪时留白，加载完成后自动重绘）。
     #[allow(clippy::too_many_arguments)]
     unsafe fn comment_rich_line(
         &self,
@@ -10595,8 +10716,22 @@ impl Ui {
         if le <= ls {
             return;
         }
+        let mut has_emoji = false;
+        {
+            let mut i = ls;
+            while i < le {
+                if let Some((end, _)) = comment_emoji_at(chars, i) {
+                    if end <= le {
+                        has_emoji = true;
+                        break;
+                    }
+                }
+                i += 1;
+            }
+        }
         let spans = comment_mention_spans(chars, ls, le);
-        if !spans.iter().any(|s| s.2) {
+        let has_mention = spans.iter().any(|s| s.2);
+        if !has_emoji && !has_mention {
             let line: String = chars[ls..le].iter().collect();
             let line = line.trim_end_matches('\r');
             if !line.is_empty() {
@@ -10605,19 +10740,54 @@ impl Ui {
             return;
         }
         let kw_col = solid(&self.ctx, 1.0, 0.78, 0.29, 1.0);
+        let emoji_sz = comment_emoji_sz(size);
         let mut pen = x;
-        for &(a, b, is_m) in &spans {
-            let txt: String = chars[a..b].iter().collect();
-            let txt = txt.trim_end_matches('\r');
-            if txt.is_empty() {
-                continue;
+        let mut i = ls;
+        while i < le {
+            if let Some((end, url)) = comment_emoji_at(chars, i) {
+                if end <= le {
+                    let _ = self.draw_emoji_img(&url, pen, y + (h - emoji_sz) * 0.5, emoji_sz);
+                    pen += emoji_sz;
+                    i = end;
+                    continue;
+                }
             }
-            let (weight, col): (i32, &d2d::ID2D1SolidColorBrush) = if is_m { (500, &kw_col) } else { (400, brush) };
-            let adv = self.measure_text_w(&txt, size, weight);
-            // 绘制盒比实测宽度多留 4px，避免 D2D1_DRAW_TEXT_OPTIONS_CLIP 裁到最后一个字形边缘
-            let box_w = (adv + 4.0).max(1.0);
-            self.text(&txt, size, weight, 0, 0, false, pen, y, box_w, h, col);
-            pen += adv;
+            // 连续文本段：到下一个内联表情（或行尾）为止，仍按 @提及 规则分色绘制。
+            let mut j = i + 1;
+            while j < le {
+                if let Some((end, _)) = comment_emoji_at(chars, j) {
+                    if end <= le {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            let seg_spans = if has_mention { comment_mention_spans(chars, i, j) } else { Vec::new() };
+            if !seg_spans.iter().any(|s| s.2) {
+                let txt: String = chars[i..j].iter().collect();
+                let txt = txt.trim_end_matches('\r');
+                if !txt.is_empty() {
+                    let adv = self.measure_text_w(txt, size, 400);
+                    let box_w = (adv + 4.0).max(1.0);
+                    self.text(txt, size, 400, 0, 0, false, pen, y, box_w, h, brush);
+                    pen += adv;
+                }
+            } else {
+                for &(a, b, is_m) in &seg_spans {
+                    let txt: String = chars[a..b].iter().collect();
+                    let txt = txt.trim_end_matches('\r');
+                    if txt.is_empty() {
+                        continue;
+                    }
+                    let (weight, col): (i32, &d2d::ID2D1SolidColorBrush) = if is_m { (500, &kw_col) } else { (400, brush) };
+                    let adv = self.measure_text_w(&txt, size, weight);
+                    // 绘制盒比实测宽度多留 4px，避免 D2D1_DRAW_TEXT_OPTIONS_CLIP 裁到最后一个字形边缘
+                    let box_w = (adv + 4.0).max(1.0);
+                    self.text(&txt, size, weight, 0, 0, false, pen, y, box_w, h, col);
+                    pen += adv;
+                }
+            }
+            i = j;
         }
     }
 
@@ -10961,6 +11131,8 @@ impl Ui {
         model.comment_avatar_level.hash(&mut h);
         // 头像/封面异步加载完成后 ready_gen 递增，触发缓存重建。
         crate::imgcache::ready_gen().hash(&mut h);
+        // 评论内联表情表更新后版本号递增，触发缓存重建。
+        comment_emoji_gen().hash(&mut h);
         model.comment_tab.hash(&mut h);
         model.comment_total.hash(&mut h);
         model.comments_scroll.to_bits().hash(&mut h);
@@ -16345,8 +16517,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             &self.icons.info,
             &self.icons.download,
         ];
-        for i in 0..SETTINGS_TAB_COUNT {
-            let r = match find(SettingsHit::Tab(i as u8)) {
+        for &tab_id in SETTINGS_TAB_ORDER.iter() {
+            let i = tab_id as usize;
+            let r = match find(SettingsHit::Tab(tab_id)) {
                 Some(r) => r,
                 None => continue,
             };
@@ -17114,9 +17287,29 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 draw_pill(cp, "复制", true);
                 self.text(s.version, 12.5, 500, 2, 1, false, cp.0 - 8.0 - 64.0, sy(g0), 64.0, ST_ROW_H, &t1);
 
+                // 「项目地址」卡片：整行可点，在浏览器打开 GitHub 仓库
+                let g_proj = g0 + ST_ROW_H + 12.0;
+                group(g_proj, ST_ROW_H, &[ST_ROW_H]);
+                let pr = find(SettingsHit::Button(ST_BTN_OPEN_PROJECT_URL))
+                    .unwrap_or((bx, sy(g_proj), bw, ST_ROW_H));
+                let proj_hot = hover(model.mouse, pr);
+                if proj_hot {
+                    self.fill_rr(bx, sy(g_proj), bw, ST_ROW_H, 12.0, &row_hover);
+                    stroke_rr(bx + 0.5, sy(g_proj) + 0.5, bw - 1.0, ST_ROW_H - 1.0, 12.0, &card_edge, 1.0);
+                }
+                let link_brush = if proj_hot { &white } else { &link_col };
+                let proj_avail = (bw - 32.0 - 118.0).max(120.0);
+                self.text("项目地址", 13.6, 500, 0, 0, false, bx + 16.0, sy(g_proj) + 9.5, proj_avail, 19.0, &t0);
+                self.text(PROJECT_URL, 11.5, 400, 0, 0, false, bx + 16.0, sy(g_proj) + 29.0, proj_avail, 17.0, link_brush);
+                let open_label = "打开链接";
+                let olw = est_text_w(open_label, 12.5) + 2.0;
+                let icon_x = right - 16.0 - 14.0;
+                self.text(open_label, 12.5, 500, 0, 1, false, icon_x - 5.0 - olw, sy(g_proj), olw, ST_ROW_H, link_brush);
+                self.icon(&self.icons.chev_right, icon_x, sy(g_proj) + (ST_ROW_H - 14.0) * 0.5, 14.0, link_brush, 1.6);
+
                 // 「问题反馈」卡片：诊断日志（不与「更新」放在一起；点击后在桌面生成日志并复制）
                 const DIAG_H: f32 = 72.0;
-                let g1 = g0 + ST_ROW_H + 12.0;
+                let g1 = g_proj + ST_ROW_H + 12.0;
                 group(g1, DIAG_H, &[DIAG_H]);
                 row_text(
                     g1,
@@ -19983,14 +20176,8 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                                 let lo = ls.max(a);
                                 let hi = le.min(b);
                                 if hi > lo {
-                                    let mut x0 = nx;
-                                    for &ch in chars.iter().take(lo).skip(ls) {
-                                        x0 += comment_char_w(ch, COMMENT_BODY_FONT);
-                                    }
-                                    let mut x1 = x0;
-                                    for &ch in chars.iter().take(hi).skip(lo) {
-                                        x1 += comment_char_w(ch, COMMENT_BODY_FONT);
-                                    }
+                                    let x0 = nx + comment_prefix_w(&chars, ls, lo, COMMENT_BODY_FONT);
+                                    let x1 = nx + comment_prefix_w(&chars, ls, hi, COMMENT_BODY_FONT);
                                     self.fill_rr(
                                         x0,
                                         ly + 1.5 * sc,
@@ -20025,7 +20212,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                             self.text("作者赞过", 11.5, 400, 0, 1, false, nx + mw + 12.0, meta_y, 68.0, 18.0 * sc, &self.pal.yellow);
                         }
                     }
-                    // action row: 回复 / 分享 / ♡ 赞 / 右侧心碎点踩
+                    // action row: 回复 / 分享 / ♡ 赞 / 心碎点踩（同一组、间距一致）
                     let (rr, sh, lk, dis) = comment_row_action_rects(ry, px, pw, c);
                     let act_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.085);
                     for r in [rr, sh, lk, dis] {
@@ -20047,7 +20234,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                     }
                     let ds = fmt_count(c.digg);
                     self.text(&ds, 12.5, 400, 0, 1, false, lk.0 + 25.0, lk.1, (lk.2 - 26.0).max(20.0), lk.3, heart_col);
-                    // 点踩放在最右侧居中，与点赞数字隔开
+                    // 点踩紧跟点赞之后，矩形内居中绘制
                     let dcol = if c.disliked { &self.pal.red } else { &self.pal.sub };
                     let (dx, dy_, dsz) = (dis.0 + (dis.2 - 16.0) * 0.5, dis.1 + (dis.3 - 16.0) * 0.5, 16.0f32);
                     if c.disliked {
@@ -23165,6 +23352,24 @@ mod comment_layout_tests {
     }
 
     #[test]
+    fn comment_action_row_keeps_dislike_next_to_like_with_even_gaps() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        with_font_scale(0u8, || {
+            let c = mk_comment("楼主", "短评", vec![], false);
+            for pw in [300.0f32, 360.0, 480.0, COMMENT_W_MAX] {
+                let lay = comment_list_layout(&[c.clone()], pw);
+                let (r1, r2, r3, r4) = comment_row_action_rects(lay.rows[0].y, 0.0, pw, &c);
+                let g1 = r2.0 - (r1.0 + r1.2);
+                let g2 = r3.0 - (r2.0 + r2.2);
+                let g3 = r4.0 - (r3.0 + r3.2);
+                assert!((g1 - g2).abs() < 0.01 && (g2 - g3).abs() < 0.01, "操作行间距应统一: {g1} {g2} {g3} (pw={pw})");
+                assert!((g1 - 12.0).abs() < 0.01, "默认间距应适中(12px 矩形间距 ≈ 20px 视觉间隙): {g1}");
+                assert!(r4.0 + r4.2 <= pw - C_RIGHT_PAD + 0.01, "点踩不得超出面板右内边距");
+            }
+        });
+    }
+
+    #[test]
     fn reply_hierarchy_indents_sub_block_and_aligns_toggle() {
         let _g = COMMENT_TEST_LOCK.lock().unwrap();
         // 二级回复字号必须小于主楼正文与昵称字号。
@@ -23604,21 +23809,28 @@ mod comment_layout_tests {
         }
         assert!(act_count >= 8, "act={act_count}");
 
-        // 关于页：去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口，只留版本信息复制
+        // 关于页：去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口，只留版本信息复制、项目地址与诊断日志
         let s4 = SettingsUi { tab: 4, ..base_s };
         let l4 = settings_layout(1440.0, 900.0, &s4);
         let has_btn = |lay: &SettingsLayout, id: u8| lay.elems.iter().any(|e| e.hit == SettingsHit::Button(id));
         assert!(has_btn(&l4, ST_BTN_COPY_VERSION));
+        assert!(has_btn(&l4, ST_BTN_OPEN_PROJECT_URL));
         assert!(has_btn(&l4, ST_BTN_DIAGNOSTIC));
         assert!(!has_btn(&l4, ST_BTN_OPEN_STATE_DIR));
-        // 诊断日志只在关于页（tab 4），不在更新页（tab 5）
+        // 诊断日志 / 项目地址只在关于页（tab 4），不在更新页（tab 5）
         let s5 = SettingsUi { tab: 5, ..base_s };
         let l5 = settings_layout(1440.0, 900.0, &s5);
         assert!(!has_btn(&l5, ST_BTN_DIAGNOSTIC));
-        // 关于页两个按钮热区互不重叠
-        let hits: Vec<_> = l4.elems.iter().filter(|e| matches!(e.hit, SettingsHit::Button(ST_BTN_COPY_VERSION) | SettingsHit::Button(ST_BTN_DIAGNOSTIC))).collect();
-        assert_eq!(hits.len(), 2);
+        assert!(!has_btn(&l5, ST_BTN_OPEN_PROJECT_URL));
+        // 关于页三个可点热区互不重叠、按从上到下顺序排列
+        let hits: Vec<_> = l4.elems.iter().filter(|e| matches!(e.hit, SettingsHit::Button(ST_BTN_COPY_VERSION) | SettingsHit::Button(ST_BTN_OPEN_PROJECT_URL) | SettingsHit::Button(ST_BTN_DIAGNOSTIC))).collect();
+        assert_eq!(hits.len(), 3);
         assert!(hits[0].rect.1 + hits[0].rect.3 <= hits[1].rect.1 + 0.01);
+        assert!(hits[1].rect.1 + hits[1].rect.3 <= hits[2].rect.1 + 0.01);
+        // 侧栏显示顺序：更新(5)在关于(4)上方
+        let tab_y = |id: u8| l4.elems.iter().find(|e| e.hit == SettingsHit::Tab(id)).unwrap().rect.1;
+        assert!(tab_y(5) < tab_y(4), "更新应排在关于上方");
+        assert!(l4.content_h <= l4.body.3, "关于页内容不应超出可视区：{} > {}", l4.content_h, l4.body.3);
         assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_KEYS)));
         assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_STORAGE)));
     }
@@ -24772,5 +24984,132 @@ mod im_emoji_layout_tests {
         let total_segs: usize = lines.iter().map(|l| l.segs.len()).sum();
         assert_eq!(total_segs, 2);
         assert!(lines.iter().all(|l| l.w <= 47.0 + 0.01));
+    }
+}
+
+#[cfg(test)]
+mod comment_emoji_tests {
+    use super::*;
+
+    static COMMENT_EMOJI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn emoji(name: &str, url: &str) -> crate::feed::ImEmoji {
+        crate::feed::ImEmoji { name: name.into(), uri: String::new(), url: url.into() }
+    }
+
+    /// 安装测试用表情表，离开作用域（含 panic 展开）时清空，避免污染同线程后续用例。
+    struct EmojiTableGuard;
+    impl Drop for EmojiTableGuard {
+        fn drop(&mut self) {
+            set_comment_emojis(&[]);
+        }
+    }
+    fn install_comment_emojis(list: &[crate::feed::ImEmoji]) -> EmojiTableGuard {
+        set_comment_emojis(list);
+        EmojiTableGuard
+    }
+
+    #[test]
+    fn comment_emoji_tokens_are_atomic_and_unknown_brackets_stay_text() {
+        let _g = COMMENT_EMOJI_TEST_LOCK.lock().unwrap();
+        let es = vec![emoji("[比心]", "https://x/bx.png"), emoji("[V5]", "https://x/v5.png")];
+        let _tg = install_comment_emojis(&es);
+        with_font_scale(0u8, || {
+            // 表情图边长 14 * 1.28 = 17.92：40px 宽每行最多 2 个，且表情键整块不拆行。
+            let text = "[比心][比心][比心]";
+            let lines = comment_body_wrap(text, COMMENT_BODY_FONT, 40.0);
+            assert_eq!(lines.len(), 2, "3 个表情在 40px 宽内应折成两行");
+            assert_eq!(lines[0], (0, 8), "第一行恰好放下两个完整表情键");
+            let chars: Vec<char> = text.chars().collect();
+            for &(ls, le) in &lines {
+                let seg: String = chars[ls..le].iter().collect();
+                assert!(seg == "[比心]" || seg == "[比心][比心]", "换行不得拆开表情键: {}", seg);
+            }
+            // 未收录的方括号文本不当作表情：原样按字符处理。
+            let unknown: Vec<char> = "[不存在]".chars().collect();
+            assert!(comment_emoji_at(&unknown, 0).is_none());
+            let v5: Vec<char> = "[V5]".chars().collect();
+            assert_eq!(comment_emoji_at(&v5, 0), Some((4, "https://x/v5.png".to_string())));
+            // 非 '[' 起点不匹配。
+            assert!(comment_emoji_at(&v5, 1).is_none());
+        });
+        drop(_tg);
+        // 清空表情表后回到纯文本口径。
+        let lines = comment_body_wrap("[比心][比心][比心]", COMMENT_BODY_FONT, 40.0);
+        assert!(lines.len() >= 3, "无表情表时按原文字符宽度换行");
+    }
+
+    #[test]
+    fn comment_with_eight_inline_emojis_wraps_to_single_line_and_shrinks_height() {
+        let _g = COMMENT_EMOJI_TEST_LOCK.lock().unwrap();
+        let names = ["[V5]", "[玫瑰]", "[微笑]", "[赞]", "[爱心]", "[给力]", "[绝]", "[比心]"];
+        let es: Vec<crate::feed::ImEmoji> = names
+            .iter()
+            .map(|n| emoji(n, &format!("https://x/{}.png", n.trim_matches(|c| c == '[' || c == ']'))))
+            .collect();
+        let text: String = names.concat();
+        let n_chars = text.chars().count();
+        with_font_scale(0u8, || {
+            let pw = 300.0f32;
+            let content_w = comment_main_content_w(pw);
+            let wrap_w = comment_main_wrap_w(content_w);
+            set_comment_emojis(&[]);
+            let plain_lines = comment_body_wrap(&text, COMMENT_BODY_FONT, wrap_w).len();
+            let plain_h = comment_main_geom(&text, &[], content_w).core_h;
+            assert!(plain_lines >= 2, "纯文字口径下 8 个表情键会折成多行: {}", plain_lines);
+
+            let _tg = install_comment_emojis(&es);
+            let lines = comment_body_wrap(&text, COMMENT_BODY_FONT, wrap_w);
+            assert_eq!(lines, vec![(0, n_chars)], "8 个内联表情应在面板宽度内排成一行");
+            let emoji_h = comment_main_geom(&text, &[], content_w).core_h;
+            assert!(emoji_h < plain_h, "表情按图块占宽后评论高度应显著变小: {} vs {}", emoji_h, plain_h);
+            // 评论列表面板行高同步使用表情口径（与绘制/命中同源）。
+            let lay = comment_list_layout(&[mk_comment_for_emoji_test("抖音观", &text)], pw);
+            let row_h = lay.rows[0].h;
+            set_comment_emojis(&[]);
+            let lay_plain = comment_list_layout(&[mk_comment_for_emoji_test("抖音观", &text)], pw);
+            assert!(row_h < lay_plain.rows[0].h, "表情口径下行高应小于纯文字口径: {} vs {}", row_h, lay_plain.rows[0].h);
+
+            // 重装表情表验证选字/点击口径（行内前缀宽度按表情图块宽计）。
+            let _tg2 = install_comment_emojis(&es);
+            let chars: Vec<char> = text.chars().collect();
+            let one = comment_emoji_sz(COMMENT_BODY_FONT);
+            assert!((comment_prefix_w(&chars, 0, 4, COMMENT_BODY_FONT) - one).abs() < 0.01, "[V5] 前缀宽 = 1 个表情");
+            assert!((comment_prefix_w(&chars, 0, 8, COMMENT_BODY_FONT) - 2.0 * one).abs() < 0.01, "两个表情前缀宽 = 2 个表情");
+            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one * 0.8), 4, "点在第 1 个表情右半区应落到第 2 个表情起点");
+            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one + one * 0.2), 4, "点在第 2 个表情左半区应落到第 2 个表情起点");
+            assert_eq!(comment_line_pos(&chars, 0, chars.len(), one * 1.6), 8, "点在第 2 个表情右半区应落到第 3 个表情起点");
+        });
+    }
+
+    fn mk_comment_for_emoji_test(user: &str, text: &str) -> CommentUi {
+        CommentUi {
+            cid: String::new(),
+            user: user.to_string(),
+            text: text.to_string(),
+            images: Vec::new(),
+            digg: 0,
+            liked: false,
+            disliked: false,
+            avatar: String::new(),
+            time_ago: "2个月前".into(),
+            create_time: 0,
+            latest_reply_time: 0,
+            ip: "贵州".into(),
+            author: false,
+            pinned: false,
+            reply_total: 1,
+            replies: Vec::new(),
+            expanded: false,
+            reply_loading: false,
+            replies_loaded: true,
+            reply_cursor: 0,
+            replies_has_more: false,
+            reply_error: None,
+            reply_to_reply_id: String::new(),
+            reply_to_username: String::new(),
+            reply_to: String::new(),
+            author_digged: false,
+        }
     }
 }
