@@ -47,15 +47,19 @@ Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: no
 Type: files; Name: "{app}\douyin-rs.log"
 Type: files; Name: "{app}\douyin-rs.log.prev"
 
+#ifndef MyDataDirName
+  #define MyDataDirName "douyin-rs"
+#endif
+
 [Code]
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
-  UpdatesDir: String;
+  DataDir: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    { 清理应用内更新下载的安装包与辅助脚本；升级时安装包正在运行、无法删除的部分自动跳过，不报错 }
-    UpdatesDir := ExpandConstant('{localappdata}\douyin-rs\updates');
-    DelTree(UpdatesDir, True, True, True);
+    { 卸载时清除应用运行期在本地生成的全部用户数据（登录态、设置、缓存、更新下载缓存）；目录不存在则无操作，失败不弹窗不报错 }
+    DataDir := ExpandConstant('{localappdata}\{#MyDataDirName}');
+    DelTree(DataDir, True, True, True);
   end;
 end;
