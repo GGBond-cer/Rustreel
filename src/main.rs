@@ -38,6 +38,7 @@ mod qr;
 mod render;
 mod session;
 mod shell;
+mod text_edit;
 mod ui;
 mod updater;
 mod weblogin;

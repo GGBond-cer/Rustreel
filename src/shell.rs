@@ -41,7 +41,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
     D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, ReleaseCapture, SetCapture, VK_SHIFT};
 
 // Lightweight env-gated per-phase wall-time profiler (DOUYIN_PROF=1).
 static PROF_LOOPS: AtomicU64 = AtomicU64::new(0);
@@ -218,6 +218,7 @@ fn sanitize_clip_text(raw: &str, max_chars: usize) -> String {
 
 /// Common Ctrl+C / Ctrl+X / Ctrl+V / Ctrl+A handling for custom-drawn text inputs.
 /// Returns Some(changed) when the key was a clipboard/edit shortcut.
+#[allow(dead_code)]
 fn clipboard_edit_key(
     buf: &mut String,
     sel_all: &mut bool,
@@ -5481,6 +5482,10 @@ struct Shell {
     last_focus_field: Option<ui::InputFieldId>,
     /// 当前持有键盘焦点的输入框（单值：任何时刻最多一个输入框接收字符与编辑键）。
     focus: Option<ui::InputFieldId>,
+    /// 统一输入编辑状态机（caret / 选区 / 拖选），所有自绘输入框共用。
+    edit: crate::text_edit::EditState,
+    /// 输入框右键菜单弹出位置（逻辑坐标）；None 表示未打开。
+    input_menu: Option<(f32, f32)>,
     follow_live_last_at: Option<Instant>,
     follow_live_error_at: Option<Instant>,
     title_expanded: bool,
@@ -11848,6 +11853,7 @@ fn request_feed_more(&mut self, force: bool) {
         if self.focus == next {
             // 槽位未变但模态/页面显隐可能改变生效焦点（例如关设置后回到原输入框）。
             self.sync_focus_ime();
+            self.sync_search_dropdown_flag();
             return;
         }
         let had_focus = self.focus.is_some();
@@ -11859,7 +11865,17 @@ fn request_feed_more(&mut self, force: bool) {
             self.ime_cursor = 0;
             self.ime_owner = None;
         }
+        // 切框即重置编辑状态：caret 落到新框文本末尾，清选区/拖拽态与输入框右键菜单。
+        match next {
+            Some(f) => {
+                let len = self.field_len(f);
+                self.edit.reset(len);
+            }
+            None => self.edit.reset(0),
+        }
+        self.input_menu = None;
         self.sync_focus_ime();
+        self.sync_search_dropdown_flag();
     }
 
     /// 把焦点交给 `f`（单值槽位，原焦点自动让位，不再需要逐框手动清其它 bool）。
@@ -11874,6 +11890,236 @@ fn request_feed_more(&mut self, force: bool) {
         if self.focus == Some(f) {
             self.apply_focus(None);
         }
+    }
+
+    // ---- 统一输入编辑状态机：文本访问 / 选区 / 快捷键 / 右键菜单 / 鼠标拖选 ----
+
+    fn field_text(&self, field: ui::InputFieldId) -> &str {
+        match field {
+            ui::InputFieldId::Search => &self.search_text,
+            ui::InputFieldId::Comment => &self.comment_input,
+            ui::InputFieldId::Danmaku => &self.dm_input,
+            ui::InputFieldId::MineSearch => &self.mine.search,
+            ui::InputFieldId::FollowSearch => &self.follow_page.query,
+            ui::InputFieldId::ImSearch => &self.im_search,
+            ui::InputFieldId::ImInput => &self.im_input,
+            ui::InputFieldId::LiveInput => self.live_room.as_ref().map(|l| l.input.as_str()).unwrap_or(""),
+        }
+    }
+
+    fn field_len(&self, field: ui::InputFieldId) -> usize {
+        self.field_text(field).chars().count()
+    }
+
+    fn field_max_chars(field: ui::InputFieldId) -> usize {
+        match field {
+            ui::InputFieldId::ImSearch => 40,
+            ui::InputFieldId::ImInput => 500,
+            ui::InputFieldId::Search => 80,
+            ui::InputFieldId::Comment => 300,
+            ui::InputFieldId::Danmaku => 50,
+            ui::InputFieldId::MineSearch => 40,
+            ui::InputFieldId::FollowSearch => 40,
+            ui::InputFieldId::LiveInput => 60,
+        }
+    }
+
+    /// 在唯一编辑状态机与目标输入框文本之间建立临时借用（字段上限随框而定）。
+    fn with_field_edit<R>(
+        &mut self,
+        field: ui::InputFieldId,
+        f: impl FnOnce(&mut crate::text_edit::EditState, &mut String, usize) -> R,
+    ) -> Option<R> {
+        let edit = &mut self.edit;
+        match field {
+            ui::InputFieldId::Search => Some(f(edit, &mut self.search_text, 80)),
+            ui::InputFieldId::Comment => Some(f(edit, &mut self.comment_input, 300)),
+            ui::InputFieldId::Danmaku => Some(f(edit, &mut self.dm_input, 50)),
+            ui::InputFieldId::MineSearch => Some(f(edit, &mut self.mine.search, 40)),
+            ui::InputFieldId::FollowSearch => Some(f(edit, &mut self.follow_page.query, 40)),
+            ui::InputFieldId::ImSearch => Some(f(edit, &mut self.im_search, 40)),
+            ui::InputFieldId::ImInput => Some(f(edit, &mut self.im_input, 500)),
+            ui::InputFieldId::LiveInput => self.live_room.as_mut().map(|lr| f(edit, &mut lr.input, 60)),
+        }
+    }
+
+    /// 字段文本变化后的统一联动：各框保留原有滚动复位 / 联想 / @ 提及清理等副作用。
+    fn after_field_edit(&mut self, field: ui::InputFieldId, changed: bool) {
+        if changed {
+            match field {
+                ui::InputFieldId::Search => {
+                    self.schedule_suggest(false);
+                    self.schedule_search_prefetch();
+                }
+                ui::InputFieldId::Comment => self.prune_mentions(),
+                ui::InputFieldId::MineSearch => {
+                    self.mine.scroll = 0.0;
+                    self.mine.scroll_target = 0.0;
+                }
+                ui::InputFieldId::FollowSearch => {
+                    self.follow_page.scroll = 0.0;
+                    self.follow_page.scroll_target = 0.0;
+                    self.follow_page.grid_scroll = 0.0;
+                }
+                ui::InputFieldId::ImSearch => {
+                    self.panel_scroll = 0.0;
+                    self.panel_scroll_target = 0.0;
+                }
+                _ => {}
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 在 focus 输入框内插入字符序列（替换当前选区，遵守原长度上限）。
+    fn edit_insert_chars(&mut self, field: ui::InputFieldId, chars: &[char]) -> bool {
+        if chars.is_empty() {
+            return false;
+        }
+        let changed = self
+            .with_field_edit(field, |e, buf, max| {
+                let mut any = false;
+                for c in chars {
+                    if e.insert_char(buf, *c, max) {
+                        any = true;
+                    }
+                }
+                any
+            })
+            .unwrap_or(false);
+        self.after_field_edit(field, changed);
+        changed
+    }
+
+    /// 在 focus 输入框内插入字符串（替换当前选区，遵守原长度上限）。
+    fn edit_insert_str(&mut self, field: ui::InputFieldId, add: &str) -> bool {
+        if add.is_empty() {
+            return false;
+        }
+        let changed = self
+            .with_field_edit(field, |e, buf, max| e.insert_str(buf, add, max))
+            .unwrap_or(false);
+        self.after_field_edit(field, changed);
+        changed
+    }
+
+    /// 编辑动作后把编辑态夹回字段当前长度（程序化改文本后调用）。
+    fn edit_clamp(&mut self, field: ui::InputFieldId) {
+        let len = self.field_len(field);
+        self.edit.normalize(len);
+    }
+
+    fn edit_copy(&mut self, field: ui::InputFieldId) -> bool {
+        let copied = self.with_field_edit(field, |e, buf, _| e.copy_text(buf)).flatten();
+        if let Some(t) = copied {
+            let _ = copy_text_clipboard(&t);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn edit_cut(&mut self, field: ui::InputFieldId) -> bool {
+        let cut = self.with_field_edit(field, |e, buf, _| e.cut(buf)).flatten();
+        let Some(t) = cut else { return false };
+        let _ = copy_text_clipboard(&t);
+        self.after_field_edit(field, true);
+        true
+    }
+
+    fn edit_paste(&mut self, field: ui::InputFieldId) -> bool {
+        let Some(raw) = read_text_clipboard() else { return false };
+        let add = sanitize_clip_text(&raw, Self::field_max_chars(field));
+        if add.is_empty() {
+            return false;
+        }
+        let changed = self
+            .with_field_edit(field, |e, buf, max| e.insert_str(buf, &add, max))
+            .unwrap_or(false);
+        if changed {
+            self.after_field_edit(field, true);
+        }
+        changed
+    }
+
+    /// Ctrl+A / C / X / V 统一入口（所有输入框共用）。返回 Some(true) 表示文本变化。
+    fn edit_shortcut(&mut self, field: ui::InputFieldId, vk: u32, ctrl_only: bool) -> Option<bool> {
+        if !ctrl_only {
+            return None;
+        }
+        match vk {
+            0x41 => {
+                let len = self.field_len(field);
+                self.edit.select_all(len);
+                self.ui_dirty = true;
+                Some(false)
+            }
+            0x43 => {
+                let _ = self.edit_copy(field);
+                Some(false)
+            }
+            0x58 => Some(self.edit_cut(field)),
+            0x56 => Some(self.edit_paste(field)),
+            _ => None,
+        }
+    }
+
+    /// 退格 / Delete / 方向 / Home / End 统一入口；自动重复按 repeat_count 连续执行。
+    fn edit_handle_key(&mut self, field: ui::InputFieldId, vk: u32, shift: bool, repeat_count: u16) -> Option<bool> {
+        let res = self
+            .with_field_edit(field, |e, buf, _| {
+                crate::text_edit::handle_edit_key(e, buf, vk, shift, repeat_count)
+            })
+            .flatten();
+        match res {
+            Some(changed) => {
+                self.after_field_edit(field, changed);
+                self.caret_edit_at = Instant::now();
+                Some(changed)
+            }
+            None => None,
+        }
+    }
+
+    /// 左键按下/未聚焦单击聚焦后：取消进行中的组字（组字与选区互斥），按 DirectWrite 命中定位字符，
+    /// 进入拖选态；无 Shift 时单击（未拖动）松开即取消旧选区并把 caret 定位到点击处。
+    fn input_click_begin(&mut self, field: ui::InputFieldId, fx: f32, fy: f32, shift: bool) {
+        if self.active_focus() != Some(field) {
+            return;
+        }
+        if !self.ime_comp.is_empty() || self.ime_owner.is_some() {
+            render::cancel_ime_composition(self.hwnd);
+            self.ime_comp.clear();
+            self.ime_cursor = 0;
+            self.ime_owner = None;
+        }
+        let len = self.field_len(field);
+        let pos = ui::input_field_char_at(field, fx, fy).unwrap_or(len);
+        self.edit.begin_drag(pos, len, shift);
+        self.input_menu = None;
+        self.caret_edit_at = Instant::now();
+        self.ui_dirty = true;
+        unsafe {
+            let _ = SetCapture(self.hwnd);
+        }
+    }
+
+    /// 搜索联想/发现面板当前是否打开（与 ui::hit_test / 绘制的显示条件一致）。
+    fn search_panel_open(&self) -> bool {
+        if self.fullscreen || self.active_focus() != Some(ui::InputFieldId::Search) {
+            return false;
+        }
+        let sp = self.browse_page_visible() == ui::BROWSE_SEARCH;
+        if sp {
+            !self.search_sugs.is_empty()
+        } else {
+            !self.search_history.is_empty() || !self.search_guess_list().is_empty() || !self.search_hot.is_empty()
+        }
+    }
+
+    /// 把面板开合状态同步给 wndproc：打开时顶栏左右空白不再当标题栏拖动区，点击可作为外部点击关闭面板。
+    fn sync_search_dropdown_flag(&self) {
+        render::set_search_dropdown_open(self.search_panel_open());
     }
 
     // ---- 轻量浮层栈：打开压栈、Esc / 点击外部统一从栈顶弹出 ----
@@ -11953,6 +12199,26 @@ fn request_feed_more(&mut self, force: bool) {
             self.ime_cursor = snap.cursor;
             self.caret_edit_at = Instant::now();
             self.ui_dirty = true;
+        }
+        // 组字与选区互斥：有选区时开始组字（键入拼音）先删除选区，上屏文本再落到 caret 处。
+        if !self.ime_comp.is_empty() {
+            if let Some(field) = cur_field {
+                let deleted = self
+                    .with_field_edit(field, |e, buf, _| {
+                        if e.delete_selection(buf).is_some() {
+                            true
+                        } else {
+                            let len = buf.chars().count();
+                            e.normalize(len);
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if deleted {
+                    self.after_field_edit(field, true);
+                    self.caret_edit_at = Instant::now();
+                }
+            }
         }
         if !self.ime_comp.is_empty() {
             if cur_field.is_none() {
@@ -19883,6 +20149,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.search_text.clear();
             self.search_sel_all = false;
             self.clear_suggest();
+            if was {
+                self.edit.reset(0);
+            }
         }
         self.set_focus(ui::InputFieldId::Search);
         self.help_open = false;
@@ -20690,6 +20959,7 @@ unsafe fn submit_search(&mut self) {
         let end = start + ins.len() - 1;
         chars.extend(ins.iter());
         self.comment_input = chars.into_iter().collect();
+        self.edit.reset(self.comment_input.chars().count());
         self.comment_mentions.retain(|m| m.end <= start);
         self.comment_mentions.push(MentionSel { start, end, uid, sec_uid, nickname: nick });
         self.close_overlay(Overlay::CommentMention);
@@ -20903,122 +21173,27 @@ unsafe fn submit_search(&mut self) {
         self.log_ctl(&format!("\"ev\":\"action_result\",\"ok\":false,\"verb\":\"{}\"", verb));
     }
 
-    /// WM_CHAR 字符插入：按当前生效焦点落到对应输入框（集中路由，各框保留原有长度上限与联动刷新）。
+    /// WM_CHAR 字符插入：按当前生效焦点落到对应输入框（统一编辑状态机：替换选区 / 按 caret 插入，
+    /// 各框保留原有长度上限与联动刷新；评论输入 `@` 仍唤起好友候选层）。
     fn insert_focus_chars(&mut self, field: ui::InputFieldId, chars: Vec<char>) {
-        match field {
-            ui::InputFieldId::ImSearch => {
-                if self.im_search_sel_all {
-                    self.im_search.clear();
-                    self.im_search_sel_all = false;
-                }
-                for c in chars {
-                    if self.im_search.chars().count() < 40 {
-                        self.im_search.push(c);
-                    }
-                }
-                self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::ImInput => {
-                if self.im_input_sel_all {
-                    self.im_input.clear();
-                    self.im_input_sel_all = false;
-                }
-                for c in chars {
-                    if self.im_input.chars().count() < 500 {
-                        self.im_input.push(c);
-                    }
-                }
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::Search => {
-                if self.search_sel_all {
-                    self.search_text.clear();
-                    self.search_sel_all = false;
-                }
-                for c in chars {
-                    if self.search_text.chars().count() < 80 {
-                        self.search_text.push(c);
-                    }
-                }
-                { self.schedule_suggest(false); self.schedule_search_prefetch(); }
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::Comment => {
-                if self.comment_sel_all {
-                    self.comment_input.clear();
-                    self.comment_sel_all = false;
-                }
-                for c in chars {
-                    if self.comment_input.chars().count() < 300 {
-                        self.comment_input.push(c);
-                        // v1.0.72 U04：键入 `@` 直接唤起好友候选层
-                        if c == '@' {
-                            self.open_mention_picker();
-                        }
-                    }
-                }
-                self.prune_mentions();
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::Danmaku => {
-                if self.dm_sel_all {
-                    self.dm_input.clear();
-                    self.dm_sel_all = false;
-                }
-                for c in chars {
-                    if self.dm_input.chars().count() < 50 {
-                        self.dm_input.push(c);
-                    }
-                }
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::MineSearch => {
-                if self.mine.search_sel_all {
-                    self.mine.search.clear();
-                    self.mine.search_sel_all = false;
-                }
-                for c in chars {
-                    if self.mine.search.chars().count() < 40 {
-                        self.mine.search.push(c);
-                    }
-                }
-                self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::FollowSearch => {
-                if self.follow_page.query_sel_all {
-                    self.follow_page.query.clear();
-                    self.follow_page.query_sel_all = false;
-                }
-                for c in chars {
-                    if self.follow_page.query.chars().count() < 40 {
-                        self.follow_page.query.push(c);
-                    }
-                }
-                self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
-                self.follow_page.grid_scroll = 0.0;
-                self.ui_dirty = true;
-            }
-            ui::InputFieldId::LiveInput => {
-                if let Some(lr) = self.live_room.as_mut() {
-                    if lr.input_sel_all {
-                        lr.input.clear();
-                        lr.input_sel_all = false;
-                    }
-                    for c in chars {
-                        if lr.input.chars().count() < 60 {
-                            lr.input.push(c);
-                        }
-                    }
-                }
-                self.ui_dirty = true;
-            }
+        let trigger_at = field == ui::InputFieldId::Comment && chars.iter().any(|c| *c == '@');
+        let changed = self.edit_insert_chars(field, &chars);
+        if trigger_at && changed && self.focused(ui::InputFieldId::Comment) {
+            self.open_mention_picker();
         }
     }
 
     /// 输入框按键路由：在 handle_input 的焦点吞键总闸内调用；未命中的按键一律吞掉，不再外泄到视频/直播间快捷键。
-    unsafe fn handle_focus_key(&mut self, field: ui::InputFieldId, k: u32, ctrl_only: bool) {
+    /// 所有输入框先走统一编辑状态机（Ctrl+A/C/X/V、退格/Delete 连删、方向/Home/End），
+    /// 再进入各框自己的 Esc / Enter / Up / Down 等业务键处理（下方旧分支中的剪贴板/退格路径已不可达）。
+    unsafe fn handle_focus_key(&mut self, field: ui::InputFieldId, k: u32, ctrl_only: bool, shift: bool, repeat_count: u16) {
+        self.caret_edit_at = Instant::now();
+        if let Some(_changed) = self.edit_shortcut(field, k, ctrl_only) {
+            return;
+        }
+        if let Some(_changed) = self.edit_handle_key(field, k, shift, repeat_count) {
+            return;
+        }
         match field {
             ui::InputFieldId::ImSearch => {
                 if let Some(changed) = clipboard_edit_key(&mut self.im_search, &mut self.im_search_sel_all, k, ctrl_only, 40) {
@@ -21102,6 +21277,7 @@ unsafe fn submit_search(&mut self) {
                         if let Some(i) = self.search_sug_sel {
                             if let Some(s) = self.search_sugs.get(i).cloned() {
                                 self.search_text = s;
+                                self.edit.reset(self.search_text.chars().count());
                             }
                         }
                         self.submit_search();
@@ -21335,6 +21511,7 @@ unsafe fn submit_search(&mut self) {
     unsafe fn handle_input(&mut self) {
         let (cw, ch) = self.logical_size();
         ui::set_immersive_layout(self.immersive_layout());
+        self.sync_search_dropdown_flag();
         if !self.focused(ui::InputFieldId::Search) { self.search_sel_all = false; }
         if !self.focused(ui::InputFieldId::Comment) { self.comment_sel_all = false; }
         if !self.focused(ui::InputFieldId::Danmaku) { self.dm_sel_all = false; }
@@ -21359,6 +21536,10 @@ unsafe fn submit_search(&mut self) {
         for ev in keys {
             // 组字仍在进行时的非修饰键交给输入法处理（双保险；正常路径已在 pump 过滤）。
             if ime_comp_active && !ev.ctrl && !ev.alt {
+                continue;
+            }
+            // 仅输入框编辑类按键保留自动重复；无生效输入框时自动重复一律忽略（保持原有不连发快捷键行为）。
+            if ev.repeat && self.active_focus().is_none() {
                 continue;
             }
             self.caret_edit_at = Instant::now();
@@ -21410,7 +21591,7 @@ unsafe fn submit_search(&mut self) {
             // 焦点吞键总闸：只要有输入框生效，按键全部交给它处理并直接 continue，
             // 既不落入下方视频/直播间快捷键，也不依赖每个输入框自己记得清焦点。
             if let Some(field) = self.active_focus() {
-                self.handle_focus_key(field, k, ctrl && !ev.alt);
+                self.handle_focus_key(field, k, ctrl && !ev.alt, shift, ev.repeat_count);
                 continue;
             }
             // D19：直播间键盘（Esc 关分享/退出全屏/退出；F11/H 全屏；Y 同网页全屏按钮折叠侧栏；↑↓/W S 切换直播间）
@@ -22031,7 +22212,9 @@ unsafe fn submit_search(&mut self) {
                 }
                 MouseEv::LDown(x, y) => {
                     let now = Instant::now();
-                    self.mouse = Some((x as f32, y as f32));
+                    let fx = x as f32;
+                    let fy = y as f32;
+                    self.mouse = Some((fx, fy));
                     self.last_activity = now;
                     self.show_controls = true;
                     // 点击评论面板以外的区域先收起评论排序下拉，再照常处理本次点击。
@@ -22111,6 +22294,32 @@ unsafe fn submit_search(&mut self) {
                             }
                         }
                         continue;
+                    }
+                    // 输入框右键菜单（复制/剪切/粘贴）：菜单项优先响应，点菜单外部先关菜单再照常处理本次点击。
+                    if let Some(mpos) = self.input_menu {
+                        if let Some(item) = ui::input_menu_item_at(cw, ch, mpos, fx, fy) {
+                            if let Some(field) = self.active_focus() {
+                                let len = self.field_len(field);
+                                let can_edit = self.edit.has_selection(len);
+                                match item {
+                                    0 if can_edit => {
+                                        let _ = self.edit_copy(field);
+                                    }
+                                    1 if can_edit => {
+                                        let _ = self.edit_cut(field);
+                                    }
+                                    2 => {
+                                        let _ = self.edit_paste(field);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            self.input_menu = None;
+                            self.ui_dirty = true;
+                            continue;
+                        }
+                        self.input_menu = None;
+                        self.ui_dirty = true;
                     }
                     // 1.0.64：性能监测小窗优先接管点击 —— 右上角 × 关闭，其余区域按住拖动。
                     if self.perf_hud_on
@@ -22341,7 +22550,19 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::Input => {
                                 self.close_overlay(Overlay::CommentEmoji);
                                 self.close_overlay(Overlay::CommentMention);
-                                self.focus_comment_input(String::new(), String::new());
+                                // 已聚焦时保留当前选区/caret 与回复对象前缀，不重置编辑态；
+                                // 未聚焦时进入评论框也保留已有回复目标，避免前缀在点击瞬间消失导致命中错位。
+                                if self.active_focus() != Some(ui::InputFieldId::Comment) {
+                                    let cid = self.comment_reply_cid.clone();
+                                    let to = self.comment_reply_to.clone();
+                                    let sub = self.comment_reply_sub_cid.clone();
+                                    self.focus_comment_input(cid, to);
+                                    self.comment_reply_sub_cid = sub;
+                                }
+                                if self.active_focus() == Some(ui::InputFieldId::Comment) {
+                                    let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                                    self.input_click_begin(ui::InputFieldId::Comment, fx, fy, shift_held);
+                                }
                                 continue;
                             }
                             ui::CommentHit::Send => {
@@ -22449,7 +22670,7 @@ unsafe fn submit_search(&mut self) {
                                 }
                                 self.set_focus(ui::InputFieldId::Comment);
                                 self.close_overlay(Overlay::CommentEmoji);
-                                self.comment_input.push('@');
+                                self.edit_insert_str(ui::InputFieldId::Comment, "@");
                                 self.open_mention_picker();
                                 self.ui_dirty = true;
                                 continue;
@@ -22472,11 +22693,11 @@ unsafe fn submit_search(&mut self) {
                                 continue;
                             }
                             ui::CommentHit::EmojiPick(i) => {
-                                if let Some(e) = ui::COMMENT_EMOJIS.get(i) {
-                                    self.comment_input.push_str(e);
-                                }
                                 self.close_overlay(Overlay::CommentEmoji);
                                 self.set_focus(ui::InputFieldId::Comment);
+                                if let Some(e) = ui::COMMENT_EMOJIS.get(i) {
+                                    let _ = self.edit_insert_str(ui::InputFieldId::Comment, e);
+                                }
                                 self.ui_dirty = true;
                                 continue;
                             }
@@ -22644,7 +22865,31 @@ unsafe fn submit_search(&mut self) {
                             }
                         }
                     }
-                    let mut hit = self.hit_here(cw, ch, x as f32, y as f32);
+                    // 统一输入编辑：点到当前已聚焦输入框的正文区域时，按下记录锚点并进入拖选态；
+                    // 单击（未拖动）松开即取消旧选区并定位 caret；框内嵌套按钮（清空 × / 表情 / 发送等）
+                    // 命中为各自 UiHit，不进入这里，仍走原有按钮逻辑。
+                    if let Some(hit_field) = ui::input_field_at(fx, fy) {
+                        if self.active_focus() == Some(hit_field) {
+                            let plain_hit = matches!(
+                                (hit_field, self.hit_here(cw, ch, fx, fy)),
+                                (ui::InputFieldId::Search, ui::UiHit::Search)
+                                    | (ui::InputFieldId::MineSearch, ui::UiHit::MineSearch)
+                                    | (ui::InputFieldId::FollowSearch, ui::UiHit::FollowSearch)
+                                    | (ui::InputFieldId::LiveInput, ui::UiHit::LiveInput)
+                                    | (ui::InputFieldId::Danmaku, ui::UiHit::DanmakuInput)
+                                    | (ui::InputFieldId::ImSearch, ui::UiHit::ImSearch)
+                                    | (ui::InputFieldId::ImInput, ui::UiHit::ImInput)
+                            );
+                            if plain_hit {
+                                let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                                self.input_click_begin(hit_field, fx, fy, shift_held);
+                                continue;
+                            }
+                        }
+                    }
+                    let mut hit = self.hit_here(cw, ch, fx, fy);
+                    let hit_before_search_blur = hit;
+                    let was_search_panel = self.focused(ui::InputFieldId::Search) && self.search_panel_open();
                     if self.im_emoji_open
                         && self.side_panel == ui::PANEL_MESSAGES
                         && self.im_view == 1
@@ -22676,6 +22921,14 @@ unsafe fn submit_search(&mut self) {
                         )
                     {
                         self.blur_search();
+                        // 联想/发现面板打开时，顶栏左右空白区与视频区点击只关闭面板并恢复原界面：
+                        // 不重新命中下层按钮（避免误暂停视频、切页或触发其它控件）。
+                        if was_search_panel
+                            && (hit_before_search_blur == ui::UiHit::Video
+                                || (fy < ui::TOP_H && hit_before_search_blur == ui::UiHit::None))
+                        {
+                            continue;
+                        }
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
                     }
                     if self.focused(ui::InputFieldId::MineSearch)
@@ -22858,6 +23111,8 @@ unsafe fn submit_search(&mut self) {
                             self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
                             self.follow_page.grid_scroll = 0.0;
                             self.ui_dirty = true;
+                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                            self.input_click_begin(ui::InputFieldId::FollowSearch, fx, fy, shift_held);
                             self.log_ctl("\"ev\":\"follow_search_focus\"");
                         }
                         ui::UiHit::FollowSort => {
@@ -23081,6 +23336,8 @@ unsafe fn submit_search(&mut self) {
                             self.close_overlay(Overlay::LiveShare);
                             self.set_focus(ui::InputFieldId::LiveInput);
                             self.ui_dirty = true;
+                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                            self.input_click_begin(ui::InputFieldId::LiveInput, fx, fy, shift_held);
                             self.log_ctl("\"ev\":\"live_input_focus\"");
                         }
                         ui::UiHit::LiveSend => {
@@ -23184,7 +23441,13 @@ unsafe fn submit_search(&mut self) {
                             _ => {}
                         }
                         },
-                        ui::UiHit::Search => self.focus_search(),
+                        ui::UiHit::Search => {
+                            self.focus_search();
+                            if self.active_focus() == Some(ui::InputFieldId::Search) {
+                                let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                                self.input_click_begin(ui::InputFieldId::Search, fx, fy, shift_held);
+                            }
+                        }
                         ui::UiHit::SearchSubmit => {
                             if self.search_text.trim().is_empty() {
                                 self.focus_search();
@@ -23199,6 +23462,7 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::SearchClear => {
                             self.search_text.clear();
+                            self.edit.reset(0);
                             self.clear_suggest();
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"search_clear\"");
@@ -23592,6 +23856,8 @@ unsafe fn submit_search(&mut self) {
                                 self.close_overlay(Overlay::QualityMenu);
                                 self.settings_open = false;
                                 self.ui_dirty = true;
+                                let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                                self.input_click_begin(ui::InputFieldId::Danmaku, fx, fy, shift_held);
                                 self.log_ctl("\"ev\":\"danmaku_input\",\"focus\":true");
                             }
                         }
@@ -23682,12 +23948,16 @@ unsafe fn submit_search(&mut self) {
                             self.set_focus(ui::InputFieldId::ImSearch);
                             self.im_search_sel_all = false;
                             self.ui_dirty = true;
+                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                            self.input_click_begin(ui::InputFieldId::ImSearch, fx, fy, shift_held);
                         }
                         ui::UiHit::ImPlus => self.toast_msg("发起私信/群聊暂未开放"),
                         ui::UiHit::ImInput => {
                             self.set_focus(ui::InputFieldId::ImInput);
                             self.im_input_sel_all = false;
                             self.ui_dirty = true;
+                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                            self.input_click_begin(ui::InputFieldId::ImInput, fx, fy, shift_held);
                         }
                         ui::UiHit::ImSend => self.do_im_send(),
                         ui::UiHit::ImAttach => self.toast_msg("发送图片/文件暂未开放"),
@@ -23710,9 +23980,9 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::ImEmojiCell(idx) => {
                             if let Some(e) = self.im_emojis.get(idx).cloned() {
-                                self.im_input.push_str(&e.name);
                                 self.set_focus(ui::InputFieldId::ImInput);
                                 self.im_input_sel_all = false;
+                                let _ = self.edit_insert_str(ui::InputFieldId::ImInput, &e.name);
                                 self.ui_dirty = true;
                                 self.log_ctl(&format!("\"ev\":\"im_emoji_pick\",\"idx\":{}", idx));
                             }
@@ -23851,11 +24121,14 @@ unsafe fn submit_search(&mut self) {
                             self.mine.search_sel_all = false;
                             self.mine.sort_open = false;
                             self.ui_dirty = true;
+                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                            self.input_click_begin(ui::InputFieldId::MineSearch, fx, fy, shift_held);
                         }
                         ui::UiHit::MineSearchClear => {
                             self.mine.search.clear();
                             self.set_focus(ui::InputFieldId::MineSearch);
                             self.mine.search_sel_all = false;
+                            self.edit.reset(0);
                             self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
                             self.ui_dirty = true;
                         }
@@ -23877,6 +24150,19 @@ unsafe fn submit_search(&mut self) {
                     let now = Instant::now();
                     self.mouse = Some((x as f32, y as f32));
                     self.last_activity = now;
+                    // 统一输入编辑：左键拖选进行中时按 DirectWrite 实测字形位置更新选区终点
+                    // （支持拖出输入框左右两侧：小于 0 归 0，超过末尾归末尾）。
+                    if self.edit.dragging {
+                        if let Some(field) = self.active_focus() {
+                            if let Some(pos) = ui::input_field_char_at(field, x as f32, y as f32) {
+                                let len = self.field_len(field);
+                                self.edit.drag_to(pos, len);
+                            }
+                        }
+                        self.caret_edit_at = Instant::now();
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 1.0.61：设置中心打开时只更新悬停高亮，不做底层导航/控制条悬停逻辑
                     if self.settings_open && !self.stage_full() {
                         self.ui_dirty = true;
@@ -24004,7 +24290,24 @@ unsafe fn submit_search(&mut self) {
                     }
                     self.ui_dirty = true;
                 }
-                MouseEv::LUp(x, _y) => {
+                MouseEv::LUp(x, y) => {
+                    // 统一输入编辑：松开左键结束拖选；未拖动（单击）时 caret 停在点击处、无选区。
+                    if self.edit.dragging {
+                        if let Some(field) = self.active_focus() {
+                            let len = self.field_len(field);
+                            if let Some(pos) = ui::input_field_char_at(field, x as f32, y as f32) {
+                                self.edit.drag_to(pos, len);
+                            }
+                            self.edit.finish_drag(len);
+                        } else {
+                            self.edit.dragging = false;
+                        }
+                        self.input_menu = None;
+                        self.caret_edit_at = Instant::now();
+                        let _ = ReleaseCapture();
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 直播间侧栏拉伸结束，保存宽度偏好
                     if self.live_panel_resize_drag.take().is_some() {
                         let _ = ReleaseCapture();
@@ -24020,7 +24323,7 @@ unsafe fn submit_search(&mut self) {
                         let _ = ReleaseCapture();
                         if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
                             let span = (g.track.3 - g.thumb.3).max(1.0);
-                            let ny = (_y as f32 - grab - g.track.1).clamp(0.0, span);
+                            let ny = (y as f32 - grab - g.track.1).clamp(0.0, span);
                             let y0 = if g.max_scroll > 0.5 { ny / span * g.max_scroll } else { 0.0 };
                             self.set_live_chat_scroll_y0(y0, &g);
                             crate::logln!("[live] chat scrollbar drag done y0={:.1}/{:.1} follow={}", self.live_chat_scroll, g.max_scroll, self.live_chat_follow);
@@ -24114,6 +24417,53 @@ unsafe fn submit_search(&mut self) {
                     }
                     let fx = x as f32;
                     let fy = y as f32;
+                    // 统一输入编辑：输入框上右键 → 聚焦该框（无选区时 caret 定位到点击处，有选区则保留选区），
+                    // 弹出「复制 / 剪切 / 粘贴」菜单；无选区时复制、剪切禁用，粘贴始终可用。
+                    if !self.login_ui.modal
+                        && !self.help_open
+                        && !self.overlay_open(Overlay::Share)
+                        && !self.overlay_open(Overlay::Report)
+                    {
+                        let input_hit = ui::input_field_at(fx, fy).filter(|f| match f {
+                            ui::InputFieldId::Comment | ui::InputFieldId::Danmaku => self.login_ui.logged_in && !self.login_ui.expired,
+                            _ => true,
+                        });
+                        if let Some(field) = input_hit {
+                            if self.active_focus() != Some(field) {
+                                match field {
+                                    ui::InputFieldId::Search => self.focus_search(),
+                                    ui::InputFieldId::Comment => {
+                                        self.close_overlay(Overlay::CommentEmoji);
+                                        self.close_overlay(Overlay::CommentMention);
+                                        let cid = self.comment_reply_cid.clone();
+                                        let to = self.comment_reply_to.clone();
+                                        let sub = self.comment_reply_sub_cid.clone();
+                                        self.focus_comment_input(cid, to);
+                                        self.comment_reply_sub_cid = sub;
+                                    }
+                                    _ => self.set_focus(field),
+                                }
+                            }
+                            if self.active_focus() == Some(field) {
+                                let len = self.field_len(field);
+                                if !self.edit.has_selection(len) {
+                                    let pos = ui::input_field_char_at(field, fx, fy).unwrap_or(len);
+                                    self.edit.set_caret(pos, len);
+                                }
+                                self.clear_context_menu();
+                                self.comment_sel_menu = None;
+                                self.input_menu = Some((fx, fy));
+                                self.ui_dirty = true;
+                                continue;
+                            }
+                        }
+                    }
+                    if self.input_menu.take().is_some() {
+                        self.ui_dirty = true;
+                    }
+                    if self.login_ui.modal || self.mine.open || self.overlay_open(Overlay::Share) {
+                        continue;
+                    }
                     // 1.0.64：性能监测小窗上右键不弹视频右键菜单
                     if self.perf_hud_on && !self.overlay_open(Overlay::Report) && self.context_menu.is_none() {
                         let hr = self.perf_hud_rect_now(cw, ch);
@@ -24167,6 +24517,7 @@ unsafe fn submit_search(&mut self) {
                 }
             }
         }
+    self.sync_search_dropdown_flag();
     }
 
     unsafe fn tick_anims(&mut self) {
@@ -25668,6 +26019,13 @@ unsafe fn submit_search(&mut self) {
             panel_scroll: self.panel_scroll,
             unread_notices: self.unread_notices,
             ctx_menu: self.context_menu,
+            edit_field: cur_input_field,
+            edit_caret: self.edit.caret,
+            edit_sel: cur_input_field.and_then(|f| self.edit.sel_range(self.field_len(f))),
+            input_menu: self.input_menu,
+            input_menu_can_edit: cur_input_field
+                .map(|f| self.edit.has_selection(self.field_len(f)))
+                .unwrap_or(false),
             share_open: self.overlay_open(Overlay::Share),
             share_url: &share_url_owned,
             share_qr: self.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
@@ -30197,6 +30555,8 @@ pub fn cmd_shell(
             last_caret_on: true,
             last_focus_field: None,
             focus: None,
+            edit: crate::text_edit::EditState::default(),
+            input_menu: None,
             follow_live_last_at: None,
             follow_live_error_at: None,
             title_expanded: false,

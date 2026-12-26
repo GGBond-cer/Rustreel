@@ -678,6 +678,12 @@ pub struct UiModel<'a> {
     pub unread_notices: u32,
     // M8: context menu (right click / "更多"), share panel, "我的" page
     pub ctx_menu: Option<(f32, f32)>,
+    /// 统一输入编辑态：当前生效输入框（字符下标 caret / 选区）与输入框右键菜单。
+    pub edit_field: Option<InputFieldId>,
+    pub edit_caret: usize,
+    pub edit_sel: Option<(usize, usize)>,
+    pub input_menu: Option<(f32, f32)>,
+    pub input_menu_can_edit: bool,
     pub share_open: bool,
     pub share_url: &'a str,
     pub share_qr: Option<(usize, &'a [bool])>,
@@ -3531,6 +3537,224 @@ impl<'a> UiModel<'a> {
             None
         }
     }
+
+    /// 取某输入框当前生效的编辑视图（caret/选区）；非当前编辑框返回 None（绘制时按 caret 在末尾处理）。
+    pub(crate) fn edit_view_for(&self, field: InputFieldId) -> Option<InputEditView> {
+        if self.edit_field == Some(field) {
+            Some(InputEditView { caret: self.edit_caret, sel: self.edit_sel })
+        } else {
+            None
+        }
+    }
+}
+
+/// 绘制输入框时传入的编辑视图（字符下标，相对可编辑文本）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct InputEditView {
+    pub caret: usize,
+    pub sel: Option<(usize, usize)>,
+}
+
+/// 最近一次绘制输入框时记录的几何信息：供鼠标命中/拖选时用 DirectWrite 实测结果定位字符。
+#[derive(Clone)]
+pub(crate) struct InputFieldGeom {
+    pub layout: Option<dw::IDWriteTextLayout>,
+    pub x: f32,
+    pub y: f32,
+    pub view_w: f32,
+    pub h: f32,
+    pub scroll_x: f32,
+    /// 布局中不可编辑前缀（如评论「回复 @xx：」）占用的 UTF-16 码元数。
+    pub prefix_u16: u32,
+    /// 可编辑文本每个字符在布局中的 UTF-16 起始下标（len = 字符数 + 1）。
+    pub ed_u16_starts: Vec<u32>,
+    /// 文本绘制区左侧到输入框左缘的内边距：扩大命中区，使点击/右键/拖选落在框内左侧空白也能生效。
+    pub hit_pad_left: f32,
+}
+
+impl Default for InputFieldGeom {
+    fn default() -> Self {
+        InputFieldGeom { layout: None, x: 0.0, y: 0.0, view_w: 0.0, h: 0.0, scroll_x: 0.0, prefix_u16: 0, ed_u16_starts: vec![0], hit_pad_left: 0.0 }
+    }
+}
+
+/// 文本绘制起点到输入框左缘的内边距（与各绘制调用点一致），用于扩大鼠标命中区，
+/// 使点击/拖选/右键落在框内左侧留白同样命中输入框。
+fn input_hit_pad_left(field: InputFieldId) -> f32 {
+    match field {
+        InputFieldId::MineSearch => 29.0,
+        InputFieldId::FollowSearch => 34.0,
+        InputFieldId::ImSearch | InputFieldId::Danmaku => 38.0,
+        InputFieldId::ImInput => 20.0,
+        _ => 16.0,
+    }
+}
+
+/// 空输入框未聚焦时绘制占位文案不会走 `draw_input_field`，这里补记一份仅含矩形范围的几何，
+/// 保证右键（粘贴）与单击聚焦仍能命中输入框正文区域。
+fn record_placeholder_geom(field: InputFieldId, x: f32, y: f32, view_w: f32, h: f32) {
+    record_input_geom(
+        field,
+        InputFieldGeom {
+            layout: None,
+            x,
+            y,
+            view_w: view_w.max(8.0),
+            h: h.max(1.0),
+            scroll_x: 0.0,
+            prefix_u16: 0,
+            ed_u16_starts: vec![0],
+            hit_pad_left: input_hit_pad_left(field),
+        },
+    );
+}
+
+pub(crate) fn input_field_idx(field: InputFieldId) -> usize {
+    match field {
+        InputFieldId::Search => 0,
+        InputFieldId::Comment => 1,
+        InputFieldId::Danmaku => 2,
+        InputFieldId::MineSearch => 3,
+        InputFieldId::FollowSearch => 4,
+        InputFieldId::LiveInput => 5,
+        InputFieldId::ImSearch => 6,
+        InputFieldId::ImInput => 7,
+    }
+}
+
+thread_local! {
+    static INPUT_GEOMS: RefCell<[Option<InputFieldGeom>; 8]> = const { RefCell::new([None, None, None, None, None, None, None, None]) };
+}
+
+/// 静态页面重绘开始时清空上一帧输入框几何，避免切页后残留旧页面的命中区域。
+pub fn clear_input_geoms() {
+    INPUT_GEOMS.with(|g| {
+        if let Ok(mut b) = g.try_borrow_mut() {
+            for s in b.iter_mut() {
+                *s = None;
+            }
+        }
+    });
+}
+
+fn record_input_geom(field: InputFieldId, geom: InputFieldGeom) {
+    INPUT_GEOMS.with(|g| {
+        if let Ok(mut b) = g.try_borrow_mut() {
+            b[input_field_idx(field)] = Some(geom);
+        }
+    });
+}
+
+/// 鼠标位置命中的输入框（按最近一次绘制记录的矩形范围）。
+pub fn input_field_at(mx: f32, my: f32) -> Option<InputFieldId> {
+    let order = [
+        InputFieldId::ImInput,
+        InputFieldId::ImSearch,
+        InputFieldId::Comment,
+        InputFieldId::Danmaku,
+        InputFieldId::Search,
+        InputFieldId::LiveInput,
+        InputFieldId::FollowSearch,
+        InputFieldId::MineSearch,
+    ];
+    INPUT_GEOMS.with(|g| {
+        let b = g.borrow();
+        for f in order {
+            if let Some(geom) = b[input_field_idx(f)].as_ref() {
+                if geom.view_w > 0.0
+                    && mx >= geom.x - geom.hit_pad_left
+                    && mx <= geom.x + geom.view_w + 6.0
+                    && my >= geom.y
+                    && my <= geom.y + geom.h.max(1.0)
+                {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    })
+}
+
+/// 把鼠标位置映射为某输入框可编辑文本的字符下标（0..=字符数）：用 DirectWrite 实测字形位置，
+/// 点击字符左半取该字符前、右半取该字符后；点击前缀或框左侧返回 0，超过末尾返回末尾。
+pub fn input_field_char_at(field: InputFieldId, mx: f32, my: f32) -> Option<usize> {
+    INPUT_GEOMS.with(|g| {
+        let b = g.borrow();
+        let geom = b[input_field_idx(field)].as_ref()?;
+        let ed_chars = geom.ed_u16_starts.len().saturating_sub(1);
+        if ed_chars == 0 {
+            return Some(0);
+        }
+        let Some(layout) = geom.layout.as_ref() else {
+            return Some(ed_chars);
+        };
+        let px = mx - (geom.x - geom.scroll_x);
+        if px <= 0.0 {
+            return Some(0);
+        }
+        let py = (my - geom.y).clamp(0.0, (geom.h - 1.0).max(0.0));
+        let mut trailing = windows::Win32::Foundation::BOOL(0);
+        let mut inside = windows::Win32::Foundation::BOOL(0);
+        let mut hm = dw::DWRITE_HIT_TEST_METRICS::default();
+        let hit_res = unsafe { layout.HitTestPoint(px, py, &mut trailing, &mut inside, &mut hm) };
+        if hit_res.is_err() {
+            return Some(ed_chars);
+        }
+        let mut u16p = hm.textPosition;
+        if hm.length > 0 {
+            if px > hm.left + hm.width * 0.5 {
+                u16p += hm.length;
+            }
+        } else if px > hm.left {
+            // 命中行尾（trailing hit，length == 0）：点到末尾之后即文本末尾。
+            u16p += 1;
+        }
+        // 映射到可编辑文本中的字符边界（前缀区域并入下标 0，落在代理对中间时吸附到字符起点）。
+        let p = u16p.saturating_sub(geom.prefix_u16) as usize;
+        let starts = &geom.ed_u16_starts;
+        let last = starts[ed_chars] as usize;
+        if p >= last {
+            return Some(ed_chars);
+        }
+        let mut idx = 0usize;
+        while idx + 1 < starts.len() && (starts[idx + 1] as usize) <= p {
+            idx += 1;
+        }
+        Some(idx.min(ed_chars))
+    })
+}
+
+/// 输入框右键菜单尺寸与条目命中（0=复制，1=剪切，2=粘贴）。
+pub const INPUT_MENU_W: f32 = 132.0;
+pub const INPUT_MENU_ROW_H: f32 = 32.0;
+pub const INPUT_MENU_PAD: f32 = 5.0;
+pub const INPUT_MENU_H: f32 = INPUT_MENU_ROW_H * 3.0 + INPUT_MENU_PAD * 2.0;
+
+pub fn input_menu_rect(cw: f32, ch: f32, pos: (f32, f32)) -> (f32, f32, f32, f32) {
+    let w = INPUT_MENU_W;
+    let h = INPUT_MENU_H;
+    let x = pos.0.clamp(4.0, (cw - w - 4.0).max(4.0));
+    let y = if pos.1 + h + 4.0 <= ch { pos.1 + 4.0 } else { (pos.1 - h - 4.0).max(4.0) };
+    (x, y, w, h)
+}
+
+pub fn input_menu_item_at(cw: f32, ch: f32, pos: (f32, f32), mx: f32, my: f32) -> Option<u8> {
+    let (x, y, w, h) = input_menu_rect(cw, ch, pos);
+    if mx < x || mx > x + w || my < y || my > y + h {
+        return None;
+    }
+    let idx = ((my - y - INPUT_MENU_PAD) / INPUT_MENU_ROW_H).floor();
+    if idx >= 0.0 && idx < 3.0 {
+        Some(idx as u8)
+    } else {
+        None
+    }
+}
+
+/// 输入框右键菜单条目矩形（供绘制高亮与命中一致）。
+fn input_menu_row_rect(cw: f32, ch: f32, pos: (f32, f32), idx: usize) -> (f32, f32, f32, f32) {
+    let (x, y, w, _h) = input_menu_rect(cw, ch, pos);
+    (x + 4.0, y + INPUT_MENU_PAD + idx as f32 * INPUT_MENU_ROW_H, w - 8.0, INPUT_MENU_ROW_H)
 }
 
 pub fn focused_caret_anchor() -> Option<CaretAnchor> {
@@ -9968,7 +10192,9 @@ impl Ui {
     pub(crate) unsafe fn draw_input_field(
         &self,
         field: InputFieldId,
+        prefix: &str,
         text: &str,
+        edit: Option<InputEditView>,
         size: f32,
         x: f32,
         y: f32,
@@ -9978,28 +10204,65 @@ impl Ui {
         ime: Option<(&str, u32)>,
         caret_on: bool,
     ) -> InputCaretGeom {
+        let view_w = view_w.max(8.0);
+        let prefix_u16 = prefix.encode_utf16().count() as u32;
+        // 各输入框文本绘制起点相对输入框左缘的内边距（与各绘制调用点一致），用于扩大鼠标命中区。
+        let hit_pad_left = input_hit_pad_left(field);
         if !focused {
-            if !text.is_empty() {
-                self.text(text, size, 400, 0, 1, false, x, y, view_w.max(1.0), h, &self.pal.text);
+            let plain = if prefix.is_empty() { text.to_string() } else { format!("{prefix}{text}") };
+            if !plain.is_empty() {
+                self.text(&plain, size, 400, 0, 1, false, x, y, view_w, h, &self.pal.text);
             }
+            // 未聚焦也记录几何：点击框内任意位置时可用于把光标定位到点击处。
+            let layout = self.cached_layout(&plain, size, 400, 0, 1, false, 32768.0, h.max(1.0));
+            let mut starts = vec![0u32];
+            let mut acc = 0u32;
+            for c in text.chars() {
+                acc += c.len_utf16() as u32;
+                starts.push(acc);
+            }
+            record_input_geom(
+                field,
+                InputFieldGeom { layout, x, y, view_w, h: h.max(1.0), scroll_x: 0.0, prefix_u16, ed_u16_starts: starts, hit_pad_left },
+            );
             return InputCaretGeom::default();
         }
         let (comp, comp_cursor) = ime.unwrap_or(("", 0));
-        let display = if comp.is_empty() {
-            text.to_string()
+        let ed_chars: Vec<char> = text.chars().collect();
+        let n_chars = ed_chars.len();
+        let caret_c = edit.map(|e| e.caret.min(n_chars)).unwrap_or(n_chars);
+        // 组字期间不绘制选区（开始组字前状态机已先删选区），避免与组字下划线/组字光标冲突。
+        let sel = if comp.is_empty() {
+            edit.and_then(|e| e.sel).and_then(|(a, b)| {
+                let a = a.min(n_chars);
+                let b = b.min(n_chars);
+                if a == b {
+                    None
+                } else if a < b {
+                    Some((a, b))
+                } else {
+                    Some((b, a))
+                }
+            })
         } else {
-            let mut s = String::with_capacity(text.len() + comp.len());
-            s.push_str(text);
-            s.push_str(comp);
-            s
+            None
         };
-        let text_u16 = text.encode_utf16().count() as u32;
+        let caret_byte: usize = ed_chars[..caret_c].iter().map(|c| c.len_utf8()).sum();
+        let (t_pre, t_post) = text.split_at(caret_byte);
+        let mut display = String::with_capacity(prefix.len() + text.len() + comp.len());
+        display.push_str(prefix);
+        display.push_str(t_pre);
+        display.push_str(comp);
+        display.push_str(t_post);
+        let pre_u16 = t_pre.encode_utf16().count() as u32;
         let comp_u16 = comp.encode_utf16().count() as u32;
-        let total_u16 = text_u16 + comp_u16;
+        let post_u16 = t_post.encode_utf16().count() as u32;
+        let total_u16 = prefix_u16 + pre_u16 + comp_u16 + post_u16;
+        let edit_anchor_u16 = prefix_u16 + pre_u16;
         let caret_u16 = if comp_u16 == 0 {
-            text_u16
+            edit_anchor_u16
         } else {
-            text_u16 + snap_utf16_pos(comp, comp_cursor).min(comp_u16)
+            edit_anchor_u16 + snap_utf16_pos(comp, comp_cursor).min(comp_u16)
         };
         // maxWidth 给足避免换行/截断；垂直参数 va=1 与高度 h 与 self.text 相同，保证文字绘制位置一致。
         let layout = self.cached_layout(&display, size, 400, 0, 1, false, 32768.0, h.max(1.0));
@@ -10007,7 +10270,6 @@ impl Ui {
             .as_ref()
             .map(|l| layout_caret_x(l, caret_u16, total_u16))
             .unwrap_or(0.0);
-        let view_w = view_w.max(8.0);
         let inner_w = (view_w - 3.0).max(4.0);
         let scroll_x = input_scroll_x(caret_rel, inner_w);
         let bar_h = (size * font_scale() * 1.15).clamp(8.0, (h - 4.0).max(8.0));
@@ -10016,6 +10278,18 @@ impl Ui {
         let clip = d2dc::D2D_RECT_F { left: x, top: y, right: x + view_w, bottom: y + h.max(1.0) };
         self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
         if let Some(l) = layout.as_ref() {
+            // 选区高亮：用 DirectWrite 实测选区起止字符的 x 坐标，中英文混排 / 代理对不偏移。
+            if let Some((s, e)) = sel {
+                let s_u16 = prefix_u16 + ed_chars[..s].iter().map(|c| c.len_utf16() as u32).sum::<u32>();
+                let e_u16 = prefix_u16 + ed_chars[..e].iter().map(|c| c.len_utf16() as u32).sum::<u32>();
+                let sx0 = layout_caret_x(l, s_u16, total_u16);
+                let sx1 = layout_caret_x(l, e_u16, total_u16);
+                let rx0 = (x + sx0 - scroll_x).max(x);
+                let rx1 = (x + sx1 - scroll_x).min(x + view_w);
+                if rx1 > rx0 + 0.5 {
+                    self.fill_r(rx0, bar_top, rx1 - rx0, bar_h, &solid(&self.ctx, 0.24, 0.52, 0.98, 0.58));
+                }
+            }
             if !display.is_empty() {
                 let _ = self.ctx.DrawTextLayout(
                     d2dc::D2D_POINT_2F { x: x - scroll_x, y },
@@ -10025,8 +10299,8 @@ impl Ui {
                 );
             }
             if comp_u16 > 0 {
-                let cs_rel = layout_caret_x(l, text_u16, total_u16);
-                let ce_rel = layout_caret_x(l, text_u16 + comp_u16, total_u16);
+                let cs_rel = layout_caret_x(l, edit_anchor_u16, total_u16);
+                let ce_rel = layout_caret_x(l, edit_anchor_u16 + comp_u16, total_u16);
                 let ux0 = (x + cs_rel - scroll_x).max(x);
                 let ux1 = (x + ce_rel - scroll_x).min(x + view_w);
                 if ux1 > ux0 + 0.5 {
@@ -10038,12 +10312,22 @@ impl Ui {
         self.ctx.PopAxisAlignedClip();
 
         let caret_x = (x + caret_rel - scroll_x).clamp(x, x + inner_w);
-        if caret_on {
+        if caret_on && sel.is_none() {
             self.fill_r(caret_x, bar_top, 1.5, bar_h, &self.pal.text);
         }
         CARET_ANCHOR.with(|c| {
             c.set(Some(CaretAnchor { field, x: caret_x, bottom: bar_top + bar_h, top: bar_top, width: view_w }))
         });
+        let mut starts = vec![0u32];
+        let mut acc = 0u32;
+        for c in &ed_chars {
+            acc += c.len_utf16() as u32;
+            starts.push(acc);
+        }
+        record_input_geom(
+            field,
+            InputFieldGeom { layout: layout.clone(), x, y, view_w, h: h.max(1.0), scroll_x, prefix_u16, ed_u16_starts: starts, hit_pad_left },
+        );
         InputCaretGeom { caret_x, bar_top, bar_h, scroll_x, caret_rel, caret_u16, inner_w, box_x: x }
     }
 
@@ -10478,6 +10762,9 @@ impl Ui {
             self.draw_report_modal(model, cw, ch);
         }
         self.draw_search_overlay(model, cw, ch);
+        if let Some(pos) = model.input_menu {
+            self.draw_input_menu(model, cw, ch, pos);
+        }
         // 1.0.65：全屏顶部热区显示居中圆形 × 按钮，平时隐藏；点击退出全屏。
         if full
             && fullscreen_exit_top_hover(model.mouse)
@@ -10894,6 +11181,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, false);
         self.fill_rr(qx, qy, qw, qh, 12.0, &self.pal.search_bg);
         self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
+        record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
         let dx = qx + qw - 88.0;
         self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &self.pal.track);
         self.icon(&self.icons.search, dx + 10.0, qy + 11.0, 20.0, &self.pal.sub, 1.6);
@@ -10959,8 +11247,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.icon(&self.icons.search, qr.0 + 10.0, qr.1 + 9.0, 18.0, &self.pal.weak, 1.5);
         if fp.query.is_empty() && !fp.query_focus {
             self.text("搜索用户名或抖音号", 13.0, 400, 0, 1, false, qr.0 + 34.0, qr.1, qr.2 - 44.0, qr.3, &self.pal.weak);
+            record_placeholder_geom(InputFieldId::FollowSearch, qr.0 + 34.0, qr.1, (qr.2 - 52.0).max(20.0), qr.3);
         } else {
-            self.draw_input_field(InputFieldId::FollowSearch, fp.query, 13.0, qr.0 + 34.0, qr.1, (qr.2 - 52.0).max(20.0), qr.3, fp.query_focus, model.ime_for(InputFieldId::FollowSearch), model.caret_on);
+            self.draw_input_field(InputFieldId::FollowSearch, "", fp.query, model.edit_view_for(InputFieldId::FollowSearch), 13.0, qr.0 + 34.0, qr.1, (qr.2 - 52.0).max(20.0), qr.3, fp.query_focus, model.ime_for(InputFieldId::FollowSearch), model.caret_on);
         }
         /***** 列表（带裁剪与滚动） *****/
         let sc = fp.list_scroll;
@@ -11871,8 +12160,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let text_w = (ir.2 - 16.0 * k - 112.0 * k).max(30.0 * k);
             if lr.input.is_empty() && !lr.input_focus {
                 self.text("与大家互动一下...", 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &solid(&self.ctx, 0.58, 0.60, 0.64, 1.0));
+                record_placeholder_geom(InputFieldId::LiveInput, tx, ir.1, (text_w - 4.0 * k).max(20.0), ir.3);
             } else {
-                self.draw_input_field(InputFieldId::LiveInput, lr.input, 17.0 * k, tx, ir.1, text_w - 4.0 * k, ir.3, lr.input_focus, model.ime_for(InputFieldId::LiveInput), model.caret_on);
+                self.draw_input_field(InputFieldId::LiveInput, "", lr.input, model.edit_view_for(InputFieldId::LiveInput), 17.0 * k, tx, ir.1, text_w - 4.0 * k, ir.3, lr.input_focus, model.ime_for(InputFieldId::LiveInput), model.caret_on);
             }
             // 表情 icon
             let er = live_emoji_rect(cw, ch);
@@ -13346,6 +13636,29 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.text("复制", 13.5, 500, 1, 1, false, x, y, w, h, &self.pal.text);
     }
 
+    unsafe fn draw_input_menu(&self, model: &UiModel, cw: f32, ch: f32, pos: (f32, f32)) {
+        let (x, y, w, h) = input_menu_rect(cw, ch, pos);
+        self.fill_rr(x + 1.0, y + 3.0, w, h, 9.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.56));
+        self.fill_rr(x, y, w, h, 9.0, &solid(&self.ctx, 0.125, 0.133, 0.153, 0.985));
+        let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.12);
+        let rr = d2d::D2D1_ROUNDED_RECT {
+            rect: d2dc::D2D_RECT_F { left: x + 0.5, top: y + 0.5, right: x + w - 0.5, bottom: y + h - 0.5 },
+            radiusX: 9.0,
+            radiusY: 9.0,
+        };
+        let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
+        let labels = ["复制", "剪切", "粘贴"];
+        for (i, label) in labels.iter().enumerate() {
+            let enabled = i == 2 || model.input_menu_can_edit;
+            let r = input_menu_row_rect(cw, ch, pos, i);
+            if enabled && hover(model.mouse, r) {
+                self.fill_rr(r.0, r.1 + 2.0, r.2, r.3 - 4.0, 6.0, &self.pal.hover);
+            }
+            let col = if enabled { solid(&self.ctx, 1.0, 1.0, 1.0, 0.94) } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.30) };
+            self.text(label, 13.0, 500, 0, 1, false, r.0 + 14.0, r.1, r.2 - 20.0, r.3, &col);
+        }
+    }
+
     unsafe fn draw_share_panel(&self, model: &UiModel, cw: f32, ch: f32) {
         let scrim = solid(&self.ctx, 0.0, 0.0, 0.0, 0.55);
         self.fill_r(0.0, 0.0, cw, ch, &scrim);
@@ -14725,8 +15038,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.icon(&self.icons.search, sr.0 + 9.0, sr.1 + 8.0, 14.0, &self.pal.weak, 1.5);
         if model.mine_search.is_empty() && !model.mine_search_focus {
             self.text(placeholder, 12.0, 400, 0, 1, false, sr.0 + 29.0, sr.1, sr.2 - 38.0, sr.3, &self.pal.weak);
+            record_placeholder_geom(InputFieldId::MineSearch, sr.0 + 29.0, sr.1, (sr.2 - 66.0).max(20.0), sr.3);
         } else {
-            self.draw_input_field(InputFieldId::MineSearch, model.mine_search, 12.5, sr.0 + 29.0, sr.1, (sr.2 - 66.0).max(20.0), sr.3, model.mine_search_focus, model.ime_for(InputFieldId::MineSearch), model.caret_on);
+            self.draw_input_field(InputFieldId::MineSearch, "", model.mine_search, model.edit_view_for(InputFieldId::MineSearch), 12.5, sr.0 + 29.0, sr.1, (sr.2 - 66.0).max(20.0), sr.3, model.mine_search_focus, model.ime_for(InputFieldId::MineSearch), model.caret_on);
         }
         if !model.mine_search.is_empty() {
             let cr2 = mine_search_clear_rect(cw, ch);
@@ -16838,8 +17152,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let ph_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.42);
         if im.search.is_empty() && !im.search_focus {
             self.text("搜索", 16.0, 400, 0, 1, false, sr.0 + 38.0, sr.1, sr.2 - 48.0, sr.3, &ph_col);
+            record_placeholder_geom(InputFieldId::ImSearch, sr.0 + 38.0, sr.1, (sr.2 - 54.0).max(20.0), sr.3);
         } else {
-            self.draw_input_field(InputFieldId::ImSearch, im.search, 16.0, sr.0 + 38.0, sr.1, (sr.2 - 54.0).max(20.0), sr.3, im.search_focus, model.ime_for(InputFieldId::ImSearch), model.caret_on);
+            self.draw_input_field(InputFieldId::ImSearch, "", im.search, model.edit_view_for(InputFieldId::ImSearch), 16.0, sr.0 + 38.0, sr.1, (sr.2 - 54.0).max(20.0), sr.3, im.search_focus, model.ime_for(InputFieldId::ImSearch), model.caret_on);
         }
         let pr = im_list_plus_rect(px, py, pw);
         let pcx = pr.0 + 18.0;
@@ -17372,8 +17687,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         if im.input.is_empty() && !im.input_focus {
             let phc = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
             self.text("发送消息", 17.0, 400, 0, 1, false, tx, b.1, tw, b.3, &phc);
+            record_placeholder_geom(InputFieldId::ImInput, tx, b.1, (tw - 8.0).max(20.0), b.3);
         } else {
-            self.draw_input_field(InputFieldId::ImInput, im.input, 17.0, tx, b.1, (tw - 8.0).max(20.0), b.3, im.input_focus, model.ime_for(InputFieldId::ImInput), model.caret_on);
+            self.draw_input_field(InputFieldId::ImInput, "", im.input, model.edit_view_for(InputFieldId::ImInput), 17.0, tx, b.1, (tw - 8.0).max(20.0), b.3, im.input_focus, model.ime_for(InputFieldId::ImInput), model.caret_on);
         }
     }
 
@@ -17829,7 +18145,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         );
     }
     unsafe fn draw_body(&self, model: &UiModel, cw: f32, ch: f32, skip_dynamic: bool) {
-if model.splash {
+        // 静态页面重绘前清空旧输入框几何，随后由本次实际绘制的输入框重新登记，避免切页后命中残留区域。
+        clear_input_geoms();
+        if model.splash {
             // Rustreel 启动页：黑底居中艺术字 + 版本号小字，接管整帧（不画常规 UI 骨架）。
             self.draw_splash(model.settings.version, cw, ch);
             return;
@@ -17901,21 +18219,25 @@ if model.splash {
                 // 1:1 复刻（D17）：图文作品详情页的搜索框在未聚焦时显示作品标题实文字（如「我突然就好想你」）。
                 if let Some(ip) = model.image_post {
                     if model.search_focus {
-                        self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, true, model.ime_for(InputFieldId::Search), model.caret_on);
-                    } else if !ip.search_title.is_empty() {
-                        let avail = (qw - 110.0 - 6.0).max(20.0);
-                        let fit = fit_text_ellipsis(ip.search_title, 14.0, avail);
-                        self.text(&fit, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.text);
+                        self.draw_input_field(InputFieldId::Search, "", model.search_text, model.edit_view_for(InputFieldId::Search), 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, true, model.ime_for(InputFieldId::Search), model.caret_on);
                     } else {
-                        self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
+                        record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
+                        if !ip.search_title.is_empty() {
+                            let avail = (qw - 110.0 - 6.0).max(20.0);
+                            let fit = fit_text_ellipsis(ip.search_title, 14.0, avail);
+                            self.text(&fit, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.text);
+                        } else {
+                            self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
+                        }
                     }
                 } else {
                 let show_placeholder = !model.search_focus && (model.search_text.is_empty() || model.browse_detail);
                 if show_placeholder {
                     let ph = if model.browse_detail { "搜索你感兴趣的内容" } else { "搜索" };
                     self.text(ph, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
+                    record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
                 } else {
-                    self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
+                    self.draw_input_field(InputFieldId::Search, "", model.search_text, model.edit_view_for(InputFieldId::Search), 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
                 }
                 }
                 let dx = qx + qw - 82.0;
@@ -17994,8 +18316,10 @@ if model.splash {
                 let tw = (qw - 26.0 - 80.0).max(40.0);
                 if model.search_text.is_empty() && !model.search_focus {
                     self.text("搜索你感兴趣的内容", 13.5, 400, 0, 1, false, qx + 26.0, qy, tw, qh, &self.pal.weak);
+                    // 占位态也登记输入框矩形（左侧内边距按 16 计，覆盖整条搜索框），供聚焦/右键菜单命中。
+                    record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (tw + 10.0).max(20.0), qh);
                 } else {
-                    self.draw_input_field(InputFieldId::Search, model.search_text, 13.5, qx + 26.0, qy, tw, qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
+                    self.draw_input_field(InputFieldId::Search, "", model.search_text, model.edit_view_for(InputFieldId::Search), 13.5, qx + 26.0, qy, tw, qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
                 }
                 let dx = qx + qw - 78.0;
                 self.icon(&self.icons.search, dx + 6.0, qy + (qh - 14.0) * 0.5, 14.0, &self.pal.text, 1.5);
@@ -18003,8 +18327,9 @@ if model.splash {
             } else {
                 if model.search_text.is_empty() && !model.search_focus {
                     self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
+                    record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
                 } else {
-                    self.draw_input_field(InputFieldId::Search, model.search_text, 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
+                    self.draw_input_field(InputFieldId::Search, "", model.search_text, model.edit_view_for(InputFieldId::Search), 14.0, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, model.search_focus, model.ime_for(InputFieldId::Search), model.caret_on);
                 }
                 let dx = qx + qw - 88.0;
                 self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &self.pal.track);
@@ -19139,8 +19464,9 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                     format!("回复 @{}", model.comment_reply_to)
                 };
                 self.text(&ph, 13.5, 400, 0, 1, false, ix + 16.0, iy, text_w, ih, &self.pal.weak);
+                record_placeholder_geom(InputFieldId::Comment, ix + 16.0, iy, (text_w - 6.0).max(20.0), ih);
             } else {
-                self.draw_input_field(InputFieldId::Comment, &shown, 13.5, ix + 16.0, iy, (text_w - 6.0).max(20.0), ih, model.comment_input_focus, model.ime_for(InputFieldId::Comment), model.caret_on);
+                self.draw_input_field(InputFieldId::Comment, &prefix, model.comment_input, model.edit_view_for(InputFieldId::Comment), 13.5, ix + 16.0, iy, (text_w - 6.0).max(20.0), ih, model.comment_input_focus, model.ime_for(InputFieldId::Comment), model.caret_on);
             }
             if model.comment_input_focus {
                 let edge = solid(&self.ctx, 0.996, 0.173, 0.333, 0.92);
@@ -19359,9 +19685,11 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
             if inp.2 >= 260.0 {
                 if model.dm_input_focus || !model.dm_input.is_empty() {
                     let tw = (inp.2 - 112.0).max(20.0);
-                    self.draw_input_field(InputFieldId::Danmaku, model.dm_input, 14.0, inp.0 + 38.0, inp.1, (tw - 4.0).max(20.0), inp.3, model.dm_input_focus, model.ime_for(InputFieldId::Danmaku), model.caret_on);
+                    self.draw_input_field(InputFieldId::Danmaku, "", model.dm_input, model.edit_view_for(InputFieldId::Danmaku), 14.0, inp.0 + 38.0, inp.1, (tw - 4.0).max(20.0), inp.3, model.dm_input_focus, model.ime_for(InputFieldId::Danmaku), model.caret_on);
                 } else {
                     self.text("发一条友好的弹幕吧", 14.0, 400, 0, 1, false, inp.0 + 38.0, inp.1, (inp.2 - 112.0).max(20.0), inp.3, &ph_col);
+                    let tw = (inp.2 - 112.0).max(20.0);
+                    record_placeholder_geom(InputFieldId::Danmaku, inp.0 + 38.0, inp.1, (tw - 4.0).max(20.0), inp.3);
                 }
             }
             let sd = l.send;
@@ -22749,7 +23077,9 @@ mod caret_selftest_impl {
                         let ime = c.ime.as_ref().map(|(cs, cur)| (cs.as_str(), *cur));
                         let g = ui.draw_input_field(
                             InputFieldId::Search,
+                            "",
                             &c.text,
+                            None,
                             c.size,
                             box_x + text_pad,
                             row_y,

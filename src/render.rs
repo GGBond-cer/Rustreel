@@ -197,6 +197,16 @@ pub static REQ_H: AtomicU32 = AtomicU32::new(0);
 pub static RESIZED: AtomicBool = AtomicBool::new(false);
 static MINIMIZED: AtomicBool = AtomicBool::new(false);
 static FULLSCREEN: AtomicBool = AtomicBool::new(false);
+/// 搜索联想 / 发现面板是否处于打开状态（由主循环按当前焦点同步，WM_NCHITTEST 读取）。
+static SEARCH_DROPDOWN_OPEN: AtomicBool = AtomicBool::new(false);
+
+pub fn set_search_dropdown_open(open: bool) {
+    SEARCH_DROPDOWN_OPEN.store(open, Ordering::Release);
+}
+
+pub fn search_dropdown_open() -> bool {
+    SEARCH_DROPDOWN_OPEN.load(Ordering::Acquire)
+}
 static MINI_MODE: AtomicBool = AtomicBool::new(false);
 // 1.0.9: hover cursor kind. true = hand (clickable control / progress bar), false = arrow.
 static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
@@ -528,10 +538,15 @@ pub struct KeyEv {
     pub shift: bool,
     pub ctrl: bool,
     pub alt: bool,
+    /// 是否为按住后的自动重复（WM_KEYDOWN lparam bit 30：前一次按键状态为按下）。
+    pub repeat: bool,
+    /// WM_KEYDOWN lparam 低 16 位重复计数（首次按下为 1；自动重复时逐次执行的次数）。
+    pub repeat_count: u16,
 }
 
 /// Key-down events (virtual-key code + modifier state) pushed by wndproc, drained by the playback loop.
-/// Auto-repeat key downs (lparam bit 30 set) are filtered out.
+/// 非编辑类按键的自动重复（lparam bit 30）仍在此过滤；退格 / Delete / 方向 / Home / End
+/// 保留自动重复并带上重复计数，交给输入框编辑状态机连续删除 / 移动。
 static KEYQ: Mutex<Vec<KeyEv>> = Mutex::new(Vec::new());
 
 pub fn drain_keys() -> Vec<KeyEv> {
@@ -858,7 +873,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     // 直播间左上返回/主播胶囊与右上侧栏折叠按钮同样位于 y<TOP_H，需留在客户区，
                     // 否则真实鼠标点击会被 HTCAPTION 吞掉（侧栏折叠图标表现为点不动）。
                     let on_live = crate::ui::live_room_topbar_client_at(lx, ly, cwl);
-                    if !on_search && !on_back && !on_immersive && !on_live && lx < cwl - 350.0 {
+                    // 搜索联想面板打开时，顶栏左右空白区不再当标题栏拖动区：点击需进入客户区，
+                    // 以便按「外部点击」关闭联想框并恢复原界面（不暂停视频、不切页）。
+                    if !on_search && !on_back && !on_immersive && !on_live && lx < cwl - 350.0
+                        && !SEARCH_DROPDOWN_OPEN.load(Ordering::Acquire)
+                    {
                         return LRESULT(HTCAPTION as isize);
                     }
                     return LRESULT(HTCLIENT as isize);
@@ -868,10 +887,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN => {
             let repeat = (lparam.0 & (1 << 30)) != 0;
+            // 低 16 位为重复计数：按住按键时 Windows 会把多次自动重复合并进一条消息（可能 >1）。
+            let repeat_count = ((lparam.0 & 0xffff) as u32).clamp(1, 256) as u16;
             let from_ime = KEY_FROM_IME.with(|c| c.get());
             let vk = wparam.0 as u32;
+            // 仅输入框编辑类按键保留自动重复（长按退格 / Delete 连续删、方向键连续移动）。
+            let edit_repeat_vk = matches!(vk, 0x08 | 0x2E | 0x24 | 0x25 | 0x27 | 0x23);
             // VK_PROCESSKEY(0xE5) 与被 IME 组字消费的按键不进入应用快捷键/编辑队列。
-            if !repeat && !from_ime && vk != 0xE5 {
+            if (!repeat || edit_repeat_vk) && !from_ime && vk != 0xE5 {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_MENU, VK_SHIFT};
                 let down = |vk: u32| -> bool { GetKeyState(vk as i32) < 0 };
                 let ev = KeyEv {
@@ -879,6 +902,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     shift: down(VK_SHIFT.0 as u32),
                     ctrl: down(VK_CONTROL.0 as u32),
                     alt: down(VK_MENU.0 as u32),
+                    repeat,
+                    repeat_count,
                 };
                 if let Ok(mut q) = KEYQ.lock() {
                     q.push(ev);
