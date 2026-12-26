@@ -12,7 +12,7 @@
 //!   F/F11 fullscreen, Esc leave fullscreen, Up/Down/PgUp/PgDn + wheel switch video,
 //!   A toggle auto-next (default on), R retry feed/playback error.
 
-use crate::anim::{AnimKey, AnimStore};
+use crate::anim::{AnimKey, AnimStore, Spring};
 use crate::audio::AudioEngine;
 use crate::feed;
 use crate::ffi::*;
@@ -2596,6 +2596,9 @@ const SWITCH_FADE_MS: f32 = 160.0;
 /// 转场位移幅度（相对舞台高）：新画面起始下移量 / 旧画面上移量。
 const SWITCH_SLIDE_NEW: f32 = 0.08;
 const SWITCH_SLIDE_OLD: f32 = 0.03;
+/// 评论抽屉弹簧自然频率（rad/s）：从静止展开约 300ms 收口；30fps 首帧约 24% 行程，
+/// 起步与收尾都保留速度连续性，中途反向不会被重置成新的整段动画。
+const COMMENT_SPRING_OMEGA: f32 = 28.0;
 
 #[derive(Clone)]
 struct SlideAnim {
@@ -5490,8 +5493,10 @@ struct Shell {
     follow_live_error_at: Option<Instant>,
     title_expanded: bool,
     title_expanded_for: Option<String>,
-    /// 补间存储：评论抽屉 / 搜索页抽屉 / 音量浮层 / 控制条显隐（目标与时长在 tick_anims 里设置）
+    /// 补间存储：搜索页抽屉 / 音量浮层 / 控制条显隐（目标与时长在 tick_anims 里设置）
     anims: AnimStore,
+    /// 评论抽屉展开/收起：临界阻尼弹簧（保留速度，可中途反向打断，progress 0..1）。
+    comment_anim: Spring,
 
     // switching animation (slide)
     slide: Option<SlideAnim>,
@@ -6037,10 +6042,16 @@ fn set_paused_audio(a: &Option<AudioEngine>, p: bool) {
 }
 
 impl Shell {
+    /// 评论抽屉当前是否可见（目标打开，或收起动画尚未落到 0）。
+    #[inline]
+    fn comments_vis(&self) -> bool {
+        self.comments_open || self.comment_anim.value() > 0.001
+    }
+
     /// 转场期间 UI 叠加层与新画面同步位移（幅度同新画面起始下移量），随 ease-out 归位。
     fn current_slide_dy(&self) -> f32 {
         let (cw, ch) = self.logical_size();
-        let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
+        let comments_vis = self.comments_vis();
         let sh = if self.stage_full() {
             ui::stage_rect(cw, ch, true, comments_vis).3
         } else {
@@ -6233,15 +6244,17 @@ fn note_video_presented(&mut self, now: Instant) {
         }
         let due = self
             .flow_cache_last_save
-            .map(|t| t.elapsed() >= Duration::from_secs(2))
+            .map(|t| t.elapsed() >= Duration::from_secs(20))
             .unwrap_or(true);
         if due {
             self.flush_interp_flow_cache(false);
         }
     }
 
-    fn flush_interp_flow_cache(&mut self, force: bool) {
-        if !self.flow_cache.dirty && !force {
+    /// 落盘光流耗时缓存。`force_sync=true` 时同步写完（退出前保证数据落盘）；
+    /// 播放期间的定期保存走 `save_async`（后台线程写盘），避免主循环被磁盘/杀软扫描卡住。
+    fn flush_interp_flow_cache(&mut self, force_sync: bool) {
+        if !self.flow_cache.dirty && !force_sync {
             return;
         }
         if self.flow_cache.entries.is_empty() {
@@ -6249,19 +6262,18 @@ fn note_video_presented(&mut self, now: Instant) {
             return;
         }
         let dir = self.opts.state_dir.clone();
-        match self.flow_cache.save(&dir) {
-            Ok(()) => {
-                self.flow_cache_last_save = Some(Instant::now());
-                crate::logln!(
+        self.flow_cache_last_save = Some(Instant::now());
+        if force_sync {
+            match self.flow_cache.save(&dir) {
+                Ok(()) => crate::logln!(
                     "[interp] flow cache saved entries={} path={}",
                     self.flow_cache.entries.len(),
                     crate::interp_cache::cache_path(&dir).display()
-                );
+                ),
+                Err(e) => crate::logln!("[interp] flow cache save failed: {}", e),
             }
-            Err(e) => {
-                self.flow_cache_last_save = Some(Instant::now());
-                crate::logln!("[interp] flow cache save failed: {}", e);
-            }
+        } else if let Err(e) = self.flow_cache.save_async(&dir) {
+            crate::logln!("[interp] flow cache async save failed: {}", e);
         }
     }
 
@@ -7420,9 +7432,9 @@ fn note_video_presented(&mut self, now: Instant) {
         let alpha = x;
         let (cw, ch) = self.logical_size();
         let sc = ui::ui_scale();
-        let ct = ease_out_cubic(self.anims.value(AnimKey::Comments));
+        let ct = self.comment_anim.value();
         ui::set_comment_t(ct);
-        let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
+        let comments_vis = self.comments_vis();
         let (sx, sy, sw, sh) = if self.stage_full() {
             ui::stage_rect(cw, ch, true, comments_vis)
         } else {
@@ -10253,7 +10265,7 @@ fn request_feed_more(&mut self, force: bool) {
 
     fn kick_reply_bg_warm(&mut self) {
         const MAX_WARM_PREFETCH: u8 = 8;
-        if !self.comments_open || self.reply_pf_bg_warm.is_some() || self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty() {
+        if !self.comments_open || self.comment_anim.is_active() || self.reply_pf_bg_warm.is_some() || self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty() {
             return;
         }
         let Some(aid) = self.comments_for.clone() else { return };
@@ -10299,7 +10311,18 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     fn poll_comment_reply_pf(&mut self) {
-        if self.comments_open && self.reply_pf.is_none() && self.reply_pf_prewarm_due.is_none() {
+        // 收起抽屉时取消尚未触发的预热，避免面板收起后还去创建隐藏的 reply WebView。
+        if !self.comments_open {
+            self.reply_pf_prewarm_due = None;
+        }
+        // 创建隐藏 WebView2 预热页在主线程上可能阻塞数百毫秒：必须等抽屉展开动画完全落地、
+        // 评论里确实有可展开的回复、且用户停手约 1.2s 后再做，避免和滑入动效抢主线程。
+        let has_expandable_replies = self.comments.iter().any(|c| c.reply_total > 0 || !c.replies.is_empty() || c.expanded);
+        let settled_idle = self.comments_open
+            && !self.comment_anim.is_active()
+            && has_expandable_replies
+            && self.last_activity.elapsed() >= Duration::from_millis(1200);
+        if settled_idle && self.reply_pf.is_none() && self.reply_pf_prewarm_due.is_none() {
             let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
             if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
                 self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(120));
@@ -10308,8 +10331,10 @@ fn request_feed_more(&mut self, force: bool) {
         if let Some(due) = self.reply_pf_prewarm_due {
             if Instant::now() >= due {
                 self.reply_pf_prewarm_due = None;
-                self.reply_pf_prewarm_tried_at = Some(Instant::now());
-                self.prewarm_reply_pf();
+                if settled_idle {
+                    self.reply_pf_prewarm_tried_at = Some(Instant::now());
+                    self.prewarm_reply_pf();
+                }
             }
         }
 
@@ -12266,7 +12291,7 @@ fn request_feed_more(&mut self, force: bool) {
             ch,
             self.stage_full(),
             self.immersive_layout(),
-            self.comments_open,
+            self.comments_vis(),
             pick_active,
             pos,
         )
@@ -12302,9 +12327,9 @@ fn request_feed_more(&mut self, force: bool) {
             return (x * s, y * s, w * s, h * s);
         }
         let (sx, sy, sw, sh) = if self.stage_full() {
-            ui::stage_rect(cw, ch, true, self.comments_open)
+            ui::stage_rect(cw, ch, true, self.comments_vis())
         } else {
-            ui::stage_rect_layout(cw, ch, false, self.comments_open)
+            ui::stage_rect_layout(cw, ch, false, self.comments_vis())
         };
         // 1.0.34: 非全屏时底部 48px 是独立控制条，视频只绘制到 ch - CTRL_H，
         // 与官方一致——字幕/底部画面不再被控制条盖住或裁掉。
@@ -14635,7 +14660,7 @@ fn request_feed_more(&mut self, force: bool) {
             mini: self.mini,
             logged_in: self.login_ui.logged_in && !self.login_ui.expired,
             side_panel: self.side_panel,
-            comments_open: self.comments_open,
+            comments_open: self.comments_vis(),
             has_video: (self.current.is_some() && self.s.is_some() && bp == ui::BROWSE_NONE) || self.image_view.is_some(),
             show_controls: self.effective_show_controls(),
             quality: &qdisp,
@@ -16225,6 +16250,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.clear_comment_selection();
         if self.comments_open {
             self.comments_open = false;
+            self.comment_anim.set_target(0.0);
+            self.reply_pf_prewarm_due = None;
+            ui::set_comment_t(self.comment_anim.value());
             self.blur(ui::InputFieldId::Comment);
             self.ui_dirty = true;
             self.log_ctl(&format!("\"ev\":\"comments\",\"open\":false,\"via\":\"{}\"", via));
@@ -16243,6 +16271,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.comments_available = true;
         self.comments_error = None;
         self.comments_open = true;
+        self.comment_anim.set_target(1.0);
+        ui::set_comment_t(self.comment_anim.value());
         self.side_panel = ui::PANEL_NONE;
         self.blur(ui::InputFieldId::Comment);
         self.comment_tab = 0;
@@ -18233,7 +18263,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         let (cw, ch) = self.logical_size();
-        let rail = ui::rail_layout(cw, ch, self.stage_full(), self.comments_open, self.rail_item_level);
+        let rail = ui::rail_layout(cw, ch, self.stage_full(), self.comments_vis(), self.rail_item_level);
         let x = (rail.more.0 - ui::CTX_MENU_W - 16.0).max(8.0);
         let y = (rail.more.1 - 150.0).max(8.0);
         self.close_overlay(Overlay::Share);
@@ -22829,7 +22859,7 @@ unsafe fn submit_search(&mut self) {
                                 let sdy = self.current_slide_dy();
                                 let hit_toggle = ui::with_font_scale(self.font_detail_level.min(2), || {
                                     ui::detail_toggle_at(
-                                        cw, ch, full, self.comments_open, imm, &disp_title, &declaration, &collection, imode,
+                                        cw, ch, full, self.comments_vis(), imm, &disp_title, &declaration, &collection, imode,
                                         expanded_now, sdy, x as f32, y as f32,
                                     )
                                 });
@@ -23030,7 +23060,7 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::SettingsDropdownSwallow => {}
                         ui::UiHit::Progress => {
-                            let (x0, x1, _) = ui::progress_geometry(cw, ch, self.stage_full(), self.comments_open);
+                            let (x0, x1, _) = ui::progress_geometry(cw, ch, self.stage_full(), self.comments_vis());
                             let fx = x as f32;
                             self.dragging = true;
                             let dur = self.duration_s();
@@ -23061,7 +23091,7 @@ unsafe fn submit_search(&mut self) {
                             let _ = SetCapture(self.hwnd);
                             let speed_s = fmt_speed(self.play_speed);
                             let qd = smart_button_label(self.quality_pref.as_deref());
-                            let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_open, &qd, &speed_s, x as f32);
+                            let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_vis(), &qd, &speed_s, x as f32);
                             self.set_volume(v, false);
                             self.log_ctl(&format!("\"ev\":\"volume_slider\",\"value\":{:.2}", self.volume));
                         }
@@ -24270,7 +24300,7 @@ unsafe fn submit_search(&mut self) {
                         }
                     }
                     if self.dragging {
-                        let (x0, x1, _) = ui::progress_geometry(cw, ch, self.stage_full(), self.comments_open);
+                        let (x0, x1, _) = ui::progress_geometry(cw, ch, self.stage_full(), self.comments_vis());
                         let dur = self.duration_s();
                         let frac = ((x as f32 - x0) / (x1 - x0)).clamp(0.0, 1.0);
                         self.drag_preview_s = Some(frac as f64 * dur);
@@ -24284,7 +24314,7 @@ unsafe fn submit_search(&mut self) {
                         } else {
                             let speed_s = fmt_speed(self.play_speed);
                             let qd = smart_button_label(self.quality_pref.as_deref());
-                            let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_open, &qd, &speed_s, x as f32);
+                            let v = ui::volume_from_x(cw, ch, self.stage_full(), self.comments_vis(), &qd, &speed_s, x as f32);
                             self.set_volume(v, false);
                         }
                     }
@@ -24371,7 +24401,7 @@ unsafe fn submit_search(&mut self) {
                     if self.dragging {
                         self.dragging = false;
                         let _ = ReleaseCapture();
-                        let (x0, x1, _) = ui::progress_geometry(cw, ch, self.stage_full(), self.comments_open);
+                        let (x0, x1, _) = ui::progress_geometry(cw, ch, self.stage_full(), self.comments_vis());
                         let dur = self.duration_s();
                         let frac = ((x as f32 - x0) / (x1 - x0)).clamp(0.0, 1.0);
                         let t = frac as f64 * dur;
@@ -24499,9 +24529,9 @@ unsafe fn submit_search(&mut self) {
                     match h {
                         ui::UiHit::Video | ui::UiHit::CommentPanel | ui::UiHit::None => {
                             let (sx, sy, sw, sh) = if self.immersive_layout() {
-                                ui::stage_rect_imm(cw, ch, self.comments_open)
+                                ui::stage_rect_imm(cw, ch, self.comments_vis())
                             } else {
-                                ui::stage_rect(cw, ch, self.stage_full(), self.comments_open)
+                                ui::stage_rect(cw, ch, self.stage_full(), self.comments_vis())
                             };
                             let fx = x as f32;
                             let fy = y as f32;
@@ -24529,6 +24559,15 @@ unsafe fn submit_search(&mut self) {
         let now = Instant::now();
         // 先推进补间时钟，再让本帧所有读取看到同一时刻的取值。
         self.anims.advance(now);
+        // 评论抽屉：临界阻尼弹簧（可中途反向、保留速度）。推进后立即写回全局 comment_t，
+        // 保证同一帧的视频舞台几何、rail/顶栏位置、命中区和面板绘制读到同一个进度值。
+        self.comment_anim.set_target(if self.comments_open { 1.0 } else { 0.0 });
+        let comment_was_active = self.comment_anim.is_active();
+        let comment_active = self.comment_anim.advance(now);
+        ui::set_comment_t(self.comment_anim.value());
+        if comment_active || comment_was_active {
+            self.ui_dirty = true;
+        }
         let (cw, ch) = self.logical_size();
         if !self.comments_open && self.overlay_open(Overlay::CommentSortMenu) {
             self.close_overlay(Overlay::CommentSortMenu);
@@ -24614,9 +24653,7 @@ unsafe fn submit_search(&mut self) {
         } else if !self.live_ctl_show {
             self.live_ctl_show = true;
         }
-        // comments slide-in/out animation (220ms ease-out cubic)
-        self.anims.set_target(AnimKey::Comments, if self.comments_open { 1.0 } else { 0.0 }, 0.22);
-        // D9: 搜索页左导航抽屉滑入/滑出动画（220ms ease-out cubic，与评论抽屉一致）
+        // D9: 搜索页左导航抽屉滑入/滑出动画（220ms ease-out cubic）
         self.anims.set_target(AnimKey::SearchDrawer, if self.overlay_open(Overlay::SearchDrawer) { 1.0 } else { 0.0 }, 0.22);
         // comment smooth scroll + near-bottom pagination
         if self.comments_open {
@@ -24694,9 +24731,9 @@ unsafe fn submit_search(&mut self) {
             match self.mouse {
                 Some((mx, my)) => {
                     let full = self.stage_full();
-                    let over_trigger = ui::volume_hover_trigger(cw, ch, full, self.comments_open, &qd, &speed_s, mx, my);
+                    let over_trigger = ui::volume_hover_trigger(cw, ch, full, self.comments_vis(), &qd, &speed_s, mx, my);
                     let keep_open = (self.anims.value(AnimKey::Volume) > 0.01 || self.volume_dragging)
-                        && ui::volume_popup_hover(cw, ch, full, self.comments_open, &qd, &speed_s, mx, my);
+                        && ui::volume_popup_hover(cw, ch, full, self.comments_vis(), &qd, &speed_s, mx, my);
                     if over_trigger || keep_open || self.volume_dragging { 1.0f32 } else { 0.0f32 }
                 }
                 None => 0.0,
@@ -25237,7 +25274,7 @@ unsafe fn submit_search(&mut self) {
         let author_key_owned = cur_v.map(|v| if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() }).unwrap_or_default();
         let is_liked = !vid_key.is_empty() && self.liked.contains(vid_key);
         let is_collected = !vid_key.is_empty() && self.collected.contains(vid_key);
-        let is_followed = if self.comments_open && self.comment_tab == 1 {
+        let is_followed = if self.comments_vis() && self.comment_tab == 1 {
             if let Some(p) = self.profile_user.as_ref() {
                 let k = if p.sec_uid.is_empty() { p.nickname.clone() } else { p.sec_uid.clone() };
                 self.followed.contains(&k)
@@ -25264,9 +25301,9 @@ unsafe fn submit_search(&mut self) {
                 self.comment_total.max(self.comments.len() as u64)
             }
         };
-        let comments_vis = self.comments_open || self.anims.value(AnimKey::Comments) > 0.001;
-        let ct = ease_out_cubic(self.anims.value(AnimKey::Comments));
-        ui::set_comment_t(if self.comments_open { ct } else { ct });
+        let comments_vis = self.comments_vis();
+        let ct = self.comment_anim.value();
+        ui::set_comment_t(ct);
         self.set_side_dock_geom();
         let slide_dy = self.current_slide_dy();
         let controls_alpha = if self.effective_show_controls() { ease_out_cubic(self.anims.value(AnimKey::Controls)) } else { 1.0 - ease_out_cubic(self.anims.value(AnimKey::Controls)) };
@@ -25340,8 +25377,8 @@ unsafe fn submit_search(&mut self) {
         });
         // v1.0.87 U12：作者主页子页签数据（仅在右侧作者页签打开时构建，避免无谓分配）。
         // P1-3：comment_tab==2 为「相关推荐」，与作者页共享面板布局。
-        let author_panel_open = self.comments_open && (self.comment_tab == 1 || self.comment_tab == 2);
-        let author_meta_open = self.comments_open && self.comment_tab == 1;
+        let author_panel_open = comments_vis && (self.comment_tab == 1 || self.comment_tab == 2);
+        let author_meta_open = comments_vis && self.comment_tab == 1;
         let author_mixes_ui_owned: Vec<ui::AuthorMixUi> = if author_meta_open {
             self.author_mixes
                 .iter()
@@ -25855,7 +25892,8 @@ unsafe fn submit_search(&mut self) {
             controls_alpha,
             volume_t: if self.live_room.is_some() { 0.0 } else { vol_t },
             comments_scroll: self.comments_scroll,
-            comments_t: if self.comments_open { ct } else { ct },
+            comments_t: ct,
+            comments_sliding: self.comment_anim.is_active(),
             comments_loading_more: self.comments_loading_more || self.comments_loading,
             comment_error: comment_err,
             music: &music,
@@ -26196,6 +26234,7 @@ unsafe fn submit_search(&mut self) {
             || self.volume_dragging
             || self.speed_holding
             || self.anims.any_active()
+            || self.comment_anim.is_active()
             || self.ui.nav_static_anim_active()
             || self.flash.is_some()
             || self.toast.as_ref().map(|(_, t)| t.elapsed() < Duration::from_millis(3200)).unwrap_or(false)
@@ -28974,6 +29013,7 @@ unsafe fn submit_search(&mut self) {
             // ---- vsync-paced hold presents while playing; UI animations redraw as needed ----
             if self.s.is_some() && !self.paused && !self.ended && self.pending_switch.is_none() {
                 let anim_active = self.anims.any_active()
+                    || self.comment_anim.is_active()
                     || self.smooth_scroll_active()
                     || self.flash.is_some()
                     || self.toast.is_some()
@@ -29529,7 +29569,8 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn shutdown(&mut self) {
-        self.flush_interp_flow_cache(false);
+        // 退出时同步写完光流缓存（播放期间定期保存走后台异步写，不阻塞主循环）。
+        self.flush_interp_flow_cache(true);
         self.flush_recent_seen();
         if let Some(mut w) = self.login_ui.web.take() {
             w.destroy();
@@ -30566,6 +30607,7 @@ pub fn cmd_shell(
                 a.snap(AnimKey::Controls, 1.0);
                 a
             },
+            comment_anim: Spring::new(COMMENT_SPRING_OMEGA, 0.0),
             slide: None,
             slide_prev_held: None,
             slide_prev_is_old: false,

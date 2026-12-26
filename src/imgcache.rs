@@ -16,6 +16,15 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use std::time::{Duration, Instant, SystemTime};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// 图片异步就绪代号：每次 `drain_ready` 取到新完成的图片就递增，供离屏缓存判断是否需要重建。
+static READY_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// 当前已交付就绪图片的代号（单调递增）。
+pub fn ready_gen() -> u64 {
+    READY_GEN.load(Ordering::Relaxed)
+}
 
 fn upgrade_https(url: &str) -> String {
     let u = url.trim();
@@ -492,6 +501,9 @@ pub fn drain_ready() -> Vec<String> {
         while let Ok(u) = rx.try_recv() {
             out.push(u);
         }
+    }
+    if !out.is_empty() {
+        READY_GEN.fetch_add(out.len() as u64, Ordering::Relaxed);
     }
     out
 }

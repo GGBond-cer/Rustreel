@@ -17,6 +17,9 @@ thread_local! {
     /// 直播间顶栏状态位：bit0=直播间打开、bit1=右侧侧栏展开、bit2=已关注。
     /// WM_NCHITTEST 用它判断顶栏哪些区域是控件、必须留在客户区（否则会被 HTCAPTION 吞掉点击）。
     static LIVE_CHROME: Cell<u8> = const { Cell::new(0) };
+    /// 正在把评论面板渲染进离屏位图缓存：此时所有 hover/选中高亮按「无鼠标」绘制，
+    /// 避免把某一瞬间的悬停底色烘进缓存。
+    static PANEL_CACHE_PASS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// 1.0.36: select legacy main layout vs immersive secondary-page layout for geometry helpers.
@@ -579,6 +582,8 @@ pub struct UiModel<'a> {
     pub volume_t: f32,
     pub comments_scroll: f32,
     pub comments_t: f32,
+    /// 评论抽屉正在展开/收起（或刚从反向动画回弹）：此时鼠标 hover 不参与静态层缓存指纹，面板也不接受内部命中/焦点。
+    pub comments_sliding: bool,
     pub comments_loading_more: bool,
     pub comment_error: Option<&'a str>,
     pub quality: &'a str,
@@ -1306,6 +1311,13 @@ pub fn comment_panel_rect(cw: f32, ch: f32, fullscreen: bool) -> (f32, f32, f32,
     let w = comment_width_for(cw);
     let (y, bottom) = if fullscreen || immersive_layout_ctx() { (0.0, 0.0) } else { (TOP_H, BOTTOM_MARGIN) };
     (cw - w * comment_t(), y, w, (ch - y - bottom).max(1.0))
+}
+
+/// 评论面板完全展开（comment_t = 1）时的矩形：离屏缓存按这个位置排版后平移显示。
+pub fn comment_panel_open_rect(cw: f32, ch: f32, fullscreen: bool) -> (f32, f32, f32, f32) {
+    let w = comment_width_for(cw);
+    let (y, bottom) = if fullscreen || immersive_layout_ctx() { (0.0, 0.0) } else { (TOP_H, BOTTOM_MARGIN) };
+    (cw - w, y, w, (ch - y - bottom).max(1.0))
 }
 
 /// 1.0.34: 沉浸播放页左上返回箭头（点击打开/收起导航抽屉）。
@@ -3643,6 +3655,15 @@ fn record_input_geom(field: InputFieldId, geom: InputFieldGeom) {
             b[input_field_idx(field)] = Some(geom);
         }
     });
+}
+
+/// 取出某输入框最近一次记录的几何（评论面板离屏缓存重建后保存，静态层使用时恢复）。
+fn take_input_geom(field: InputFieldId) -> Option<InputFieldGeom> {
+    INPUT_GEOMS.with(|g| {
+        g.try_borrow_mut()
+            .ok()
+            .and_then(|mut b| b[input_field_idx(field)].take())
+    })
 }
 
 /// 鼠标位置命中的输入框（按最近一次绘制记录的矩形范围）。
@@ -8621,6 +8642,9 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
 // ------------------------------------------------------------------ drawing
 
 fn hover(m: Option<(f32, f32)>, r: (f32, f32, f32, f32)) -> bool {
+    if PANEL_CACHE_PASS.with(|c| c.get()) {
+        return false;
+    }
     match m {
         Some((x, y)) => x >= r.0 && x <= r.0 + r.2 && y >= r.1 && y <= r.1 + r.3,
         None => false,
@@ -9743,6 +9767,15 @@ pub struct Ui {
     // 独立 D3D 纹理；每帧动态层不再整窗 DrawImage 拷贝静态 UI，而由 D3D 依次叠加两层。
     overlay_tex: Option<ID3D11Texture2D>,
     overlay_srv: Option<ID3D11ShaderResourceView>,
+    /// 评论面板离屏缓存：展开后内容静态，滑入/滑出动画期间只平移这张位图，不再逐帧重排重绘整个评论区。
+    panel_tex: Option<ID3D11Texture2D>,
+    panel_bmp: Option<d2d::ID2D1Bitmap1>,
+    panel_img: Option<d2d::ID2D1Image>,
+    panel_cache_valid: bool,
+    panel_cache_fp: u64,
+    /// 缓存里烘入的悬停状态（0 = 无面板内悬停）；滑动动画期间不比较该项，避免鼠标高亮导致逐帧重建。
+    panel_cache_mouse_fp: u64,
+    panel_input_geom: Option<InputFieldGeom>,
     // Full-window premultiplied-alpha dynamic UI layer rendered offscreen and blended by D3D11.
     comp_tex: Option<ID3D11Texture2D>,
     comp_srv: Option<ID3D11ShaderResourceView>,
@@ -9838,6 +9871,13 @@ impl Ui {
             overlay_img: None,
             overlay_tex: None,
             overlay_srv: None,
+            panel_tex: None,
+            panel_bmp: None,
+            panel_img: None,
+            panel_cache_valid: false,
+            panel_cache_fp: 0,
+            panel_cache_mouse_fp: 0,
+            panel_input_geom: None,
             comp_tex: None,
             comp_srv: None,
             comp_bmp: None,
@@ -9861,6 +9901,13 @@ impl Ui {
         self.overlay_img = None;
         self.overlay_tex = None;
         self.overlay_srv = None;
+        self.panel_tex = None;
+        self.panel_bmp = None;
+        self.panel_img = None;
+        self.panel_cache_valid = false;
+        self.panel_cache_fp = 0;
+        self.panel_cache_mouse_fp = 0;
+        self.panel_input_geom = None;
         self.last_comp = None;
         *self.wordmark_bmp.borrow_mut() = None;
         self.ctx.SetTarget(None::<&d2d::ID2D1Image>);
@@ -9937,6 +9984,33 @@ impl Ui {
         self.overlay_srv = Some(osrv);
         self.overlay_bmp = Some(obitmap);
         self.overlay_img = Some(oimg);
+        // 评论面板缓存目标纹理：可作绘制目标、也可作为源位图被 DrawBitmap 平移合成
+        // （因此不能带 CANNOT_DRAW 标志）。
+        let mut p_opt: Option<ID3D11Texture2D> = None;
+        device
+            .CreateTexture2D(&tdesc, None, Some(&mut p_opt))
+            .map_err(|e| format!("CreateTexture2D(ui panel): {}", e))?;
+        let ptex = p_opt.ok_or("CreateTexture2D(ui panel) returned null")?;
+        let psurface: IDXGISurface = ptex.cast().map_err(|e| format!("cast IDXGISurface(ui panel): {}", e))?;
+        let pprops = d2d::D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: d2dc::D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: d2d::D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let pbitmap = self
+            .ctx
+            .CreateBitmapFromDxgiSurface(&psurface, Some(&pprops))
+            .map_err(|e| format!("CreateBitmapFromDxgiSurface(ui panel): {}", e))?;
+        let pimg: d2d::ID2D1Image = pbitmap.cast().map_err(|e| format!("cast ui panel D2D image: {}", e))?;
+        self.panel_tex = Some(ptex);
+        self.panel_bmp = Some(pbitmap);
+        self.panel_img = Some(pimg);
+        self.panel_cache_valid = false;
         Ok(())
     }
 
@@ -9962,6 +10036,13 @@ impl Ui {
         self.overlay_img = None;
         self.overlay_tex = None;
         self.overlay_srv = None;
+        self.panel_tex = None;
+        self.panel_bmp = None;
+        self.panel_img = None;
+        self.panel_cache_valid = false;
+        self.panel_cache_fp = 0;
+        self.panel_cache_mouse_fp = 0;
+        self.panel_input_geom = None;
     }
 
     fn fmt(&self, size: f32, weight: i32, ha: u8, va: u8, wrap: bool) -> dw::IDWriteTextFormat {
@@ -10388,20 +10469,25 @@ impl Ui {
     ) {
         let sc = size / 24.0;
         let s = ui_scale();
-        let m = Matrix3x2 { M11: sc * s, M12: 0.0, M21: 0.0, M22: sc * s, M31: x * s, M32: y * s };
+        // 保留当前变换里的平移量：评论面板离屏缓存渲染时整体带 -panel_x 平移，图标需跟着平移。
+        let mut cur = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+        self.ctx.GetTransform(&mut cur);
+        let m = Matrix3x2 { M11: sc * s, M12: 0.0, M21: 0.0, M22: sc * s, M31: cur.M31 + x * s, M32: cur.M32 + y * s };
         let _ = self.ctx.SetTransform(&m);
         let _ = self.ctx.DrawGeometry(geom, brush, stroke_w / sc, Some(&self.icons.stroke));
-        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cur.M31, M32: cur.M32 };
         let _ = self.ctx.SetTransform(&base);
     }
 
     unsafe fn icon_fill(&self, geom: &d2d::ID2D1PathGeometry, x: f32, y: f32, size: f32, brush: &d2d::ID2D1SolidColorBrush) {
         let sc = size / 24.0;
         let s = ui_scale();
-        let m = Matrix3x2 { M11: sc * s, M12: 0.0, M21: 0.0, M22: sc * s, M31: x * s, M32: y * s };
+        let mut cur = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+        self.ctx.GetTransform(&mut cur);
+        let m = Matrix3x2 { M11: sc * s, M12: 0.0, M21: 0.0, M22: sc * s, M31: cur.M31 + x * s, M32: cur.M32 + y * s };
         let _ = self.ctx.SetTransform(&m);
         let _ = self.ctx.FillGeometry(geom, brush, None::<&d2d::ID2D1Brush>);
-        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cur.M31, M32: cur.M32 };
         let _ = self.ctx.SetTransform(&base);
     }
 
@@ -10424,6 +10510,214 @@ impl Ui {
                 let y = cy + a.sin() * 9.0;
                 self.fill_circle(x, y, 1.5, &b);
             }
+        }
+    }
+
+    /// 评论面板缓存指纹：返回 (内容指纹, 悬停指纹)。
+    /// 内容指纹涵盖面板内所有可视状态，但排除评论滑入进度(comment_t)与鼠标位置；
+    /// 悬停指纹单独比较，滑动动画期间忽略，这样展开/收起动画期间缓存稳定命中，只平移位图即可。
+    fn comment_panel_fingerprint(model: &UiModel, cw: f32, ch: f32, full: bool) -> (u64, u64) {
+        use std::hash::{Hash, Hasher};
+        fn opt_str<H: Hasher>(h: &mut H, s: Option<&str>) {
+            match s {
+                Some(s) => {
+                    1u8.hash(h);
+                    s.hash(h);
+                }
+                None => 0u8.hash(h),
+            }
+        }
+        fn comment<H: Hasher>(h: &mut H, c: &CommentUi) {
+            c.cid.hash(h);
+            c.user.hash(h);
+            c.text.hash(h);
+            c.digg.hash(h);
+            c.liked.hash(h);
+            c.disliked.hash(h);
+            c.avatar.hash(h);
+            c.time_ago.hash(h);
+            c.create_time.hash(h);
+            c.latest_reply_time.hash(h);
+            c.ip.hash(h);
+            c.author.hash(h);
+            c.pinned.hash(h);
+            c.reply_total.hash(h);
+            c.expanded.hash(h);
+            c.reply_loading.hash(h);
+            c.replies_loaded.hash(h);
+            c.replies_has_more.hash(h);
+            opt_str(h, c.reply_error.as_deref());
+            c.reply_to.hash(h);
+            c.author_digged.hash(h);
+            c.replies.len().hash(h);
+            for r in &c.replies {
+                comment(h, r);
+            }
+        }
+        fn work<H: Hasher>(h: &mut H, it: &MineItemUi) {
+            it.aweme_id.hash(h);
+            it.desc.hash(h);
+            it.author.hash(h);
+            it.cover.hash(h);
+            it.digg.hash(h);
+            it.duration_ms.hash(h);
+            it.pinned.hash(h);
+            it.is_images.hash(h);
+            it.create_time.hash(h);
+        }
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        cw.to_bits().hash(&mut h);
+        ch.to_bits().hash(&mut h);
+        full.hash(&mut h);
+        ui_scale().to_bits().hash(&mut h);
+        comment_width_for(cw).to_bits().hash(&mut h);
+        model.font_ui_level.hash(&mut h);
+        model.font_comment_level.hash(&mut h);
+        model.comment_avatar_level.hash(&mut h);
+        // 头像/封面异步加载完成后 ready_gen 递增，触发缓存重建。
+        crate::imgcache::ready_gen().hash(&mut h);
+        model.comment_tab.hash(&mut h);
+        model.comment_total.hash(&mut h);
+        model.comments_scroll.to_bits().hash(&mut h);
+        model.comments_loading_more.hash(&mut h);
+        opt_str(&mut h, model.comment_error);
+        model.comment_input.hash(&mut h);
+        model.comment_reply_to.hash(&mut h);
+        model.comment_search_kw.hash(&mut h);
+        model.comment_emoji_open.hash(&mut h);
+        model.comment_mention_open.hash(&mut h);
+        model.comment_mention_nicks.len().hash(&mut h);
+        for n in model.comment_mention_nicks {
+            n.hash(&mut h);
+        }
+        model.comment_sort.hash(&mut h);
+        model.comment_sort_menu_open.hash(&mut h);
+        match model.comment_sel {
+            Some(s) => {
+                1u8.hash(&mut h);
+                s.idx.hash(&mut h);
+                s.start.hash(&mut h);
+                s.end.hash(&mut h);
+            }
+            None => 0u8.hash(&mut h),
+        }
+        model.author.hash(&mut h);
+        model.followed.hash(&mut h);
+        model.current_aweme_id.hash(&mut h);
+        model.author_info_nick.hash(&mut h);
+        model.author_info_fans.hash(&mut h);
+        model.author_info_likes.hash(&mut h);
+        model.author_subtab.hash(&mut h);
+        opt_str(&mut h, model.author_mix_open);
+        opt_str(&mut h, model.author_works_error);
+        model.author_works_loading.hash(&mut h);
+        model.author_works_has_more.hash(&mut h);
+        model.author_works_scroll.to_bits().hash(&mut h);
+        model.author_works.len().hash(&mut h);
+        for it in model.author_works {
+            work(&mut h, it);
+        }
+        model.author_mixes_loading.hash(&mut h);
+        model.author_mixes_has_more.hash(&mut h);
+        opt_str(&mut h, model.author_mixes_error);
+        model.author_mixes.len().hash(&mut h);
+        for it in model.author_mixes {
+            it.mix_id.hash(&mut h);
+            it.name.hash(&mut h);
+            it.cover.hash(&mut h);
+            it.episodes.hash(&mut h);
+            it.play.hash(&mut h);
+        }
+        model.author_users_loading.hash(&mut h);
+        model.author_users_has_more.hash(&mut h);
+        opt_str(&mut h, model.author_users_error);
+        model.author_users.len().hash(&mut h);
+        for it in model.author_users {
+            it.nickname.hash(&mut h);
+            it.avatar.hash(&mut h);
+            it.verify.hash(&mut h);
+            it.secondary.hash(&mut h);
+        }
+        model.author_related_loading.hash(&mut h);
+        model.author_related_has_more.hash(&mut h);
+        opt_str(&mut h, model.author_related_error);
+        model.author_related_works.len().hash(&mut h);
+        for it in model.author_related_works {
+            work(&mut h, it);
+        }
+        model.author_collection_name.hash(&mut h);
+        model.author_collection_open.hash(&mut h);
+        model.author_collection_loading.hash(&mut h);
+        opt_str(&mut h, model.author_collection_error);
+        model.author_collection_rows.len().hash(&mut h);
+        for r in model.author_collection_rows {
+            r.title.hash(&mut h);
+            r.ep.hash(&mut h);
+            r.cur.hash(&mut h);
+        }
+        model.comments.len().hash(&mut h);
+        for c in model.comments {
+            comment(&mut h, c);
+        }
+        // 悬停高亮只在抽屉停稳时生效：单独算一份指纹，滑动动画期间不比较它。
+        let mut mh = std::collections::hash_map::DefaultHasher::new();
+        let hover_in_panel = if model.comments_sliding {
+            None
+        } else {
+            let (px, py, pw, ph) = comment_panel_open_rect(cw, ch, full);
+            model
+                .mouse
+                .filter(|(mx, my)| *mx >= px && *mx <= px + pw && *my >= py && *my <= py + ph)
+        };
+        // 面板外与滑动期间悬停指纹固定为 0，和「抑制悬停重建」后的标记一致，动画收尾不再多重建一次。
+        let hover_fp = match hover_in_panel {
+            Some((mx, my)) => {
+                1u8.hash(&mut mh);
+                mx.to_bits().hash(&mut mh);
+                my.to_bits().hash(&mut mh);
+                mh.finish()
+            }
+            None => 0,
+        };
+        (h.finish(), hover_fp)
+    }
+
+    /// 把评论面板按「完全展开」位置排版渲染到离屏位图（整体平移 -panel_x,-panel_y 到左上角）。
+    /// 只在评论数据/滚动/悬停等指纹变化后的静态重绘里调用一次。
+    /// `suppress_hover=true`（滑入/滑出动画期间重建）时把悬停高亮按无鼠标绘制，避免动画中把某一瞬高亮烘进缓存。
+    unsafe fn rebuild_comment_panel_cache(&mut self, model: &UiModel, cw: f32, ch: f32, full: bool, suppress_hover: bool) -> bool {
+        let Some(pimg) = self.panel_img.clone() else { return false };
+        let base_s = ui_scale();
+        let (opx, opy, _, _) = comment_panel_open_rect(cw, ch, full);
+        let old_t = comment_t();
+        set_comment_t(1.0);
+        PANEL_CACHE_PASS.with(|c| c.set(suppress_hover));
+        self.ctx.SetTarget(&pimg);
+        self.ctx.BeginDraw();
+        let _ = self.ctx.Clear(Some(&d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        let _ = self.ctx.SetTransform(&Matrix3x2 {
+            M11: base_s,
+            M12: 0.0,
+            M21: 0.0,
+            M22: base_s,
+            M31: -(opx * base_s),
+            M32: -(opy * base_s),
+        });
+        let _ = self.ctx.SetTextAntialiasMode(d2d::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+        self.draw_body(model, cw, ch, true, false);
+        let _ = self.ctx.EndDraw(None, None);
+        self.panel_input_geom = take_input_geom(InputFieldId::Comment);
+        PANEL_CACHE_PASS.with(|c| c.set(false));
+        set_comment_t(old_t);
+        true
+    }
+
+    /// 缓存位图绘制时跳过原评论面板后，把其输入框几何按当前滑入位移补回。
+    fn restore_comment_input_geom(&self, cw: f32) {
+        if let Some(mut g) = self.panel_input_geom.clone() {
+            let dx = (comment_width_for(cw) * (1.0 - comment_t().clamp(0.0, 1.0))).max(0.0);
+            g.x += dx;
+            record_input_geom(InputFieldId::Comment, g);
         }
     }
 
@@ -10491,6 +10785,36 @@ impl Ui {
         }
         if redraw_cache || self.overlay_bmp.is_none() {
             let _pt = std::time::Instant::now();
+            let full = model.fullscreen;
+            // 评论面板离屏缓存：仅主播放器、评论/相关推荐 Tab、输入框未聚焦（IME 需原位绘制）时启用。
+            let panel_inline_context = !model.splash
+                && !(model.live_room.open && !model.mini)
+                && !(model.follow_page.open && !full);
+            let panel_cache_eligible = panel_inline_context
+                && model.comments_open
+                && model.comments_t > 0.001
+                && !model.comment_input_focus
+                && model.comment_tab != 1
+                && self.panel_bmp.is_some();
+            let mut panel_cache_used = false;
+            if panel_cache_eligible {
+                let (content_fp, hover_fp) = Self::comment_panel_fingerprint(model, cw, ch, full);
+                let need_rebuild = !self.panel_cache_valid
+                    || self.panel_cache_fp != content_fp
+                    || (!model.comments_sliding && self.panel_cache_mouse_fp != hover_fp);
+                if need_rebuild {
+                    let suppress_hover = model.comments_sliding;
+                    if self.rebuild_comment_panel_cache(model, cw, ch, full, suppress_hover) {
+                        self.panel_cache_valid = true;
+                        self.panel_cache_fp = content_fp;
+                        // 动画期间抑制悬停绘制时，缓存内容等价于「鼠标不在面板内」。
+                        self.panel_cache_mouse_fp = if suppress_hover { 0 } else { hover_fp };
+                    } else {
+                        self.panel_cache_valid = false;
+                    }
+                }
+                panel_cache_used = self.panel_cache_valid;
+            }
             // 1.0.33: overlay 纹理在 recreate() 里一次性创建，重绘仅复用同一目标，不再每轮 CreateBitmap。
             if let Some(oimg) = &self.overlay_img {
                 self.ctx.SetTarget(oimg);
@@ -10498,8 +10822,26 @@ impl Ui {
                 let _ = self.ctx.Clear(Some(&d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
                 let _ = self.ctx.SetTransform(&Matrix3x2 { M11: base_s, M12: 0.0, M21: 0.0, M22: base_s, M31: 0.0, M32: 0.0 });
                 let _ = self.ctx.SetTextAntialiasMode(d2d::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-                self.draw_body(model, cw, ch, true);
+                self.draw_body(model, cw, ch, true, panel_cache_used);
+                if panel_cache_used {
+                    if let Some(bmp1) = &self.panel_bmp {
+                        if let Ok(bmp) = bmp1.cast::<d2d::ID2D1Bitmap>() {
+                            let (px, py, pw, ph) = comment_panel_rect(cw, ch, full);
+                            let src = d2dc::D2D_RECT_F {
+                                left: 0.0,
+                                top: 0.0,
+                                right: (pw * base_s).max(1.0),
+                                bottom: (ph * base_s).max(1.0),
+                            };
+                            let dst = d2dc::D2D_RECT_F { left: px, top: py, right: px + pw, bottom: py + ph };
+                            let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                        }
+                    }
+                }
                 let _ = self.ctx.EndDraw(None, None);
+            }
+            if panel_cache_used {
+                self.restore_comment_input_geom(cw);
             }
             UI_PROF_STATIC_CALLS.fetch_add(1, Ordering::Relaxed);
             UI_PROF_STATIC_NS.fetch_add(_pt.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -12489,17 +12831,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     let tw = (x + w - tx - 6.0).max(20.0);
                     if ht > 0.001 {
                         let s = ui_scale();
+                        let mut cur = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+                        self.ctx.GetTransform(&mut cur);
                         let m = Matrix3x2 {
                             M11: s * k,
                             M12: 0.0,
                             M21: 0.0,
                             M22: s * k,
-                            M31: s * px * (1.0 - k),
-                            M32: s * py * (1.0 - k),
+                            M31: cur.M31 + s * px * (1.0 - k),
+                            M32: cur.M32 + s * py * (1.0 - k),
                         };
                         let _ = self.ctx.SetTransform(&m);
                         self.text(e.label, 16.0, wt, 0, 1, false, tx, y, tw, h, &col);
-                        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: 0.0, M32: 0.0 };
+                        let base = Matrix3x2 { M11: s, M12: 0.0, M21: 0.0, M22: s, M31: cur.M31, M32: cur.M32 };
                         let _ = self.ctx.SetTransform(&base);
                     } else {
                         self.text(e.label, 16.0, wt, 0, 1, false, tx, y, tw, h, &col);
@@ -18144,7 +18488,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             &ink_weak,
         );
     }
-    unsafe fn draw_body(&self, model: &UiModel, cw: f32, ch: f32, skip_dynamic: bool) {
+    unsafe fn draw_body(&self, model: &UiModel, cw: f32, ch: f32, skip_dynamic: bool, skip_comment_panel: bool) {
         // 静态页面重绘前清空旧输入框几何，随后由本次实际绘制的输入框重新登记，避免切页后命中残留区域。
         clear_input_geoms();
         if model.splash {
@@ -18648,7 +18992,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
 
         // ---- comment panel (slides in from right; 1.0.12 official two-tab drawer)
-        if comments_open && model.comments_t > 0.001 {
+        if comments_open && model.comments_t > 0.001 && !skip_comment_panel {
             let (px, py, pw, ph) = comment_panel_rect(cw, ch, full);
             let panel_right = px + pw;
             self.fill_r(px, py, pw, ph, &self.pal.panel);
@@ -18686,6 +19030,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let list_bottom = py + ph - COMMENT_BOTTOM;
             let view_h = (list_bottom - list_top).max(1.0);
             let in_rect = |r: (f32, f32, f32, f32)| {
+                if PANEL_CACHE_PASS.with(|c| c.get()) {
+                    return false;
+                }
                 model
                     .mouse
                     .map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3)
@@ -20565,17 +20912,20 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
         let iy = cy - size * 0.5;
         let ss = ui_scale();
         let k = size / 24.0;
+        // 保留当前变换平移量（评论面板离屏缓存渲染时整体带 -panel_x 平移）。
+        let mut cur = Matrix3x2 { M11: ss, M12: 0.0, M21: 0.0, M22: ss, M31: 0.0, M32: 0.0 };
+        self.ctx.GetTransform(&mut cur);
         let sh = Matrix3x2 {
             M11: k * ss,
             M12: 0.0,
             M21: 0.0,
             M22: k * ss,
-            M31: ix * ss,
-            M32: (iy + 1.6) * ss,
+            M31: cur.M31 + ix * ss,
+            M32: cur.M32 + (iy + 1.6) * ss,
         };
         let _ = self.ctx.SetTransform(&sh);
         let _ = self.ctx.FillGeometry(geom, &self.pal.black_a, None);
-        let _ = self.ctx.SetTransform(&Matrix3x2 { M11: ss, M12: 0.0, M21: 0.0, M22: ss, M31: 0.0, M32: 0.0 });
+        let _ = self.ctx.SetTransform(&Matrix3x2 { M11: ss, M12: 0.0, M21: 0.0, M22: ss, M31: cur.M31, M32: cur.M32 });
         self.icon_fill(geom, ix, iy, size, color);
         let cs = fmt_count(count);
         let rs = size / if compact { 21.0 } else { 30.0 };

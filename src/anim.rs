@@ -14,8 +14,6 @@ use std::time::{Duration, Instant};
 pub enum AnimKey {
     /// 控制条 / 右 rail / 顶栏等悬停高亮淡入淡出（`Ui` 持有独立的一份存储）
     Hover,
-    /// 评论抽屉滑入滑出
-    Comments,
     /// 搜索页左导航抽屉滑入滑出
     SearchDrawer,
     /// 音量浮层
@@ -25,7 +23,7 @@ pub enum AnimKey {
 }
 
 impl AnimKey {
-    const COUNT: usize = 5;
+    const COUNT: usize = 4;
     #[inline]
     fn idx(self) -> usize {
         self as usize
@@ -179,6 +177,82 @@ impl Default for AnimStore {
     }
 }
 
+/// 临界阻尼弹簧：解析解直接由时钟推进（不逐帧积分），保留位置与速度。
+///
+/// 评论抽屉用它替代「目标一变就从当前值线性重走 220ms」的补间：
+/// - 从静止起步平滑加速，没有 ease-out 首帧的突兀跳动，尾部也不会长时间停住；
+/// - 中途反向时不重置速度，快速连点展开/收起会自然减速再折返，不出现顿挫；
+/// - 不产生过冲（临界阻尼），面板宽度不需要额外限位。
+#[derive(Clone, Debug)]
+pub struct Spring {
+    pos: f32,
+    vel: f32,
+    target: f32,
+    /// 自然频率（rad/s），越大越快。
+    omega: f32,
+    last: Option<Instant>,
+}
+
+impl Spring {
+    pub fn new(omega: f32, initial: f32) -> Self {
+        let omega = if omega.is_finite() { omega.max(1.0) } else { 24.0 };
+        Spring { pos: initial, vel: 0.0, target: initial, omega, last: None }
+    }
+
+    /// 切换目标：只改目标值，保留当前位置与速度，下一次 `advance` 从当前状态连续演化。
+    pub fn set_target(&mut self, target: f32) {
+        self.target = target;
+    }
+
+    #[inline]
+    pub fn value(&self) -> f32 {
+        self.pos.clamp(0.0, 1.0)
+    }
+
+    #[inline]
+    pub fn target(&self) -> f32 {
+        self.target
+    }
+
+    /// 立即落到指定值并停在原地（重置场景用）。
+    pub fn snap(&mut self, v: f32) {
+        self.pos = v;
+        self.vel = 0.0;
+        self.target = v;
+        self.last = None;
+    }
+
+    /// 是否仍在运动中。收口阈值按逻辑像素取：0.3% 行程 + 极小速度，肉眼不可辨。
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        (self.pos - self.target).abs() > 1e-4 || self.vel.abs() > 1e-3
+    }
+
+    /// 推进到 `now`，返回推进后是否仍在运动。
+    pub fn advance(&mut self, now: Instant) -> bool {
+        let dt = match self.last {
+            Some(t) => now.saturating_duration_since(t).as_secs_f32(),
+            None => 0.0,
+        };
+        self.last = Some(now);
+        if dt > 0.0 && ((self.pos - self.target).abs() > 0.0 || self.vel != 0.0) {
+            let dt = dt.min(0.25);
+            let w = self.omega;
+            let x = self.pos - self.target;
+            let v = self.vel;
+            let b = v + w * x;
+            let e = (-w * dt).exp();
+            self.pos = self.target + (x + b * dt) * e;
+            self.vel = (v - w * b * dt) * e;
+            if (self.pos - self.target).abs() < 0.003 && self.vel.abs() < 0.06 {
+                self.pos = self.target;
+                self.vel = 0.0;
+            }
+        }
+        self.is_active()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,20 +269,20 @@ mod tests {
         let mut s = store_at(t0);
         s.advance(t0);
         // 0 -> 1，0.2s
-        s.set_target(AnimKey::Comments, 1.0, 0.2);
-        assert!(s.is_animating(AnimKey::Comments));
-        assert_eq!(s.value(AnimKey::Comments), 0.0);
+        s.set_target(AnimKey::SearchDrawer, 1.0, 0.2);
+        assert!(s.is_animating(AnimKey::SearchDrawer));
+        assert_eq!(s.value(AnimKey::SearchDrawer), 0.0);
         s.advance(t0 + Duration::from_millis(100));
-        assert!((s.value(AnimKey::Comments) - 0.5).abs() < 1e-4);
+        assert!((s.value(AnimKey::SearchDrawer) - 0.5).abs() < 1e-4);
         // 中途反向：从 0.5 回到 0，0.1s
-        s.set_target(AnimKey::Comments, 0.0, 0.1);
-        assert!((s.value(AnimKey::Comments) - 0.5).abs() < 1e-4);
+        s.set_target(AnimKey::SearchDrawer, 0.0, 0.1);
+        assert!((s.value(AnimKey::SearchDrawer) - 0.5).abs() < 1e-4);
         s.advance(t0 + Duration::from_millis(150));
-        assert!((s.value(AnimKey::Comments) - 0.25).abs() < 1e-4);
+        assert!((s.value(AnimKey::SearchDrawer) - 0.25).abs() < 1e-4);
         // 到期后在 advance 里精确收口
         s.advance(t0 + Duration::from_millis(205));
-        assert_eq!(s.value(AnimKey::Comments), 0.0);
-        assert!(!s.is_animating(AnimKey::Comments));
+        assert_eq!(s.value(AnimKey::SearchDrawer), 0.0);
+        assert!(!s.is_animating(AnimKey::SearchDrawer));
         assert!(s.next_deadline().is_none());
     }
 
@@ -217,21 +291,21 @@ mod tests {
         let t0 = Instant::now();
         let mut s = store_at(t0);
         s.advance(t0);
-        s.set_target(AnimKey::Comments, 1.0, 0.2);
+        s.set_target(AnimKey::SearchDrawer, 1.0, 0.2);
         s.set_target(AnimKey::Volume, 1.0, 0.12);
         s.advance(t0 + Duration::from_millis(60));
         // 重复设置同一目标不得把进度打回起点
-        let mid = s.value(AnimKey::Comments);
-        s.set_target(AnimKey::Comments, 1.0, 0.2);
-        assert_eq!(s.value(AnimKey::Comments), mid);
-        // 最早到期是 Volume（120ms），不是 Comments（200ms）
+        let mid = s.value(AnimKey::SearchDrawer);
+        s.set_target(AnimKey::SearchDrawer, 1.0, 0.2);
+        assert_eq!(s.value(AnimKey::SearchDrawer), mid);
+        // 最早到期是 Volume（120ms），不是 SearchDrawer（200ms）
         let dl = s.next_deadline().expect("应有到期时刻");
         let expect = t0 + Duration::from_millis(120);
         let diff_ms = (dl - expect).as_millis() as i64;
         assert!(diff_ms.abs() <= 1, "deadline={:?} expect={:?}", dl, expect);
         s.advance(t0 + Duration::from_millis(125));
         assert!(!s.is_animating(AnimKey::Volume));
-        assert!(s.is_animating(AnimKey::Comments));
+        assert!(s.is_animating(AnimKey::SearchDrawer));
         s.advance(t0 + Duration::from_millis(205));
         assert!(!s.any_active());
     }
@@ -285,5 +359,75 @@ mod tests {
         s.set_target(AnimKey::Controls, 1.0, 0.0);
         assert_eq!(s.value(AnimKey::Controls), 1.0);
         assert!(!s.any_active());
+    }
+
+    #[test]
+    fn spring_starts_soft_and_settles_without_overshoot() {
+        let t0 = Instant::now();
+        let mut sp = Spring::new(28.0, 0.0);
+        assert!(!sp.is_active());
+        sp.set_target(1.0);
+        assert!(sp.is_active());
+        // 首步 0ms 不跳；33ms 约 24%，明显比 ease-out 首帧柔和
+        sp.advance(t0);
+        assert_eq!(sp.value(), 0.0);
+        sp.advance(t0 + Duration::from_millis(33));
+        let v33 = sp.value();
+        assert!(v33 > 0.18 && v33 < 0.30, "v33={}", v33);
+        // 中途仍平滑推进且不过冲
+        sp.advance(t0 + Duration::from_millis(100));
+        let v100 = sp.value();
+        assert!(v100 > 0.70 && v100 < 0.84, "v100={}", v100);
+        sp.advance(t0 + Duration::from_millis(160));
+        assert!(sp.value() > 0.90 && sp.value() <= 1.0);
+        // 约 300ms 内收口并停稳
+        sp.advance(t0 + Duration::from_millis(320));
+        assert_eq!(sp.value(), 1.0);
+        assert!(!sp.is_active());
+    }
+
+    #[test]
+    fn spring_retarget_keeps_velocity_and_reverses_smoothly() {
+        let t0 = Instant::now();
+        let mut sp = Spring::new(28.0, 0.0);
+        sp.set_target(1.0);
+        sp.advance(t0);
+        sp.advance(t0 + Duration::from_millis(100));
+        let p0 = sp.value();
+        let vel0 = sp.vel;
+        assert!(vel0 > 0.0);
+        // 展开途中反向：位置连续、速度保持正向一小段时间后才折返，不瞬间重置
+        sp.set_target(0.0);
+        assert_eq!(sp.value(), p0);
+        sp.advance(t0 + Duration::from_millis(106));
+        assert!(sp.value() >= p0 - 1e-4, "reverse should ease out, not snap back: {} -> {}", p0, sp.value());
+        assert!(sp.vel > 0.0, "velocity must remain continuous right after retarget");
+        // 折返后一路回到 0 并停稳
+        sp.advance(t0 + Duration::from_millis(200));
+        let mid = sp.value();
+        assert!(mid > 0.0 && mid < p0, "mid={}", mid);
+        sp.advance(t0 + Duration::from_millis(520));
+        assert_eq!(sp.value(), 0.0);
+        assert!(!sp.is_active());
+    }
+
+    #[test]
+    fn spring_rapid_toggle_is_interruptible() {
+        let t0 = Instant::now();
+        let mut sp = Spring::new(28.0, 0.0);
+        for (i, target) in [1.0, 0.0, 1.0, 0.0, 1.0].into_iter().enumerate() {
+            sp.set_target(target);
+            let base = t0 + Duration::from_millis(40 * i as u64);
+            sp.advance(base);
+            sp.advance(base + Duration::from_millis(25));
+            let v = sp.value();
+            assert!((0.0..=1.0).contains(&v));
+        }
+        sp.set_target(1.0);
+        sp.advance(t0 + Duration::from_secs(1));
+        assert!(sp.value() > 0.99, "value={}", sp.value());
+        sp.advance(t0 + Duration::from_secs(1) + Duration::from_millis(300));
+        assert_eq!(sp.value(), 1.0);
+        assert!(!sp.is_active());
     }
 }

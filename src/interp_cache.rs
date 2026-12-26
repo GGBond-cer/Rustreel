@@ -4,6 +4,13 @@
 //! Re-implemented from scratch for Rust-DY; no code copied from rpv (GPL-3.0).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+
+/// 串行化缓存文件写入（同步强制写盘与后台异步写共用），避免互相踩临时文件或乱序覆盖。
+static SAVE_LOCK: Mutex<()> = Mutex::new(());
+/// 最新待写快照序号：较旧的异步写线程拿到锁后若发现序号已过期就直接跳过。
+static WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// v4（GPU DIS 引擎）：光流内核整体替换为 GPU DIS（Dense Inverse Search）稠密光流，
 /// 实测光流耗时约 3.1~3.6ms（远低于 BM 的 ~9.5ms），v3 缓存中的 BM 耗时会把 DIS 预检
@@ -49,6 +56,38 @@ pub fn cache_path(state_dir: &Path) -> PathBuf {
     state_dir.join(CACHE_FILE)
 }
 
+/// 把缓存序列化成 JSON 文本（纯内存操作，供同步/异步写盘共用）。
+fn snapshot_json(entries: &BTreeMap<String, FlowSample>) -> Result<String, String> {
+    let mut map = serde_json::Map::new();
+    for (k, v) in entries {
+        map.insert(
+            k.clone(),
+            serde_json::json!({
+                "flow_ms": (v.flow_ms * 1000.0).round() / 1000.0,
+                "samples": v.samples,
+            }),
+        );
+    }
+    let doc = serde_json::json!({
+        "version": CACHE_VERSION,
+        "entries": map,
+    });
+    serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())
+}
+
+/// 落盘到 `<state_dir>/interp_flow_cache.json`：先写独立临时文件再原子重命名。
+/// 做磁盘 I/O 时调用方必须已持有 `SAVE_LOCK`。
+fn write_snapshot_files(state_dir: &Path, txt: &str, seq: u64) -> Result<(), String> {
+    std::fs::create_dir_all(state_dir).map_err(|e| format!("create_dir_all: {}", e))?;
+    let path = cache_path(state_dir);
+    let tmp = state_dir.join(format!("{}.tmp.{}.{}", CACHE_FILE, std::process::id(), seq));
+    std::fs::write(&tmp, txt).map_err(|e| format!("write tmp: {}", e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename cache: {}", e)
+    })
+}
+
 impl InterpFlowCache {
     pub fn load(state_dir: &Path) -> Self {
         let path = cache_path(state_dir);
@@ -92,30 +131,50 @@ impl InterpFlowCache {
         out
     }
 
+    /// 同步强制写盘（退出前调用；调用线程会等待磁盘 I/O 完成）。
     pub fn save(&mut self, state_dir: &Path) -> Result<(), String> {
-        std::fs::create_dir_all(state_dir).map_err(|e| format!("create_dir_all: {}", e))?;
-        let mut entries = serde_json::Map::new();
-        for (k, v) in &self.entries {
-            entries.insert(
-                k.clone(),
-                serde_json::json!({
-                    "flow_ms": (v.flow_ms * 1000.0).round() / 1000.0,
-                    "samples": v.samples,
-                }),
-            );
+        if self.entries.is_empty() {
+            self.dirty = false;
+            return Ok(());
         }
-        let doc = serde_json::json!({
-            "version": CACHE_VERSION,
-            "entries": entries,
-        });
-        let txt = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+        let txt = snapshot_json(&self.entries)?;
+        let seq = WRITE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        write_snapshot_files(state_dir, &txt, seq)?;
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// 非阻塞保存：主线程只序列化内存快照（几十字节起），磁盘写入与重命名放到后台线程。
+    /// 播放期间定期保存不再阻塞主循环（Windows 实时扫描/慢盘下重命名可能卡住数百毫秒）。
+    pub fn save_async(&mut self, state_dir: &Path) -> Result<(), String> {
+        if self.entries.is_empty() {
+            self.dirty = false;
+            return Ok(());
+        }
+        let txt = snapshot_json(&self.entries)?;
+        let entries = self.entries.len();
         let path = cache_path(state_dir);
-        let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, txt).map_err(|e| format!("write tmp: {}", e))?;
-        std::fs::rename(&tmp, &path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            format!("rename cache: {}", e)
-        })?;
+        let dir = state_dir.to_path_buf();
+        let seq = WRITE_SEQ.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::Builder::new()
+            .name("interp-flow-save".to_string())
+            .spawn(move || {
+                let _guard = SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                if seq != WRITE_SEQ.load(Ordering::SeqCst) {
+                    // 已有更新的快照排队或已同步落盘，跳过旧快照。
+                    return;
+                }
+                match write_snapshot_files(&dir, &txt, seq) {
+                    Ok(()) => crate::logln!(
+                        "[interp] flow cache saved entries={} path={}",
+                        entries,
+                        path.display()
+                    ),
+                    Err(e) => crate::logln!("[interp] flow cache save failed: {}", e),
+                }
+            })
+            .map_err(|e| format!("spawn save thread: {}", e))?;
         self.dirty = false;
         Ok(())
     }
