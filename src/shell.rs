@@ -4472,13 +4472,46 @@ struct ActiveWriteJob {
     ctx: ActionCtx,
     retries: u32,
     started: Instant,
+    /// 当前页内并发任务号（`GuardPageFetch::poll` 事件里的 job id）；身份验证弹窗等待/重试间隙为 None。
+    job_id: Option<u64>,
 }
 
-/// 正在由隐藏官方页执行的 IM 网络请求（独占 reply_page_fetch）。
+/// 正在由隐藏官方页执行的 IM 网络请求（与回复/写操作同页并发，不再独占整页）。
 struct ActiveImNet {
     job: feed::ImNetJob,
     started: Instant,
+    job_id: u64,
 }
+
+/// 单页并发任务归属：统一隐藏页每帧返回 (job_id, 结果)，按此表路由回各子系统。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageJobKind {
+    /// 用户回复展开/翻页（InPage 或 PageFetch 阶段）。
+    Reply,
+    /// 评论抽屉内的后台预热预取。
+    BgWarm,
+    Write,
+    Im,
+    Follow,
+}
+
+struct PageJobInfo {
+    kind: PageJobKind,
+    started: Instant,
+}
+
+/// 抽屉内后台预热预取任务（同时最多 1 条，且让位于任何写/IM/关注/用户回复请求）。
+struct BgWarmJob {
+    cid: String,
+    cursor: u64,
+    started: Instant,
+    job_id: u64,
+}
+
+/// 回复拉取并发上限（用户展开 + 备用阶段）：单页内并发而非串行队列，同时给写操作留足页面余量。
+const MAX_CONCURRENT_REPLY_FETCH: usize = 4;
+/// 隐藏页回收后再次创建的静默宽限期：确保旧 WebView2 实例先销毁退出，避免新旧页面长期并存。
+const HIDDEN_PAGE_RETIRE_GRACE_MS: u64 = 700;
 
 struct DeferredFollow {
     uid: String,
@@ -4920,6 +4953,8 @@ struct ReplyTask {
     /// 当前 stage 内已失败的次数（切换 stage 时归零，单向流转 Native -> InPage -> PageFetch，不来回乒乓）。
     stage_tries: u8,
     dup_steps: u8,
+    /// 当前在飞的统一隐藏页 job id（单页并发下每条任务各自持有，可同时多条；Native 阶段/等待中为 None）。
+    job_id: Option<u64>,
 }
 
 /// 楼中楼下一页游标推进：优先使用服务端返回的更大游标；服务端游标未前进或回 0 时按页大小递增偏移，保证严格单调。
@@ -4999,7 +5034,6 @@ struct Shell {
     write_prewarm_not_before: Instant,
     follow_verify_for_write: bool,
     deferred_follows: VecDeque<DeferredFollow>,
-    deferred_reply_page: Option<(String, String, u64, Instant)>,
     msg_rx: Receiver<FeedMsg>,
     videos: Vec<VideoItem>,
     seen: HashSet<String>,
@@ -5334,14 +5368,20 @@ struct Shell {
     reply_http_tx: Sender<FeedCmd>,
     /// 原生回复被 verify 拦截后的短期冷却期（期间直接走预热页内 fetch，省掉 doomed 原生 RTT）。
     reply_native_verify_until: Option<Instant>,
-    /// 评论回复专用隐藏官方页（不与写任务/IM/关注共享 reply_page_fetch，互不抢占或互相阻塞）。
-    reply_pf: Option<crate::weblogin::GuardPageFetch>,
-    reply_pf_pending: Option<(usize, String, String, u64, Instant)>,
-    reply_pf_inflight: Option<(String, u64)>,
-    reply_pf_queue: VecDeque<(usize, String, String, u64)>,
+    /// 评论抽屉关闭时间：关闭后统一隐藏页延迟 RUSTDY_REPLY_PF_IDLE_SECS（默认 60s）销毁，按关闭时刻起算。
+    comments_closed_at: Option<Instant>,
+    /// 上一帧评论抽屉开合状态（帧内检测关闭沿，触发在飞请求清理与 TTL 起算）。
+    prev_comments_open: bool,
+    /// 统一隐藏页当前是否处于评论场景（评论里用过/预热过 → 走抽屉关闭 60s TTL；仅写操作用过 → 走 20s TTL）。
+    hidden_page_comment_mode: bool,
+    /// 统一隐藏页最近一次销毁时间：重开前需过 HIDDEN_PAGE_RETIRE_GRACE_MS 宽限，避免新旧实例并存。
+    hidden_page_retired_at: Option<Instant>,
+    /// 挂起的隐藏页回收请求（验证拦截/连续失败/加载超时/验证取消等），由 poll_hidden_page 在事件分发后统一执行。
+    hidden_page_recycle_request: Option<String>,
     reply_pf_prewarm_due: Option<Instant>,
     reply_pf_prewarm_tried_at: Option<Instant>,
-    reply_pf_bg_warm: Option<(String, u64, Instant)>,
+    /// 抽屉内后台预热预取任务（单飞，且仅在无写/IM/关注/用户回复请求时运行）。
+    reply_bg_warm: Option<BgWarmJob>,
     reply_pf_prefetch_aid: Option<String>,
     reply_pf_prefetch_count: u8,
     reply_pf_prefetch_cids: HashSet<String>,
@@ -5355,11 +5395,15 @@ struct Shell {
     reply_guard_pending: Option<(usize, String, String, u64)>, // (idx, aweme_id, cid, cursor)
     reply_guard_retry_inflight: bool,
     reply_guard_cooldown: Option<Instant>,
-    // 1.0.20: 原生 guard 重试仍被拦截时，用同源持久化 Profile 的隐藏官方页在页面内 fetch 回复（兜底）
+    // 1.0.20: 全局唯一的隐藏官方页槽位（回复预热/回复拉取/写操作/IM/关注全部共用这一只）：
+    // 单页内并发 fetch（每条请求独立 job id/token），写/关注/IM 优先于回复拉取，绝不同时存活两只隐藏页。
     reply_page_fetch: Option<crate::weblogin::GuardPageFetch>,
-    reply_page_pending: Option<(usize, String, String, u64)>, // (idx, aweme_id, cid, cursor)
+    /// 统一隐藏页在飞/排队 job 归属表（job_id -> 用途），用于事件路由与回收时清理。
+    page_jobs: HashMap<u64, PageJobInfo>,
     /// 1.0.63：关注写操作经隐藏官方页 POST（页面 SDK 自动加签 + x-tt-session-dtrait）
     follow_page_pending: Option<(String, String, bool)>, // (author key, uid, on)
+    /// 当前在飞关注请求的页内 job id。
+    follow_job_id: Option<u64>,
     /// 关注命中网关身份验证：Some(开始时间)，此时官方页已移到验证弹窗内等待用户完成
     follow_verify: Option<Instant>,
     /// v1.0.86：本次关注验证由官方 axios 拦截器弹窗 + 自动重放同一请求处理（true），
@@ -9748,9 +9792,9 @@ fn request_feed_more(&mut self, force: bool) {
         self.comments_scroll = 0.0;
         self.comments_scroll_target = 0.0;
         self.replies_rxs.clear();
-        self.reply_pf_queue.clear();
-        self.reply_pf_pending = None;
-        self.reply_pf_bg_warm = None;
+        // 切视频清空评论：把仍在飞的回复拉取任务从统一隐藏页撤销并清理归属，不留半截 pending。
+        self.cancel_reply_page_jobs();
+        self.reply_bg_warm = None;
         self.reply_pf_prefetch_aid = None;
         self.reply_page_cache.clear();
         self.reply_tasks.clear();
@@ -9860,7 +9904,7 @@ fn request_feed_more(&mut self, force: bool) {
 
         // 选择最快可用通道：缓存预热的页内 XHR 已就绪时直接走页内（稳定 ~300ms，免原生 verify 试错）；
         // 页内未就绪且原生未处于验证冷却时走原生快通道（~120ms），失败自动切页内。
-        let pf_warm_ready = self.reply_pf.as_ref().map(|pf| pf.is_ready()).unwrap_or(false);
+        let pf_warm_ready = self.reply_page_fetch.as_ref().map(|pf| pf.is_ready()).unwrap_or(false);
         let stage = if pf_warm_ready && self.reply_profile_ok() {
             ReplyStage::InPage
         } else if !self.reply_native_in_cooldown() {
@@ -9878,6 +9922,7 @@ fn request_feed_more(&mut self, force: bool) {
             started: Instant::now(),
             stage_tries: 0,
             dup_steps: 0,
+            job_id: None,
         });
         if let Some(c) = self.comments.get_mut(pos) {
             c.reply_loading = true;
@@ -9941,37 +9986,36 @@ fn request_feed_more(&mut self, force: bool) {
             ReplyStage::InPage => {
                 // 若后台预热正在拉同一页且未失败：直接挂靠该在飞预热（回包时按 cid 在 reply_tasks 中匹配交付），
                 // 不再重复发第二个请求；看门狗负责超时兜底。
-                let attached_bg = self.reply_pf_bg_warm.as_ref()
-                    .map(|(bcid, bcur, _)| bcid == cid && *bcur == task.cursor)
+                let attached_bg = self.reply_bg_warm.as_ref()
+                    .map(|bg| bg.cid == cid && bg.cursor == task.cursor)
                     .unwrap_or(false);
                 if attached_bg {
-                    crate::logln!("[comments] replies attach in-flight warm cid={} cursor={}", cid, task.cursor);
                     self.ui_dirty = true;
                     return;
                 }
-                self.enqueue_reply_pf(idx, task.aid.clone(), cid.to_string(), task.cursor);
+                match self.submit_page_reply_job(cid, &task.aid, task.cursor, ReplyStage::InPage) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        // 瞬态条件（并发已满/页面回收宽限/登录弹窗）：保持任务等待，下一帧 kick_reply_work 重试，看门狗超时兜底。
+                        return;
+                    }
+                    Err(e) => {
+                        self.on_reply_task_failure(cid, task.cursor, ReplyStage::InPage, e);
+                        return;
+                    }
+                }
             }
             ReplyStage::PageFetch => {
                 if !self.reply_profile_ok() {
                     self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, "profile unavailable".into());
                     return;
                 }
-                let busy_other = self.reply_page_pending.as_ref().map(|(_, _, pc, _)| pc != cid).unwrap_or(false)
-                    || self.follow_page_pending.is_some();
-                if busy_other {
-                    self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, "page busy".into());
-                    return;
-                }
-                let already_ours = self.reply_page_pending.as_ref().map(|(_, _, pc, _)| pc == cid).unwrap_or(false);
-                self.reply_page_pending = Some((idx, task.aid.clone(), cid.to_string(), task.cursor));
-                if !already_ours {
-                    match self.start_reply_page_fetch(&task.aid, cid, task.cursor) {
-                        Ok(()) => {}
-                        Err(e) => {
-                            self.reply_page_pending = None;
-                            self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, e);
-                            return;
-                        }
+                match self.submit_page_reply_job(cid, &task.aid, task.cursor, ReplyStage::PageFetch) {
+                    Ok(true) => {}
+                    Ok(false) => { return; }
+                    Err(e) => {
+                        self.on_reply_task_failure(cid, task.cursor, ReplyStage::PageFetch, e);
+                        return;
                     }
                 }
             }
@@ -9985,6 +10029,7 @@ fn request_feed_more(&mut self, force: bool) {
             t.stage = ReplyStage::InPage;
             t.started = Instant::now();
             t.stage_tries = 0;
+            t.job_id = None;
         } else {
             self.reply_tasks.insert(cid.to_string(), ReplyTask {
                 aid: aid.to_string(),
@@ -9993,6 +10038,7 @@ fn request_feed_more(&mut self, force: bool) {
                 started: Instant::now(),
                 stage_tries: 0,
                 dup_steps: 0,
+                job_id: None,
             });
         }
         self.dispatch_reply_task(cid);
@@ -10054,6 +10100,7 @@ fn request_feed_more(&mut self, force: bool) {
                 t.started = Instant::now();
                 t.stage_tries = 0;
                 t.dup_steps = next_dup;
+                t.job_id = None;
             }
             if let Some(c) = self.comments.get_mut(pos) {
                 c.reply_loading = true;
@@ -10121,15 +10168,12 @@ fn request_feed_more(&mut self, force: bool) {
             }
             ReplyStage::InPage => {
                 if task.stage_tries < 2 && profile_ok {
-                    // 第 2 次页内失败时回收一次 reply_pf（旧实例若有残留 captcha/挂起脚本不再影响后续请求）
+                    // 第 2 次页内失败时回收一次隐藏页（旧实例若有残留 captcha/挂起脚本不再影响后续请求）。
+                    // 回收请求延后到 poll_hidden_page 的事件分发结束后统一执行，避免在事件循环里递归清理其它在飞任务。
                     if task.stage_tries >= 1 {
-                        if let Some(mut old) = self.reply_pf.take() { old.destroy(); }
-                        self.reply_pf_inflight = None;
-                        self.reply_pf_pending = None;
-                        self.reply_pf_bg_warm = None;
-                        self.reply_pf_queue.retain(|(_, _, c, _)| c != cid);
                         self.reply_pf_prewarm_tried_at = None;
-                        crate::logln!("[comments] recycled reply_pf after in-page failure cid={}", cid);
+                        self.request_hidden_page_recycle("reply in-page failed twice");
+                        crate::logln!("[comments] requested hidden page recycle after in-page failure cid={}", cid);
                     }
                     Some((ReplyStage::InPage, task.stage_tries + 1))
                 } else if profile_ok {
@@ -10141,20 +10185,13 @@ fn request_feed_more(&mut self, force: bool) {
             ReplyStage::PageFetch => None,
         };
 
-        // 离开 InPage 阶段时清理该评论残留的 InPage 排队/待派发项（已在飞的 XHR 仍由 reply_pf_inflight 精确归属，不会串包）
-        if stage == ReplyStage::InPage {
-            self.reply_pf_queue.retain(|(_, _, qc, qcur)| !(qc == cid && *qcur == cursor));
-            if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| pc == cid && *cur == cursor).unwrap_or(false) {
-                self.reply_pf_pending = None;
-            }
-        }
-
         match next {
             Some((st, st_tries)) => {
                 if let Some(t) = self.reply_tasks.get_mut(cid) {
                     t.stage = st;
                     t.stage_tries = st_tries;
                     t.started = Instant::now();
+                    t.job_id = None;
                 }
                 self.dispatch_reply_task(cid);
             }
@@ -10181,7 +10218,6 @@ fn request_feed_more(&mut self, force: bool) {
                 self.ui_dirty = true;
             }
         }
-        self.advance_reply_pf_queue();
     }
 
     fn handle_native_reply_result(&mut self, idx: usize, aid: String, cid: String, req_cursor: u64, _was_guard_retry: bool, r: Result<CommentsPage, String>) {
@@ -10232,25 +10268,24 @@ fn request_feed_more(&mut self, force: bool) {
                 ReplyStage::Native => {
                     self.replies_rxs.retain(|(_, _, c, cur, _, _)| !(c == &cid && *cur == task.cursor));
                 }
-                ReplyStage::InPage => {
-                    if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| pc == &cid && *cur == task.cursor).unwrap_or(false) {
-                        self.reply_pf_pending = None;
+                ReplyStage::InPage | ReplyStage::PageFetch => {
+                    if let Some(jid) = task.job_id {
+                        self.cancel_page_job(jid);
                     }
-                    self.reply_pf_queue.retain(|(_, _, pc, _)| pc != &cid);
-                    if self.reply_pf_bg_warm.as_ref().map(|(bc, bcursor, _)| bc == &cid && *bcursor == task.cursor).unwrap_or(false) {
-                        self.reply_pf_bg_warm = None;
+                    // 同页后台预热正拉这一楼时一并取消，避免用户任务超时后预热还占着请求。
+                    if self.reply_bg_warm.as_ref().map(|bg| bg.cid == cid && bg.cursor == task.cursor).unwrap_or(false) {
+                        if let Some(bg) = self.reply_bg_warm.take() {
+                            self.cancel_page_job(bg.job_id);
+                        }
                     }
-                    // 超时说明该隐藏页内请求可能挂起，回收实例让预热重建干净页面
-                    if let Some(mut old) = self.reply_pf.take() { old.destroy(); }
-                    self.reply_pf_inflight = None;
-                    self.reply_pf_prewarm_tried_at = None;
-                }
-                ReplyStage::PageFetch => {
-                    self.reply_page_pending = None;
-                    if self.deferred_reply_page.as_ref().map(|(pa, pc, _, _)| pa == &task.aid && pc == &cid).unwrap_or(false) {
-                        self.deferred_reply_page = None;
+                    // 超时说明页内请求可能挂起：仅当没有其它在飞任务时才回收整页（并发下不掐断其它请求），
+                    // 否则只取消该条 job（已 abort XHR），由失败恢复器换通道重试。
+                    if self.page_jobs.is_empty() {
+                        if task.stage == ReplyStage::InPage {
+                            self.reply_pf_prewarm_tried_at = None;
+                        }
+                        self.request_hidden_page_recycle("reply watchdog timeout");
                     }
-                    if let Some(mut old) = self.reply_page_fetch.take() { old.destroy(); }
                 }
             }
             crate::logln!("[comments] reply watchdog timeout cid={} stage={:?} cursor={} — auto recovering", cid, task.stage, task.cursor);
@@ -10284,87 +10319,257 @@ fn request_feed_more(&mut self, force: bool) {
         }
     }
 
-    fn enqueue_reply_pf(&mut self, idx: usize, aid: String, cid: String, cursor: u64) {
-        if let Some(c) = self.comments.get_mut(idx) {
-            c.reply_loading = true;
-            c.reply_error = None;
-        }
-        if !self.reply_pf_queue.iter().any(|(_, _, qc, qcur)| qc == &cid && *qcur == cursor) {
-            self.reply_pf_queue.push_back((idx, aid, cid, cursor));
-        }
-        // 立即启动（或复用正在加载的）专用回复页加载，让加载时间与排队重叠。
-        self.prewarm_reply_pf();
-    }
-
-    fn advance_reply_pf_queue(&mut self) {
-        while self.reply_pf_pending.is_none() {
-            let Some((_idx, aid, cid, cursor)) = self.reply_pf_queue.pop_front() else { break };
-            let valid = self.comments_for.as_deref() == Some(aid.as_str())
-                && self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor && t.aid == aid).unwrap_or(false);
-            if !valid {
-                continue;
-            }
-            let Some(pos) = self.comments.iter().position(|c| c.cid == cid) else { continue };
-            if !self.comments[pos].expanded || !self.comments[pos].reply_loading {
-                continue;
-            }
-            self.reply_pf_pending = Some((pos, aid, cid, cursor, Instant::now()));
+/// 取消统一隐藏页上的一条在飞/排队 job（同时撤销归属表与页内 XHR）。
+    fn cancel_page_job(&mut self, job_id: u64) {
+        self.page_jobs.remove(&job_id);
+        if let Some(pf) = self.reply_page_fetch.as_mut() {
+            pf.cancel_job(job_id);
         }
     }
 
-    fn prewarm_reply_pf(&mut self) {
-        if self.reply_pf.is_some() || self.login_ui.web.is_some() || self.guard_refresh.is_some() || self.login_ui.modal {
-            return;
+    /// 取消所有回复类页内请求（用户回复 + 后台预热）：切视频清评论等场景保持状态干净。
+    fn cancel_reply_page_jobs(&mut self) {
+        let ids: Vec<u64> = self.page_jobs.iter()
+            .filter(|(_, info)| matches!(info.kind, PageJobKind::Reply | PageJobKind::BgWarm))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in ids {
+            self.cancel_page_job(id);
+        }
+        for t in self.reply_tasks.values_mut() {
+            t.job_id = None;
+        }
+    }
+
+    /// 隐藏页回收后的重开宽限：旧实例必须先销毁退出，禁止新旧两只隐藏页长期并存。
+    fn hidden_page_can_reopen(&self) -> bool {
+        self.hidden_page_retired_at
+            .map(|t| t.elapsed() >= Duration::from_millis(HIDDEN_PAGE_RETIRE_GRACE_MS))
+            .unwrap_or(true)
+    }
+
+    /// 在唯一槽位上打开隐藏页（调用方先确认槽位为空；登录 WebView / guard 刷新 / 弹窗期间不开）。
+    fn open_hidden_page(&mut self) -> Result<(), String> {
+        if self.reply_page_fetch.is_some() {
+            return Ok(());
+        }
+        if !self.hidden_page_can_reopen() {
+            return Err("隐藏页回收中".into());
         }
         let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
         if !profile_dir.exists() {
-            return;
+            return Err("profile unavailable".into());
         }
         let (cw, ch) = self.logical_size();
         let rect = ui::login_web_rect(cw, ch, true);
-        match crate::weblogin::GuardPageFetch::open(self.hwnd, rect, ui::ui_scale(), profile_dir, String::new()) {
-            Ok(mut pf) => {
-                // 仅加载首页并做 320ms 指针热身，不自动发请求（armed=false）。
-                pf.disarm();
-                self.reply_pf = Some(pf);
-                self.reply_pf_prefetch_aid = None;
-                self.reply_pf_bg_warm = None;
-                self.reply_pf_prewarm_due = None;
-                crate::logln!("[reply-pf] dedicated reply page prewarm open");
+        let had_retired = self.hidden_page_retired_at.is_some();
+        match crate::weblogin::GuardPageFetch::open(self.hwnd, rect, ui::ui_scale(), profile_dir) {
+            Ok(pf) => {
+                self.reply_page_fetch = Some(pf);
+                self.hidden_page_retired_at = None;
+                crate::logln!(
+                    "[hidden-page] opened unified hidden official page (after_retire={}, comment_mode={})",
+                    had_retired,
+                    self.hidden_page_comment_mode
+                );
+                Ok(())
             }
             Err(e) => {
-                crate::logln!("[reply-pf] prewarm open failed: {}", e);
+                crate::logln!("[hidden-page] open failed: {}", e.chars().take(140).collect::<String>());
+                Err(e)
             }
         }
     }
 
-    fn fail_reply_pf_pending(&mut self, reason: String) {
-        let pending = self.reply_pf_pending.take();
-        if let Some((_, _, cid, cursor, _)) = &pending {
-            if self.reply_pf_inflight.as_ref().map(|(ic, icur)| ic == cid && icur == cursor).unwrap_or(false) {
-                self.reply_pf_inflight = None;
-            }
-        }
-        if let Some((_, _, cid, cursor, _)) = pending {
-            self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, reason);
-        }
-        self.advance_reply_pf_queue();
-    }
-
-    fn apply_cached_replies_page(&mut self, cid: &str, page: CommentsPage) {
-        if let Some(pos) = self.comments.iter().position(|c| c.cid == cid) {
-            if let Some(c) = self.comments.get_mut(pos) {
-                c.reply_loading = false;
-                c.expanded = true;
-            }
-            self.apply_replies_page(pos, page, false);
-            self.ui_dirty = true;
+    /// 请求回收唯一隐藏页（延后到 poll_hidden_page 事件分发结束后执行，避免事件循环内递归清理）。
+    fn request_hidden_page_recycle(&mut self, reason: &str) {
+        if self.reply_page_fetch.is_some() && self.hidden_page_recycle_request.is_none() {
+            self.hidden_page_recycle_request = Some(reason.to_string());
         }
     }
 
+    /// 回收唯一隐藏页：先 take 槽位并同步 destroy（drop WebView2 + DestroyWindow），记录退役时间开启重开宽限；
+    /// 再把该页上的所有在飞 job 明确清理/退回各子系统，绝不留半截 pending/queue。
+    fn recycle_hidden_page(&mut self, reason: &str) {
+        let mut old = self.reply_page_fetch.take();
+        let jobs = std::mem::take(&mut self.page_jobs);
+        if let Some(pf) = old.as_mut() {
+            pf.destroy();
+        }
+        drop(old);
+        self.hidden_page_retired_at = Some(Instant::now());
+        self.hidden_page_comment_mode = false;
+        self.comments_closed_at = None;
+        self.reply_pf_prewarm_due = None;
+        crate::logln!(
+            "[hidden-page] recycled ({}) inflight_discarded={} → retire grace {}ms before reopen",
+            reason,
+            jobs.len(),
+            HIDDEN_PAGE_RETIRE_GRACE_MS
+        );
+        for (job_id, info) in jobs {
+            self.on_page_job_lost(job_id, info, reason);
+        }
+    }
+
+    /// 隐藏页被回收/销毁时，把该页上丢失的在飞 job 归属清理干净（幂等，可被多次调用）。
+    fn on_page_job_lost(&mut self, job_id: u64, info: PageJobInfo, reason: &str) {
+        match info.kind {
+            PageJobKind::Reply => {
+                if let Some(t) = self.reply_tasks.values_mut().find(|t| t.job_id == Some(job_id)) {
+                    t.job_id = None; // 保持任务等待：宽限结束后的 kick_reply_work 重新提交，不消耗 stage_tries
+                }
+            }
+            PageJobKind::BgWarm => {
+                if self.reply_bg_warm.as_ref().map(|b| b.job_id == job_id).unwrap_or(false) {
+                    self.reply_bg_warm = None;
+                }
+            }
+            PageJobKind::Write => self.on_page_write_lost(job_id, reason),
+            PageJobKind::Im => self.on_page_im_lost(job_id, reason),
+            PageJobKind::Follow => self.on_page_follow_lost(job_id, reason),
+        }
+    }
+
+    /// 抽屉内预热调度：静止 1.2s 后安排预热（与原 reply_pf 预热时机一致）。
+    fn tick_reply_prewarm(&mut self) {
+        if !self.comments_open {
+            self.reply_pf_prewarm_due = None;
+            return;
+        }
+        let has_expandable_replies = self.comments.iter().any(|c| c.reply_total > 0 || !c.replies.is_empty() || c.expanded);
+        let settled_idle = self.comments_open
+            && !self.comment_anim.is_active()
+            && has_expandable_replies
+            && self.last_activity.elapsed() >= Duration::from_millis(1200);
+        if settled_idle && self.reply_page_fetch.is_none() && self.reply_pf_prewarm_due.is_none() {
+            let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
+            if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
+                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(120));
+            }
+        }
+        if let Some(due) = self.reply_pf_prewarm_due {
+            if Instant::now() >= due {
+                self.reply_pf_prewarm_due = None;
+                if settled_idle && self.reply_page_fetch.is_none() {
+                    self.reply_pf_prewarm_tried_at = Some(Instant::now());
+                    if self.login_ui.web.is_none() && self.guard_refresh.is_none() && !self.login_ui.modal && self.follow_verify.is_none() {
+                        match self.open_hidden_page() {
+                            Ok(()) => {
+                                self.hidden_page_comment_mode = true;
+                                self.reply_pf_prefetch_aid = None;
+                                self.reply_bg_warm = None;
+                                crate::logln!("[hidden-page] prewarmed unified hidden page for comments");
+                            }
+                            Err(e) => {
+                                crate::logln!("[hidden-page] prewarm open deferred/failed: {}", e.chars().take(120).collect::<String>());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// 在统一隐藏页提交一条回复拉取。返回 Ok(true)=已提交、Ok(false)=瞬态条件等待下一帧、Err=硬失败。
+    fn submit_page_reply_job(&mut self, cid: &str, aid: &str, cursor: u64, stage: ReplyStage) -> Result<bool, String> {
+        if self.comments_for.as_deref() != Some(aid) {
+            return Ok(false);
+        }
+        if self.hidden_page_recycle_request.is_some() {
+            // 本帧稍后会回收整页：不在即将销毁的旧页上提交注定丢失的 job，等宽限结束后统一重发。
+            return Ok(false);
+        }
+        let inflight_replies = self.page_jobs.values().filter(|j| j.kind == PageJobKind::Reply).count();
+        if inflight_replies >= MAX_CONCURRENT_REPLY_FETCH || self.follow_verify.is_some() {
+            return Ok(false);
+        }
+        if self.reply_page_fetch.is_none() {
+            if self.login_ui.web.is_some() || self.login_ui.modal || self.guard_refresh.is_some() || !self.hidden_page_can_reopen() {
+                return Ok(false);
+            }
+            if !crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
+                return Err("profile unavailable".into());
+            }
+            if let Err(e) = self.open_hidden_page() {
+                crate::logln!("[hidden-page] reply page open deferred: {}", e.chars().take(120).collect::<String>());
+                return Ok(false);
+            }
+        }
+        self.hidden_page_comment_mode = true;
+        let url = feed::reply_page_url(aid, cid, cursor, 20);
+        let res = match self.reply_page_fetch.as_mut() {
+            Some(pf) => pf.begin_reply_fetch(url),
+            None => Err("reply page closed".into()),
+        };
+        match res {
+            Ok(job_id) => {
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Reply, started: Instant::now() });
+                let matched = if let Some(t) = self.reply_tasks.get_mut(cid) {
+                    if t.cursor == cursor && t.stage == stage {
+                        t.job_id = Some(job_id);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if !matched {
+                    // 任务在提交瞬间被取消/切阶段：立刻撤销该 job，避免孤儿请求
+                    self.cancel_page_job(job_id);
+                    return Ok(false);
+                }
+                crate::logln!(
+                    "[hidden-page] reply submit job={} cid={} cursor={} stage={:?} (page jobs={})",
+                    job_id, cid, cursor, stage, self.page_jobs.len()
+                );
+                Ok(true)
+            }
+            Err(e) if e == "reply page closed" || e == "reply page load failed" => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// 每帧派发无在飞 job 的回复任务（并发上限内），随后在无更高优先级工作时做后台预热预取。
+    fn kick_reply_work(&mut self) {
+        if self.follow_verify.is_some() {
+            return;
+        }
+        let mut waiting: Vec<String> = self.reply_tasks.iter()
+            .filter(|(_, t)| matches!(t.stage, ReplyStage::InPage | ReplyStage::PageFetch) && t.job_id.is_none())
+            .map(|(cid, _)| cid.clone())
+            .collect();
+        waiting.sort();
+        for cid in waiting {
+            let Some(task) = self.reply_tasks.get(&cid).cloned() else { continue };
+            if task.stage == ReplyStage::InPage {
+                if let Some(bg) = self.reply_bg_warm.as_ref() {
+                    if bg.cid == cid && bg.cursor == task.cursor {
+                        continue; // 挂靠该在飞预热，回包时按 cid 交付
+                    }
+                }
+            }
+            self.dispatch_reply_task(&cid);
+        }
+        self.kick_reply_bg_warm();
+    }
+
+    /// 抽屉内后台预热预取：仅在没有用户回复任务/写/IM/关注工作时运行，单飞且低优先级。
     fn kick_reply_bg_warm(&mut self) {
         const MAX_WARM_PREFETCH: u8 = 8;
-        if !self.comments_open || self.comment_anim.is_active() || self.reply_pf_bg_warm.is_some() || self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty() {
+        if !self.comments_open || self.comment_anim.is_active() || self.follow_verify.is_some() || self.reply_bg_warm.is_some() {
+            return;
+        }
+        // 任何用户回复任务（等待或已提交）都优先于后台预取
+        if self.reply_tasks.values().any(|t| matches!(t.stage, ReplyStage::InPage | ReplyStage::PageFetch)) {
+            return;
+        }
+        // 写操作/IM/关注优先级高于回复展开拉取：它们排队或在飞时后台预取让位
+        if self.active_write_job.is_some() || !self.write_sched.is_empty()
+            || self.active_im_net.is_some() || !self.im_net_queue.is_empty()
+            || self.follow_page_pending.is_some()
+        {
             return;
         }
         let Some(aid) = self.comments_for.clone() else { return };
@@ -10376,10 +10581,11 @@ fn request_feed_more(&mut self, force: bool) {
         if self.reply_pf_prefetch_count >= MAX_WARM_PREFETCH {
             return;
         }
-        if self.reply_pf.as_ref().map(|pf| !pf.is_ready() || !pf.is_idle()).unwrap_or(true) {
+        let pf_ready = self.reply_page_fetch.as_ref().map(|pf| pf.is_ready()).unwrap_or(false);
+        if !pf_ready {
             return;
         }
-        // 选前几条「收起且回复未全部预览」的评论串行预取（仅页空闲、无用户请求时触发，绝不抢占用户点击）。
+        // 选前几条「收起且回复未全部预览」的评论逐条预取（仅页空闲、无用户请求时触发，绝不抢占用户点击）。
         let pick = self.comments.iter().find(|c| {
             !c.expanded
                 && c.reply_total > c.replies.len() as u64
@@ -10396,73 +10602,37 @@ fn request_feed_more(&mut self, force: bool) {
         self.reply_pf_prefetch_cids.insert(cid.clone());
         self.reply_pf_prefetch_count += 1;
         let url = feed::reply_page_url(&aid, &cid, cursor, 20);
-        if let Some(pf) = self.reply_pf.as_mut() {
-            match pf.begin_reply_fetch(url) {
-                Ok(()) => {
-                    self.reply_pf_bg_warm = Some((cid.clone(), cursor, Instant::now()));
-                    crate::logln!("[reply-pf] warm prefetch started #{} cid={} cursor={}", self.reply_pf_prefetch_count, cid, cursor);
-                }
-                Err(e) => {
-                    crate::logln!("[reply-pf] warm prefetch begin failed: {}", e);
-                }
+        let begun = match self.reply_page_fetch.as_mut() {
+            Some(pf) => pf.begin_reply_fetch(url),
+            None => Err("官方隐藏页未创建".into()),
+        };
+        match begun {
+            Ok(job_id) => {
+                self.hidden_page_comment_mode = true;
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::BgWarm, started: Instant::now() });
+                self.reply_bg_warm = Some(BgWarmJob { cid: cid.clone(), cursor, started: Instant::now(), job_id });
+                crate::logln!("[hidden-page] warm prefetch started #{} cid={} cursor={} job={}", self.reply_pf_prefetch_count, cid, cursor, job_id);
+            }
+            Err(e) => {
+                crate::logln!("[hidden-page] warm prefetch begin failed: {}", e);
             }
         }
     }
 
-    fn poll_comment_reply_pf(&mut self) {
-        // 收起抽屉时取消尚未触发的预热，避免面板收起后还去创建隐藏的 reply WebView。
-        if !self.comments_open {
-            self.reply_pf_prewarm_due = None;
-        }
-        // 创建隐藏 WebView2 预热页在主线程上可能阻塞数百毫秒：必须等抽屉展开动画完全落地、
-        // 评论里确实有可展开的回复、且用户停手约 1.2s 后再做，避免和滑入动效抢主线程。
-        let has_expandable_replies = self.comments.iter().any(|c| c.reply_total > 0 || !c.replies.is_empty() || c.expanded);
-        let settled_idle = self.comments_open
-            && !self.comment_anim.is_active()
-            && has_expandable_replies
-            && self.last_activity.elapsed() >= Duration::from_millis(1200);
-        if settled_idle && self.reply_pf.is_none() && self.reply_pf_prewarm_due.is_none() {
-            let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
-            if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
-                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(120));
-            }
-        }
-        if let Some(due) = self.reply_pf_prewarm_due {
-            if Instant::now() >= due {
-                self.reply_pf_prewarm_due = None;
-                if settled_idle {
-                    self.reply_pf_prewarm_tried_at = Some(Instant::now());
-                    self.prewarm_reply_pf();
-                }
-            }
-        }
-
-        self.advance_reply_pf_queue();
-
-        if self.reply_pf.is_none() {
-            let need_open = self.reply_pf_pending.is_some() || !self.reply_pf_queue.is_empty();
-            if need_open && self.login_ui.web.is_none() && self.guard_refresh.is_none() {
-                let due = self.reply_pf_prewarm_retry_at.map(|t| Instant::now() >= t).unwrap_or(true);
-                if due {
-                    self.prewarm_reply_pf();
-                    self.reply_pf_prewarm_retry_at = Some(Instant::now() + Duration::from_millis(700));
-                }
-            }
-            return;
-        }
-        self.reply_pf_prewarm_retry_at = None;
-
-        if let Some(pf) = self.reply_pf.as_mut() {
-            pf.set_idle_suspended(false);
-        }
-
-        // 每帧统一 poll 一次：既驱动页面加载/鼠标热身、排空 events_rx，也读取在飞 fetch 结果。
-        let status = match self.reply_pf.as_mut() {
-            Some(pf) => pf.poll(),
-            None => return,
-        };
+    /// 回复类页内事件（用户任务 InPage/PageFetch）：按 job_id 精确归属，绝无串包；结果只交付仍匹配的任务。
+    fn on_page_reply_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
         use crate::weblogin::PageFetchPoll;
-        match status {
+        let owner = self.reply_tasks.iter()
+            .find(|(_, t)| t.job_id == Some(job_id))
+            .map(|(cid, t)| (cid.clone(), t.cursor, t.stage));
+        let Some((cid, cursor, stage)) = owner else {
+            crate::logln!("[hidden-page] reply result for cancelled/unknown job={} dropped", job_id);
+            return;
+        };
+        if let Some(t) = self.reply_tasks.get_mut(&cid) {
+            t.job_id = None;
+        }
+        match res {
             PageFetchPoll::Done(text) => {
                 let now_ts = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -10480,131 +10650,127 @@ fn request_feed_more(&mut self, force: bool) {
                     }
                     Err(_) => None,
                 };
-                // 以 reply_pf_inflight 为该响应唯一归属（防止收起/重试中途变更 pending 后串包到其它评论）
-                let done_owner = self.reply_pf_inflight.take();
-                if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| Some((pc.clone(), *cur)) == done_owner).unwrap_or(false) {
-                    self.reply_pf_pending = None;
-                }
-                if let Some((cid, cursor)) = done_owner {
-                    match parsed_ok {
-                        Some(page) => {
-                            if self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor).unwrap_or(false) {
-                                self.on_reply_task_ok(&cid, cursor, page, ReplyStage::InPage);
-                            } else {
-                                // 用户已收起/切阶段：只暖缓存，不打扰当前 UI
-                                self.reply_page_cache.insert((cid, cursor), (Instant::now(), page));
-                            }
-                        }
-                        None => {
-                            let attached = self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor).unwrap_or(false);
-                            if attached {
-                                let msg = match serde_json::from_str::<serde_json::Value>(&text) {
-                                    Ok(v) => format!("reply-pf status_code={} body={}", v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(-1), text.chars().take(120).collect::<String>()),
-                                    Err(e) => format!("reply-pf bad JSON: {}", e),
-                                };
-                                self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, msg);
-                            }
+                self.reply_guard_cooldown = None;
+                let matching = self.reply_tasks.get(&cid)
+                    .map(|t| t.stage == stage && t.cursor == cursor)
+                    .unwrap_or(false);
+                match parsed_ok {
+                    Some(page) => {
+                        if matching {
+                            self.on_reply_task_ok(&cid, cursor, page, stage);
+                        } else {
+                            // 任务已切阶段/取消：只暖缓存，不打扰当前 UI
+                            self.reply_page_cache.insert((cid, cursor), (Instant::now(), page));
                         }
                     }
-                } else if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
-                    // 后台预热页内 XHR（done_owner 为空说明非前台排队页发起）：成功暖缓存，有用户挂靠则同步交付
-                    let attached = self.reply_tasks.get(&cid).map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor).unwrap_or(false);
-                    match parsed_ok {
-                        Some(page) => {
-                            if attached {
-                                self.on_reply_task_ok(&cid, cursor, page, ReplyStage::InPage);
-                            } else {
-                                self.reply_page_cache.insert((cid, cursor), (Instant::now(), page));
-                            }
+                    None => {
+                        if matching {
+                            let msg = match serde_json::from_str::<serde_json::Value>(&text) {
+                                Ok(v) => format!("reply-pf status_code={} body={}", v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(-1), text.chars().take(120).collect::<String>()),
+                                Err(e) => format!("reply-pf bad JSON: {}", e),
+                            };
+                            self.on_reply_task_failure(&cid, cursor, stage, msg);
                         }
-                        None if attached => {
-                            self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, "warm prefetch rejected".into());
-                        }
-                        None => {}
                     }
                 }
             }
             PageFetchPoll::Failed(err) => {
-                let failed_owner = self.reply_pf_inflight.take();
-                if self.reply_pf_pending.as_ref().map(|(_, _, pc, cur, _)| Some((pc.clone(), *cur)) == failed_owner).unwrap_or(false) {
-                    self.reply_pf_pending = None;
+                let matching = self.reply_tasks.get(&cid)
+                    .map(|t| t.stage == stage && t.cursor == cursor)
+                    .unwrap_or(false);
+                if matching {
+                    self.on_reply_task_failure(&cid, cursor, stage, err.clone());
                 }
-                if let Some((cid, cursor)) = failed_owner {
-                    self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, err.clone());
-                }
-                if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
-                    let attached = self.reply_tasks.get(&cid)
-                        .map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor)
-                        .unwrap_or(false);
-                    if attached {
-                        self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, err);
-                    }
+                if Self::is_page_verify_err(&err) {
+                    self.request_hidden_page_recycle("reply fetch verification blocked");
                 }
             }
             PageFetchPoll::Passport(d) => {
-                let pass_owner = self.reply_pf_inflight.take();
-                self.reply_pf_pending = None;
-                if let Some(mut old) = self.reply_pf.take() {
-                    old.destroy();
+                let matching = self.reply_tasks.get(&cid)
+                    .map(|t| t.stage == stage && t.cursor == cursor)
+                    .unwrap_or(false);
+                if matching {
+                    self.on_reply_task_failure(&cid, cursor, stage, format!("reply-pf passport verify: {}", d.chars().take(60).collect::<String>()));
                 }
-                self.reply_pf_prefetch_aid = None;
-                if let Some((cid, cursor)) = pass_owner {
-                    self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, format!("reply-pf passport verify: {}", d.chars().take(60).collect::<String>()));
-                }
-                if let Some((cid, cursor, _)) = self.reply_pf_bg_warm.take() {
-                    let attached = self.reply_tasks.get(&cid)
-                        .map(|t| t.stage == ReplyStage::InPage && t.cursor == cursor)
-                        .unwrap_or(false);
-                    if attached {
-                        self.on_reply_task_failure(&cid, cursor, ReplyStage::InPage, "reply-pf passport verify".into());
+                self.request_hidden_page_recycle("reply fetch passport decision");
+            }
+            PageFetchPoll::Binary { .. } | PageFetchPoll::VerifyShown | PageFetchPoll::Pending => {}
+        }
+    }
+
+    /// 隐藏页 fetch 失败是否属于验证/风控拦截（验证码弹窗、安全验证拒绝）：
+    /// 这类失败说明整页会话已被验证拦截，调用方应回收整页、宽限后重建干净实例。
+    fn is_page_verify_err(err: &str) -> bool {
+        let lower = err.to_ascii_lowercase();
+        lower.contains("verification") || lower.contains("captcha") || err.contains("验证") || err.contains("风控")
+    }
+
+    /// 后台预热预取回包：成功暖缓存；若有用户任务挂靠同一 (cid,cursor) 则同步交付给该任务。
+    fn on_page_bg_warm_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
+        use crate::weblogin::PageFetchPoll;
+        let Some(bg) = self.reply_bg_warm.take() else {
+            crate::logln!("[hidden-page] bg warm result for unknown job={} dropped", job_id);
+            return;
+        };
+        if bg.job_id != job_id {
+            self.reply_bg_warm = Some(bg);
+            crate::logln!("[hidden-page] bg warm result job={} mismatch dropped", job_id);
+            return;
+        }
+        let attached = self.reply_tasks.get(&bg.cid)
+            .map(|t| t.stage == ReplyStage::InPage && t.cursor == bg.cursor)
+            .unwrap_or(false);
+        match res {
+            PageFetchPoll::Done(text) => {
+                let now_ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                let parsed_ok: Option<CommentsPage> = match serde_json::from_str::<serde_json::Value>(&text) {
+                    Ok(v) => {
+                        let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+                        if code == 0 {
+                            let (comments, total, next_cursor, has_more) = feed::parse_comment_page(&v, now_ts, false);
+                            Some(CommentsPage { comments, total, cursor: next_cursor, has_more })
+                        } else {
+                            None
+                        }
                     }
+                    Err(_) => None,
+                };
+                match parsed_ok {
+                    Some(page) => {
+                        if attached {
+                            self.on_reply_task_ok(&bg.cid, bg.cursor, page, ReplyStage::InPage);
+                        } else {
+                            self.reply_page_cache.insert((bg.cid, bg.cursor), (Instant::now(), page));
+                        }
+                    }
+                    None if attached => {
+                        let msg = match serde_json::from_str::<serde_json::Value>(&text) {
+                            Ok(v) => format!("reply-pf status_code={} body={}", v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(-1), text.chars().take(120).collect::<String>()),
+                            Err(e) => format!("reply-pf bad JSON: {}", e),
+                        };
+                        self.on_reply_task_failure(&bg.cid, bg.cursor, ReplyStage::InPage, msg);
+                    }
+                    None => {}
                 }
+            }
+            PageFetchPoll::Failed(err) => {
+                if attached {
+                    self.on_reply_task_failure(&bg.cid, bg.cursor, ReplyStage::InPage, err.clone());
+                }
+                if Self::is_page_verify_err(&err) {
+                    self.request_hidden_page_recycle("bg warm verification blocked");
+                }
+            }
+            PageFetchPoll::Passport(_) => {
+                if attached {
+                    self.on_reply_task_failure(&bg.cid, bg.cursor, ReplyStage::InPage, "reply-pf passport verify".into());
+                }
+                self.request_hidden_page_recycle("bg warm passport decision");
             }
             PageFetchPoll::VerifyShown | PageFetchPoll::Binary { .. } | PageFetchPoll::Pending => {}
-        }
-        self.advance_reply_pf_queue();
-
-        let pf_ready_idle = self.reply_pf.as_ref().map(|pf| pf.is_ready() && pf.is_idle()).unwrap_or(false);
-        if !pf_ready_idle {
-            // 页面仍在加载/热身，或后台预取仍在飞：pending 在队列里等待（不重叠发第二个 begin_fetch）。
-            return;
-        }
-
-        // 当前页 ready 且空闲：
-        self.advance_reply_pf_queue();
-        if self.reply_pf_pending.is_some() {
-            if let Some((_, aid, cid, cursor, _)) = self.reply_pf_pending.clone() {
-                let url = feed::reply_page_url(&aid, &cid, cursor, 20);
-                let begun = self.reply_pf.as_mut().map(|pf| pf.begin_reply_fetch(url));
-                match begun {
-                    Some(Ok(())) => {
-                        self.reply_pf_inflight = Some((cid.clone(), cursor));
-                        crate::logln!("[reply-pf] in-page reply fetch started cid={} cursor={}", cid, cursor);
-                    }
-                    _ => {
-                        self.fail_reply_pf_pending("回复请求启动失败".into());
-                        self.advance_reply_pf_queue();
-                    }
-                }
-            }
-            return;
-        }
-
-        // 没有用户排队请求：做每视频一次的预热真实回复页预取；或按空闲 TTL 回收热页。
-        self.kick_reply_bg_warm();
-        if self.reply_pf_bg_warm.is_some() {
-            return;
-        }
-        let idle_secs = std::env::var("RUSTDY_REPLY_PF_IDLE_SECS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|s| *s >= 5)
-            .unwrap_or(600);
-        if self.reply_pf.as_ref().map(|pf| pf.idle_for() >= Duration::from_secs(idle_secs)).unwrap_or(false) {
-            if let Some(mut old) = self.reply_pf.take() {
-                old.destroy();
-            }
-            crate::logln!("[reply-pf] dedicated reply page closed after {}s idle", idle_secs);
         }
     }
 
@@ -10678,24 +10844,20 @@ fn request_feed_more(&mut self, force: bool) {
                     c.reply_error = None;
                 }
             }
-            self.reply_tasks.remove(&cid);
+            if let Some(old_task) = self.reply_tasks.remove(&cid) {
+                if let Some(jid) = old_task.job_id {
+                    // 收起该楼：明确撤销其在飞/等待中的页内请求并清空归属，不留半截 pending/queue。
+                    self.cancel_page_job(jid);
+                }
+            }
             self.replies_rxs.retain(|(_, _, c, _, _, _)| c != &cid);
-            self.reply_pf_queue.retain(|(_, _, c, _)| c != &cid);
-            if self.reply_pf_pending.as_ref().map(|(_, _, pc, _, _)| pc == &cid).unwrap_or(false) {
-                self.reply_pf_pending = None;
+            if self.reply_bg_warm.as_ref().map(|bg| bg.cid == cid).unwrap_or(false) {
+                if let Some(bg) = self.reply_bg_warm.take() {
+                    self.cancel_page_job(bg.job_id);
+                }
             }
             if self.reply_guard_pending.as_ref().map(|(_, _, pc, _)| pc == &cid).unwrap_or(false) {
                 self.reply_guard_pending = None;
-            }
-            if self.deferred_reply_page.as_ref().map(|(_, pc, _, _)| pc == &cid).unwrap_or(false) {
-                self.deferred_reply_page = None;
-            }
-            if self.reply_page_pending.as_ref().map(|(_, _, pc, _)| pc == &cid).unwrap_or(false) {
-                self.reply_page_pending = None;
-                // 备用隐藏页若正在拉该楼，销毁重建以保证状态干净可回收
-                if let Some(mut old) = self.reply_page_fetch.take() {
-                    old.destroy();
-                }
             }
             self.ui_dirty = true;
             crate::logln!("[comments] reply collapse immediate cid={}", cid);
@@ -12743,10 +12905,9 @@ fn request_feed_more(&mut self, force: bool) {
         if let Some(mut gr) = self.guard_refresh.take() {
             gr.destroy();
         }
-        if let Some(mut pf) = self.reply_page_fetch.take() {
-            pf.destroy();
+        if self.reply_page_fetch.is_some() {
+            self.recycle_hidden_page("login page opened");
         }
-        self.reply_page_pending = None;
         self.login_ui.reset_qr();
         self.login_ui.guard_pending_cookies = None;
         self.login_ui.guard_started_at = None;
@@ -12821,11 +12982,10 @@ fn request_feed_more(&mut self, force: bool) {
         if let Some(mut gr) = self.guard_refresh.take() {
             gr.destroy();
         }
-        if let Some(mut pf) = self.reply_page_fetch.take() {
-            pf.destroy();
+        if self.reply_page_fetch.is_some() {
+            self.recycle_hidden_page("logout");
         }
         self.reply_guard_pending = None;
-        self.reply_page_pending = None;
         self.follow_verify = None;
         self.follow_verify_official = false;
         self.follow_cookie_sync_deadline = None;
@@ -13537,6 +13697,10 @@ fn request_feed_more(&mut self, force: bool) {
         if self.login_ui.web.is_some() {
             return Err("login WebView2 is open".into());
         }
+        // 全局单一隐藏页约定：guard 刷新独占隐藏页，先回收统一隐藏页，避免新旧两个隐藏页并存。
+        if self.reply_page_fetch.is_some() {
+            self.recycle_hidden_page("guard refresh needs exclusive hidden page");
+        }
         let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
         if !profile_dir.exists() {
             return Err("no persistent login profile (需要重新扫码登录一次)".into());
@@ -13556,65 +13720,15 @@ fn request_feed_more(&mut self, force: bool) {
         Ok(())
     }
 
-    /// 兜底：同源持久化 Profile 的隐藏官方页内 fetch 回复接口（页面安全 SDK 自行加签/通过校验）。
-    fn start_reply_page_fetch(&mut self, aid: &str, cid: &str, cursor: u64) -> Result<(), String> {
-        if self.active_write_job.is_some() || !self.write_sched.is_empty() {
-            // 写任务正在使用或即将使用隐藏官方页：回复页请求短暂排队等待页面空闲，不再直接失败并冷却 30s。
-            self.deferred_reply_page = Some((aid.to_string(), cid.to_string(), cursor, Instant::now()));
-            crate::logln!("[reply-page] deferred behind write queue (pending={})", self.write_sched.pending_count());
-            return Ok(());
+    /// 在统一隐藏页提交关注/取关请求（复用或打开唯一隐藏页；不要求页面空闲，可与回复/写并发）。
+    fn submit_page_follow_job(&mut self, uid: &str, on: bool) -> Result<u64, String> {
+        if self.reply_page_fetch.is_none() {
+            self.open_hidden_page()?;
         }
-        self.start_reply_page_fetch_now(aid, cid, cursor)
-    }
-
-    fn start_reply_page_fetch_now(&mut self, aid: &str, cid: &str, cursor: u64) -> Result<(), String> {
-        if self.login_ui.web.is_some() {
-            return Err("login WebView2 is open".into());
-        }
-        if self.guard_refresh.is_some() {
-            return Err("another guard refresh is running".into());
-        }
-        if self.reply_page_pending.is_some() {
-            // 调用方会先写好 pending 再进入本函数；仅在确实已有另一个进行中的 fetch 时才拒绝。
-            if let Some(pf) = self.reply_page_fetch.as_ref() {
-                if !pf.is_ready() {
-                    return Err("another reply page fetch is running".into());
-                }
-            }
-        }
-        if self.follow_page_pending.is_some() {
-            return Err("follow page request is running".into());
-        }
-        let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
-        if !profile_dir.exists() {
-            return Err("no persistent login profile (需要重新扫码登录一次)".into());
-        }
-        let url = feed::reply_page_url(aid, cid, cursor, 20);
-        if let Some(pf) = self.reply_page_fetch.as_mut() {
-            if pf.is_ready() && pf.is_idle() {
-                pf.begin_reply_fetch(url)?;
-                crate::logln!("[reply-page] reusing warm official page for reply cursor={}", cursor);
-                return Ok(());
-            }
-            if !pf.is_idle() {
-                return Err("官方隐藏页正在处理其它请求".into());
-            }
-            // 非就绪的旧实例（理论上不会走到）：销毁后重建，避免状态残留。
-            let mut old = self.reply_page_fetch.take().unwrap();
-            old.destroy();
-        }
-        let (cw, ch) = self.logical_size();
-        let rect = ui::login_web_rect(cw, ch, true);
-        let pf = crate::weblogin::GuardPageFetch::open(
-            self.hwnd,
-            rect,
-            ui::ui_scale(),
-            profile_dir,
-            url,
-        )?;
-        self.reply_page_fetch = Some(pf);
-        crate::logln!("[reply-page] started hidden official page fetch for reply cursor={}", cursor);
-        Ok(())
+        let pf = self.reply_page_fetch.as_mut().ok_or_else(|| "官方隐藏页未创建".to_string())?;
+        let job_id = pf.begin_follow(uid, on)?;
+        self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Follow, started: Instant::now() });
+        Ok(job_id)
     }
 
     fn apply_replies_page(&mut self, idx: usize, page: CommentsPage, was_guard_retry: bool) {
@@ -13660,188 +13774,225 @@ fn request_feed_more(&mut self, force: bool) {
         self.ui_dirty = true;
     }
 
-    fn fail_reply_page(&mut self, reason: String) {
-        self.deferred_reply_page = None;
-        let pending = self.reply_page_pending.take();
-        if let Some((_, _, cid, cursor)) = &pending {
-            if self.reply_tasks.contains_key(cid) {
-                self.on_reply_task_failure(cid, *cursor, ReplyStage::PageFetch, reason);
-                return;
+/// 统一隐藏页每帧驱动（替代原 poll_comment_reply_pf + poll_reply_page_fetch + 各子系统各自 pf.poll）：
+    /// 1) 检测评论抽屉开合沿；2) 驱动回复预热；3) 统一 poll 一次并把 (job_id, 结果) 路由回各子系统；
+    /// 4) 处理验证弹窗轮询；5) 执行挂起的回收；6) 派发写/IM/关注/回复等待队列；7) 空闲 TTL 销毁。
+    fn poll_hidden_page(&mut self) {
+        // 评论抽屉关闭沿：起算 TTL 销毁计时并取消抽屉专属后台预热（在飞用户回复等其自然完成）。
+        if self.prev_comments_open && !self.comments_open {
+            self.on_comment_drawer_closed();
+        }
+        if self.comments_open {
+            self.comments_closed_at = None;
+            if self.reply_page_fetch.is_some() {
+                self.hidden_page_comment_mode = true;
             }
         }
-        if let Some((idx, aid, cid, _)) = pending {
-            if self.comments_for.as_deref() == Some(aid.as_str()) {
-                let guard_file_missing = !crate::guard::guard_path(&self.opts.state_dir).exists();
-                let mut has_preview = false;
-                if let Some(c) = self.comments.get_mut(idx) {
-                    if c.cid == cid {
-                        c.reply_loading = false;
-                        c.reply_error = Some(format!("{}: {}", crate::guard::ERR_REPLY_VERIFY, reason));
-                        if c.replies.is_empty() {
-                            c.expanded = false;
-                        }
-                        has_preview = !c.replies.is_empty();
-                    }
+        self.prev_comments_open = self.comments_open;
+
+        // 1) 预热调度（原 poll_comment_reply_pf 的静止预热时机：抽屉展开动画落地 + 停手 1.2s）
+        self.tick_reply_prewarm();
+
+        // 2) 统一 poll 唯一隐藏页：一次取回本帧所有完成事件，按 job_id 精确分发
+        if self.reply_page_fetch.is_some() {
+            let suspend = self.reply_page_fetch.as_ref()
+                .map(|pf| pf.is_ready() && pf.is_idle() && self.follow_verify.is_none())
+                .unwrap_or(false);
+            let (events, fatal) = match self.reply_page_fetch.as_mut() {
+                Some(pf) => {
+                    pf.set_idle_suspended(suspend);
+                    let ev = pf.poll();
+                    let fatal = pf.take_fatal_error();
+                    (ev, fatal)
                 }
-                self.toast = Some((
-                    if guard_file_missing {
-                        "回复签名已失效，请退出后重新扫码登录一次"
-                    } else if has_preview {
-                        "回复接口需要验证，仅展示预览回复"
-                    } else {
-                        "展开回复需要完成抖音验证，请稍后重试"
-                    }
-                    .into(),
-                    Instant::now(),
-                ));
-                self.ui_dirty = true;
+                None => (Vec::new(), None),
+            };
+            if let Some(reason) = fatal {
+                // 页级错误（如 12s 加载超时）：整页回收，事件对应的归属由 on_page_job_lost 统一清理/重排。
+                self.recycle_hidden_page(&reason);
+            } else {
+                for (job_id, res) in events {
+                    self.handle_page_event(job_id, res);
+                }
             }
+        }
+
+        // 3) 验证弹窗轮询（passport 脚本；官方拦截器流程的事件由统一分发处理）
+        if self.follow_verify.is_some() {
+            self.poll_follow_verify();
+        }
+        // 4) 执行挂起的整页回收（验证拦截/连续失败/验证取消等）
+        if let Some(reason) = self.hidden_page_recycle_request.take() {
+            self.recycle_hidden_page(&reason);
+        }
+
+        // 5) 派发等待中的工作：写队列 → IM → 关注延迟队列 → 回复任务/后台预热（各自内部再按优先级让位）
+        self.drain_im_net_queue();
+        self.poll_page_write_queue();
+        self.kick_page_im_queue();
+        self.poll_deferred_follows();
+        self.kick_reply_work();
+
+        // 6) 空闲 TTL 销毁：抽屉关闭后默认 60s，纯写页默认 20s；有在飞请求时等其完成，绝不带请求硬杀。
+        self.maybe_destroy_idle_hidden_page();
+    }
+
+    /// 统一事件路由：page_jobs 归属表 + job_id 精确分发，杜绝不同评论/写/IM/关注之间串包。
+    fn handle_page_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
+        let Some(kind) = self.page_jobs.get(&job_id).map(|i| i.kind) else {
+            crate::logln!("[hidden-page] event for unknown/cancelled job={} dropped", job_id);
+            return;
+        };
+        // VerifyShown 只是提示信号（官方验证弹窗已显示），原请求仍挂起：保留归属，等最终完成事件。
+        let keep = matches!(res, crate::weblogin::PageFetchPoll::VerifyShown);
+        if !keep {
+            self.page_jobs.remove(&job_id);
+        }
+        match kind {
+            PageJobKind::Reply => self.on_page_reply_event(job_id, res),
+            PageJobKind::BgWarm => self.on_page_bg_warm_event(job_id, res),
+            PageJobKind::Write => self.on_page_write_event(job_id, res),
+            PageJobKind::Im => self.on_page_im_event(job_id, res),
+            PageJobKind::Follow => self.on_page_follow_event(job_id, res),
         }
     }
 
-    fn poll_reply_page_fetch(&mut self) {
-        // 空闲且已加载热身的隐藏官方页挂起可见性（Chromium 不再持续排版/合成）；
-        // 任何请求/验证在飞时 is_idle()=false，立即恢复完整可见环境。
-        if let Some(pf) = self.reply_page_fetch.as_mut() {
-            let suspend = pf.is_ready() && pf.is_idle() && self.follow_verify.is_none();
-            pf.set_idle_suspended(suspend);
+    /// 评论抽屉关闭：启动 60s 销毁计时；取消抽屉专属后台预热（在飞用户回复等其自然完成；
+    /// 若 60s 到达时仍有在飞请求，TTL 销毁会等其完成/被看门狗取消后再回收，归属表状态已清理干净）。
+    fn on_comment_drawer_closed(&mut self) {
+        self.comments_closed_at = Some(Instant::now());
+        self.reply_pf_prewarm_due = None;
+        if let Some(bg) = self.reply_bg_warm.take() {
+            self.cancel_page_job(bg.job_id);
+            crate::logln!("[hidden-page] drawer closed: cancelled bg warm job={} cid={}", bg.job_id, bg.cid);
         }
-        if self.follow_verify.is_some() {
-            self.poll_follow_verify();
-            return;
-        }
-        if self.active_im_net.is_some() {
-            // IM 网络请求独占隐藏页，由 service_im_net 统一 poll。
-            return;
-        }
-        if self.active_write_job.is_some() {
-            // 写任务持有隐藏页期间由 poll_page_writes 独占调用 pf.poll()。
-            return;
-        }
-        if let Some((aid, cid, cursor, at)) = self.deferred_reply_page.clone() {
-            if self.reply_page_pending.is_none() {
-                self.deferred_reply_page = None;
-            } else if at.elapsed() >= Duration::from_secs(25) {
-                crate::logln!("[reply-page] deferred reply page fetch timed out");
-                self.fail_reply_page("回复请求排队超时，请重试".into());
-                return;
-            } else if self.active_write_job.is_none()
-                && self.active_im_net.is_none()
-                && self.im_net_queue.is_empty()
-                && self.follow_verify.is_none()
-                && self.follow_page_pending.is_none()
-                && self.login_ui.web.is_none()
-                && self.guard_refresh.is_none()
-                && !self.login_ui.modal
-                && self.write_sched.is_empty()
-                && self.pf_ready_and_idle()
-                && self.start_reply_page_fetch_now(&aid, &cid, cursor).is_ok()
-            {
-                self.deferred_reply_page = None;
-                return;
-            }
-            // 等待写队列排空期间不 poll 尚未启动的隐藏页。
-            return;
-        }
-        if self.reply_page_pending.is_none() && self.follow_page_pending.is_none() {
-            if !self.write_sched.is_empty() {
-                return;
-            }
-            // 预热尚未就绪时驱动 pf.poll() 完成页面加载与鼠标热身（armed=false 不会自动发请求）。
-            if self.reply_page_fetch.as_ref().map(|pf| !pf.is_ready()).unwrap_or(false) {
-                let failed = match self.reply_page_fetch.as_mut() {
-                    Some(pf) => matches!(pf.poll(), crate::weblogin::PageFetchPoll::Failed(_)),
-                    None => false,
-                };
-                if failed {
-                    if let Some(mut old) = self.reply_page_fetch.take() {
-                        old.destroy();
-                    }
-                    crate::logln!("[reply-page] idle page warm failed; closed for clean reopen on demand");
-                }
-                return;
-            }
-            // 空闲保留从 120s 缩短到默认 20s：兼顾连续点赞/评论的热页秒发与及时释放整套 WebView2 进程。
-            let idle_secs = std::env::var("RUSTDY_PF_IDLE_SECS")
-                .ok()
-                .and_then(|v| v.parse::<u64>().ok())
-                .filter(|s| *s >= 5)
-                .unwrap_or(20);
-            if self.reply_page_fetch.as_ref().map(|pf| pf.idle_for() >= Duration::from_secs(idle_secs)).unwrap_or(false) {
-                if let Some(mut old) = self.reply_page_fetch.take() {
-                    old.destroy();
-                }
-                crate::logln!("[reply-page] idle official page closed after {}s idle (mem released)", idle_secs);
-            }
-            return;
-        }
-        let status = match self.reply_page_fetch.as_mut() {
-            Some(pf) => pf.poll(),
-            None => return,
+        crate::logln!(
+            "[hidden-page] comments drawer closed; reply TTL={}s starts now (comment_mode={})",
+            Self::reply_pf_idle_secs(),
+            self.hidden_page_comment_mode
+        );
+    }
+
+    fn reply_pf_idle_secs() -> u64 {
+        std::env::var("RUSTDY_REPLY_PF_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s >= 5)
+            .unwrap_or(60)
+    }
+
+    fn pf_idle_secs() -> u64 {
+        std::env::var("RUSTDY_PF_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|s| *s >= 5)
+            .unwrap_or(20)
+    }
+
+    /// 空闲隐藏页 TTL 销毁：
+    /// - 评论场景（评论里用过/预热过）：必须等抽屉关闭满 RUSTDY_REPLY_PF_IDLE_SECS（默认 60s）；
+    /// - 纯写操作场景（抽屉未参与）：RUSTDY_PF_IDLE_SECS（默认 20s）。
+    /// 有在飞/排队 job、验证弹窗或登录弹窗时不做销毁。
+    fn maybe_destroy_idle_hidden_page(&mut self) {
+        let (has_page, idle, idle_for, ready) = match self.reply_page_fetch.as_ref() {
+            Some(pf) => (true, pf.is_idle(), pf.idle_for(), pf.is_ready()),
+            None => (false, false, Duration::ZERO, false),
         };
-        match status {
-            crate::weblogin::PageFetchPoll::Pending => {}
-            crate::weblogin::PageFetchPoll::Binary { .. } => {}
-            crate::weblogin::PageFetchPoll::Done(text) => {
+        if !has_page {
+            return;
+        }
+        if !self.page_jobs.is_empty() || !idle {
+            return; // 有在飞请求：等其完成（看门狗/页内超时会回收挂死任务），绝不在请求中途销毁
+        }
+        if self.follow_verify.is_some() || self.login_ui.modal {
+            return;
+        }
+        if !ready {
+            // 预热/加载卡死兜底：长时间未就绪回收重建
+            if idle_for >= Duration::from_secs(20) {
+                self.request_hidden_page_recycle("warm page not ready");
+            }
+            return;
+        }
+        if self.hidden_page_comment_mode {
+            if self.comments_open {
+                return; // 抽屉开着：保持预热页常驻
+            }
+            let ttl = Self::reply_pf_idle_secs();
+            let since_close = self.comments_closed_at.map(|t| t.elapsed()).unwrap_or(Duration::MAX);
+            if since_close >= Duration::from_secs(ttl) {
+                crate::logln!("[hidden-page] closing {}s after comments drawer closed (mem released)", ttl);
+                self.recycle_hidden_page("comments drawer closed TTL");
+            }
+            return;
+        }
+        // 纯写/关注/IM 用过的页：保持原 20s 空闲回收
+        let ttl = Self::pf_idle_secs();
+        if idle_for >= Duration::from_secs(ttl) {
+            crate::logln!("[hidden-page] closing idle official page after {}s idle (mem released)", ttl);
+            self.recycle_hidden_page("idle TTL");
+        }
+    }
+
+    /// 关注请求在统一隐藏页上的完成事件：Done/Failed/VerifyShown/Passport 与验证弹窗/重试逻辑衔接。
+    fn on_page_follow_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
+        use crate::weblogin::PageFetchPoll;
+        if self.follow_job_id != Some(job_id) {
+            crate::logln!("[follow-page] stale/unknown job={} event ignored", job_id);
+            return;
+        }
+        self.follow_job_id = None;
+        match res {
+            PageFetchPoll::Pending => {}
+            PageFetchPoll::Binary { .. } => {}
+            PageFetchPoll::Done(text) => {
+                if self.follow_verify.is_some() && self.follow_verify_official {
+                    self.close_follow_verify_ui(true);
+                    crate::logln!("[follow-verify] official verify flow finished");
+                    self.log_ctl("\"ev\":\"follow_verify\",\"passed\":true");
+                }
                 if let Some((key, uid, on)) = self.follow_page_pending.take() {
                     self.finish_or_retry_follow(key, uid, on, Ok(text));
-                    return;
-                }
-                let Some((_idx, _aid, cid, cursor)) = self.reply_page_pending.take() else { return };
-                match serde_json::from_str::<serde_json::Value>(&text) {
-                    Ok(v) => {
-                        let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                        if code == 0 {
-                            let now = std::time::SystemTime::now()
-                                .duration_since(std::time::UNIX_EPOCH)
-                                .unwrap_or_default()
-                                .as_secs() as i64;
-                            let (comments, total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
-                            self.reply_guard_cooldown = None;
-                            self.on_reply_task_ok(&cid, cursor, CommentsPage { comments, total, cursor: next_cursor, has_more }, ReplyStage::PageFetch);
-                        } else {
-                            self.on_reply_task_failure(&cid, cursor, ReplyStage::PageFetch, format!("reply-page status_code={}", code));
-                        }
-                    }
-                    Err(e) => {
-                        self.on_reply_task_failure(&cid, cursor, ReplyStage::PageFetch, format!("reply-page bad JSON: {}", e));
-                    }
                 }
             }
-            crate::weblogin::PageFetchPoll::Failed(reason) => {
-                if let Some((key, uid, on)) = self.follow_page_pending.take() {
-                    crate::logln!("[follow-page] failed: {}", reason);
-                    self.finish_or_retry_follow(key, uid, on, Err(reason));
-                    return;
-                }
-                if let Some(mut pf) = self.reply_page_fetch.take() {
-                    pf.destroy();
-                }
-                crate::logln!("[reply-page] failed: {}", reason);
-                if let Some((_, _, cid, cursor)) = self.reply_page_pending.take() {
-                    self.on_reply_task_failure(&cid, cursor, ReplyStage::PageFetch, reason);
-                } else if self.follow_page_pending.is_none() {
-                    self.fail_reply_page(reason);
+            PageFetchPoll::Failed(e) => {
+                if self.follow_verify.is_some() {
+                    self.cancel_follow_verify(&format!("身份验证未完成：{}", e));
+                } else if let Some((key, uid, on)) = self.follow_page_pending.take() {
+                    crate::logln!("[follow-page] failed: {}", e);
+                    self.finish_or_retry_follow(key, uid, on, Err(e));
                 }
             }
-            crate::weblogin::PageFetchPoll::VerifyShown => {
-                // v1.0.86：官方关注模块命中二次验证，官方拦截器已在隐藏页内弹窗，显示出来让用户完成；
-                // 请求仍由官方拦截器挂起并在通过后自动重放。
+            PageFetchPoll::VerifyShown => {
                 if self.follow_page_pending.is_some() {
                     self.begin_follow_verify_official();
                 }
             }
-            crate::weblogin::PageFetchPoll::Passport(decision) => {
+            PageFetchPoll::Passport(decision) => {
+                // 官方拦截器未接管/直接返回决策 JSON：切到 passport 脚本验证流程（原 page job 已结束）。
                 if self.follow_page_pending.is_some() {
                     self.begin_follow_verify(decision);
                 } else {
-                    if let Some(mut pf) = self.reply_page_fetch.take() {
-                        pf.destroy();
-                    }
-                    self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(60));
-                    self.fail_reply_page("抖音要求先完成身份验证".into());
+                    self.request_hidden_page_recycle("follow passport without pending");
                 }
             }
+        }
+    }
+
+    /// 隐藏页被回收时丢失的在飞关注请求：清掉 job 归属；未在验证中的请求退回延迟队列重试（不直接判失败）。
+    fn on_page_follow_lost(&mut self, job_id: u64, reason: &str) {
+        if self.follow_job_id != Some(job_id) {
+            return;
+        }
+        self.follow_job_id = None;
+        if self.follow_verify.is_some() {
+            // 验证弹窗依赖页面 DOM，页面已销毁：按取消失败收尾
+            self.cancel_follow_verify(&format!("隐藏页已重建：{}", reason));
+            return;
+        }
+        if let Some((key, uid, on)) = self.follow_page_pending.take() {
+            crate::logln!("[follow-page] job lost on hidden page recycle ({}); requeue", reason);
+            self.deferred_follows.push_back(DeferredFollow { uid, on, key, enqueued_at: Instant::now() });
         }
     }
 
@@ -13896,6 +14047,7 @@ fn request_feed_more(&mut self, force: bool) {
             return;
         }
         self.follow_verify = Some(Instant::now());
+        self.follow_verify_official = false;
         self.login_ui.modal = true;
         self.login_ui.verify = true;
         self.close_overlay(Overlay::AccountMenu);
@@ -13913,39 +14065,9 @@ fn request_feed_more(&mut self, force: bool) {
             .map(|t| t.elapsed() >= Duration::from_secs(300))
             .unwrap_or(false);
         if self.follow_verify_official {
-            let res = match self.reply_page_fetch.as_mut() {
-                Some(pf) => pf.poll(),
-                None => crate::weblogin::PageFetchPoll::Failed("官方验证页已关闭".into()),
-            };
-            match res {
-                crate::weblogin::PageFetchPoll::Pending | crate::weblogin::PageFetchPoll::VerifyShown => {
-                    if timed_out {
-                        self.cancel_follow_verify("身份验证超时，请重试");
-                    }
-                }
-                crate::weblogin::PageFetchPoll::Binary { .. } => {}
-                crate::weblogin::PageFetchPoll::Done(text) => {
-                    self.close_follow_verify_ui(true);
-                    if let Some((key, uid, on)) = self.follow_page_pending.take() {
-                        crate::logln!("[follow-verify] official verify flow finished");
-                        self.log_ctl("\"ev\":\"follow_verify\",\"passed\":true");
-                        self.finish_or_retry_follow(key, uid, on, Ok(text));
-                    }
-                }
-                crate::weblogin::PageFetchPoll::Failed(e) => {
-                    self.cancel_follow_verify(&format!("身份验证未完成：{}", e));
-                }
-                crate::weblogin::PageFetchPoll::Passport(decision) => {
-                    // 官方拦截器未接管、退回原始决策 JSON：切回旧的 passport 脚本流程。
-                    self.follow_verify_official = false;
-                    let res2 = match self.reply_page_fetch.as_mut() {
-                        Some(pf) => pf.start_passport_verify(&decision),
-                        None => Err("官方验证页已关闭".into()),
-                    };
-                    if let Err(e) = res2 {
-                        self.cancel_follow_verify(&format!("身份验证启动失败：{}", e));
-                    }
-                }
+            // 官方拦截器流程：验证弹窗在隐藏页内，原关注请求保持挂起；完成/失败事件由 poll_hidden_page 统一分发。
+            if timed_out {
+                self.cancel_follow_verify("身份验证超时，请重试");
             }
             return;
         }
@@ -14037,9 +14159,9 @@ fn request_feed_more(&mut self, force: bool) {
             if let Some(pf) = self.reply_page_fetch.as_mut() {
                 pf.hide_verify(rect, ui::ui_scale());
             }
-        } else if let Some(mut pf) = self.reply_page_fetch.take() {
-            // 失败/取消的验证弹窗可能还挂在页面上，销毁后下次重新开干净的官方页。
-            pf.destroy();
+        } else {
+            // 失败/取消的验证弹窗可能还挂在页面上：请求回收整页，下次重建干净官方页（单槽位，先销毁再重开）。
+            self.request_hidden_page_recycle("verify cancelled/failed");
         }
         self.login_ui.modal = false;
         self.login_ui.verify = false;
@@ -14055,14 +14177,11 @@ fn request_feed_more(&mut self, force: bool) {
             return;
         };
         self.toast_msg("身份验证完成，正在继续关注…");
-        // v1.0.86：重发也优先走官方关注模块（与首次请求一致）；模块缺失时自动回退手拼 fetch。
-        let res = match self.reply_page_fetch.as_mut() {
-            Some(pf) => pf.begin_follow(&uid, on),
-            None => Err("官方验证页已关闭，请重试".into()),
-        };
+        let res = self.submit_page_follow_job(&uid, on);
         match res {
-            Ok(()) => {
-                crate::logln!("[follow-verify] passed; resending follow POST on={}", on);
+            Ok(job_id) => {
+                self.follow_job_id = Some(job_id);
+                crate::logln!("[follow-verify] passed; resending follow POST on={} job={}", on, job_id);
                 self.log_ctl("\"ev\":\"follow_verify\",\"passed\":true");
             }
             Err(e) => {
@@ -14148,18 +14267,17 @@ fn request_feed_more(&mut self, force: bool) {
         if prev >= 1 {
             return false;
         }
-        let res = match self.reply_page_fetch.as_mut() {
-            Some(pf) if pf.is_idle() => pf.begin_follow(uid, on),
-            _ => Err("官方页非空闲".into()),
-        };
-        if res.is_ok() {
-            self.follow_page_pending = Some((key.to_string(), uid.to_string(), on));
-            self.follow_retry = Some((key.to_string(), prev + 1));
-            self.last_follow_at = Some(Instant::now());
-            crate::logln!("[follow-page] retrying once on warm page err={}", err.chars().take(100).collect::<String>());
-            true
-        } else {
-            false
+        // 统一隐藏页并发多 job：打开/复用唯一隐藏页即可提交，不要求页面空闲（与回复/写并发）。
+        match self.submit_page_follow_job(uid, on) {
+            Ok(job_id) => {
+                self.follow_job_id = Some(job_id);
+                self.follow_page_pending = Some((key.to_string(), uid.to_string(), on));
+                self.follow_retry = Some((key.to_string(), prev + 1));
+                self.last_follow_at = Some(Instant::now());
+                crate::logln!("[follow-page] retrying once on warm page job={} err={}", job_id, err.chars().take(100).collect::<String>());
+                true
+            }
+            Err(_) => false,
         }
     }
 
@@ -14291,34 +14409,8 @@ fn request_feed_more(&mut self, force: bool) {
                     gr.destroy();
                 }
                 crate::logln!("[guard-refresh] failed: {}", reason);
-                let pending = self.reply_guard_pending.take();
-                let can_page = self.login_ui.logged_in
-                    && !self.login_ui.expired
-                    && self.login_ui.web.is_none()
-                    && self.reply_page_pending.is_none()
-                    && self.follow_page_pending.is_none();
-                let mut started = false;
-                if let Some((idx, aid, cid, cursor)) = pending {
-                    if can_page {
-                        self.reply_page_pending = Some((idx, aid.clone(), cid.clone(), cursor));
-                        match self.start_reply_page_fetch(&aid, &cid, cursor) {
-                            Ok(()) => {
-                                crate::logln!("[guard-refresh] falling back to same-profile in-page fetch");
-                                started = true;
-                            }
-                            Err(e) => {
-                                crate::logln!("[guard-refresh] page fallback start failed: {}", e);
-                                self.reply_page_pending = None;
-                                self.reply_guard_pending = Some((idx, aid, cid, cursor));
-                            }
-                        }
-                    } else {
-                        self.reply_guard_pending = Some((idx, aid, cid, cursor));
-                    }
-                }
-                if !started {
-                    self.fail_guard_refresh(reason);
-                }
+                // 旧版会回退到共享回复页重试；统一隐藏页并发模型下该路径已不再触发，直接按失败收尾（待补回复状态在 fail_guard_refresh 内清理）。
+                self.fail_guard_refresh(reason);
             }
         }
     }
@@ -15830,19 +15922,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         feed::save_im_history_cache(&self.opts.state_dir, &uid, cid, &page);
     }
 
+    /// IM 请求只受登录/验证弹窗阻断（与回复/写/关注共享唯一隐藏页，不要求页面空闲）。
     fn im_net_page_busy(&self) -> bool {
-        self.active_write_job.is_some()
-            || self.follow_verify.is_some()
-            || self.follow_page_pending.is_some()
-            || self.reply_page_pending.is_some()
-            || self.deferred_reply_page.is_some()
+        self.follow_verify.is_some()
             || self.login_ui.web.is_some()
             || self.guard_refresh.is_some()
             || self.login_ui.modal
     }
 
-    /// 用隐藏官方页（Chrome TLS + 同源 Cookie）代发 IM 二进制请求；失败时回执 Err 让 worker 原生兜底。
-    fn service_im_net(&mut self) {
+    /// 每帧收取 IM 网络请求 worker 投递的任务（队列上限 16，超限立刻回执让 worker 原生兜底）。
+    fn drain_im_net_queue(&mut self) {
         while let Ok(job) = self.im_net_rx.try_recv() {
             if self.im_net_queue.len() >= 16 {
                 let _ = job.reply.send(Err("IM 网络请求排队过多".into()));
@@ -15850,60 +15939,21 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.im_net_queue.push_back(job);
             }
         }
-        if self.active_im_net.is_some() {
-            let status = match self.reply_page_fetch.as_mut() {
-                Some(pf) => pf.poll(),
-                None => crate::weblogin::PageFetchPoll::Failed("官方隐藏页未创建".into()),
-            };
-            let timed_out = self.active_im_net.as_ref().map(|a| a.started.elapsed() >= Duration::from_secs(11)).unwrap_or(false);
-            match status {
-                crate::weblogin::PageFetchPoll::Pending => {
-                    if timed_out {
-                        if let Some(a) = self.active_im_net.take() {
-                            let _ = a.job.reply.send(Err("隐藏页 IM 请求超时".into()));
-                        }
-                        if let Some(mut pf) = self.reply_page_fetch.take() {
-                            pf.destroy();
-                        }
-                        crate::logln!("[im-net] page request timeout; destroyed hidden page for clean retry");
-                    }
-                }
-                crate::weblogin::PageFetchPoll::Binary { status, body } => {
-                    if let Some(a) = self.active_im_net.take() {
-                        crate::logln!(
-                            "[im-net] page request done http={} bytes={} ms={:.0}",
-                            status,
-                            body.len(),
-                            a.started.elapsed().as_secs_f64() * 1000.0
-                        );
-                        let _ = a.job.reply.send(Ok((status, body)));
-                    }
-                }
-                crate::weblogin::PageFetchPoll::Done(_) => {
-                    if let Some(a) = self.active_im_net.take() {
-                        let _ = a.job.reply.send(Err("隐藏页返回了非二进制响应".into()));
-                    }
-                }
-                crate::weblogin::PageFetchPoll::Failed(e) => {
-                    if let Some(a) = self.active_im_net.take() {
-                        crate::logln!("[im-net] page request failed: {}", e.chars().take(100).collect::<String>());
-                        let _ = a.job.reply.send(Err(e));
-                    }
-                }
-                crate::weblogin::PageFetchPoll::VerifyShown => {
-                    if let Some(a) = self.active_im_net.take() {
-                        let _ = a.job.reply.send(Err("需要完成抖音身份验证".into()));
-                    }
-                }
-                crate::weblogin::PageFetchPoll::Passport(_) => {
-                    if let Some(a) = self.active_im_net.take() {
-                        let _ = a.job.reply.send(Err("登录凭证需要刷新，请重新登录后再试".into()));
-                    }
-                }
+    }
+
+    /// 启动下一个 IM 二进制请求（统一隐藏页并发 job，高优先级）：不要求页面空闲，不阻塞回复拉取以外的任务；
+    /// 单请求 11s 超时只取消自己的 job 并回执 Err 让 worker 原生兜底，不再销毁整页。
+    fn kick_page_im_queue(&mut self) {
+        if let Some(a) = self.active_im_net.as_ref() {
+            if a.started.elapsed() >= Duration::from_secs(11) {
+                let a = self.active_im_net.take().unwrap();
+                self.cancel_page_job(a.job_id);
+                crate::logln!("[im-net] page request timeout job={}; cancelled (page kept)", a.job_id);
+                let _ = a.job.reply.send(Err("隐藏页 IM 请求超时".into()));
             }
             return;
         }
-        if self.im_net_queue.is_empty() || self.im_net_page_busy() || !self.write_sched.is_empty() {
+        if self.im_net_queue.is_empty() || self.im_net_page_busy() {
             return;
         }
         if !self.can_use_page_writes() {
@@ -15913,15 +15963,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         if self.reply_page_fetch.is_none() {
-            if let Err(e) = self.open_idle_hidden_write_page() {
+            if let Err(e) = self.open_hidden_page() {
                 if let Some(job) = self.im_net_queue.pop_front() {
                     let _ = job.reply.send(Err(format!("隐藏页打开失败：{}", e)));
                 }
                 return;
             }
-        }
-        if !self.reply_page_fetch.as_ref().map(|pf| pf.is_idle()).unwrap_or(false) {
-            return;
         }
         let Some(job) = self.im_net_queue.pop_front() else { return; };
         use base64::Engine as _;
@@ -15931,13 +15978,61 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             None => Err("官方隐藏页未创建".into()),
         };
         match begin {
-            Ok(()) => {
-                crate::logln!("[im-net] page request start bytes={} queued={}", job.body.len(), self.im_net_queue.len());
-                self.active_im_net = Some(ActiveImNet { job, started: Instant::now() });
+            Ok(job_id) => {
+                crate::logln!("[im-net] page request start bytes={} queued={} job={}", job.body.len(), self.im_net_queue.len(), job_id);
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Im, started: Instant::now() });
+                self.active_im_net = Some(ActiveImNet { job, started: Instant::now(), job_id });
             }
             Err(e) => {
                 crate::logln!("[im-net] page begin failed: {}", e.chars().take(100).collect::<String>());
                 let _ = job.reply.send(Err(e));
+            }
+        }
+    }
+
+    /// IM 请求在统一隐藏页上的完成事件：Binary 回执给 worker；其余一律 Err 让 worker 原生兜底。
+    fn on_page_im_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
+        use crate::weblogin::PageFetchPoll;
+        if self.active_im_net.as_ref().map(|a| a.job_id) != Some(job_id) {
+            crate::logln!("[im-net] stale/unknown job={} event ignored", job_id);
+            return;
+        }
+        let a = self.active_im_net.take().unwrap();
+        match res {
+            PageFetchPoll::Pending => {
+                self.active_im_net = Some(a);
+            }
+            PageFetchPoll::Binary { status, body } => {
+                crate::logln!(
+                    "[im-net] page request done http={} bytes={} ms={:.0}",
+                    status,
+                    body.len(),
+                    a.started.elapsed().as_secs_f64() * 1000.0
+                );
+                let _ = a.job.reply.send(Ok((status, body)));
+            }
+            PageFetchPoll::Done(_) => {
+                let _ = a.job.reply.send(Err("隐藏页返回了非二进制响应".into()));
+            }
+            PageFetchPoll::Failed(e) => {
+                crate::logln!("[im-net] page request failed: {}", e.chars().take(100).collect::<String>());
+                let _ = a.job.reply.send(Err(e));
+            }
+            PageFetchPoll::VerifyShown => {
+                let _ = a.job.reply.send(Err("需要完成抖音身份验证".into()));
+            }
+            PageFetchPoll::Passport(_) => {
+                let _ = a.job.reply.send(Err("登录凭证需要刷新，请重新登录后再试".into()));
+            }
+        }
+    }
+
+    /// 隐藏页被回收时丢失的在飞 IM 请求：立刻回执 Err，worker 走原生兜底（不留半截 pending）。
+    fn on_page_im_lost(&mut self, job_id: u64, reason: &str) {
+        if self.active_im_net.as_ref().map(|a| a.job_id) == Some(job_id) {
+            if let Some(a) = self.active_im_net.take() {
+                crate::logln!("[im-net] job={} lost on hidden page recycle ({}); native fallback", job_id, reason);
+                let _ = a.job.reply.send(Err(format!("隐藏页已重建：{}", reason)));
             }
         }
     }
@@ -17740,35 +17835,33 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn reset_write_channel_state(&mut self) {
         self.write_sched.clear();
         self.write_job_meta.clear();
-        self.active_write_job = None;
+        if let Some(job) = self.active_write_job.take() {
+            if let Some(jid) = job.job_id {
+                self.cancel_page_job(jid);
+            }
+        }
         while let Some(job) = self.im_net_queue.pop_front() {
             let _ = job.reply.send(Err("登录状态已变更".into()));
         }
         if let Some(a) = self.active_im_net.take() {
+            self.cancel_page_job(a.job_id);
             let _ = a.job.reply.send(Err("登录状态已变更".into()));
         }
         self.follow_verify_for_write = false;
         self.deferred_follows.clear();
-        self.deferred_reply_page = None;
         self.replies_rxs.clear();
-        self.reply_pf_queue.clear();
-        self.reply_pf_pending = None;
-        self.reply_pf_bg_warm = None;
+        self.reply_tasks.clear();
+        self.reply_bg_warm = None;
         self.reply_pf_prefetch_aid = None;
         self.reply_page_cache.clear();
-        self.reply_tasks.clear();
         self.reply_pf_prewarm_due = None;
         self.reply_native_verify_until = None;
-        if let Some(mut pf) = self.reply_pf.take() {
-            pf.destroy();
-        }
+        self.follow_job_id = None;
+        self.follow_retry = None;
         self.write_prewarm_done = false;
         self.write_prewarm_not_before = Instant::now() + Duration::from_secs(4);
-        if self.follow_page_pending.is_none() && self.reply_page_pending.is_none() {
-            if let Some(mut pf) = self.reply_page_fetch.take() {
-                pf.destroy();
-            }
-        }
+        // 登录态已变更：旧 Cookie 页面不可复用，撤掉全部在飞任务并回收唯一隐藏页（后续重开走静默宽限）。
+        self.recycle_hidden_page("login state changed");
     }
 
     fn sync_video_interaction_from_feed(&mut self, v: &VideoItem) {
@@ -17880,42 +17973,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         });
     }
 
-    fn page_free_for_new_job(&self) -> bool {
-        // 若 reply_page_pending 只是「正在等写队列排空」的延迟占位且 pf 实际空闲，不阻止写任务先执行。
-        let reply_page_idle = self.reply_page_pending.is_none()
-            || (self.deferred_reply_page.is_some()
-                && self.reply_page_fetch.as_ref().map(|pf| pf.is_idle()).unwrap_or(true));
-        self.active_write_job.is_none()
-            && self.active_im_net.is_none()
-            && self.im_net_queue.is_empty()
-            && self.follow_verify.is_none()
-            && self.follow_page_pending.is_none()
-            && reply_page_idle
-            && self.login_ui.web.is_none()
-            && self.guard_refresh.is_none()
-            && !self.login_ui.modal
-    }
-
-    fn pf_ready_and_idle(&self) -> bool {
-        self.reply_page_fetch.as_ref().map(|pf| pf.is_ready() && pf.is_idle()).unwrap_or(true)
-    }
-
-    fn open_idle_hidden_write_page(&mut self) -> Result<(), String> {
-        let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
-        let (cw, ch) = self.logical_size();
-        let rect = ui::login_web_rect(cw, ch, true);
-        let mut pf = crate::weblogin::GuardPageFetch::open(
-            self.hwnd,
-            rect,
-            ui::ui_scale(),
-            profile_dir,
-            crate::weblogin::follow_page_url(),
-        )?;
-        pf.disarm();
-        self.reply_page_fetch = Some(pf);
-        Ok(())
-    }
-
     fn dispatch_native_fallback_kind(&mut self, kind: &crate::write_queue::WriteKind, ctx: ActionCtx) -> bool {
         match ctx {
             ActionCtx::WatchLater { reply: outer } => {
@@ -17945,28 +18002,17 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
     }
-    fn poll_page_writes(&mut self) {
-        if self.active_im_net.is_some() {
-            // IM 二进制请求占用隐藏页期间由 service_im_net 独占 poll，避免重复推进状态机。
-            return;
-        }
-        // 1) 在飞写任务（passport 验证弹窗期间由 poll_follow_verify 驱动，这里不重复 poll pf）。
-        if self.active_write_job.is_some() && self.follow_verify.is_none() {
-            let status = match self.reply_page_fetch.as_mut() {
-                Some(pf) => pf.poll(),
-                None => crate::weblogin::PageFetchPoll::Failed("官方隐藏页未创建".into()),
-            };
-            self.handle_page_write_poll(status);
-        } else if self.follow_page_pending.is_none() && self.reply_page_pending.is_none() {
-            // 无人在用的残留 armed/fetch（例如超时遗留）帮它推进收尾，避免长期占住 pf.is_idle()。
-            if let Some(pf) = self.reply_page_fetch.as_mut() {
-                if !pf.is_idle() {
-                    let _ = pf.poll();
-                }
-            }
-        }
+    /// 写操作/IM/关注只被登录/验证弹窗或 guard 刷新阻断（与回复拉取共享唯一隐藏页，可并发）。
+    fn page_writes_blocked(&self) -> bool {
+        self.follow_verify.is_some()
+            || self.login_ui.web.is_some()
+            || self.guard_refresh.is_some()
+            || self.login_ui.modal
+    }
 
-        // 2) 排队超过 30s 仍未发出的请求（例如一直卡在其它弹窗/凭证刷新）超时提示并清理。
+    /// 写队列每帧驱动：超时清理 → 可选空闲预热 → 取下一个写任务发起（最高优先级，不要求页面空闲）。
+    fn poll_page_write_queue(&mut self) {
+        // 1) 排队超过 30s 仍未发出的请求（例如一直卡在其它弹窗/凭证刷新）超时提示并清理。
         let expired: Vec<u64> = self
             .write_job_meta
             .iter()
@@ -17998,51 +18044,33 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.ui_dirty = true;
         }
 
-        // 3) 默认关闭空闲预热：避免启动/登录后无写操作就拉起整套 WebView2 子进程并驻留大量内存。
+        // 2) 默认关闭空闲预热：避免启动/登录后无写操作就拉起整套 WebView2 子进程并驻留大量内存。
         //    首次点赞/评论/收藏/IM 等真实需求触发时再按需创建；排障可设 RUSTDY_WRITE_PREWARM=1 恢复预热。
         let prewarm_opt_in = std::env::var("RUSTDY_WRITE_PREWARM").map(|v| v.trim() == "1").unwrap_or(false);
         if prewarm_opt_in
-            && self.page_free_for_new_job()
             && self.write_sched.is_empty()
             && !self.write_prewarm_done
             && Instant::now() >= self.write_prewarm_not_before
             && self.reply_page_fetch.is_none()
+            && !self.page_writes_blocked()
             && self.can_use_page_writes()
         {
             self.write_prewarm_done = true;
-            if self.deferred_reply_page.is_none() && self.reply_page_pending.is_none() {
-                match self.open_idle_hidden_write_page() {
-                    Ok(()) => crate::logln!("[write-page] prewarming idle hidden official page"),
-                    Err(e) => crate::logln!("[write-page] prewarm skipped: {}", e.chars().take(120).collect::<String>()),
-                }
+            match self.open_hidden_page() {
+                Ok(()) => crate::logln!("[write-page] prewarming idle hidden official page"),
+                Err(e) => crate::logln!("[write-page] prewarm skipped: {}", e.chars().take(120).collect::<String>()),
             }
         }
 
-        // 4) 从优先级队列取出下一个写任务并在隐藏页发起。
-        if self.page_free_for_new_job() && !self.write_sched.is_empty() {
+        // 3) 从优先级队列取出下一个写任务并在唯一隐藏页发起（并发 job，不再等回复/IM 空闲）。
+        if !self.write_sched.is_empty() && !self.page_writes_blocked() && self.active_write_job.is_none() {
             self.try_start_next_page_write();
         }
-
-        // 5) 延迟的关注请求（与写/回复共用隐藏页互斥）。
-        self.poll_deferred_follows();
     }
 
+    /// 发下一个写任务到统一隐藏页：并发 job 模型，不再等页面空闲/回复排空；
+    /// 仅在旧实例刚回收的 700ms 宽限内放回队列下帧再试，其余打开失败整批降级原生 write-worker。
     fn try_start_next_page_write(&mut self) {
-        // 保留正在预热的空闲页（is_idle=true），直接 begin_write 挂载到该页上接力完成加载/热身；
-        // 只对非空闲的残留旧实例在超时仍未收尾时才销毁重建。
-        if self.reply_page_fetch.as_ref().map(|pf| !pf.is_idle()).unwrap_or(false) {
-            let stuck = self
-                .reply_page_fetch
-                .as_ref()
-                .map(|pf| pf.idle_for() >= Duration::from_secs(25))
-                .unwrap_or(false);
-            if !stuck {
-                return;
-            }
-            if let Some(mut old) = self.reply_page_fetch.take() {
-                old.destroy();
-            }
-        }
         let Some(q) = self.write_sched.pop_next() else { return };
         let meta = self.write_job_meta.remove(&q.id);
         let Some(meta) = meta else {
@@ -18050,22 +18078,32 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         };
         if self.reply_page_fetch.is_none() {
-            if let Err(e) = self.open_idle_hidden_write_page() {
-                crate::logln!("[write-page] open failed: {}; fallback to native write-worker", e.chars().take(120).collect::<String>());
-                let ctx_keep = meta.ctx.clone();
-                if !self.dispatch_native_fallback_kind(&q.kind, meta.ctx) {
-                    self.finish_page_write(q.kind, ctx_keep, Err("后台写线程已停止".into()));
+            match self.open_hidden_page() {
+                Ok(()) => {}
+                Err(e) if e == "隐藏页回收中" => {
+                    // 旧隐藏页刚销毁的退役宽限期：放回队列下一帧再试（保持常态单页，不立刻降级原生）。
+                    crate::logln!("[write-q] hidden page in retire grace; requeue id={}", q.id);
+                    self.write_job_meta.insert(q.id, meta);
+                    self.write_sched.push(q.id, q.kind);
+                    return;
                 }
-                // 页面打不开时本次剩余队列也直接走原生 write-worker，避免逐个重试开 WebView。
-                while let Some(q2) = self.write_sched.pop_next() {
-                    if let Some(m2) = self.write_job_meta.remove(&q2.id) {
-                        let ctx2_keep = m2.ctx.clone();
-                        if !self.dispatch_native_fallback_kind(&q2.kind, m2.ctx) {
-                            self.finish_page_write(q2.kind, ctx2_keep, Err("后台写线程已停止".into()));
+                Err(e) => {
+                    crate::logln!("[write-page] open failed: {}; fallback to native write-worker", e.chars().take(120).collect::<String>());
+                    let ctx_keep = meta.ctx.clone();
+                    if !self.dispatch_native_fallback_kind(&q.kind, meta.ctx) {
+                        self.finish_page_write(q.kind, ctx_keep, Err("后台写线程已停止".into()));
+                    }
+                    // 页面打不开时本次剩余队列也直接走原生 write-worker，避免逐个重试开 WebView。
+                    while let Some(q2) = self.write_sched.pop_next() {
+                        if let Some(m2) = self.write_job_meta.remove(&q2.id) {
+                            let ctx2_keep = m2.ctx.clone();
+                            if !self.dispatch_native_fallback_kind(&q2.kind, m2.ctx) {
+                                self.finish_page_write(q2.kind, ctx2_keep, Err("后台写线程已停止".into()));
+                            }
                         }
                     }
+                    return;
                 }
-                return;
             }
         }
         let req = crate::write_queue::build_request(&q.kind);
@@ -18074,20 +18112,23 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             None => Err("官方隐藏页未创建".into()),
         };
         match begin_res {
-            Ok(()) => {
+            Ok(job_id) => {
                 crate::logln!(
-                    "[write-q] start id={} kind={} on={:?} queue_left={}",
+                    "[write-q] start id={} kind={} on={:?} job={} queue_left={}",
                     q.id,
                     q.kind.label(),
                     q.kind.target_on(),
+                    job_id,
                     self.write_sched.pending_count()
                 );
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Write, started: Instant::now() });
                 self.active_write_job = Some(ActiveWriteJob {
                     id: q.id,
                     kind: q.kind,
                     ctx: meta.ctx,
                     retries: 0,
                     started: Instant::now(),
+                    job_id: Some(job_id),
                 });
             }
             Err(e) => {
@@ -18098,6 +18139,38 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
         }
+    }
+
+    /// 写请求在统一隐藏页上的完成事件（按 job_id 精确归属到 active_write_job）。
+    fn on_page_write_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
+        if self.active_write_job.as_ref().and_then(|j| j.job_id) != Some(job_id) {
+            crate::logln!("[write-q] stale/unknown job={} event ignored", job_id);
+            return;
+        }
+        self.handle_page_write_poll(res);
+    }
+
+    /// 隐藏页被回收时丢失的在飞写请求：清 job 归属，未完成的一次性写退回队列重试（不直接判失败），
+    /// 幂等写（点赞/收藏/评论赞踩）保持等待下一帧重新发起。
+    fn on_page_write_lost(&mut self, job_id: u64, reason: &str) {
+        let Some(job) = self.active_write_job.as_ref() else { return; };
+        if job.job_id != Some(job_id) {
+            return;
+        }
+        let job = self.active_write_job.take().unwrap();
+        crate::logln!(
+            "[write-q] in-flight write lost on hidden page recycle ({}): id={} kind={}; requeue",
+            reason,
+            job.id,
+            job.kind.label()
+        );
+        // 保持队列外一次重放：走统一重试路径（不消耗 retries，按瞬态失败处理）
+        self.active_write_job = Some(ActiveWriteJob {
+            job_id: None,
+            retries: 0,
+            ..job
+        });
+        self.fail_or_retry_active_page_write(format!("隐藏页已重建：{}", reason));
     }
 
     fn handle_page_write_poll(&mut self, status: crate::weblogin::PageFetchPoll) {
@@ -18177,16 +18250,22 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 .as_ref()
                 .map(|j| crate::write_queue::build_request(&j.kind));
             if let Some(req) = req_info {
+                // 单页并发 job：热页上直接重发，不要求空闲（与回复拉取可共存）。
+                if self.reply_page_fetch.is_none() {
+                    let _ = self.open_hidden_page();
+                }
                 let res = match self.reply_page_fetch.as_mut() {
-                    Some(pf) if pf.is_idle() => pf.begin_write(req.url, &req.content_type, &req.body, req.tries, req.retry_biz),
-                    _ => Err("官方隐藏页非空闲".into()),
+                    Some(pf) => pf.begin_write(req.url, &req.content_type, &req.body, req.tries, req.retry_biz),
+                    None => Err("官方隐藏页未创建".into()),
                 };
-                if res.is_ok() {
+                if let Ok(new_job_id) = res {
+                    self.page_jobs.insert(new_job_id, PageJobInfo { kind: PageJobKind::Write, started: Instant::now() });
                     if let Some(job) = self.active_write_job.as_mut() {
                         job.retries += 1;
                         job.started = Instant::now();
+                        job.job_id = Some(new_job_id);
                     }
-                    crate::logln!("[write-q] transient failure retrying once on warm page: {}", reason.chars().take(100).collect::<String>());
+                    crate::logln!("[write-q] transient failure retrying once on warm page job={}: {}", new_job_id, reason.chars().take(100).collect::<String>());
                     return;
                 }
             }
@@ -18407,6 +18486,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.follow_verify = Some(Instant::now());
         self.follow_verify_for_write = true;
         self.follow_verify_official = false;
+        // 原写请求的 page job 已结束（Passport 决策事件）：清 job 归属，验证通过后重发重新挂 job。
+        if let Some(job) = self.active_write_job.as_mut() {
+            job.job_id = None;
+        }
         self.login_ui.modal = true;
         self.login_ui.verify = true;
         self.close_overlay(Overlay::AccountMenu);
@@ -18428,14 +18511,17 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             None => Err("官方验证页已关闭，请重试".into()),
         };
         match res {
-            Ok(()) => {
+            Ok(job_id) => {
                 self.toast_msg("身份验证完成，正在继续操作…");
-                crate::logln!("[write-verify] passed; resending write request");
+                crate::logln!("[write-verify] passed; resending write request job={}", job_id);
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Write, started: Instant::now() });
                 if let Some(job) = self.active_write_job.as_mut() {
                     job.started = Instant::now();
+                    job.job_id = Some(job_id);
                 }
             }
             Err(e) => {
+                self.request_hidden_page_recycle("write verify resend failed");
                 if let Some(job) = self.active_write_job.take() {
                     self.finish_page_write(job.kind, job.ctx, Err(format!("验证后重发失败：{}", e)));
                 }
@@ -18458,10 +18544,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 i += 1;
             }
         }
-        if self.deferred_follows.is_empty() || !self.page_free_for_new_job() || !self.write_sched.is_empty() {
-            return;
-        }
-        if !self.pf_ready_and_idle() {
+        // 统一隐藏页并发多 job：关注只等「前一个关注/验证/登录/凭证刷新」让路，不再等写队列排空或页面空闲。
+        if self.deferred_follows.is_empty()
+            || self.follow_page_pending.is_some()
+            || self.page_writes_blocked()
+        {
             return;
         }
         if let Some(t) = self.last_follow_at {
@@ -18562,14 +18649,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 官方安全 SDK 加上 x-tt-session-dtrait 与完整签名。
     fn start_follow_page_request(&mut self, uid: &str, on: bool, key: String) -> Result<(), String> {
         let cooldown_busy = self.last_follow_at.map(|t| t.elapsed() < Duration::from_millis(1200)).unwrap_or(false);
-        let channel_busy = self.active_write_job.is_some()
-            || self.active_im_net.is_some()
-            || !self.im_net_queue.is_empty()
-            || !self.write_sched.is_empty()
-            || self.reply_page_pending.is_some()
-            || self.deferred_reply_page.is_some()
+        // 统一隐藏页为并发多 job：关注只与「另一个关注请求/验证弹窗/登录/凭证刷新」互斥，
+        // 不再因写/IM/回复在飞而排队（关注属写操作，优先级高于回复拉取）。
+        let channel_busy = self.follow_page_pending.is_some()
+            || self.follow_verify.is_some()
             || self.guard_refresh.is_some()
-            || self.follow_page_pending.is_some();
+            || self.login_ui.web.is_some()
+            || self.login_ui.modal;
         if self.login_ui.web.is_none() && self.login_ui.logged_in && !self.login_ui.expired && (channel_busy || cooldown_busy) {
             // 合并同一作者尚未执行的延迟关注为最新意图（关注/取关反复点也收敛为一次写）。
             if let Some(d) = self.deferred_follows.iter_mut().find(|d| d.key == key) {
@@ -18584,7 +18670,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     enqueued_at: Instant::now(),
                 });
             }
-            crate::logln!("[follow-page] deferred follow on={} (write_busy={}, cooldown={})", on, channel_busy, cooldown_busy);
+            crate::logln!("[follow-page] deferred follow on={} (channel_busy={}, cooldown={})", on, channel_busy, cooldown_busy);
             return Ok(());
         }
         self.start_follow_page_request_now(uid, on, key)
@@ -18597,11 +18683,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.guard_refresh.is_some() {
             return Err("正在刷新登录凭证，请稍候再试".into());
         }
+        if self.follow_verify.is_some() {
+            return Err("正在等待身份验证完成，请稍候".into());
+        }
         if self.follow_page_pending.is_some() {
             return Err("关注请求处理中，请稍候".into());
         }
-        if self.reply_page_pending.is_some() {
-            return Err("评论回复加载中，请稍候再试".into());
+        if self.login_ui.modal {
+            return Err("请先完成当前弹窗操作".into());
         }
         // v1.0.86：关注/取关冷却 1.2s，避免连续快速关注放大账号风控（降低重复触发身份验证概率）。
         if let Some(t) = self.last_follow_at {
@@ -18613,41 +18702,29 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if !profile_dir.exists() {
             return Err("未找到登录网页资料，请重新扫码登录后再试".into());
         }
-        let url = crate::weblogin::follow_page_url();
         self.follow_retry = Some((key.clone(), 0));
-        if let Some(pf) = self.reply_page_fetch.as_mut() {
-            if pf.is_ready() && pf.is_idle() {
-                pf.begin_follow(uid, on)?;
+        // v1.0.86：关注优先调用官方首页自己的关注模块（完整公共参数 + 官方签名；命中验证时官方弹窗并自动重放），
+        // 模块不可用时在页面脚本内自动回退到手拼 URL 的 fetch。统一隐藏页并发多 job，不要求页面空闲。
+        match self.submit_page_follow_job(uid, on) {
+            Ok(job_id) => {
+                self.follow_job_id = Some(job_id);
                 self.follow_page_pending = Some((key, uid.to_string(), on));
                 self.last_follow_at = Some(Instant::now());
-                crate::logln!("[follow-page] reusing warm official page uid_len={} on={}", uid.len(), on);
-                return Ok(());
+                crate::logln!("[follow-page] submitted on unified hidden page job={} uid_len={} on={}", job_id, uid.len(), on);
+                Ok(())
             }
-            if let Some(mut old) = self.reply_page_fetch.take() {
-                old.destroy();
+            Err(e) if e == "隐藏页回收中" => {
+                // 旧隐藏页刚销毁的退役宽限期：进延迟队列下帧再发，不报错也不重复计数。
+                self.deferred_follows.push_back(DeferredFollow {
+                    uid: uid.to_string(),
+                    on,
+                    key,
+                    enqueued_at: Instant::now(),
+                });
+                Ok(())
             }
+            Err(e) => Err(e),
         }
-        let (cw, ch) = self.logical_size();
-        let rect = ui::login_web_rect(cw, ch, true);
-        // v1.0.86：关注优先调用官方首页自己的关注模块（完整公共参数 + 官方签名；命中验证时官方弹窗并自动重放），
-        // 模块不可用时在页面脚本内自动回退到手拼 URL 的 fetch。
-        let mut pf = crate::weblogin::GuardPageFetch::open(
-            self.hwnd,
-            rect,
-            ui::ui_scale(),
-            profile_dir,
-            url,
-        )?;
-        pf.disarm();
-        if let Err(e) = pf.begin_follow(uid, on) {
-            pf.destroy();
-            return Err(e);
-        }
-        self.reply_page_fetch = Some(pf);
-        self.follow_page_pending = Some((key, uid.to_string(), on));
-        self.last_follow_at = Some(Instant::now());
-        crate::logln!("[follow-page] started hidden official page follow (official module preferred) uid_len={} on={}", uid.len(), on);
-        Ok(())
     }
 
     fn do_share(&mut self) {
@@ -29508,11 +29585,8 @@ unsafe fn submit_search(&mut self) {
             self.drain_comments();
             self.poll_guard_refresh();
             self.tick_image_post();
-            self.poll_reply_page_fetch();
-            self.poll_comment_reply_pf();
+            self.poll_hidden_page();
             self.poll_reply_task_watchdog();
-            self.poll_page_writes();
-            self.service_im_net();
             self.poll_follow_cookie_sync();
             self.drain_danmaku();
             self.poll_follow_live();
@@ -30829,7 +30903,13 @@ pub fn cmd_shell(
             write_prewarm_not_before: Instant::now() + Duration::from_secs(4),
             follow_verify_for_write: false,
             deferred_follows: VecDeque::new(),
-            deferred_reply_page: None,
+            comments_closed_at: None,
+            prev_comments_open: false,
+            hidden_page_comment_mode: false,
+            hidden_page_retired_at: None,
+            hidden_page_recycle_request: None,
+            reply_bg_warm: None,
+            page_jobs: HashMap::new(),
             msg_rx,
             videos: Vec::new(),
             seen: HashSet::new(),
@@ -31115,13 +31195,8 @@ pub fn cmd_shell(
             replies_rxs: Vec::new(),
             reply_http_tx,
             reply_native_verify_until: initial_reply_cd,
-            reply_pf: None,
-            reply_pf_pending: None,
-            reply_pf_inflight: None,
-            reply_pf_queue: VecDeque::new(),
             reply_pf_prewarm_due: None,
             reply_pf_prewarm_tried_at: None,
-            reply_pf_bg_warm: None,
             reply_pf_prefetch_aid: None,
             reply_pf_prefetch_count: 0,
             reply_pf_prefetch_cids: HashSet::new(),
@@ -31134,8 +31209,8 @@ pub fn cmd_shell(
             reply_guard_retry_inflight: false,
             reply_guard_cooldown: None,
             reply_page_fetch: None,
-            reply_page_pending: None,
             follow_page_pending: None,
+            follow_job_id: None,
             follow_verify: None,
             follow_verify_official: false,
             follow_cookie_sync_deadline: None,

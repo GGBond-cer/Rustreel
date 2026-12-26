@@ -13,7 +13,7 @@
 
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
@@ -1285,7 +1285,7 @@ pub fn follow_page_url() -> String {
 
 /// 1.0.20: 同源隐藏页内 fetch 回复接口（与参考实现 pageGet 相同思路）：
 /// 当原生 guard 请求被验证拦截时，由通过了官方页校验的页面上下文直接请求，
-/// 结果写入 window.__rustdyPageFetch 供 Rust 侧节流读取（wry 的 eval 不 await Promise）。
+/// 结果写入 window.__rustdyPageJobs[token] 供 Rust 侧按 token 节流读取（wry 的 eval 不 await Promise）。
 const PAGE_FETCH_START_JS: &str = r##"(function () {
   const url = __RUSTDY_URL__;
   const method = __RUSTDY_METHOD__;
@@ -1295,7 +1295,8 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
   const retryBiz = __RUSTDY_RETRY_BIZ__;
   const totalTimeoutMs = __RUSTDY_TIMEOUT_MS__;
   const out = { token: __RUSTDY_TOKEN__, done: false, http: 0, text: "", verify: false, passport: "", error: "", attempts: 0 };
-  window.__rustdyPageFetch = out;
+  // 单页并发：每条请求以 token 为键存入页面任务表，PAGE_FETCH_STATE_JS 按 token 列表批量取状态。
+  (window.__rustdyPageJobs = window.__rustdyPageJobs || {})[String(out.token)] = out;
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -1310,6 +1311,7 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
   let iv = 0, to = 0, curCtrl = null;
   const stop = () => { clearInterval(iv); clearTimeout(to); };
   const abortNow = () => { try { if (curCtrl) curCtrl.abort(); } catch (_) {} };
+  out.__abort = () => { if (out.done) return; out.done = true; out.error = "aborted"; abortNow(); stop(); };
   iv = setInterval(() => {
     if (!out.done && hasCaptcha()) { out.done = true; out.verify = true; abortNow(); stop(); }
   }, 200);
@@ -1413,7 +1415,7 @@ const PAGE_FETCH_START_JS: &str = r##"(function () {
 /// 请求参数、a_bogus 签名、ticket-guard 与响应处理全部走官方请求层，
 /// 命中 x-tt-verify-passport-decision 时由官方 axios 拦截器弹出官方二次验证并自动重放同一请求；
 /// 找不到官方模块时回退到原来的手拼 URL 页面内 fetch（行为与 v1.0.85 一致）。
-/// 状态仍写入 window.__rustdyPageFetch，由 PAGE_FETCH_STATE_JS 节流读取。
+/// 状态写入 window.__rustdyPageJobs[token]，由 PAGE_FETCH_STATE_JS 按 token 节流读取。
 const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
   const url = __RUSTDY_URL__;
   const body = __RUSTDY_BODY__;
@@ -1421,7 +1423,7 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
   const uid = __RUSTDY_UID__;
   const ftype = __RUSTDY_TYPE__;
   const out = { token: __RUSTDY_TOKEN__, done: false, http: 0, text: "", verify: false, passport: "", error: "", attempts: 0 };
-  window.__rustdyPageFetch = out;
+  (window.__rustdyPageJobs = window.__rustdyPageJobs || {})[String(out.token)] = out;
   const visible = (el) => {
     if (!el) return false;
     const r = el.getBoundingClientRect();
@@ -1452,6 +1454,7 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   let iv = 0, to = 0, curCtrl = null;
   const stop = () => { clearInterval(iv); clearTimeout(to); };
+  out.__abort = () => { if (out.done) return; out.done = true; out.error = "aborted"; if (curCtrl) { try { curCtrl.abort(); } catch (_) {} } stop(); };
   to = setTimeout(() => { if (!out.done) { out.done = true; out.error = "关注请求超时，请重试"; if (curCtrl) { try { curCtrl.abort(); } catch (_) {} } stop(); } }, 48000);
   iv = setInterval(() => {
     if (out.done) return;
@@ -1592,13 +1595,15 @@ const OFFICIAL_FOLLOW_START_JS: &str = r##"(function () {
 })()"##;
 
 /// IM 二进制 POST（imapi protobuf）：经官方首页的 Chrome 网络上下文发送，
-/// 请求/响应 body 以 base64 经 window.__rustdyPageFetch 回传，避免 text() 破坏二进制。
+/// 请求/响应 body 以 base64 经 window.__rustdyPageJobs[token] 回传，避免 text() 破坏二进制。
 const PAGE_IM_BINARY_JS: &str = r##"(function () {
   const url = __RUSTDY_URL__;
   const token = __RUSTDY_TOKEN__;
   const b64 = __RUSTDY_B64__;
   const out = { token: token, done: false, http: 0, binary: true, text: "", body_b64: "", verify: false, passport: "", error: "", attempts: 1 };
-  window.__rustdyPageFetch = out;
+  (window.__rustdyPageJobs = window.__rustdyPageJobs || {})[String(token)] = out;
+  const ctrl = new AbortController();
+  out.__abort = () => { if (out.done) return; out.done = true; out.error = "aborted"; try { ctrl.abort(); } catch (_) {} };
   try {
     const bin = atob(b64);
     const bytes = new Uint8Array(bin.length);
@@ -1610,6 +1615,7 @@ const PAGE_IM_BINARY_JS: &str = r##"(function () {
           credentials: "include",
           mode: "cors",
           cache: "no-store",
+          signal: ctrl.signal,
           headers: {
             "Content-Type": "application/x-protobuf",
             "Accept": "application/x-protobuf"
@@ -1641,14 +1647,35 @@ const PAGE_IM_BINARY_JS: &str = r##"(function () {
 })()"##;
 
 
+/// 单页并发：批量读取仍在飞的任务状态（__RUSTDY_TOKENS__ 替换为 JSON token 数组）。
+/// 未完成的任务只回传小字段（不带 text/body），完成后才回传正文并在返回时从页面任务表删除，避免重复搬运大字段。
 const PAGE_FETCH_STATE_JS: &str = r##"(function () {
 try {
-  const o = window.__rustdyPageFetch;
-  if (!o) return JSON.stringify(null);
-  return JSON.stringify({ token: o.token || 0, done: !!o.done, http: o.http || 0, text: o.text || "", verify: !!o.verify, passport: o.passport || "", error: o.error || "", attempts: o.attempts || 0, binary: !!o.binary, body_b64: o.body_b64 || "" });
+  const m = window.__rustdyPageJobs || {};
+  const ids = __RUSTDY_TOKENS__;
+  const arr = [];
+  for (const id of ids) {
+    const o = m[String(id)];
+    if (!o) continue;
+    const done = !!o.done;
+    arr.push({ token: o.token || 0, done: done, http: o.http || 0, text: done ? (o.text || "") : "", verify: !!o.verify, passport: o.passport || "", error: done ? (o.error || "") : "", attempts: o.attempts || 0, binary: !!o.binary, body_b64: (done && o.binary) ? (o.body_b64 || "") : "" });
+    if (done) { try { delete m[String(id)]; } catch (_) {} }
+  }
+  return JSON.stringify(arr);
 } catch (err) {
   return JSON.stringify({ error: String((err && err.message) || err) });
 }
+})()"##;
+
+/// 取消一条仍在飞的页面请求（abort XHR/fetch 并从页面任务表删除，防止残留响应被后续同 token 误读）。
+const PAGE_ABORT_JOB_JS: &str = r##"(function () {
+try {
+  const m = window.__rustdyPageJobs || {};
+  const o = m[String(__RUSTDY_TOKEN__)];
+  if (o && typeof o.__abort === "function") { try { o.__abort(); } catch (_) {} }
+  try { delete m[String(__RUSTDY_TOKEN__)]; } catch (_) {}
+} catch (_) {}
+return "1";
 })()"##;
 
 const PASSPORT_VERIFY_START_JS: &str = r##"(function () {
@@ -1819,18 +1846,27 @@ fn parse_js_wrapped_json(raw: &str) -> Result<serde_json::Value, String> {
         .map_err(|e| format!("解析页面结果失败：{}", e))
 }
 
-fn parse_page_fetch_raw(raw: &str) -> Result<Option<PageFetchState>, String> {
+/// 批量解析 PAGE_FETCH_STATE_JS 回传的 JSON 数组（单页并发多条请求）。
+fn parse_page_fetch_list_raw(raw: &str) -> Result<Vec<PageFetchState>, String> {
     let v = parse_js_wrapped_json(raw)?;
     if v.is_null() {
-        return Ok(None);
+        return Ok(Vec::new());
+    }
+    if let Some(arr) = v.as_array() {
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let st: PageFetchState = serde_json::from_value(item.clone())
+                .map_err(|e| format!("解析页面结果字段失败：{}", e))?;
+            out.push(st);
+        }
+        return Ok(out);
     }
     if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
-        if !err.is_empty() && v.get("done").and_then(|x| x.as_bool()).unwrap_or(false) == false {
+        if !err.is_empty() {
             return Err(err.to_string());
         }
     }
-    let st: PageFetchState = serde_json::from_value(v).map_err(|e| format!("解析页面结果字段失败：{}", e))?;
-    Ok(Some(st))
+    Ok(Vec::new())
 }
 
 pub enum PageFetchPoll {
@@ -1847,7 +1883,7 @@ pub enum PageFetchPoll {
     VerifyShown,
 }
 
-/// 隐藏页当前请求类型：普通页面 fetch（回复/只读）或官方关注模块（带官方签名 + 官方验证弹窗重试）。
+/// 隐藏页当前请求类型：普通页面 fetch（回复/只读）、交互写、官方关注模块（带官方签名 + 官方验证弹窗重试）或 IM 二进制 POST。
 #[derive(Clone)]
 enum PageReqKind {
     Fetch,
@@ -1857,6 +1893,45 @@ enum PageReqKind {
     ImBinary,
 }
 
+fn job_kind_name(kind: &PageReqKind) -> &'static str {
+    match kind {
+        PageReqKind::Fetch => "fetch",
+        PageReqKind::Write => "write",
+        PageReqKind::Follow { .. } => "follow",
+        PageReqKind::ImBinary => "im",
+    }
+}
+
+/// 单页并发上限：回复并发由 shell 侧限制在更小值，这里多留余量给写/关注/IM 优先任务。
+const MAX_CONCURRENT_PAGE_JOBS: usize = 12;
+/// 启动排队任务的优先级：数值越小越先发出（写/关注/IM 优先于回复拉取）。
+const PAGE_JOB_PRIO_HIGH: u8 = 0;
+const PAGE_JOB_PRIO_NORMAL: u8 = 1;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PageJobState {
+    Queued,
+    Running { started_at: Instant },
+}
+
+/// 页内一条并发请求（每条独立 token；JS 侧存于 window.__rustdyPageJobs[token]）。
+struct PageJob {
+    id: u64,
+    token: u64,
+    seq: u64,
+    kind: PageReqKind,
+    state: PageJobState,
+    verify_signaled: bool,
+    url: String,
+    method: String,
+    ct: String,
+    body: String,
+    tries: u32,
+    retry_biz: bool,
+    timeout_ms: u64,
+    priority: u8,
+}
+
 /// 官方页内身份验证（x-tt-verify-passport-decision）轮询状态。
 pub enum PassportPoll {
     Pending,
@@ -1864,7 +1939,8 @@ pub enum PassportPoll {
     Failed(String),
 }
 
-/// 同源持久化 Profile 的隐藏页：加载官方首页预热后，在页面内 fetch 指定官方接口。
+/// 同源持久化 Profile 的隐藏页：加载官方首页预热后，在页面内并发 fetch 多个官方接口。
+/// 全应用同一时刻最多只保留 1 个实例（由 shell 单槽位持有）；`poll()` 返回 (job_id, 结果) 列表。
 pub struct GuardPageFetch {
     dom_probe_tx: std::sync::mpsc::Sender<String>,
     dom_probe_rx: std::sync::mpsc::Receiver<String>,
@@ -1877,12 +1953,11 @@ pub struct GuardPageFetch {
     load_started_at: Instant,
     page_loaded: bool,
     pointer_warmed_at: Option<Instant>,
-    fetch_started: bool,
-    /// 是否有一个待执行/正在执行的 fetch；完成后置 false，避免空闲轮询反复自动发起。
-    armed: bool,
-    /// 每次发起 fetch 递增，用于丢弃上一次残留的 window.__rustdyPageFetch 结果。
-    fetch_token: u64,
-    fetch_started_at: Option<Instant>,
+    /// 排队/在飞请求表（单页并发）：写/关注/IM 优先于回复拉取启动。
+    jobs: Vec<PageJob>,
+    next_job_id: u64,
+    next_token: u64,
+    launch_seq: u64,
     fetch_tx: Sender<String>,
     fetch_rx: Receiver<String>,
     poll_inflight: bool,
@@ -1890,36 +1965,30 @@ pub struct GuardPageFetch {
     last_used: Instant,
     /// 完全空闲且页面已就绪热身时被挂起可见渲染（SetIsVisible(false)）；任何请求/验证前立即恢复。
     idle_suspended: bool,
-    url: String,
-    req_method: String,
-    req_ct: String,
-    req_body: String,
+    /// 页级致命错误（如 12s 加载超时）：shell 看到后回收整页并重建，不在坏页上继续叠请求。
+    fatal_error: Option<String>,
+    /// 提交/取消阶段产生的即时结果（如脚本注入失败），下次 poll 一并交付。
+    pending_results: VecDeque<(u64, PageFetchPoll)>,
     passport_token: u64,
     passport_active: bool,
     passport_tx: Sender<String>,
     passport_rx: Receiver<String>,
     passport_poll_inflight: bool,
     passport_last_poll: Instant,
-    /// v1.0.86：当前请求类型 + 本次请求是否已发出「验证弹窗已显示」信号（只提示一次）。
-    req_kind: PageReqKind,
-    verify_signaled: bool,
     /// v1.0.86：验证/关注结束后从该隐藏页 WebView2 回读官方 Cookie。
     cookie_tx: Sender<Result<Vec<(String, String)>, String>>,
     cookie_rx: Receiver<Result<Vec<(String, String)>, String>>,
     cookie_inflight_since: Option<Instant>,
     last_cookie_poll: Instant,
-    req_tries: u32,
-    req_retry_biz: bool,
-    req_timeout_ms: u64,
 }
 
 impl GuardPageFetch {
+    /// 创建唯一隐藏页：只加载官方首页并预热，不自动发起任何请求（所有请求显式 submit，支持单页并发）。
     pub fn open(
         main: HWND,
         rect: (f32, f32, f32, f32),
         scale: f32,
         profile_dir: PathBuf,
-        url: String,
     ) -> Result<GuardPageFetch, String> {
         fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {}", e))?;
         let (_px, _py, pw, ph) = physical_rect(rect, scale);
@@ -1998,48 +2067,34 @@ impl GuardPageFetch {
             load_started_at: Instant::now(),
             page_loaded: false,
             pointer_warmed_at: None,
-            fetch_started: false,
-            armed: true,
-            fetch_token: 1,
-            fetch_started_at: None,
+            jobs: Vec::new(),
+            next_job_id: 0,
+            next_token: 0,
+            launch_seq: 0,
             fetch_tx,
             fetch_rx,
             poll_inflight: false,
             last_poll: Instant::now() - Duration::from_millis(500),
             last_used: Instant::now(),
             idle_suspended: false,
-            url,
-            req_method: "GET".into(),
-            req_ct: String::new(),
-            req_body: String::new(),
+            fatal_error: None,
+            pending_results: VecDeque::new(),
             passport_token: 0,
             passport_active: false,
             passport_tx,
             passport_rx,
             passport_poll_inflight: false,
             passport_last_poll: Instant::now() - Duration::from_millis(500),
-            req_kind: PageReqKind::Fetch,
-            verify_signaled: false,
             cookie_tx,
             cookie_rx,
             cookie_inflight_since: None,
             last_cookie_poll: Instant::now() - Duration::from_secs(1),
-            req_tries: 1,
-            req_retry_biz: false,
-            req_timeout_ms: 12_000,
         })
     }
 
-    /// 页面空闲（无在飞请求、无待自动发起的武装状态、无 passport 验证挂起）。
+    /// 页面空闲（无在飞/排队请求、无 passport 验证挂起）。
     pub fn is_idle(&self) -> bool {
-        self.webview.is_some() && !self.fetch_started && !self.armed && !self.passport_active
-    }
-
-    /// 预热用途：只加载并预热官方首页，不让 `open` 默认的 `armed=true` 自动发出一个多余 GET。
-    pub fn disarm(&mut self) {
-        self.armed = false;
-        self.fetch_started = false;
-        self.fetch_started_at = None;
+        self.webview.is_some() && self.jobs.is_empty() && !self.passport_active
     }
 
     /// 空闲隐藏页降低 Chromium 合成/排版开销：
@@ -2088,9 +2143,9 @@ impl GuardPageFetch {
         }
     }
 
+    /// 页面已加载且鼠标预热完成：可立即承接新请求（并发下不再要求页面“空闲”）。
     pub fn is_ready(&self) -> bool {
         self.webview.is_some()
-            && !self.fetch_started
             && self.page_loaded
             && self
                 .pointer_warmed_at
@@ -2102,41 +2157,52 @@ impl GuardPageFetch {
         self.last_used.elapsed()
     }
 
-    /// 复用已预热的隐藏官方页，发起一次新的页面内 fetch（不走重新加载 WebView）。
-    pub fn begin_fetch(&mut self, url: String) -> Result<(), String> {
-        self.begin_request(url, "GET", "", "", PageReqKind::Fetch, 1, false, None)
+    /// 当前排队 + 在飞请求数（供诊断/日志）。
+    pub fn active_jobs(&self) -> usize {
+        self.jobs.len()
+    }
+
+    /// 页级致命错误（加载超时等）：shell 取到后应回收整页重建。
+    pub fn take_fatal_error(&mut self) -> Option<String> {
+        self.fatal_error.take()
+    }
+
+    /// 提交一条普通页面内 GET fetch，返回页内任务号（与 `poll()` 事件的 job id 一致）。
+    pub fn begin_fetch(&mut self, url: String) -> Result<u64, String> {
+        self.submit_request(url, "GET", "", "", PageReqKind::Fetch, 1, false, None, PAGE_JOB_PRIO_NORMAL)
     }
 
     /// 楼中楼回复专用页内读取：最多 2 次尝试并开启非零 status_code 页内退避重试；
     /// 单次 XHR 超时收紧到 4.5s、退避间隔 220ms 起，总预算 11s，兼顾成功率与首包延迟。
-    pub fn begin_reply_fetch(&mut self, url: String) -> Result<(), String> {
-        self.begin_request(url, "GET", "", "", PageReqKind::Fetch, 2, true, Some(11_000))
+    pub fn begin_reply_fetch(&mut self, url: String) -> Result<u64, String> {
+        self.submit_request(url, "GET", "", "", PageReqKind::Fetch, 2, true, Some(11_000), PAGE_JOB_PRIO_NORMAL)
     }
 
-    /// 1.0.63：复用同一隐藏官方页，在页面上下文直接 POST 写接口。
+    /// 1.0.63：复用同一隐藏官方页，在页面上下文直接 POST 写接口（回复拉取并发时也不排队等空闲）。
     /// 页面安全 SDK 自动附带签名、ticket-guard 与 x-tt-session-dtrait（直连签名会被空 200 拒绝）。
-    pub fn begin_post(&mut self, url: String, content_type: &str, body: &str) -> Result<(), String> {
-        self.begin_request(url, "POST", content_type, body, PageReqKind::Fetch, 3, true, None)
+    pub fn begin_post(&mut self, url: String, content_type: &str, body: &str) -> Result<u64, String> {
+        self.submit_request(url, "POST", content_type, body, PageReqKind::Fetch, 3, true, None, PAGE_JOB_PRIO_NORMAL)
     }
 
     /// 复用隐藏官方页，经 Chrome 网络上下文发送 IM 二进制 protobuf POST。
-    /// body_b64 为原始请求体的 base64；响应以 bytes 形式经 PageFetchPoll::Binary 返回。
-    pub fn begin_im_post(&mut self, url: String, body_b64: String) -> Result<(), String> {
-        self.begin_request(url, "POST", "application/x-protobuf", &body_b64, PageReqKind::ImBinary, 1, false, None)
+    /// body_b64 为原始请求体的 base64；响应以 PageFetchPoll::Binary 返回。
+    pub fn begin_im_post(&mut self, url: String, body_b64: String) -> Result<u64, String> {
+        self.submit_request(url, "POST", "application/x-protobuf", &body_b64, PageReqKind::ImBinary, 1, false, None, PAGE_JOB_PRIO_HIGH)
     }
 
     /// 交互写接口统一入口（点赞/收藏/评论赞/评论发布/弹幕/稍后再看等）：
     /// 页面内 fetch + 页内重试（tries 次），retry_biz 控制是否重试非零 status_code。
-    pub fn begin_write(&mut self, url: String, content_type: &str, body: &str, tries: u32, retry_biz: bool) -> Result<(), String> {
-        self.begin_request(url, "POST", content_type, body, PageReqKind::Write, tries, retry_biz, None)
+    /// 优先级高于回复拉取，无需等待页面空闲。
+    pub fn begin_write(&mut self, url: String, content_type: &str, body: &str, tries: u32, retry_biz: bool) -> Result<u64, String> {
+        self.submit_request(url, "POST", content_type, body, PageReqKind::Write, tries, retry_biz, None, PAGE_JOB_PRIO_HIGH)
     }
 
     /// v1.0.86：经官方首页自己的关注模块发关注/取关（带完整公共参数与官方签名；
     /// 命中二次验证时由官方拦截器弹窗并自动重放同一请求），模块不可用时自动回退手拼 fetch。
-    pub fn begin_follow(&mut self, uid: &str, on: bool) -> Result<(), String> {
+    pub fn begin_follow(&mut self, uid: &str, on: bool) -> Result<u64, String> {
         let url = follow_page_url();
         let body = format!("user_id={}&type={}", crate::feed::query_escape(uid), if on { 1 } else { 0 });
-        self.begin_request(
+        self.submit_request(
             url,
             "POST",
             "application/x-www-form-urlencoded; charset=UTF-8",
@@ -2145,7 +2211,23 @@ impl GuardPageFetch {
             3,
             true,
             None,
+            PAGE_JOB_PRIO_HIGH,
         )
+    }
+
+    /// 取消一条仍在排队/在飞的请求：从任务表移除并中止页内 XHR/fetch。
+    pub fn cancel_job(&mut self, id: u64) -> bool {
+        let Some(pos) = self.jobs.iter().position(|j| j.id == id) else { return false };
+        let job = self.jobs.remove(pos);
+        if matches!(job.state, PageJobState::Running { .. }) {
+            if let Some(wv) = self.webview.as_ref() {
+                let js = PAGE_ABORT_JOB_JS.replace("__RUSTDY_TOKEN__", &job.token.to_string());
+                let _ = wv.evaluate_script(&js);
+            }
+        }
+        self.last_used = Instant::now();
+        crate::logln!("[reply-page] cancelled job={} kind={}", id, job_kind_name(&job.kind));
+        true
     }
 
     /// 将隐藏官方页移到主窗口的验证弹窗区域内并聚焦（用于身份验证交互）。
@@ -2276,85 +2358,174 @@ impl GuardPageFetch {
         PassportPoll::Pending
     }
 
-    fn begin_request(&mut self, url: String, method: &str, ct: &str, body: &str, kind: PageReqKind, tries: u32, retry_biz: bool, timeout_override_ms: Option<u64>) -> Result<(), String> {
-        self.set_idle_suspended(false);
-        // 启动新请求前先 poll 一次实时排空 events_rx 里的旧 PageStarted/PageLoaded，防止误判为「本次 fetch 中页面导航」。
-        let _ = self.poll();
+    fn submit_request(
+        &mut self,
+        url: String,
+        method: &str,
+        ct: &str,
+        body: &str,
+        kind: PageReqKind,
+        tries: u32,
+        retry_biz: bool,
+        timeout_override_ms: Option<u64>,
+        priority: u8,
+    ) -> Result<u64, String> {
         if self.webview.is_none() {
             return Err("reply page closed".into());
         }
-        if self.fetch_started || self.armed {
-            return Err("hidden page already running a request".into());
+        if self.fatal_error.is_some() {
+            return Err("reply page load failed".into());
         }
+        // 先排空上一轮事件/探测，防止残留 PageStarted 误判为「本次请求期间页面导航」。
+        let mut drained = self.poll();
+        if !drained.is_empty() {
+            // 正常不应出现（调用方每帧统一 poll 并消费事件）；暂存到 pending_results，下次 poll 一并交付，绝不丢事件。
+            self.pending_results.append(&mut drained.drain(..).collect());
+        }
+        self.set_idle_suspended(false);
         let tries = tries.max(1).min(4);
-        self.req_tries = tries;
-        self.req_retry_biz = retry_biz;
-        self.req_timeout_ms = timeout_override_ms.unwrap_or(if tries <= 1 { 12_000 } else { (tries as u64) * 13_000 + 12_000 });
-        self.req_kind = kind;
-        self.verify_signaled = false;
-        self.url = url;
-        self.req_method = method.into();
-        self.req_ct = ct.into();
-        self.req_body = body.into();
-        self.fetch_started = false;
-        self.armed = true;
-        self.fetch_token = self.fetch_token.wrapping_add(1).max(1);
-        self.fetch_started_at = None;
-        self.poll_inflight = false;
-        while self.fetch_rx.try_recv().is_ok() {}
+        let timeout_ms = timeout_override_ms.unwrap_or(if tries <= 1 { 12_000 } else { (tries as u64) * 13_000 + 12_000 });
+        self.next_job_id += 1;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.launch_seq += 1;
+        let id = self.next_job_id;
+        self.jobs.push(PageJob {
+            id,
+            token: self.next_token,
+            seq: self.launch_seq,
+            kind,
+            state: PageJobState::Queued,
+            verify_signaled: false,
+            url,
+            method: method.into(),
+            ct: ct.into(),
+            body: body.into(),
+            tries,
+            retry_biz,
+            timeout_ms,
+            priority,
+        });
         self.last_used = Instant::now();
-        if self.is_ready() {
-            self.launch_fetch()?;
-        } else if !self.page_loaded {
-            // 页面仍在加载/重定向，等加载完成后 poll 会自动发起。
-        } else {
-            // 已加载但仍在鼠标预热窗口内，poll 会在预热完成后发起。
+        // 页面已就绪立即发出；未加载/预热中则留在队列，由 poll 在就绪后按优先级统一发出。
+        self.try_launch_queued();
+        Ok(id)
+    }
+
+    /// 按优先级（写/关注/IM 先于回复拉取）+ 提交顺序发出排队任务，直到并发上限。
+    fn try_launch_queued(&mut self) {
+        if !self.page_loaded || self.webview.is_none() {
+            return;
         }
+        let warmed = self
+            .pointer_warmed_at
+            .map(|t| t.elapsed() >= Duration::from_millis(320))
+            .unwrap_or(false);
+        if !warmed {
+            return;
+        }
+        loop {
+            let running = self
+                .jobs
+                .iter()
+                .filter(|j| matches!(j.state, PageJobState::Running { .. }))
+                .count();
+            if running >= MAX_CONCURRENT_PAGE_JOBS {
+                break;
+            }
+            let next = self
+                .jobs
+                .iter()
+                .filter(|j| matches!(j.state, PageJobState::Queued))
+                .min_by_key(|j| (j.priority, j.seq))
+                .map(|j| j.id);
+            let Some(id) = next else { break };
+            if let Err(e) = self.launch_fetch(id) {
+                self.finish_job_failed(id, e);
+            }
+        }
+    }
+
+    fn launch_fetch(&mut self, id: u64) -> Result<(), String> {
+        self.set_idle_suspended(false);
+        let Some(pos) = self.jobs.iter().position(|j| j.id == id) else {
+            return Ok(());
+        };
+        let job = &self.jobs[pos];
+        let token_s = job.token.to_string();
+        let js = match &job.kind {
+            PageReqKind::Fetch | PageReqKind::Write => PAGE_FETCH_START_JS
+                .replace("__RUSTDY_URL__", &serde_json::to_string(&job.url).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_METHOD__", &serde_json::to_string(&job.method).unwrap_or_else(|_| "\"GET\"".into()))
+                .replace("__RUSTDY_CT__", &serde_json::to_string(&job.ct).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_BODY__", &serde_json::to_string(&job.body).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_TRIES__", &job.tries.to_string())
+                .replace("__RUSTDY_RETRY_BIZ__", if job.retry_biz { "true" } else { "false" })
+                .replace("__RUSTDY_TIMEOUT_MS__", &job.timeout_ms.to_string())
+                .replace("__RUSTDY_TOKEN__", &token_s),
+            PageReqKind::Follow { uid, on } => OFFICIAL_FOLLOW_START_JS
+                .replace("__RUSTDY_URL__", &serde_json::to_string(&job.url).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_CT__", &serde_json::to_string(&job.ct).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_BODY__", &serde_json::to_string(&job.body).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_UID__", &serde_json::to_string(uid).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_TYPE__", if *on { "1" } else { "0" })
+                .replace("__RUSTDY_TOKEN__", &token_s),
+            PageReqKind::ImBinary => PAGE_IM_BINARY_JS
+                .replace("__RUSTDY_URL__", &serde_json::to_string(&job.url).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_B64__", &serde_json::to_string(&job.body).unwrap_or_else(|_| "\"\"".into()))
+                .replace("__RUSTDY_TOKEN__", &token_s),
+        };
+        let kind_name = job_kind_name(&job.kind);
+        let Some(wv) = self.webview.as_ref() else {
+            return Err("reply page webview gone".into());
+        };
+        wv.evaluate_script(&js)
+            .map_err(|e| format!("page fetch script failed: {}", e))?;
+        let inflight = self
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.state, PageJobState::Running { .. }))
+            .count()
+            + 1;
+        if let Some(job) = self.jobs.get_mut(pos) {
+            job.state = PageJobState::Running { started_at: Instant::now() };
+        }
+        self.last_poll = Instant::now() - Duration::from_millis(500);
+        crate::logln!(
+            "[reply-page] started in-page fetch job={} kind={} inflight={} (opened {:.0}ms ago)",
+            id,
+            kind_name,
+            inflight,
+            self.opened_at.elapsed().as_secs_f64() * 1000.0
+        );
         Ok(())
     }
 
-    fn launch_fetch(&mut self) -> Result<(), String> {
-        self.set_idle_suspended(false);
-        let js = match &self.req_kind {
-            PageReqKind::Fetch | PageReqKind::Write => PAGE_FETCH_START_JS
-                .replace("__RUSTDY_URL__", &serde_json::to_string(&self.url).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_METHOD__", &serde_json::to_string(&self.req_method).unwrap_or_else(|_| "\"GET\"".into()))
-                .replace("__RUSTDY_CT__", &serde_json::to_string(&self.req_ct).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_BODY__", &serde_json::to_string(&self.req_body).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_TRIES__", &self.req_tries.to_string())
-                .replace("__RUSTDY_RETRY_BIZ__", if self.req_retry_biz { "true" } else { "false" })
-                .replace("__RUSTDY_TIMEOUT_MS__", &self.req_timeout_ms.to_string())
-                .replace("__RUSTDY_TOKEN__", &self.fetch_token.to_string()),
-            PageReqKind::Follow { uid, on } => OFFICIAL_FOLLOW_START_JS
-                .replace("__RUSTDY_URL__", &serde_json::to_string(&self.url).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_CT__", &serde_json::to_string(&self.req_ct).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_BODY__", &serde_json::to_string(&self.req_body).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_UID__", &serde_json::to_string(uid).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_TYPE__", if *on { "1" } else { "0" })
-                .replace("__RUSTDY_TOKEN__", &self.fetch_token.to_string()),
-            PageReqKind::ImBinary => PAGE_IM_BINARY_JS
-                .replace("__RUSTDY_URL__", &serde_json::to_string(&self.url).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_B64__", &serde_json::to_string(&self.req_body).unwrap_or_else(|_| "\"\"".into()))
-                .replace("__RUSTDY_TOKEN__", &self.fetch_token.to_string()),
-        };
-        if let Some(wv) = self.webview.as_ref() {
-            wv.evaluate_script(&js)
-                .map_err(|e| format!("page fetch script failed: {}", e))?;
-            self.fetch_started = true;
-            self.armed = false;
-            self.fetch_started_at = Some(Instant::now());
-            self.last_poll = Instant::now() - Duration::from_millis(500);
+    fn finish_job_failed(&mut self, id: u64, reason: String) {
+        if let Some(pos) = self.jobs.iter().position(|j| j.id == id) {
+            let job = self.jobs.remove(pos);
             crate::logln!(
-                "[reply-page] started in-page fetch (opened {:.0}ms ago)",
-                self.opened_at.elapsed().as_secs_f64() * 1000.0
+                "[reply-page] fetch failed job={} kind={}: {}",
+                id,
+                job_kind_name(&job.kind),
+                reason.chars().take(140).collect::<String>()
             );
-            Ok(())
-        } else {
-            Err("reply page webview gone".into())
+            self.pending_results.push_back((id, PageFetchPoll::Failed(reason)));
+            self.last_used = Instant::now();
         }
     }
 
-    pub fn poll(&mut self) -> PageFetchPoll {
+/// 统一轮询：返回本帧新完成的 (job_id, 结果) 列表（不含 Pending）；页级错误经 `take_fatal_error` 暴露。
+    pub fn poll(&mut self) -> Vec<(u64, PageFetchPoll)> {
+        let mut events: Vec<(u64, PageFetchPoll)> = Vec::new();
+        while let Some(item) = self.pending_results.pop_front() {
+            events.push(item);
+        }
+        if self.webview.is_none() {
+            for job in self.jobs.drain(..) {
+                events.push((job.id, PageFetchPoll::Failed("reply page closed".into())));
+            }
+            return events;
+        }
         // DOM + 安全 SDK 双就绪探测：重型首页 PageLoadEvent::Finished 可能因子资源慢/缺失延迟很久，
         // 只要 document.readyState==complete 且 window.bdms 存在即可认定可签名，避免预热/点击无谓等待。
         while let Ok(flag) = self.dom_probe_rx.try_recv() {
@@ -2395,46 +2566,52 @@ impl GuardPageFetch {
                     }
                 }
                 WebLoginEvent::PageStarted(host) => {
-                    if self.fetch_started {
-                        crate::logln!("[reply-page] page navigated during fetch host={}; will relaunch after load", host);
+                    let inflight = self.jobs.iter().filter(|j| matches!(j.state, PageJobState::Running { .. })).count();
+                    if inflight > 0 {
+                        crate::logln!("[reply-page] page navigated during {} in-flight fetch(es) host={}; will relaunch after load", inflight, host);
                     }
-                    let was_active = self.fetch_started || self.armed;
                     self.page_loaded = false;
                     self.load_started_at = Instant::now();
                     self.pointer_warmed_at = None;
-                    self.fetch_started = false;
-                    self.armed = was_active;
-                    self.fetch_started_at = None;
                     self.poll_inflight = false;
                     while self.fetch_rx.try_recv().is_ok() {}
+                    // 导航会清空页面 JS 上下文：在飞任务回到排队态，加载预热完成后统一重发。
+                    for job in self.jobs.iter_mut() {
+                        if matches!(job.state, PageJobState::Running { .. }) {
+                            job.state = PageJobState::Queued;
+                        }
+                    }
                 }
                 WebLoginEvent::Blocked(_) => {}
             }
         }
         if !self.page_loaded {
-            if self.load_started_at.elapsed() >= Duration::from_secs(12) && !self.is_ready() {
-                return PageFetchPoll::Failed("reply page load timeout (12s)".into());
+            if self.load_started_at.elapsed() >= Duration::from_secs(12) {
+                let reason = "reply page load timeout (12s)".to_string();
+                crate::logln!("[reply-page] {}", reason);
+                self.fatal_error = Some(reason);
+                for job in self.jobs.drain(..) {
+                    events.push((job.id, PageFetchPoll::Failed("reply page load timeout (12s)".into())));
+                }
             }
-            return PageFetchPoll::Pending;
+            return events;
         }
-        let warmed = self
-            .pointer_warmed_at
-            .map(|t| t.elapsed() >= Duration::from_millis(320))
-            .unwrap_or(false);
-        if warmed && !self.fetch_started && self.armed {
-            if let Err(e) = self.launch_fetch() {
-                return PageFetchPoll::Failed(e);
-            }
+        self.try_launch_queued();
+        while let Some(item) = self.pending_results.pop_front() {
+            events.push(item);
         }
-        if self.fetch_started
-            && !self.poll_inflight
-            && self.last_poll.elapsed() >= Duration::from_millis(80)
-        {
+        let running_tokens: Vec<u64> = self.jobs.iter().filter_map(|j| match j.state {
+            PageJobState::Running { .. } => Some(j.token),
+            _ => None,
+        }).collect();
+        if !running_tokens.is_empty() && !self.poll_inflight && self.last_poll.elapsed() >= Duration::from_millis(80) {
             if let Some(wv) = self.webview.as_ref() {
+                let tokens = format!("[{}]", running_tokens.iter().map(|t| t.to_string()).collect::<Vec<_>>().join(","));
+                let js = PAGE_FETCH_STATE_JS.replace("__RUSTDY_TOKENS__", &tokens);
                 let tx = self.fetch_tx.clone();
                 self.poll_inflight = true;
                 self.last_poll = Instant::now();
-                if let Err(e) = wv.evaluate_script_with_callback(PAGE_FETCH_STATE_JS, move |raw| {
+                if let Err(e) = wv.evaluate_script_with_callback(&js, move |raw| {
                     let _ = tx.send(raw);
                 }) {
                     self.poll_inflight = false;
@@ -2444,118 +2621,181 @@ impl GuardPageFetch {
         }
         if let Ok(raw) = self.fetch_rx.try_recv() {
             self.poll_inflight = false;
-            match parse_page_fetch_raw(&raw) {
-                Ok(Some(st)) => {
-                    if st.token != self.fetch_token {
-                        // 上一次 fetch 残留的 Done（新脚本尚未生效），继续等新结果。
-                        return PageFetchPoll::Pending;
-                    }
-                    if !st.done {
-                        // v1.0.86：官方关注模块命中二次验证——官方拦截器已在页面内渲染验证弹窗，请求仍挂起；
-                        // 先通知 shell 把页面显示到弹窗区（只通知一次），继续等用户完成验证后自动重放的结果。
-                        if st.verify && !self.verify_signaled && matches!(self.req_kind, PageReqKind::Follow { .. }) {
-                            self.verify_signaled = true;
-                            crate::logln!("[follow-page] official verify UI detected in page; showing modal");
-                            return PageFetchPoll::VerifyShown;
+            match parse_page_fetch_list_raw(&raw) {
+                Ok(states) => {
+                    for st in states {
+                        if let Some(ev) = self.handle_job_state(st) {
+                            events.push(ev);
                         }
-                        return PageFetchPoll::Pending;
                     }
-                    let took = self
-                        .fetch_started_at
-                        .map(|t| t.elapsed().as_secs_f64() * 1000.0)
-                        .unwrap_or_else(|| self.opened_at.elapsed().as_secs_f64() * 1000.0);
-                    self.fetch_started = false;
-                    self.fetch_started_at = None;
-                    self.armed = false;
-                    self.last_used = Instant::now();
-                    if !st.error.is_empty() {
-                        crate::logln!("[reply-page] fetch error after {:.0}ms attempts={}: {}", took, st.attempts, st.error.chars().take(140).collect::<String>());
-                        return PageFetchPoll::Failed(format!("page fetch error: {}", st.error));
-                    }
-                    if st.verify && st.text.is_empty() {
-                        crate::logln!("[reply-page] in-page verification/captcha after {:.0}ms attempts={}", took, st.attempts);
-                        return PageFetchPoll::Failed("page fetch held back by verification".into());
-                    }
-                    if st.text.is_empty() && !st.passport.is_empty() {
-                        let parsed = serde_json::from_str::<serde_json::Value>(&st.passport).ok();
-                        let flow = parsed
-                            .as_ref()
-                            .and_then(|v| v.get("account_flow").and_then(|x| x.as_str()))
-                            .unwrap_or("");
-                        let scene = parsed
-                            .as_ref()
-                            .and_then(|v| {
-                                v.get("event_params")
-                                    .and_then(|e| e.get("verify_scene"))
-                                    .and_then(|x| x.as_str())
-                            })
-                            .unwrap_or("");
-                        let has_url = parsed
-                            .as_ref()
-                            .map(|v| v.get("url").and_then(|x| x.as_str()).map(|u| !u.is_empty()).unwrap_or(false)
-                                || v.get("verify_from").and_then(|x| x.as_str()) == Some("verify_center"))
-                            .unwrap_or(false);
-                        crate::logln!(
-                            "[reply-page] fetch empty 200 passport-decision after {:.0}ms flow={} scene={} has_verify_url={}",
-                            took,
-                            flow,
-                            scene,
-                            has_url
-                        );
-                        if flow == "verify" {
-                            return PageFetchPoll::Passport(st.passport);
-                        }
-                        return PageFetchPoll::Failed("抖音拒绝了操作（账号安全验证未通过）".into());
-                    }
-                    if st.binary || matches!(self.req_kind, PageReqKind::ImBinary) {
-                        if st.http != 200 {
-                            crate::logln!("[reply-page] binary fetch HTTP {} after {:.0}ms attempts={}", st.http, took, st.attempts);
-                            return PageFetchPoll::Failed(format!("page fetch HTTP {}", st.http));
-                        }
-                        use base64::Engine as _;
-                        let raw = match base64::engine::general_purpose::STANDARD.decode(st.body_b64.as_bytes()) {
-                            Ok(b) => b,
-                            Err(e) => return PageFetchPoll::Failed(format!("binary decode failed: {}", e)),
-                        };
-                        if raw.is_empty() {
-                            return PageFetchPoll::Failed("抖音拒绝了操作（HTTP 200 空响应）".into());
-                        }
-                        crate::logln!("[reply-page] binary fetch ok status={} bytes={} after {:.0}ms", st.http, raw.len(), took);
-                        return PageFetchPoll::Binary { status: st.http, body: raw };
-                    }
-                    if st.http != 200 {
-                        crate::logln!("[reply-page] fetch HTTP {} after {:.0}ms attempts={}", st.http, took, st.attempts);
-                        return PageFetchPoll::Failed(format!("page fetch HTTP {}", st.http));
-                    }
-                    if st.text.is_empty() {
-                        crate::logln!("[reply-page] fetch empty 200 after {:.0}ms attempts={}", took, st.attempts);
-                        return PageFetchPoll::Failed("抖音拒绝了操作（HTTP 200 空响应）".into());
-                    }
-                    crate::logln!("[reply-page] fetch ok status=200 bytes={} after {:.0}ms attempts={}", st.text.len(), took, st.attempts);
-                    return PageFetchPoll::Done(st.text);
                 }
-                Ok(None) => {}
                 Err(e) => {
                     crate::logln!("[reply-page] state parse error: {}", e);
                 }
             }
         }
-        // 官方关注模块含二次验证交互等待，整体超时放宽到 310s；写/读 fetch 按页内预算 + 8s 余量计算。
-        let fetch_timeout_secs = match self.req_kind {
-            PageReqKind::Follow { .. } => 310,
-            _ => self.req_timeout_ms / 1000 + 8,
-        };
-        if self
-            .fetch_started_at
-            .map(|t| t.elapsed() >= Duration::from_secs(fetch_timeout_secs))
-            .unwrap_or(false)
-        {
-            self.fetch_started = false;
-            self.fetch_started_at = None;
-            self.armed = false;
-            return PageFetchPoll::Failed(format!("page fetch timeout ({}s)", fetch_timeout_secs));
+        while let Some(item) = self.pending_results.pop_front() {
+            events.push(item);
         }
-        PageFetchPoll::Pending
+        // 逐任务超时：官方关注模块含二次验证交互等待，整体超时放宽到 310s；写/读 fetch 按页内预算 + 8s 余量。
+        let mut expired: Vec<(u64, String)> = Vec::new();
+        for job in self.jobs.iter() {
+            if let PageJobState::Running { started_at } = job.state {
+                let secs = match job.kind {
+                    PageReqKind::Follow { .. } => 310,
+                    _ => job.timeout_ms / 1000 + 8,
+                };
+                if started_at.elapsed() >= Duration::from_secs(secs) {
+                    expired.push((job.id, format!("page fetch timeout ({}s)", secs)));
+                }
+            }
+        }
+        for (id, msg) in expired {
+            self.finish_job_failed(id, msg);
+        }
+        while let Some(item) = self.pending_results.pop_front() {
+            events.push(item);
+        }
+        events
+    }
+
+    /// 单条任务状态落账：未完成时仅处理关注二次验证弹窗信号；完成时生成 Done/Binary/Failed/Passport 事件。
+    fn handle_job_state(&mut self, st: PageFetchState) -> Option<(u64, PageFetchPoll)> {
+        let idx = self.jobs.iter().position(|j| j.token == st.token)?;
+        if !st.done {
+            let job = &mut self.jobs[idx];
+            // v1.0.86：官方关注模块命中二次验证——官方拦截器已在页面内渲染验证弹窗，请求仍挂起；
+            // 先通知 shell 把页面显示到弹窗区（只通知一次），继续等用户完成验证后自动重放的结果。
+            if st.verify && !job.verify_signaled && matches!(job.kind, PageReqKind::Follow { .. }) {
+                job.verify_signaled = true;
+                crate::logln!("[follow-page] official verify UI detected in page; showing modal");
+                return Some((job.id, PageFetchPoll::VerifyShown));
+            }
+            return None;
+        }
+        let job = self.jobs.remove(idx);
+        let id = job.id;
+        let kind_name = job_kind_name(&job.kind);
+        let took = match job.state {
+            PageJobState::Running { started_at } => started_at.elapsed().as_secs_f64() * 1000.0,
+            PageJobState::Queued => self.opened_at.elapsed().as_secs_f64() * 1000.0,
+        };
+        self.last_used = Instant::now();
+        if !st.error.is_empty() {
+            crate::logln!(
+                "[reply-page] fetch error job={} kind={} after {:.0}ms attempts={}: {}",
+                id,
+                kind_name,
+                took,
+                st.attempts,
+                st.error.chars().take(140).collect::<String>()
+            );
+            return Some((id, PageFetchPoll::Failed(format!("page fetch error: {}", st.error))));
+        }
+        if st.verify && st.text.is_empty() {
+            crate::logln!(
+                "[reply-page] in-page verification/captcha job={} kind={} after {:.0}ms attempts={}",
+                id,
+                kind_name,
+                took,
+                st.attempts
+            );
+            return Some((id, PageFetchPoll::Failed("page fetch held back by verification".into())));
+        }
+        if st.text.is_empty() && !st.passport.is_empty() {
+            let parsed = serde_json::from_str::<serde_json::Value>(&st.passport).ok();
+            let flow = parsed
+                .as_ref()
+                .and_then(|v| v.get("account_flow").and_then(|x| x.as_str()))
+                .unwrap_or("");
+            let scene = parsed
+                .as_ref()
+                .and_then(|v| {
+                    v.get("event_params")
+                        .and_then(|e| e.get("verify_scene"))
+                        .and_then(|x| x.as_str())
+                })
+                .unwrap_or("");
+            let has_url = parsed
+                .as_ref()
+                .map(|v| {
+                    v.get("url").and_then(|x| x.as_str()).map(|u| !u.is_empty()).unwrap_or(false)
+                        || v.get("verify_from").and_then(|x| x.as_str()) == Some("verify_center")
+                })
+                .unwrap_or(false);
+            crate::logln!(
+                "[reply-page] fetch empty 200 passport-decision job={} kind={} after {:.0}ms flow={} scene={} has_verify_url={}",
+                id,
+                kind_name,
+                took,
+                flow,
+                scene,
+                has_url
+            );
+            if flow == "verify" {
+                return Some((id, PageFetchPoll::Passport(st.passport)));
+            }
+            return Some((id, PageFetchPoll::Failed("抖音拒绝了操作（账号安全验证未通过）".into())));
+        }
+        if st.binary || matches!(job.kind, PageReqKind::ImBinary) {
+            if st.http != 200 {
+                crate::logln!(
+                    "[reply-page] binary fetch HTTP {} job={} after {:.0}ms attempts={}",
+                    st.http,
+                    id,
+                    took,
+                    st.attempts
+                );
+                return Some((id, PageFetchPoll::Failed(format!("page fetch HTTP {}", st.http))));
+            }
+            use base64::Engine as _;
+            let raw = match base64::engine::general_purpose::STANDARD.decode(st.body_b64.as_bytes()) {
+                Ok(b) => b,
+                Err(e) => return Some((id, PageFetchPoll::Failed(format!("binary decode failed: {}", e)))),
+            };
+            if raw.is_empty() {
+                return Some((id, PageFetchPoll::Failed("抖音拒绝了操作（HTTP 200 空响应）".into())));
+            }
+            crate::logln!(
+                "[reply-page] binary fetch ok job={} kind={} status={} bytes={} after {:.0}ms",
+                id,
+                kind_name,
+                st.http,
+                raw.len(),
+                took
+            );
+            return Some((id, PageFetchPoll::Binary { status: st.http, body: raw }));
+        }
+        if st.http != 200 {
+            crate::logln!(
+                "[reply-page] fetch HTTP {} job={} kind={} after {:.0}ms attempts={}",
+                st.http,
+                id,
+                kind_name,
+                took,
+                st.attempts
+            );
+            return Some((id, PageFetchPoll::Failed(format!("page fetch HTTP {}", st.http))));
+        }
+        if st.text.is_empty() {
+            crate::logln!(
+                "[reply-page] fetch empty 200 job={} kind={} after {:.0}ms attempts={}",
+                id,
+                kind_name,
+                took,
+                st.attempts
+            );
+            return Some((id, PageFetchPoll::Failed("抖音拒绝了操作（HTTP 200 空响应）".into())));
+        }
+        crate::logln!(
+            "[reply-page] fetch ok job={} kind={} status=200 bytes={} after {:.0}ms attempts={}",
+            id,
+            kind_name,
+            st.text.len(),
+            took,
+            st.attempts
+        );
+        Some((id, PageFetchPoll::Done(st.text)))
     }
 
     /// v1.0.86：读取该隐藏页 WebView2 的官方 Cookie（非阻塞，结果经 channel 回传）。
