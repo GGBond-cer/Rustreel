@@ -1,6 +1,18 @@
-# Rustreel
+<p align="center"><img src="icons/rustreel.ico" width="96" height="96" alt="Rustreel"></p>
 
-<p align="center"><img src="icons/rustreel-wordmark.png" width="520" alt="Rustreel"></p>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-transparent.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-black.png"><img src="icons/rustreel-wordmark-black.png" width="340" alt="Rustreel"></picture></h1>
+
+<p align="center"><b>原生、轻量级 Rust 桌面客户端</b></p>
+
+<p align="center">
+  <a href="https://github.com/GGBond-cer/Rustreel/releases/latest"><img src="https://img.shields.io/github/v/release/GGBond-cer/Rustreel?style=flat&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=d9606b" alt="最新版本"></a>
+  <a href="https://github.com/GGBond-cer/Rustreel/releases"><img src="https://img.shields.io/github/downloads/GGBond-cer/Rustreel/total?style=flat&label=%E4%B8%8B%E8%BD%BD&color=d9606b" alt="下载"></a>
+  <a href="https://github.com/GGBond-cer/Rustreel/stargazers"><img src="https://img.shields.io/github/stars/GGBond-cer/Rustreel?style=social" alt="Stars"></a>
+  <img src="https://img.shields.io/badge/Windows%2011-555555?style=flat" alt="Windows 11">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-555555?style=flat" alt="license"></a>
+  <a href="https://github.com/GGBond-cer/Rustreel/issues"><img src="https://img.shields.io/github/issues/GGBond-cer/Rustreel?style=flat&label=Issues&color=22b6ee" alt="Issues"></a>
+</p>
+
 <img width="2133" height="1149" alt="主界面演示图片" src="https://github.com/user-attachments/assets/04f1925b-4bf2-44c8-bf88-8c042e489767" />
 <img width="951" height="681" alt="image" src="https://github.com/user-attachments/assets/cc944118-83c4-48d7-9deb-fb42bde676ec" />
 
