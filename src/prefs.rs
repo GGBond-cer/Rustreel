@@ -83,7 +83,8 @@ pub struct Prefs {
     pub deband: u8,
     /// FSR1 EASU 超分开关（设置 → 播放与画质）：默认开；仅放大场景生效，下采样仍走 bicubic
     pub fsr_easu: bool,
-    /// 音量均衡（设置 → 播放与画质 → 声音）：默认开；自动均衡不同视频/直播的播放响度
+    /// 音量均衡（设置 → 播放与画质 → 声音）：默认开；向 -14 LUFS 缓慢靠拢并记忆重播固定增益。
+    /// 已在 prefs.json 显式保存 `true`/`false` 的用户保持其选择，仅缺字段或全新安装默认开启。
     pub volume_normalize: bool,
     /// 1.0.62 双向流显式遮挡 mask 平滑混合（默认开启；关闭回退 v1.0.60 硬回退路径）
     pub interp_occlusion: bool,
@@ -366,6 +367,8 @@ mod tests {
         assert_eq!(p.download_quality, DEFAULT_DOWNLOAD_QUALITY);
         assert!(p.fsr_easu, "FSR 超分默认开启");
         assert!(p.volume_normalize, "音量均衡默认开启");
+        let missing: Prefs = serde_json::from_str("{}").unwrap();
+        assert!(missing.volume_normalize, "旧配置缺少字段时应回退默认开启");
     }
 
     #[test]
@@ -378,6 +381,9 @@ mod tests {
         assert!(!load_from(&dir).volume_normalize, "关闭状态需持久化");
         save_to(&dir, &Prefs::default());
         assert!(load_from(&dir).volume_normalize, "默认开启需持久化");
+        let explicit_on: Prefs = serde_json::from_str(r#"{"volume_normalize":true}"#).unwrap();
+        save_to(&dir, &explicit_on);
+        assert!(load_from(&dir).volume_normalize, "已显式开启的偏好必须保留 true");
         let _ = fs::remove_dir_all(&dir);
     }
 

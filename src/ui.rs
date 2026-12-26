@@ -1779,10 +1779,10 @@ pub const ST_DEBAND_ROW: (&str, &str) = (
 /// 音量均衡（设置 → 播放与画质 → 声音）：默认开，悬停整行弹出 Tooltip 说明。
 pub const ST_VOLNORM_ROW: (&str, &str) = (
     "音量均衡",
-    "自动均衡不同视频的响度，刷视频时不再忽大忽小",
+    "向 -14 LUFS 标准响度靠拢，重播记忆固定增益（默认开）",
 );
 pub const ST_VOLNORM_TIP_TITLE: &str = "什么是音量均衡？";
-pub const ST_VOLNORM_TIP_BODY: &str = "自动均衡不同视频的播放响度：偏响的视频会适当压低、偏轻的会适当提升，刷视频时不用反复调音量。只影响当前播放的声音，不会改变系统音量或音量滑块。";
+pub const ST_VOLNORM_TIP_BODY: &str = "按国际响度标准（-14 LUFS）温和靠拢不同视频/直播的播放响度，配合真峰值保护避免爆音，重播时第一帧即用记忆增益；不改变音乐动态与声像，关闭即还原原声。只影响当前播放声音，不改变系统音量或音量滑块（默认开启）。";
 pub const ST_OCCL_ROW: (&str, &str) = (
     "遮挡平滑",
     "显式遮挡 mask + 加权平滑混合；关闭回退旧版硬回退逻辑",

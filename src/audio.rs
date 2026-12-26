@@ -39,6 +39,11 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 
+use crate::loudness::{
+    DspChunkStats, LoudnessAtomics, LoudnessDsp, LoudnessMeter, LoudnessParams, LoudnessSnapshot,
+    LoudnessStart, TrackContext,
+};
+
 pub const NO_CLOCK: i64 = i64::MIN;
 
 struct RingState {
@@ -79,6 +84,10 @@ pub struct AudioShared {
     normalize: AtomicBool,
     speed: AtomicU32,  // playback rate (f32 bits), clock slope = speed
     stop: AtomicBool,
+    /// 响度共享原子量（音频线程只碰原子量与本地 `LoudnessDsp`）
+    loudness: LoudnessAtomics,
+    /// BS.1770 响度估计器：只在非音频线程（push 调用方 / 设置开关 / UI 日志）加锁访问，音频线程绝不碰它
+    loudness_meter: Mutex<LoudnessMeter>,
     // diagnostics
     pub stream_rate: u32,
     pub buf_frames: AtomicU32,
@@ -121,6 +130,8 @@ impl AudioEngine {
             normalize: AtomicBool::new(false),
             speed: AtomicU32::new(1.0f32.to_bits()),
             stop: AtomicBool::new(false),
+            loudness: LoudnessAtomics::new(),
+            loudness_meter: Mutex::new(LoudnessMeter::new(stream_rate, crate::loudness::global_store())),
             stream_rate,
             buf_frames: AtomicU32::new(0),
             pad_frames: AtomicU32::new(0),
@@ -180,27 +191,46 @@ impl AudioEngine {
     /// Push interleaved stereo f32. `first_frame_media_us` = media PTS of the first sample (used
     /// to anchor the clock if this is the first block after `reset`).
     pub fn push(&self, samples: &[f32], first_frame_media_us: i64) {
+        self.push_inner(samples, first_frame_media_us, true);
+    }
+
+    /// 引擎重建时抢救的环内 PCM：这些帧在推入旧引擎时已计入响度测量，不重复喂测量器。
+    pub(crate) fn push_salvaged(&self, samples: &[f32], first_frame_media_us: i64) {
+        self.push_inner(samples, first_frame_media_us, false);
+    }
+
+    fn push_inner(&self, samples: &[f32], first_frame_media_us: i64, measure: bool) {
         let frames = samples.len() / 2;
         if frames == 0 {
             return;
         }
-        let mut r = self.shared.ring.lock().unwrap();
-        if r.gen != self.shared.gen.load(Ordering::Acquire) {
-            // reset() raced us: drop stale block
-            return;
+        {
+            let mut r = self.shared.ring.lock().unwrap();
+            if r.gen != self.shared.gen.load(Ordering::Acquire) {
+                // reset() raced us: drop stale block
+                return;
+            }
+            if r.buf.is_empty() {
+                // Head of the ring = this block; used to anchor the clock (first block after reset,
+                // or the first block after a live-reconnect re-buffer drained the ring).
+                r.pending_start_us = Some(first_frame_media_us);
+                r.head_pts_us = Some(first_frame_media_us);
+            }
+            let cur_frames = r.buf.len() / 2;
+            if cur_frames + frames > MAX_RING_FRAMES {
+                self.shared.ring_drops.fetch_add((cur_frames + frames - MAX_RING_FRAMES) as u64, Ordering::Relaxed);
+                return;
+            }
+            r.buf.extend(samples.iter().copied());
         }
-        if r.buf.is_empty() {
-            // Head of the ring = this block; used to anchor the clock (first block after reset,
-            // or the first block after a live-reconnect re-buffer drained the ring).
-            r.pending_start_us = Some(first_frame_media_us);
-            r.head_pts_us = Some(first_frame_media_us);
+        // 响度测量在 push 调用方线程做（绝不进 WASAPI 音频线程）；关闭开关时连 meter 锁都不拿，
+        // 且不嵌套持有 ring 锁（ring 锁已释放后才拿 meter 锁，避免任何锁序反转）。
+        if measure && self.shared.normalize.load(Ordering::Relaxed) {
+            let speed = f32::from_bits(self.shared.speed.load(Ordering::Relaxed));
+            if let Ok(mut m) = self.shared.loudness_meter.lock() {
+                m.push_pcm(samples, first_frame_media_us, speed, &self.shared.loudness);
+            }
         }
-        let cur_frames = r.buf.len() / 2;
-        if cur_frames + frames > MAX_RING_FRAMES {
-            self.shared.ring_drops.fetch_add((cur_frames + frames - MAX_RING_FRAMES) as u64, Ordering::Relaxed);
-            return;
-        }
-        r.buf.extend(samples.iter().copied());
     }
 
     pub fn set_paused(&self, p: bool) {
@@ -244,9 +274,51 @@ impl AudioEngine {
         self.shared.volume.store(v.clamp(0.0, 1.5).to_bits(), Ordering::Relaxed);
     }
 
-    /// 音量均衡（响度归一）开关：即时生效；关闭时引擎会把已应用的增益平滑退回 1.0。
+    /// 音量均衡（响度归一）开关：80 ms 平滑叠化即时生效（关态淡出回 0 dB 原声、不削波），
+    /// 打开即采用记忆固定增益或从当前 0 dB 收敛；重复调用同值幂等（拖动音量滑块不会重置估计）。
     pub fn set_normalize(&self, on: bool) {
-        self.shared.normalize.store(on, Ordering::Relaxed);
+        let prev = self.shared.normalize.swap(on, Ordering::Release);
+        if prev != on {
+            if let Ok(mut m) = self.shared.loudness_meter.lock() {
+                m.set_enabled(on, &self.shared.loudness);
+            }
+        }
+    }
+
+    /// 配置当前音轨上下文（作品/直播间/图文音乐）与起步策略；在引擎 push 新曲目前调用。
+    pub fn configure_loudness(&self, ctx: TrackContext, start: LoudnessStart) {
+        if let Ok(mut m) = self.shared.loudness_meter.lock() {
+            m.configure(ctx, start, &self.shared.loudness);
+        }
+    }
+
+    /// seek：清响度测量段，保留当前平滑增益，不跳回 0 dB。
+    pub fn notify_seek_loudness(&self) {
+        if let Ok(mut m) = self.shared.loudness_meter.lock() {
+            m.on_seek();
+        }
+    }
+
+    /// 播放自然结束时结算覆盖率并尝试写入固定增益缓存（覆盖率 ≥80% 才持久化）。
+    pub fn finish_loudness(&self) {
+        if let Ok(mut m) = self.shared.loudness_meter.lock() {
+            m.finish(&self.shared.loudness);
+        }
+    }
+
+    pub fn current_loudness_gain_db(&self) -> f32 {
+        self.shared.loudness.applied_gain_db()
+    }
+
+    /// UI 线程每秒诊断快照：meter 用 try_lock（不卡 UI、不阻塞音频线程），窗口最大 GR 原子读取。
+    pub fn loudness_log_snapshot(&self) -> Option<LoudnessSnapshot> {
+        if let Ok(m) = self.shared.loudness_meter.try_lock() {
+            let gr = self.shared.loudness.take_window_gr_db();
+            let gain = self.shared.loudness.applied_gain_db();
+            Some(m.snapshot(self.shared.normalize.load(Ordering::Relaxed), gain, gr, &self.shared.loudness))
+        } else {
+            None
+        }
     }
 
     /// Playback rate for clock slope (audio samples are resampled by the caller before push).
@@ -321,138 +393,10 @@ impl Drop for AudioEngine {
 }
 
 // ------------------------------------------------------------------ 音量均衡（响度归一）
-// 面向短视频连续刷流的响度均衡：音频线程出队前从环头向未来看一个 400ms 窗口（当前待播 +
-// 环内预读），只统计有效帧（帧峰值 >= -54 dBFS）避免停顿/静音稀释 RMS；目标增益把窗口 RMS
-// 拉到 -18 dBFS，同时受 ±增益上限与 0.95 峰值天花板约束。增益按单极点平滑（压低 40ms 快攻，
-// 回升 350ms 慢放，避免呼吸感）；换视频/seek（gen 变化）时 reset，随后首个有效窗口直接置
-// 初始增益，让新视频第一帧起就接近目标响度。纯 CPU 前视扫描仅 ~数万样本/10ms，开销可忽略。
-const NORM_TARGET_RMS: f32 = 0.125; // -18.06 dBFS
-const NORM_MIN_GAIN: f32 = 0.25; // -12 dB
-const NORM_MAX_GAIN: f32 = 3.162_277_7; // +10 dB
-const NORM_CEILING: f32 = 0.95; // -0.45 dBFS，防削波
-const NORM_WINDOW_MS: u32 = 400;
-const NORM_ACTIVE_PEAK: f32 = 0.002; // 约 -54 dBFS
-const NORM_ATTACK_MS: f32 = 40.0;
-const NORM_RELEASE_MS: f32 = 350.0;
-const NORM_OFF_RELEASE_MS: f32 = 120.0;
-
-/// 扫描交织立体声窗口：返回 (有效帧 RMS, 窗口峰值, 有效帧数)。
-pub(crate) fn analyze_window<F: Fn(usize) -> f32>(frames: usize, sample: F) -> (f32, f32, usize) {
-    let mut sum_sq = 0.0f64;
-    let mut peak = 0.0f32;
-    let mut active = 0usize;
-    for i in 0..frames {
-        let l = sample(i * 2).abs();
-        let r = sample(i * 2 + 1).abs();
-        let p = l.max(r);
-        if p > peak {
-            peak = p;
-        }
-        if p >= NORM_ACTIVE_PEAK {
-            let lf = l as f64;
-            let rf = r as f64;
-            sum_sq += lf * lf + rf * rf;
-            active += 1;
-        }
-    }
-    let rms = if active > 0 {
-        (sum_sq / (active as f64 * 2.0)).sqrt() as f32
-    } else {
-        0.0
-    };
-    (rms, peak, active)
-}
-
-/// 由窗口 RMS / 峰值求目标归一增益；窗口内无有效声音返回 None（保持当前增益）。
-pub(crate) fn norm_gain_for(rms: f32, peak: f32) -> Option<f32> {
-    if !rms.is_finite() || rms < 1e-5 || !peak.is_finite() || peak <= 0.0 {
-        return None;
-    }
-    let mut g = (NORM_TARGET_RMS / rms).clamp(NORM_MIN_GAIN, NORM_MAX_GAIN);
-    let peak_gain = NORM_CEILING / peak;
-    if g > peak_gain {
-        g = peak_gain;
-    }
-    Some(g.max(0.01))
-}
-
-pub(crate) struct LoudnessNormalizer {
-    gain: f32,
-    primed: bool,
-    attack: f32,
-    release: f32,
-    off_release: f32,
-}
-
-impl LoudnessNormalizer {
-    pub fn new(sr: u32) -> Self {
-        let sr = sr.max(8000) as f32;
-        let coef = |ms: f32| (-1.0 / (ms / 1000.0 * sr)).exp();
-        Self {
-            gain: 1.0,
-            primed: false,
-            attack: coef(NORM_ATTACK_MS),
-            release: coef(NORM_RELEASE_MS),
-            off_release: coef(NORM_OFF_RELEASE_MS),
-        }
-    }
-
-    pub fn gain(&self) -> f32 {
-        self.gain
-    }
-
-    pub fn reset(&mut self) {
-        self.gain = 1.0;
-        self.primed = false;
-    }
-
-    /// 对一段出队 PCM（交织立体声 f32）应用响度增益与用户音量。`target` 是出队前对环前视窗口
-    /// 算出的目标归一增益；`None` 表示窗口内没有有效声音（维持当前增益，不抬底噪）。
-    pub fn process(&mut self, out: &mut [f32], target: Option<f32>, enabled: bool, vol: f32) {
-        if !enabled {
-            if (self.gain - 1.0).abs() < 1e-4 {
-                self.gain = 1.0;
-                if (vol - 1.0).abs() > 1e-6 {
-                    for s in out.iter_mut() {
-                        *s *= vol;
-                    }
-                }
-                return;
-            }
-            // 关闭开关时平滑回到 1.0，避免切换瞬间响度跳变
-            for pair in out.chunks_exact_mut(2) {
-                self.gain += (1.0 - self.gain) * self.off_release;
-                let v = self.gain * vol;
-                pair[0] = (pair[0] * v).clamp(-NORM_CEILING, NORM_CEILING);
-                pair[1] = (pair[1] * v).clamp(-NORM_CEILING, NORM_CEILING);
-            }
-            return;
-        }
-        if let Some(t) = target {
-            if !self.primed {
-                self.gain = t;
-                self.primed = true;
-            }
-        }
-        let goal = target.unwrap_or(self.gain);
-        for pair in out.chunks_exact_mut(2) {
-            let c = if goal < self.gain {
-                self.attack
-            } else if goal > self.gain {
-                self.release
-            } else {
-                0.0
-            };
-            self.gain += (goal - self.gain) * c;
-            let v = self.gain * vol;
-            pair[0] = (pair[0] * v).clamp(-NORM_CEILING, NORM_CEILING);
-            pair[1] = (pair[1] * v).clamp(-NORM_CEILING, NORM_CEILING);
-        }
-        if (self.gain - goal).abs() < 1e-5 {
-            self.gain = goal;
-        }
-    }
-}
+// 新实现位于 `src/loudness.rs`：BS.1770 / EBU R128 的 LUFS（Integrated + Short-term）测量在
+// push 调用方线程，音频线程只跑 `LoudnessDsp`（慢整体增益限速 + 8 ms 前瞻真峰值保险限幅，
+// 最大本级衰减 6 dB，超出部分由整体增益微调承担，绝不逐样本硬削波）。开/关共用同一条
+// 固定长度前瞻 FIFO，起播预充 D 帧并丢弃预卷静音，主时钟仍锚定原始首帧 PTS，零额外音画延迟。
 
 impl AudioShared {
     fn fail(&self, msg: String) {
@@ -754,7 +698,13 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
     let mut endpoint_rebuild_failed_logged = false;
     let silence_target_frames = (sh.stream_rate / 50).max(2); // 20 ms cushion
 
-    let mut normalizer = LoudnessNormalizer::new(sh.stream_rate);
+    let mut dsp = LoudnessDsp::new(sh.stream_rate);
+    let lookahead_frames = dsp.lookahead_frames();
+    let init_cap = (e.buf_frames.max(4096) as usize) * 2;
+    let mut dsp_in: Vec<f32> = vec![0.0; init_cap];
+    let mut dsp_out: Vec<f32> = vec![0.0; init_cap];
+    let mut dsp_stats = DspChunkStats::default();
+    let mut last_init_seq: u32 = 0;
     let trace = atrace_on();
     let mut last_trace = std::time::Instant::now();
     loop {
@@ -824,31 +774,13 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                                     sh.dev_pos_us.store(0, Ordering::Release);
                                     sh.anchor_us.store(old_master, Ordering::Release);
                                 } else {
-                                    // Frames still queued in the old endpoint buffer are discarded by
-                                    // Stop(); the first PCM frame the new client gets from the ring is
-                                    // that far ahead of the old playhead, so advance the anchor past
-                                    // them to keep audio and video aligned.
-                                    let pad_us = (old_padding as f64 * 1_000_000.0
-                                        / sh.stream_rate as f64
-                                        * anchor_speed.max(0.25) as f64) as i64;
-                                    let new_media = old_master.saturating_add(pad_us.max(0));
-                                    let start_pos = get_pos_us(&e.clock, e.freq);
-                                    match e.client.Start() {
-                                        Ok(()) => {
-                                            anchored = true;
-                                            started = true;
-                                            anchor_media = new_media;
-                                            anchor_pos_us = start_pos;
-                                            anchor_speed = cur_speed;
-                                            publish_master(sh, new_media, true);
-                                            sh.dev_pos_us.store(start_pos, Ordering::Release);
-                                            sh.anchor_us.store(new_media, Ordering::Release);
-                                        }
-                                        Err(err) => {
-                                            sh.fail(format!("new endpoint Start failed after default device change: {}", err));
-                                            break;
-                                        }
-                                    }
+                                    // Frames still queued in the old endpoint buffer are discarded by Stop().
+                                    // Defer to the unified anchor block below in this same loop turn so the
+                                    // lookahead FIFO is re-primed from the ring head and the clock anchors
+                                    // on the exact first PCM frame the new endpoint will play.
+                                    let _ = old_master;
+                                    anchored = false;
+                                    started = false;
                                 }
                             }
                             endpoint_rebuild_failed_logged = false;
@@ -907,7 +839,6 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             started = false;
             anchored = false;
             in_underrun = false;
-            normalizer.reset();
             rebuffer_frozen = NO_CLOCK;
             sh.rebuffering.store(false, Ordering::Release);
             sh.rebuffer_req.store(false, Ordering::Release);
@@ -930,45 +861,104 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
         if was_paused {
             was_paused = false;
             if anchored && frozen_master != NO_CLOCK {
-                anchor_media = frozen_master;
-                anchor_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
-                publish_master(sh, frozen_master, true);
-                if !started {
-                    // The endpoint was rebuilt while paused: start the fresh client now and
-                    // anchor its clock from position 0 to the frozen media time.
-                    match e.client.Start() {
-                        Ok(()) => {
-                            started = true;
-                            last_pos = u64::MAX;
-                            last_pos_change = Instant::now();
-                        }
-                        Err(err) => {
-                            sh.fail(format!("resume Start failed after default device change: {}", err));
-                            break;
-                        }
-                    }
+                if started {
+                    // Normal pause/resume without endpoint rebuild: FIFO and endpoint queue both
+                    // kept their state, so resuming continues the exact delayed stream.
+                    anchor_media = frozen_master;
+                    anchor_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
+                    publish_master(sh, frozen_master, true);
+                    let pos = get_pos_us(&e.clock, e.freq);
+                    anchor_pos_us = pos;
+                } else {
+                    // Endpoint was rebuilt while paused (its queued buffer and our FIFO contents
+                    // no longer line up): fall through to unified priming anchor below, which
+                    // anchors on the actual ring head PCM frame.
+                    anchored = false;
                 }
-                let pos = get_pos_us(&e.clock, e.freq);
-                anchor_pos_us = pos;
             }
         }
 
         // ---- anchor on first data after a reset ----
         if !anchored {
-            let pending = {
-                let r = sh.ring.lock().unwrap();
-                if r.gen == gen && !r.buf.is_empty() {
+            let d = lookahead_frames;
+            let gate_ms = sh.prebuffer_ms.load(Ordering::Acquire);
+            let norm_on = sh.normalize.load(Ordering::Relaxed);
+            let mut primed_media: Option<i64> = None;
+            'prime: {
+                let start_media = {
+                    let r = match sh.ring.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => break 'prime,
+                    };
+                    if r.gen != gen {
+                        break 'prime;
+                    }
+                    let have_frames = r.buf.len() / 2;
+                    if have_frames < d {
+                        // Never pad the FIFO with zeros that would later be played as silence;
+                        // wait a few ms until D real frames are queued.
+                        break 'prime;
+                    }
                     // One-shot prebuffer gate (live reconnect): do not start the endpoint on the
                     // bare first block; wait until the ring holds `prebuffer_ms` of audio so the
                     // clock lags the incoming stream by a real cushion (same as a cold start).
-                    let need = sh.prebuffer_ms.load(Ordering::Acquire);
-                    let have_ms = (r.buf.len() / 2) as f64 * 1000.0 / sh.stream_rate as f64;
-                    if need <= 0 || have_ms >= need as f64 { r.head_pts_us.or(r.pending_start_us) } else { None }
-                } else {
-                    None
+                    let have_ms = have_frames as f64 * 1000.0 / sh.stream_rate as f64;
+                    if gate_ms > 0 && have_ms < gate_ms as f64 {
+                        break 'prime;
+                    }
+                    match r.head_pts_us.or(r.pending_start_us) {
+                        Some(v) => v,
+                        None => break 'prime,
+                    }
+                };
+
+                dsp.delay_reset(norm_on);
+                let (init_seq, init_g) = sh.loudness.init_snapshot();
+                if init_seq != last_init_seq {
+                    dsp.set_gain_db(init_g);
+                    last_init_seq = init_seq;
                 }
-            };
-            if let Some(start_media) = pending {
+                dsp_stats = DspChunkStats::default();
+
+                // Push D real frames into the delay line and discard its D pre-roll zeros:
+                // afterwards the FIFO's next D output frames are exactly `start_media ..` PCM.
+                if dsp_in.capacity() < d * 2 {
+                    dsp_in.reserve(d * 2);
+                }
+                dsp_in.resize(d * 2, 0.0);
+                {
+                    let mut r = match sh.ring.try_lock() {
+                        Ok(g) => g,
+                        Err(_) => break 'prime,
+                    };
+                    if r.gen != gen || r.buf.len() / 2 < d {
+                        break 'prime;
+                    }
+                    for v in dsp_in[..d * 2].iter_mut() {
+                        *v = r.buf.pop_front().unwrap_or(0.0);
+                    }
+                    let adv = d as i64 * 1_000_000 / sh.stream_rate.max(1) as i64;
+                    if let Some(h) = r.head_pts_us.as_mut() {
+                        *h = h.saturating_add(adv);
+                    }
+                }
+                let (ru, rd) = sh.loudness.rates();
+                let p = LoudnessParams {
+                    enabled: norm_on,
+                    goal_gain_db: sh.loudness.goal_db(),
+                    rate_up_db_s: ru,
+                    rate_down_db_s: rd,
+                    vol: f32::from_bits(sh.volume.load(Ordering::Relaxed)),
+                };
+                if dsp_out.capacity() < d * 2 {
+                    dsp_out.reserve(d * 2);
+                }
+                dsp_out.resize(d * 2, 0.0);
+                dsp.process(&dsp_in[..d * 2], &mut dsp_out[..d * 2], &p, &mut dsp_stats);
+                sh.loudness.record_dsp(dsp_stats.gain_db, dsp_stats.max_gr_db, dsp_stats.events, dsp_stats.gr_area_db_ms);
+                primed_media = Some(start_media);
+            }
+            if let Some(start_media) = primed_media {
                 if !started {
                     let r = e.client.Start();
                     started = true;
@@ -1045,30 +1035,33 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             if avail > 0 {
                 let vol = f32::from_bits(sh.volume.load(Ordering::Relaxed));
                 let norm_on = sh.normalize.load(Ordering::Relaxed);
+                let want_cap = (avail as usize).max(silence_target_frames as usize) * 2;
+                if dsp_in.capacity() < want_cap {
+                    dsp_in.reserve(want_cap);
+                }
+                dsp_in.resize(want_cap, 0.0);
+                if dsp_out.capacity() < want_cap {
+                    dsp_out.reserve(want_cap);
+                }
+                dsp_out.resize(want_cap, 0.0);
+                let (init_seq, init_g) = sh.loudness.init_snapshot();
+                if init_seq != last_init_seq {
+                    dsp.set_gain_db(init_g);
+                    last_init_seq = init_seq;
+                }
+                let (ru, rd) = sh.loudness.rates();
+                let goal_db = sh.loudness.goal_db();
                 // copy out of ring while holding the lock, then release it before ReleaseBuffer
-                let mut tmp: Vec<f32> = Vec::new();
                 let mut take: u32 = 0;
-                let mut norm_target: Option<f32> = None;
                 {
                     let mut r = sh.ring.lock().unwrap();
                     if r.gen == gen {
                         let ring_frames = r.buf.len() / 2;
                         take = (avail as usize).min(ring_frames) as u32;
                         if take > 0 {
-                            // 音量均衡：从环头向未来看一个窗口（当前待播 + 环内预读）再出队，
-                            // 增益变化有前瞻，避免等大声已经播出去才事后压限。
-                            if norm_on {
-                                let win_frames =
-                                    ((sh.stream_rate as usize * NORM_WINDOW_MS as usize) / 1000).max(1);
-                                let scan = ring_frames.min(win_frames);
-                                let (rms, peak, active) = analyze_window(scan, |i| r.buf[i]);
-                                let min_active = (sh.stream_rate as usize / 200).max(1); // 5ms 有效帧
-                                if active >= min_active {
-                                    norm_target = norm_gain_for(rms, peak);
-                                }
+                            for v in dsp_in[..take as usize * 2].iter_mut() {
+                                *v = r.buf.pop_front().unwrap_or(0.0);
                             }
-                            tmp.reserve(take as usize * 2);
-                            tmp.extend(r.buf.drain(..take as usize * 2));
                             // Advance the head PTS of the ring by the frames consumed.
                             let adv = take as i64 * 1_000_000 / sh.stream_rate.max(1) as i64;
                             if let Some(h) = r.head_pts_us.as_mut() {
@@ -1078,12 +1071,21 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     }
                 }
                 if take > 0 {
-                    normalizer.process(&mut tmp, norm_target, norm_on, vol);
+                    let n2 = take as usize * 2;
+                    let p = LoudnessParams {
+                        enabled: norm_on,
+                        goal_gain_db: goal_db,
+                        rate_up_db_s: ru,
+                        rate_down_db_s: rd,
+                        vol,
+                    };
+                    dsp.process(&dsp_in[..n2], &mut dsp_out[..n2], &p, &mut dsp_stats);
+                    sh.loudness.record_dsp(dsp_stats.gain_db, dsp_stats.max_gr_db, dsp_stats.events, dsp_stats.gr_area_db_ms);
                     in_underrun = false;
                     match e.render.GetBuffer(take) {
                         Ok(ptr) => {
-                            let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, take as usize * 2);
-                            dst.copy_from_slice(&tmp);
+                            let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, n2);
+                            dst.copy_from_slice(&dsp_out[..n2]);
                             let _ = e.render.ReleaseBuffer(take, 0);
                             sh.pad_frames.store(padding + take, Ordering::Relaxed);
                             sh.frames_written.fetch_add(take as u64, Ordering::Relaxed);
@@ -1150,10 +1152,28 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     }
                     let fill = (silence_target_frames - padding).min(avail);
                     if fill > 0 {
+                        // Feed the silence input through the same delay FIFO instead of bypassing it,
+                        // so every frame written to WASAPI is a FIFO pop and FIFO/endpoint offsets stay locked.
+                        let n2 = fill as usize * 2;
+                        dsp_in[..n2].fill(0.0);
+                        let p = LoudnessParams {
+                            enabled: norm_on,
+                            goal_gain_db: goal_db,
+                            rate_up_db_s: ru,
+                            rate_down_db_s: rd,
+                            vol,
+                        };
+                        dsp.process(&dsp_in[..n2], &mut dsp_out[..n2], &p, &mut dsp_stats);
+                        sh.loudness.record_dsp(dsp_stats.gain_db, dsp_stats.max_gr_db, dsp_stats.events, dsp_stats.gr_area_db_ms);
                         match e.render.GetBuffer(fill) {
                             Ok(ptr) => {
-                                std::ptr::write_bytes(ptr as *mut u8, 0, fill as usize * 2 * 4);
+                                let dst = std::slice::from_raw_parts_mut(ptr as *mut f32, n2);
+                                dst.copy_from_slice(&dsp_out[..n2]);
                                 let _ = e.render.ReleaseBuffer(fill, 0);
+                                sh.pad_frames.store(padding + fill, Ordering::Relaxed);
+                                sh.frames_written.fetch_add(fill as u64, Ordering::Relaxed);
+                                did_work = true;
+                                endpoint_full = fill >= avail;
                             }
                             Err(_) => {
                                 let _ = e.client.Stop();
@@ -1524,7 +1544,8 @@ mod stretch_tests {
 
 #[cfg(test)]
 mod norm_tests {
-    use super::*;
+    use super::DspChunkStats;
+    use crate::loudness::{LoudnessDsp, LoudnessParams};
 
     const SR: u32 = 48000;
 
@@ -1538,94 +1559,80 @@ mod norm_tests {
         v
     }
 
-    fn rms_of(samples: &[f32]) -> f32 {
-        if samples.is_empty() {
-            return 0.0;
-        }
-        let sum: f64 = samples.iter().map(|&s| (s as f64) * (s as f64)).sum();
-        (sum / samples.len() as f64).sqrt() as f32
-    }
+    #[test]
+    fn lookahead_fifo_off_is_bit_exact_and_aligns_after_priming() {
+        let mut dsp = LoudnessDsp::new(SR);
+        let d = dsp.lookahead_frames();
+        let sig = sine_stereo(SR as usize, 440.0, 0.4);
+        let p = LoudnessParams { enabled: false, goal_gain_db: 8.0, rate_up_db_s: 1.0, rate_down_db_s: 3.0, vol: 1.0 };
+        let mut st = DspChunkStats::default();
 
-    /// 模拟音频线程的出队循环：每块出队前从当前位置向未来看 400ms 窗口，再对块应用归一。
-    fn simulate(signal: &[f32], chunk: usize, enabled: bool, vol: f32) -> Vec<f32> {
-        let total = signal.len() / 2;
-        let win_frames = SR as usize * NORM_WINDOW_MS as usize / 1000;
-        let min_active = (SR as usize / 200).max(1);
-        let mut norm = LoudnessNormalizer::new(SR);
-        let mut out = Vec::with_capacity(signal.len());
-        let mut pos = 0usize;
-        while pos < total {
-            let end = (pos + chunk).min(total);
-            let scan_end = (pos + win_frames).min(total);
-            let (rms, peak, active) = analyze_window(scan_end - pos, |i| signal[pos * 2 + i]);
-            let target = if active >= min_active { norm_gain_for(rms, peak) } else { None };
-            let mut block = signal[pos * 2..end * 2].to_vec();
-            norm.process(&mut block, target, enabled, vol);
-            out.extend_from_slice(&block);
+        // 与 audio_loop 锚定一致：弹 D 帧预充进 FIFO 并丢弃预卷输出，随后设备写入全部来自 FIFO 输出。
+        dsp.delay_reset(false);
+        let prime = &sig[..d * 2];
+        let mut pout = vec![0.0f32; d * 2];
+        dsp.process(prime, &mut pout, &p, &mut st);
+        assert!(pout.iter().all(|&x| x == 0.0));
+
+        let mut written = Vec::new();
+        let mut pos = d;
+        while pos < SR as usize {
+            let end = (pos + 480).min(SR as usize);
+            let mut o = vec![0.0f32; (end - pos) * 2];
+            dsp.process(&sig[pos * 2..end * 2], &mut o, &p, &mut st);
+            written.extend_from_slice(&o);
             pos = end;
         }
-        out
-    }
+        let mut zo = vec![0.0f32; d * 2];
+        let zeros = vec![0.0f32; d * 2];
+        dsp.process(&zeros, &mut zo, &p, &mut st);
+        written.extend_from_slice(&zo);
+        assert_eq!(&written[..sig.len()], &sig[..], "预充后关态输出必须与原始 PCM 逐样本一致");
 
-    #[test]
-    fn normalizer_equalizes_loud_and_quiet_tracks() {
-        let loud = sine_stereo(SR as usize, 440.0, 0.5); // RMS ≈ 0.354
-        let quiet = sine_stereo(SR as usize, 440.0, 0.08); // RMS ≈ 0.057
-        let out_l = simulate(&loud, 480, true, 1.0);
-        let out_q = simulate(&quiet, 480, true, 1.0);
-        // 跳过开头 0.25s（启动阶段窗口尚短），稳态应都贴近目标 RMS -18 dBFS
-        let tail = (SR as usize / 4) * 2;
-        let rl = rms_of(&out_l[tail..]);
-        let rq = rms_of(&out_q[tail..]);
-        println!("loud_norm rms={:.4} quiet_norm rms={:.4}", rl, rq);
-        assert!((rl - NORM_TARGET_RMS).abs() < 0.012, "loud out rms {}", rl);
-        assert!((rq - NORM_TARGET_RMS).abs() < 0.012, "quiet out rms {}", rq);
-        let db_diff = 20.0 * (rl / rq).log10();
-        assert!(db_diff.abs() < 1.0, "两段素材归一后响度差应 <1dB，实际 {:.2}dB", db_diff);
-    }
-
-    #[test]
-    fn normalizer_caps_quiet_boost() {
-        let very_quiet = sine_stereo(SR as usize, 440.0, 0.006); // 目标增益会超过 +10dB 上限
-        let out = simulate(&very_quiet, 480, true, 1.0);
-        let r = rms_of(&out);
-        assert!(r < 0.02, "极小声素材不应被无上限放大，rms={}", r);
-        let gain = r / (0.006 / std::f32::consts::SQRT_2);
-        assert!(gain <= NORM_MAX_GAIN + 0.02, "增益超过上限: {}", gain);
-    }
-
-    #[test]
-    fn normalizer_limits_peak_to_ceiling() {
-        // 低 RMS 但带一个接近满幅的瞬态：前视窗口应把增益压低，输出峰值不得越过天花板
-        let mut sig = sine_stereo(SR as usize, 220.0, 0.04);
-        let at = (SR as usize / 2) * 2;
-        sig[at] = 0.99;
-        sig[at + 1] = 0.99;
-        let out = simulate(&sig, 480, true, 1.0);
-        let peak = out.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
-        assert!(peak <= NORM_CEILING + 1e-4, "输出峰值 {} 超过天花板 {}", peak, NORM_CEILING);
-    }
-
-    #[test]
-    fn normalizer_disabled_is_bit_exact_and_respects_volume() {
-        let sig = sine_stereo(4800, 440.0, 0.3);
-        let out = simulate(&sig, 480, false, 1.0);
-        assert_eq!(out, sig, "关闭时输出必须与原 PCM 完全一致");
-        let out_half = simulate(&sig, 480, false, 0.5);
-        for (a, b) in sig.iter().zip(out_half.iter()) {
-            assert!((a * 0.5 - b).abs() < 1e-6, "关闭时仅应用用户音量");
+        // 非 1.0 用户音量下仅整体乘音量，不跑限幅
+        dsp.delay_reset(false);
+        dsp.process(prime, &mut pout, &LoudnessParams { vol: 0.5, ..p }, &mut st);
+        assert!(pout.iter().all(|&x| x == 0.0));
+        let mut o = vec![0.0f32; (SR as usize - d) * 2];
+        dsp.process(&sig[d * 2..], &mut o, &LoudnessParams { vol: 0.5, ..p }, &mut st);
+        for (got, raw) in o.iter().zip(sig[..sig.len() - d * 2].iter()) {
+            assert!((got - raw * 0.5).abs() < 1e-6);
         }
     }
 
     #[test]
-    fn normalizer_holds_gain_in_silence() {
-        let mut norm = LoudnessNormalizer::new(SR);
-        let mut block = sine_stereo(4800, 440.0, 0.08);
-        norm.process(&mut block, Some(2.0), true, 1.0);
-        let before = norm.gain();
-        let mut silence = vec![0.0f32; 4800 * 2];
-        norm.process(&mut silence, None, true, 1.0);
-        assert!((norm.gain() - before).abs() < 1e-6, "静音窗口不得改动增益");
-        assert!(silence.iter().all(|&s| s == 0.0));
+    fn lookahead_limiter_never_hard_clips_and_preserves_stereo_ratio() {
+        let mut dsp = LoudnessDsp::new(SR);
+        let d = dsp.lookahead_frames();
+        dsp.delay_reset(true);
+        dsp.set_gain_db(10.0);
+        let p = LoudnessParams { enabled: true, goal_gain_db: 10.0, rate_up_db_s: 10.0, rate_down_db_s: 10.0, vol: 1.0 };
+        let mut st = DspChunkStats::default();
+        let mut collected = Vec::new();
+        for k in 0..80 {
+            let mut block = vec![0.0f32; 480 * 2];
+            for i in 0..480 {
+                let f = k * 480 + i;
+                let s = (std::f32::consts::TAU * 997.0 * f as f32 / SR as f32).sin() * 0.25;
+                block[i * 2] = s * 3.0;
+                block[i * 2 + 1] = s;
+            }
+            if k == 20 {
+                block[100 * 2] = 0.99;
+                block[100 * 2 + 1] = 0.33;
+            }
+            let mut o = vec![0.0f32; block.len()];
+            dsp.process(&block, &mut o, &p, &mut st);
+            collected.extend_from_slice(&o);
+            assert!(st.max_stage_gr_db <= 6.001, "本级限幅 GR 不得超过 6dB: {}", st.max_stage_gr_db);
+        }
+        let tail = &collected[(d + SR as usize / 2) * 2..];
+        for pair in tail.chunks_exact(2) {
+            if pair[1].abs() > 0.02 {
+                let ratio = pair[0] / pair[1];
+                assert!((ratio - 3.0).abs() < 0.05, "限幅不得破坏声像比例 L/R=3: ratio={}", ratio);
+            }
+        }
     }
 }
+

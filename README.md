@@ -11,7 +11,7 @@
 >
 > Rustreel 不内置、不提供也不推荐任何片源、下载源或账号共享服务，所有内容均来自对应平台公开接口，播放、下载与互动均使用用户本人账号，不规避任何付费鉴权。第三方运行库与用户自定义配置、外部工具均由用户自行确认其合法性。
 
-当前版本：**1.1.13**（许可证：GPL-3.0-only；解码后端为官方 FFmpeg LGPL 动态链接）
+当前版本：**1.1.14**（许可证：GPL-3.0-only；解码后端为官方 FFmpeg LGPL 动态链接）
 
 ## 功能概览
 
@@ -99,6 +99,7 @@ cargo test --offline
 
 - 本项目以 **GNU General Public License v3.0（GPL-3.0-only）** 发布，全文见 `LICENSE`。
 - FFmpeg 为 LGPL-3.0 动态链接的第三方组件，许可与源码获取方式见 `THIRD_PARTY/ffmpeg/README.md`。
+- 响度测量库 `ebur128`（MIT）及其间接依赖 `dasp_frame` / `dasp_sample`（按 MIT 选用）的许可全文与版本钉扎说明见 `THIRD_PARTY/ebur128/` 与 `THIRD_PARTY/dasp/`。
 
 ## 说明
 

@@ -1,6 +1,6 @@
 [package]
 name = "Rustreel"
-version = "1.1.13"
+version = "1.1.14"
 edition = "2021"
 license = "GPL-3.0-only"
 build = "build.rs"
@@ -21,6 +21,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 base64 = "0.22"
 ring = "0.17"
+# ITU-R BS.1770 / EBU R128 响度与真峰值测量：精确钉版，默认纯 Rust（不启用 c-tests），MIT 见 THIRD_PARTY。
+ebur128 = "=0.1.11"
 num-bigint = "0.4"
 ureq = { version = "2.12.1", default-features = false, features = ["tls", "gzip"] }
 # D19 直播弹幕 WebSocket（wss://）客户端：rustls 做 TLS，webpki-roots 做证书根，flate2 解弹幕 gzip PushFrame。

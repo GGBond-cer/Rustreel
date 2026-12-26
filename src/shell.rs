@@ -5513,8 +5513,10 @@ struct Shell {
     cas_level: u8,
     /// FSR1 EASU 超分开关（设置 → 播放与画质，默认开；仅放大场景生效）
     fsr_easu: bool,
-    /// 音量均衡开关（设置 → 播放与画质 → 声音，默认开；自动均衡不同视频/直播响度）
+    /// 音量均衡开关（设置 → 播放与画质 → 声音，默认开；向 -14 LUFS 靠拢并记忆重播固定增益）
     volume_normalize: bool,
+    /// 每秒 `[loudness]` 诊断日志节流
+    last_loudness_log: Option<Instant>,
     /// 1.0.79 deband 去色带档位：0=关 1=低（默认）2=中（prefs 持久化）
     deband: u8,
     /// 1.0.62 双向流遮挡平滑开关（默认开；关闭回退旧硬回退路径）
@@ -8380,6 +8382,7 @@ fn request_feed_more(&mut self, force: bool) {
         if !self.opts.audio || rate < 8000 || rate > 192000 {
             return;
         }
+        let lctx = self.loudness_track_context();
         let need_new = match &self.audio {
             Some(a) => a.shared.stream_rate != rate || a.error().is_some(),
             None => true,
@@ -8391,6 +8394,7 @@ fn request_feed_more(&mut self, force: bool) {
             match AudioEngine::start(rate) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
                     e.set_normalize(self.volume_normalize);
                     e.set_paused(false);
                     self.audio = Some(e);
@@ -8405,6 +8409,7 @@ fn request_feed_more(&mut self, force: bool) {
         } else if let Some(a) = &self.audio {
             a.reset();
             a.set_volume(self.eff_volume());
+            a.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
             a.set_normalize(self.volume_normalize);
             a.set_paused(self.paused || self.ended);
             self.audio_settle_until = Some(Instant::now() + Duration::from_millis(250));
@@ -9416,20 +9421,61 @@ fn request_feed_more(&mut self, force: bool) {
         }
     }
 
-    /// 切换音量均衡：立即应用到当前音频引擎，并持久化偏好。
+    /// 切换音量均衡：立即应用到当前音频引擎（80 ms 平滑叠化），并持久化偏好。
     fn toggle_volume_normalize(&mut self) {
         self.volume_normalize = !self.volume_normalize;
         if let Some(a) = &self.audio {
             a.set_normalize(self.volume_normalize);
+            if let Some(snap) = a.loudness_log_snapshot() {
+                crate::logln!("{}", snap.log_line());
+            }
         }
         self.save_prefs();
         self.ui_dirty = true;
         self.toast_msg(if self.volume_normalize {
-            "已开启音量均衡（自动均衡不同视频的响度）"
+            "已开启音量均衡（向 -14 LUFS 靠拢，重播记忆固定增益）"
         } else {
-            "已关闭音量均衡（按原始响度播放）"
+            "已关闭音量均衡（还原原始声音）"
         });
         self.log_ctl(&format!("\"ev\":\"volume_normalize\",\"on\":{}", self.volume_normalize));
+    }
+
+    /// 当前音频会话对应的响度上下文（直播用房间键、图文音乐用音乐键且不写持久固定增益缓存、点播用作品键）。
+    fn loudness_track_context(&self) -> crate::loudness::TrackContext {
+        let src_ch = self.s.as_ref().map(|s| s.a_channels.max(1) as u32).unwrap_or(2);
+        if let Some(lr) = self.live_room.as_ref() {
+            return crate::loudness::TrackContext::live(&lr.room_id, src_ch);
+        }
+        let item = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .or_else(|| self.image_view.as_ref().and_then(|iv| self.videos.get(iv.idx)));
+        if let Some(v) = item {
+            if v.is_live || !v.live_room_id.is_empty() {
+                return crate::loudness::TrackContext::live(&live_room_key_of(v), src_ch);
+            }
+            if self.image_view.is_some() {
+                let mid = if !v.music_url.is_empty() { v.music_url.as_str() } else { v.aweme_id.as_str() };
+                return crate::loudness::TrackContext::music(mid, src_ch);
+            }
+            let dur_us = self
+                .s
+                .as_ref()
+                .map(|s| (s.duration_s * 1e6) as i64)
+                .filter(|&d| d > 0)
+                .unwrap_or(v.duration_ms * 1000);
+            let raw_id = if !v.aweme_id.is_empty() {
+                v.aweme_id.as_str()
+            } else if !v.uri.is_empty() {
+                v.uri.as_str()
+            } else {
+                v.default_play_url.as_str()
+            };
+            if !raw_id.is_empty() {
+                return crate::loudness::TrackContext::vod(raw_id, dur_us, src_ch);
+            }
+        }
+        crate::loudness::TrackContext::anonymous()
     }
 
     unsafe fn toggle_mute(&mut self) {
@@ -11262,6 +11308,8 @@ fn request_feed_more(&mut self, force: bool) {
         if let Some(a) = &self.audio {
             a.set_paused(false);
             a.reset();
+            // 重播立即查内存缓存：首帧即装载记忆固定增益（Fresh 同时重置本条响度累计，重测可刷新缓存）。
+            a.configure_loudness(self.loudness_track_context(), crate::loudness::LoudnessStart::Fresh);
         }
         self.pending_seek = Some(0.0);
         self.eof_time = None;
@@ -11291,6 +11339,7 @@ fn request_feed_more(&mut self, force: bool) {
             }
             return;
         }
+        let lctx = self.loudness_track_context();
         let need_new = match &self.audio {
             Some(a) => a.shared.stream_rate != rate as u32 || a.error().is_some(),
             None => true,
@@ -11302,6 +11351,7 @@ fn request_feed_more(&mut self, force: bool) {
             match AudioEngine::start(rate as u32) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
                     e.set_normalize(self.volume_normalize);
                     e.set_paused(false);
                     self.audio = Some(e);
@@ -11316,6 +11366,7 @@ fn request_feed_more(&mut self, force: bool) {
         } else if let Some(a) = &self.audio {
             a.reset();
             a.set_volume(self.eff_volume());
+            a.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
             a.set_normalize(self.volume_normalize);
             a.set_paused(false);
             self.audio_settle_until = Some(Instant::now() + Duration::from_millis(250));
@@ -11326,6 +11377,11 @@ fn request_feed_more(&mut self, force: bool) {
         let t_restart = Instant::now();
         crate::logln!("[audio] restart: {}", why);
         let anchor_guess = self.audio.as_ref().and_then(|a| a.master_us()).unwrap_or(0);
+        let prev_loudness_g = self
+            .audio
+            .as_ref()
+            .map(|a| a.current_loudness_gain_db())
+            .unwrap_or(0.0);
         let mut salvaged: Vec<f32> = Vec::new();
         let mut salvage_start: Option<i64> = None;
         if let Some(a) = self.audio.take() {
@@ -11351,12 +11407,17 @@ fn request_feed_more(&mut self, force: bool) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
                     e.set_normalize(self.volume_normalize);
+                    // 引擎重建从重建前实际生效增益平滑续接（不跳回 0 dB，也不重新扫缓存改变响度）。
+                    e.configure_loudness(
+                        self.loudness_track_context(),
+                        crate::loudness::LoudnessStart::ContinueAt(prev_loudness_g),
+                    );
                     let apaused = self.paused || self.ended || self.slide.is_some();
                     e.set_paused(apaused);
                     let salvaged_frames = salvaged.len() / 2;
                     if let Some(st) = salvage_start {
                         if !salvaged.is_empty() {
-                            e.push(&salvaged, st);
+                            e.push_salvaged(&salvaged, st);
                         }
                     }
                     self.audio = Some(e);
@@ -11498,6 +11559,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.retire_current_session();
         if let Some(a) = &self.audio {
             a.reset();
+            a.notify_seek_loudness();
             a.set_paused(true);
         }
         self.loading_since = Some(Instant::now());
@@ -11735,6 +11797,7 @@ fn request_feed_more(&mut self, force: bool) {
                     if let Some(a) = &self.audio {
                         // 重连：音频环清空 + 起播前先攒够预缓冲（见 RECONNECT_AUDIO_PREBUFFER_MS）。
                         a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
+                        a.notify_seek_loudness();
                         self.reconnect_prebuffer_wait = true;
                         self.reconnect_prebuffer_until = Some(
                             Instant::now() + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS),
@@ -24958,6 +25021,7 @@ unsafe fn submit_search(&mut self) {
         }
         if let Some(a) = &self.audio {
             a.reset();
+            a.notify_seek_loudness();
         }
         let tu = (t * 1e6) as i64;
         self.drop_v_before_us = Some(tu);
@@ -28821,6 +28885,18 @@ unsafe fn submit_search(&mut self) {
                 }
             }
             self.last_loop = iter_now;
+            if self.volume_normalize
+                && self.last_loudness_log.map(|t| iter_now.duration_since(t) >= Duration::from_secs(1)).unwrap_or(true)
+            {
+                self.last_loudness_log = Some(iter_now);
+                if let Some(a) = self.audio.as_ref() {
+                    if let Some(snap) = a.loudness_log_snapshot() {
+                        crate::logln!("{}", snap.log_line());
+                    }
+                }
+            } else if !self.volume_normalize {
+                self.last_loudness_log = None;
+            }
             // P0-B：约每 200ms 检查一次设备丢失（Present 返回 REMOVED/RESET/HUNG 时也会即时置位）。
             if last_dev_check.map(|t: Instant| t.elapsed() >= Duration::from_millis(200)).unwrap_or(true) {
                 last_dev_check = Some(Instant::now());
@@ -29537,6 +29613,9 @@ unsafe fn submit_search(&mut self) {
         let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
         self.eof_time = Some(Instant::now());
         self.ended = true;
+        if let Some(a) = &self.audio {
+            a.finish_loudness();
+        }
         set_paused_audio(&self.audio, true);
         crate::logln!("[play] EOF real_end at {:.2}s / {:.1}s (auto_next={})", pos_s, dur, self.auto_next);
         if self.pending_switch.is_some() {
@@ -29592,9 +29671,11 @@ unsafe fn submit_search(&mut self) {
         self.free_held();
         self.drop_queue();
         if let Some(a) = self.audio.as_mut() {
+            a.finish_loudness();
             a.stop();
         }
         self.audio = None;
+        crate::loudness::flush_global_store();
         self.ui.drop_surface();
         self.rend = None;
         self.clear_pref_ready();
@@ -29952,6 +30033,7 @@ pub fn cmd_shell(
 ) -> Result<(), String> {
     let (cw, ch) = parse_shell_size(kv.get("--size").map(|s| s.as_str()).unwrap_or("1280x720"))?;
     let state_dir = kv.get("--state").map(PathBuf::from).unwrap_or_else(feed::default_state_dir);
+    crate::loudness::init_global_store(&state_dir);
     let opts = ShellOpts {
         state_dir,
         cw: cw as i32,
@@ -30618,6 +30700,7 @@ pub fn cmd_shell(
             deband: prefs0.deband.min(2),
             fsr_easu: prefs0.fsr_easu,
             volume_normalize: prefs0.volume_normalize,
+            last_loudness_log: None,
             interp_occlusion: prefs0.interp_occlusion,
             interp_occl_scale: 1.0,
             interp_occl_base_ms: 0.0,

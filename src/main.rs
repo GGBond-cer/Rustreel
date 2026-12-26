@@ -18,6 +18,7 @@ mod ffi;
 mod guard;
 mod imgcache;
 mod interp;
+mod loudness;
 mod interp_policy;
 mod interp_cache;
 mod telemetry;
