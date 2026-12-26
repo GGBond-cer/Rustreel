@@ -4856,6 +4856,20 @@ impl CommentSel {
     }
 }
 
+/// 直播间评论区文字选区（按当前可见聊天流下标 + 「昵称：正文」合并串字符下标）。
+#[derive(Clone, Copy)]
+struct LiveChatSel {
+    idx: usize,
+    anchor: usize,
+    cursor: usize,
+}
+
+impl LiveChatSel {
+    fn range(&self) -> (usize, usize) {
+        if self.anchor <= self.cursor { (self.anchor, self.cursor) } else { (self.cursor, self.anchor) }
+    }
+}
+
 /// 重连后音频环开工前的最小预缓冲（ms）：直播断流重连后新连接直接从实时边缘续上，没有冷启动
 /// 时 CDN 突发数据带来的 ~190ms 余量；首块音频一到就起播会让环常年只剩 0–60ms，视频帧一
 /// 到达就晚 70–100ms 被判 late 丢弃。重连后等环里攒够这么多音频再锚定起播，把 ~190ms 余量
@@ -5395,6 +5409,12 @@ struct Shell {
     live_chat_follow: bool,
     /// 拖动评论区滚动条时，指针相对滑块顶部的抓取偏移（像素）。
     live_chat_scroll_drag: Option<f32>,
+    /// 直播间评论区左键长按/拖拽选字 + 右键复制
+    live_sel: Option<LiveChatSel>,
+    live_sel_drag: bool,
+    live_sel_hold_at: Option<Instant>,
+    live_sel_hold_origin: Option<(f32, f32)>,
+    live_sel_menu: Option<(f32, f32)>,
     /// v1.0.72 U07g：从「我的关注」未开播用户进入的主页目标。
     profile_user: Option<ProfileUser>,
     /// v1.0.72 U08：搜索「用户」页签结果与分页状态。
@@ -16572,6 +16592,83 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
+    fn clear_live_selection(&mut self) {
+        let had = self.live_sel.take().is_some() || self.live_sel_menu.take().is_some();
+        self.live_sel_drag = false;
+        self.live_sel_hold_at = None;
+        self.live_sel_hold_origin = None;
+        if had {
+            self.ui_dirty = true;
+        }
+    }
+
+    /// 当前可见直播间聊天流第 idx 条消息的合并串（「昵称：正文」，与 UI 换行/选字完全一致）。
+    fn live_chat_visible_line_text(&self, idx: usize) -> Option<String> {
+        let l = self.live_room.as_ref()?;
+        if !l.panel_open || l.panel_tab != 0 {
+            return None;
+        }
+        let hide = self.live_hide_enter;
+        let c = l.chats.iter().filter(|c| !(hide && c.enter)).nth(idx)?;
+        let user = if c.user.is_empty() { "观众" } else { c.user.as_str() };
+        Some(format!("{}：{}", user, c.text))
+    }
+
+    fn live_chat_selection_text(&self) -> Option<String> {
+        let sel = self.live_sel?;
+        let s = self.live_chat_visible_line_text(sel.idx)?;
+        let chars: Vec<char> = s.chars().collect();
+        let (a, b) = sel.range();
+        let a = a.min(chars.len());
+        let b = b.min(chars.len());
+        if b <= a {
+            return None;
+        }
+        let text: String = chars[a..b].iter().collect();
+        if text.is_empty() { None } else { Some(text) }
+    }
+
+    fn copy_live_selection(&mut self) {
+        if let Some(text) = self.live_chat_selection_text() {
+            let _ = copy_text_clipboard(&text);
+            let n = text.chars().count();
+            self.live_sel_menu = None;
+            self.ui_dirty = true;
+            self.toast_msg("已复制评论内容");
+            self.log_ctl(&format!("\"ev\":\"live_chat_sel_copy\",\"chars\":{}", n));
+        } else {
+            self.live_sel_menu = None;
+            self.ui_dirty = true;
+        }
+    }
+
+    fn live_chat_sel_at_now(&self, cw: f32, ch: f32, mx: f32, my: f32) -> Option<(usize, usize)> {
+        let l = self.live_room.as_ref()?;
+        if !l.panel_open || l.panel_tab != 0 || self.overlay_open(Overlay::LiveShare) || self.overlay_open(Overlay::Report) || self.help_open {
+            return None;
+        }
+        let hide = self.live_hide_enter;
+        let chats: Vec<ui::LiveChatUi> = l
+            .chats
+            .iter()
+            .filter(|c| !(hide && c.enter))
+            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
+            .collect();
+        ui::live_chat_sel_at(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, mx, my)
+    }
+
+    fn live_chat_sel_pos_clamped_now(&self, cw: f32, ch: f32, idx: usize, mx: f32, my: f32) -> Option<usize> {
+        let l = self.live_room.as_ref()?;
+        let hide = self.live_hide_enter;
+        let chats: Vec<ui::LiveChatUi> = l
+            .chats
+            .iter()
+            .filter(|c| !(hide && c.enter))
+            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
+            .collect();
+        ui::live_chat_sel_pos_clamped(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, idx, mx, my)
+    }
+
     fn toggle_comments_action(&mut self, via: &str) {
         self.clear_comment_selection();
         self.close_comment_image_view();
@@ -19254,6 +19351,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             });
         }
         self.stop_live_worker();
+        self.clear_live_selection();
         self.close_overlay(Overlay::Share);
         self.clear_context_menu();
         self.side_panel = ui::PANEL_NONE;
@@ -19400,6 +19498,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.live_room.is_none() {
             return;
         }
+        self.clear_live_selection();
         self.clear_context_menu();
         self.close_overlay(Overlay::LiveQualityMenu);
         self.live_chat_scroll = 0.0; self.live_chat_scroll_target = 0.0;
@@ -19627,6 +19726,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 评论流超过保留上限丢弃最旧消息时：若用户正在上滚阅读（未贴底），减去被丢弃消息的高度，
     /// 保持视口锚定的内容不跳动；被屏蔽的进场消息不占布局高度，无需调整。
     fn live_chat_on_pop(&mut self, cw: f32, ch: f32, old: &LiveChatLine) {
+        // 旧消息被丢弃后可见聊天流下标整体前移，选字区间会错位，直接清掉选区。
+        self.clear_live_selection();
         if self.live_chat_follow || (self.live_hide_enter && old.enter) {
             return;
         }
@@ -21968,6 +22069,10 @@ unsafe fn submit_search(&mut self) {
                 }
                 match k {
                     render::VK_ESCAPE => {
+                        if self.live_sel.is_some() || self.live_sel_menu.is_some() {
+                            self.clear_live_selection();
+                            continue;
+                        }
                         // 浮层栈统一出口：先关最近打开的那个轻量浮层，栈空后才继续退全屏/离开直播间。
                         if self.dismiss_top_overlay() {
                             continue;
@@ -21982,6 +22087,7 @@ unsafe fn submit_search(&mut self) {
                     0x48 | render::VK_F11 => self.toggle_fullscreen_shell(),
                     // 与直播间右下「网页全屏」按钮一致：折叠/展开评论区侧栏
                     0x59 => {
+                        self.clear_live_selection();
                         if let Some(l) = self.live_room.as_mut() {
                             l.panel_open = !l.panel_open;
                         }
@@ -22787,6 +22893,38 @@ unsafe fn submit_search(&mut self) {
                                 }
                                 continue;
                             }
+                        }
+                    }
+                    // 直播间评论区选区右键「复制」浮层优先响应；否则长按/拖拽聊天流正文开始选字
+                    if self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0).unwrap_or(false)
+                        && !self.overlay_open(Overlay::LiveShare)
+                        && !self.overlay_open(Overlay::Report)
+                        && !self.help_open
+                        && self.context_menu.is_none()
+                    {
+                        let fx = x as f32;
+                        let fy = y as f32;
+                        if let Some(pos) = self.live_sel_menu {
+                            let mr = ui::comment_sel_menu_rect(cw, ch, pos);
+                            if fx >= mr.0 && fx <= mr.0 + mr.2 && fy >= mr.1 && fy <= mr.1 + mr.3 {
+                                self.copy_live_selection();
+                                continue;
+                            }
+                            self.clear_live_selection();
+                        }
+                        if let Some((idx, cpos)) = self.live_chat_sel_at_now(cw, ch, fx, fy) {
+                            self.live_sel = Some(LiveChatSel { idx, anchor: cpos, cursor: cpos });
+                            self.live_sel_drag = true;
+                            self.live_sel_hold_at = Some(Instant::now());
+                            self.live_sel_hold_origin = Some((fx, fy));
+                            self.live_sel_menu = None;
+                            self.ui_dirty = true;
+                            let _ = SetCapture(self.hwnd);
+                            crate::logln!("[live] sel start idx={} pos={}", idx, cpos);
+                            continue;
+                        }
+                        if self.live_sel.is_some() {
+                            self.clear_live_selection();
                         }
                     }
                     // comment panel interactions (1.0.12 two-tab drawer: 评论 / TA的作品)
@@ -23659,6 +23797,7 @@ unsafe fn submit_search(&mut self) {
                         }
                         // 右下「网页全屏」：视频铺满整窗（收起侧栏），再点恢复侧栏
                         ui::UiHit::LiveWebFull => {
+                            self.clear_live_selection();
                             if let Some(l) = self.live_room.as_mut() {
                                 l.panel_open = !l.panel_open;
                             }
@@ -23688,6 +23827,7 @@ unsafe fn submit_search(&mut self) {
                             self.log_ctl("\"ev\":\"live_member\"");
                         }
                         ui::UiHit::LivePanelToggle => {
+                            self.clear_live_selection();
                             if let Some(l) = self.live_room.as_mut() {
                                 l.panel_open = !l.panel_open;
                             }
@@ -23695,6 +23835,7 @@ unsafe fn submit_search(&mut self) {
                             self.log_ctl(&format!("\"ev\":\"live_panel\",\"open\":{}", self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false)));
                         }
                         ui::UiHit::LivePanelTab(t) => {
+                            self.clear_live_selection();
                             let t = t.min(2) as u8;
                             if let Some(l) = self.live_room.as_mut() {
                                 l.panel_tab = t;
@@ -23707,6 +23848,7 @@ unsafe fn submit_search(&mut self) {
                             self.log_ctl(&format!("\"ev\":\"live_panel_tab\",\"tab\":{}", self.live_room.as_ref().map(|l| l.panel_tab).unwrap_or(0)));
                         }
                         ui::UiHit::LiveHideEnter => {
+                            self.clear_live_selection();
                             self.live_hide_enter = !self.live_hide_enter;
                             self.ui_dirty = true;
                             self.save_prefs();
@@ -24623,6 +24765,25 @@ unsafe fn submit_search(&mut self) {
                             self.comment_sel_drag = false;
                         }
                     }
+                    // 直播间评论区拖拽选字
+                    if self.live_sel_drag {
+                        if let Some(sel) = self.live_sel {
+                            if let Some((ox, oy)) = self.live_sel_hold_origin {
+                                if (x as f32 - ox).abs() > 4.0 || (y as f32 - oy).abs() > 4.0 {
+                                    self.live_sel_hold_at = None;
+                                }
+                            }
+                            if let Some(p) = self.live_chat_sel_pos_clamped_now(cw, ch, sel.idx, x as f32, y as f32) {
+                                if p != sel.cursor {
+                                    self.live_sel = Some(LiveChatSel { cursor: p, ..sel });
+                                    self.live_sel_menu = None;
+                                    self.ui_dirty = true;
+                                }
+                            }
+                        } else {
+                            self.live_sel_drag = false;
+                        }
+                    }
                     if self.stage_full() && !self.show_controls {
                         self.show_controls = true;
                         self.ui_dirty = true;
@@ -24753,6 +24914,22 @@ unsafe fn submit_search(&mut self) {
                         }
                         self.ui_dirty = true;
                     }
+                    if self.live_sel_drag {
+                        self.live_sel_drag = false;
+                        self.live_sel_hold_at = None;
+                        self.live_sel_hold_origin = None;
+                        let _ = ReleaseCapture();
+                        if self.live_chat_selection_text().is_some() {
+                            if let Some(sel) = self.live_sel {
+                                let (a, b) = sel.range();
+                                crate::logln!("[live] sel done idx={} {}..{}", sel.idx, a, b);
+                            }
+                        } else {
+                            self.live_sel = None;
+                            self.live_sel_menu = None;
+                        }
+                        self.ui_dirty = true;
+                    }
                     if self.dragging {
                         self.dragging = false;
                         let _ = ReleaseCapture();
@@ -24862,8 +25039,25 @@ unsafe fn submit_search(&mut self) {
                             continue;
                         }
                     }
-                    // 直播间右键菜单：只有「性能监测」一项，与主播放器右键菜单 / 设置中心共用 perf_hud_on。
+                    // 直播间评论区：选中文字后右键弹「复制」按钮；否则仍弹直播间右键菜单（性能监测）
                     if self.live_room.is_some() {
+                        if self.live_chat_selection_text().is_some()
+                            && self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0).unwrap_or(false)
+                        {
+                            let (px, py, pw, ph) = ui::live_panel_rect(cw, ch);
+                            if fx >= px && fx <= px + pw && fy >= py && fy <= py + ph {
+                                self.clear_context_menu();
+                                self.live_sel_menu = Some((fx, fy));
+                                self.ui_dirty = true;
+                                crate::logln!("[live] sel menu open at ({:.0},{:.0})", fx, fy);
+                                continue;
+                            }
+                        }
+                        if self.live_sel.is_some() {
+                            self.clear_live_selection();
+                        } else if self.live_sel_menu.take().is_some() {
+                            self.ui_dirty = true;
+                        }
                         if !self.overlay_open(Overlay::LiveShare) && !self.overlay_open(Overlay::Report) && !self.help_open && self.current.is_some() {
                             self.context_menu = Some((fx, fy));
                             self.push_overlay(Overlay::ContextMenu);
@@ -24943,6 +25137,27 @@ unsafe fn submit_search(&mut self) {
             if now.duration_since(t) >= Duration::from_millis(250) {
                 self.pending_video_click = None;
                 self.toggle_pause();
+            }
+        }
+        // 直播间评论区：长按（不动）450ms 选中整条消息
+        if self.live_sel_drag {
+            if let Some(t) = self.live_sel_hold_at {
+                if now.duration_since(t) >= Duration::from_millis(450) {
+                    self.live_sel_hold_at = None;
+                    if let Some(sel) = self.live_sel {
+                        if sel.anchor == sel.cursor {
+                            if let Some(s) = self.live_chat_visible_line_text(sel.idx) {
+                                let n = s.chars().count();
+                                if n > 0 {
+                                    self.live_sel = Some(LiveChatSel { anchor: 0, cursor: n, ..sel });
+                                    self.live_sel_menu = None;
+                                    self.ui_dirty = true;
+                                    crate::logln!("[live] sel hold-all idx={} len={}", sel.idx, n);
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         // 1.0.27: 评论正文长按（不动）450ms 选中整条评论
@@ -25999,6 +26214,7 @@ unsafe fn submit_search(&mut self) {
                         live_ranks_ui.push(ui::LiveRankUi {
                             rank: if r.rank > 0 { r.rank as u32 } else { (i as u32) + 1 },
                             nickname: r.nickname.as_str(),
+                            avatar: r.avatar.as_str(),
                             group: "",
                             group_count: 0,
                             level: r.level,
@@ -26014,6 +26230,7 @@ unsafe fn submit_search(&mut self) {
                             live_ranks_ui.push(ui::LiveRankUi {
                                 rank: 0,
                                 nickname: "",
+                                avatar: "",
                                 group: g.desc.as_str(),
                                 group_count: g.count,
                                 level: 0,
@@ -26023,6 +26240,7 @@ unsafe fn submit_search(&mut self) {
                                 live_ranks_ui.push(ui::LiveRankUi {
                                     rank: if r.rank > 0 { r.rank as u32 } else { (i as u32) + 1 },
                                     nickname: r.nickname.as_str(),
+                                    avatar: r.avatar.as_str(),
                                     group: "",
                                     group_count: 0,
                                     level: r.level,
@@ -26108,6 +26326,14 @@ unsafe fn submit_search(&mut self) {
                 online: if lr.online > 0 { lr.online } else { live_cur_online },
                 like_total: lr.like_total,
                 chats: &live_chats_ui,
+                chat_sel: if lr.panel_open && lr.panel_tab == 0 {
+                    self.live_sel.and_then(|s| {
+                        let (a, b) = s.range();
+                        if b > a { Some(ui::CommentSelUi { idx: s.idx, start: a, end: b }) } else { None }
+                    })
+                } else {
+                    None
+                },
                 ranks: &live_ranks_ui,
                 panel_open: lr.panel_open,
                 panel_tab: lr.panel_tab,
@@ -26150,6 +26376,7 @@ unsafe fn submit_search(&mut self) {
                 online: 0,
                 like_total: 0,
                 chats: &[],
+                chat_sel: None,
                 ranks: &[],
                 panel_open: false,
                 panel_tab: 0,
@@ -26467,6 +26694,7 @@ unsafe fn submit_search(&mut self) {
                 if b > a { Some(ui::CommentSelUi { idx: s.idx, start: a, end: b }) } else { None }
             }),
             comment_sel_menu: self.comment_sel_menu,
+            live_sel_menu: self.live_sel_menu,
             comment_image_view: if self.comments_open { self.comment_image_view.clone() } else { None },
             comment_search_kw: &self.comment_search_kw,
             comment_emoji_open: self.overlay_open(Overlay::CommentEmoji),
@@ -30920,6 +31148,11 @@ pub fn cmd_shell(
         live_chat_scroll_target: 0.0,
         live_chat_follow: true,
         live_chat_scroll_drag: None,
+        live_sel: None,
+        live_sel_drag: false,
+        live_sel_hold_at: None,
+        live_sel_hold_origin: None,
+        live_sel_menu: None,
         profile_user: None,
         search_users: Vec::new(),
         search_users_offset: 0,

@@ -519,6 +519,8 @@ pub struct LiveChatUi<'a> {
 pub struct LiveRankUi<'a> {
     pub rank: u32,
     pub nickname: &'a str,
+    /// 用户头像 URL；为空或未加载完成时退回昵称首字母彩色圆头像
+    pub avatar: &'a str,
     /// v1.0.85 U07f：非空 → 分档标题行（如「51级及以上观众」），本行不画名次与昵称
     pub group: &'a str,
     pub group_count: u64,
@@ -536,6 +538,8 @@ pub struct LiveRoomUi<'a> {
     pub online: u64,
     pub like_total: u64,
     pub chats: &'a [LiveChatUi<'a>],
+    /// 直播间评论区文字选中态（按当前可见聊天流下标 + 合并串字符区间 [start,end)）
+    pub chat_sel: Option<CommentSelUi>,
     pub ranks: &'a [LiveRankUi<'a>],
     pub panel_open: bool,
     pub panel_tab: u8,
@@ -758,6 +762,8 @@ pub struct UiModel<'a> {
     pub comment_sel: Option<CommentSelUi>,
     /// 1.0.27: 选中文字后右键弹出的「复制」浮层位置
     pub comment_sel_menu: Option<(f32, f32)>,
+    /// 直播间评论区选中文字后右键弹出的「复制」浮层位置
+    pub live_sel_menu: Option<(f32, f32)>,
     /// 点击图片评论后的全窗口大图预览。
     pub comment_image_view: Option<CommentImageView>,
     pub comment_search_kw: &'a str,
@@ -6413,6 +6419,143 @@ pub fn live_chat_scroll_geom(cw: f32, ch: f32, chats: &[LiveChatUi], chat_font: 
     }
     live_chat_scroll_geom_from(cw, ch, total_h, chat_font, scroll, follow)
 }
+
+/// 直播间聊天流单条消息排版块（合并串 + 换行区间 + 相对内容顶部的 y/高度）。
+struct LiveChatBlockGeom {
+    s: String,
+    prefix: usize,
+    lines: Vec<(usize, usize)>,
+    top: f32,
+    h: f32,
+}
+
+/// 聊天流的统一排版结果：绘制、选字命中、拖选夹取共用，保证三者口径一致。
+struct LiveChatLayout {
+    geom: LiveChatScrollGeom,
+    blocks: Vec<LiveChatBlockGeom>,
+    fsize: f32,
+    line_h: f32,
+    msg_gap: f32,
+}
+
+fn live_chat_layout(
+    cw: f32,
+    ch: f32,
+    chats: &[LiveChatUi],
+    chat_font: u8,
+    scroll: f32,
+    follow: bool,
+) -> LiveChatLayout {
+    let k = live_k(cw);
+    let (_, _, pw, _) = live_panel_rect(cw, ch);
+    let list_w = (pw - 44.0 * k).max(60.0);
+    let sc = live_chat_font_scale(chat_font);
+    let fsize = 16.0 * k * sc;
+    let line_h = 23.0 * k * sc;
+    let msg_gap = 11.0 * k * sc;
+    let mut blocks = Vec::with_capacity(chats.len());
+    let mut total_h = 0.0f32;
+    for c in chats {
+        let (s, prefix, lines) = live_chat_wrap(c.user, c.text, fsize, list_w);
+        let h = lines.len() as f32 * line_h + msg_gap;
+        blocks.push(LiveChatBlockGeom { s, prefix, lines, top: total_h, h });
+        total_h += h;
+    }
+    let geom = live_chat_scroll_geom_from(cw, ch, total_h, chat_font, scroll, follow);
+    LiveChatLayout { geom, blocks, fsize, line_h, msg_gap }
+}
+
+fn live_chat_prefix_w(chars: &[char], ls: usize, pos: usize, size: f32) -> f32 {
+    let mut w = 0.0f32;
+    let end = pos.min(chars.len());
+    for &c in chars.iter().take(end).skip(ls) {
+        w += live_chat_char_w(c, size);
+    }
+    w
+}
+
+fn live_chat_line_pos(chars: &[char], ls: usize, le: usize, rel_x: f32, size: f32) -> usize {
+    let mut w = 0.0f32;
+    let end = le.min(chars.len());
+    let mut i = ls.min(end);
+    while i < end {
+        let cw = live_chat_char_w(chars[i], size);
+        if rel_x < w + cw * 0.5 {
+            return i;
+        }
+        w += cw;
+        i += 1;
+    }
+    end
+}
+
+/// 直播间评论区选字命中：命中某条消息正文 -> (可见消息下标, 合并串字符位置)。
+pub fn live_chat_sel_at(
+    cw: f32,
+    ch: f32,
+    chats: &[LiveChatUi],
+    chat_font: u8,
+    scroll: f32,
+    follow: bool,
+    mx: f32,
+    my: f32,
+) -> Option<(usize, usize)> {
+    let lay = live_chat_layout(cw, ch, chats, chat_font, scroll, follow);
+    let g = &lay.geom;
+    if mx < g.list_x - 6.0 || mx > g.list_x + g.list_w + 6.0 || my < g.list_top || my > g.list_bot {
+        return None;
+    }
+    for (bi, b) in lay.blocks.iter().enumerate() {
+        let lines_h = b.lines.len() as f32 * lay.line_h;
+        if lines_h <= 0.0 {
+            continue;
+        }
+        let by = g.list_top + (b.top - g.y0);
+        if my >= by && my <= by + lines_h {
+            let li = (((my - by) / lay.line_h).floor().max(0.0) as usize).min(b.lines.len().saturating_sub(1));
+            let (ls, le) = b.lines[li];
+            let chars: Vec<char> = b.s.chars().collect();
+            return Some((bi, live_chat_line_pos(&chars, ls, le, mx - g.list_x, lay.fsize)));
+        }
+    }
+    None
+}
+
+/// 拖拽选区时把鼠标位置夹到锚定消息范围（拖出消息上方选到开头、下方选到末尾）。
+pub fn live_chat_sel_pos_clamped(
+    cw: f32,
+    ch: f32,
+    chats: &[LiveChatUi],
+    chat_font: u8,
+    scroll: f32,
+    follow: bool,
+    idx: usize,
+    mx: f32,
+    my: f32,
+) -> Option<usize> {
+    let lay = live_chat_layout(cw, ch, chats, chat_font, scroll, follow);
+    let b = lay.blocks.get(idx)?;
+    let chars: Vec<char> = b.s.chars().collect();
+    let lines_h = b.lines.len() as f32 * lay.line_h;
+    let g = &lay.geom;
+    if my < g.list_top {
+        return Some(0);
+    }
+    if my > g.list_bot {
+        return Some(chars.len());
+    }
+    let by = g.list_top + (b.top - g.y0);
+    if my < by {
+        return Some(0);
+    }
+    if my >= by + lines_h {
+        return Some(chars.len());
+    }
+    let li = (((my - by) / lay.line_h).floor().max(0.0) as usize).min(b.lines.len().saturating_sub(1));
+    let (ls, le) = b.lines[li];
+    Some(live_chat_line_pos(&chars, ls, le, mx - g.list_x, lay.fsize))
+}
+
 /// 单条评论按当前侧栏宽度与字号换行后的占位高度（丢弃最旧消息时用于保持上滚阅读位置不跳动）。
 pub fn live_chat_msg_height(cw: f32, ch: f32, user: &str, text: &str, chat_font: u8) -> f32 {
     let k = live_k(cw);
@@ -11666,6 +11809,9 @@ impl Ui {
         if let Some(pos) = model.comment_sel_menu {
             self.draw_comment_sel_menu(model, cw, ch, pos);
         }
+        if let Some(pos) = model.live_sel_menu {
+            self.draw_comment_sel_menu(model, cw, ch, pos);
+        }
         if model.share_open {
             self.draw_share_panel(model, cw, ch);
         }
@@ -11686,6 +11832,7 @@ impl Ui {
             && !model.live_room.share_open
             && model.ctx_menu.is_none()
             && model.comment_sel_menu.is_none()
+            && model.live_sel_menu.is_none()
         {
             self.draw_fullscreen_exit_button(model, cw);
         }
@@ -12372,6 +12519,17 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.PopAxisAlignedClip();
     }
 
+    /// 直播间观众榜头像：有图用缓存头像，未加载完成/无图时退回昵称首字彩色圆头像。
+    unsafe fn draw_live_rank_avatar(&self, rk: &LiveRankUi, cx: f32, cy: f32, r: f32, k: f32, initial_fs: f32) {
+        let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
+        self.fill_circle(cx, cy, r, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
+        if !rk.avatar.is_empty() && self.draw_avatar_url(rk.avatar, cx, cy, r) {
+            return;
+        }
+        let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
+        self.text(&initial, initial_fs * k, 600, 1, 1, false, cx - r, cy - r, r * 2.0, r * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+    }
+
     /// D19 直播间全宽沉浸页 chrome：返回+主播信息+本场点赞 / 观众面板（真实榜单+弹幕）/ 弹幕浮层 / 输入条 / 切换直播 / 分享面板。
 /// 直播间侧栏观众席位行：名次（1/2 高亮，其余「-」）+ 圆形头像 + 昵称 + 等级胶囊（紧跟昵称）。
     unsafe fn draw_live_seat(&self, k: f32, rx: f32, ry: f32, rw: f32, rh: f32, rk: &LiveRankUi) {
@@ -12385,10 +12543,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let acx = rx + 72.0 * k;
         let acy = ry + rh * 0.5;
         let ar = 23.0 * k;
-        let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
-        self.fill_circle(acx, acy, ar, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
-        let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
-        self.text(&initial, 18.0 * k, 600, 1, 1, false, acx - ar, acy - ar, ar * 2.0, ar * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+        self.draw_live_rank_avatar(rk, acx, acy, ar, k, 18.0);
         let lbtxt = if rk.level > 0 { format!("{}", rk.level) } else { String::new() };
         let lh = 20.0 * k;
         let lw = if rk.level > 0 { 25.0 * k + est_text_w(&lbtxt, 12.5 * k) } else { 0.0 };
@@ -12446,10 +12601,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let acx = rx + 32.0 * k;
         let acy = ry + rh * 0.5;
         let ar = 12.5 * k;
-        let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
-        self.fill_circle(acx, acy, ar, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
-        let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
-        self.text(&initial, 10.5 * k, 600, 1, 1, false, acx - ar, acy - ar, ar * 2.0, ar * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+        self.draw_live_rank_avatar(rk, acx, acy, ar, k, 10.5);
         let lbtxt = if rk.level > 0 { format!("{}", rk.level) } else { String::new() };
         let lh = 15.0 * k;
         let lw = if rk.level > 0 { 18.0 * k + est_text_w(&lbtxt, 10.5 * k) } else { 0.0 };
@@ -12890,8 +13042,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             if lr.panel_tab == 0 {
                 let sc = live_chat_font_scale(lr.chat_font);
                 let fsize = 16.0 * k * sc;
-                let line_h = 23.0 * k * sc;
-                let msg_gap = 11.0 * k * sc; // 标准档单行总占位 34k；更大档按 1.32× 等比放大
                 // 对齐官方 PC 端：全部页消息区 = 聊天流（顶部对齐、新消息向下追加）。
                 // 1.1.12：昵称后补全角冒号，不再用省略号截断任意一边；「昵称：正文」按当前侧栏宽度逐字换行。
                 // 滚动模型：全部消息（最多 LIVE_CHAT_KEEP 条）从顶部起顺序排版，total_h 决定可滚动范围；
@@ -12901,15 +13051,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     let hint = if lr.connected { "欢迎来到直播间，文明发言" } else { "弹幕连接中…" };
                     self.text(hint, fsize, 400, 0, 1, false, list_x, list_top, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.40));
                 } else {
-                    let mut blocks: Vec<(String, usize, Vec<(usize, usize)>, f32)> = Vec::with_capacity(lr.chats.len());
-                    let mut total_h = 0.0f32;
-                    for c in lr.chats.iter() {
-                        let (s, prefix, lines) = live_chat_wrap(c.user, c.text, fsize, list_w);
-                        let bh = lines.len() as f32 * line_h + msg_gap;
-                        blocks.push((s, prefix, lines, total_h));
-                        total_h += bh;
-                    }
-                    let geom = live_chat_scroll_geom_from(cw, ch, total_h, lr.chat_font, lr.chat_scroll, lr.chat_follow);
+                    let lay = live_chat_layout(cw, ch, lr.chats, lr.chat_font, lr.chat_scroll, lr.chat_follow);
+                    let geom = &lay.geom;
+                    let line_h = lay.line_h;
+                    let fsize = lay.fsize;
                     let y0 = geom.y0;
                     let vis_top = y0;
                     let vis_bot = y0 + geom.view_h;
@@ -12919,22 +13064,46 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         &d2dc::D2D_RECT_F { left: geom.list_x, top: geom.list_top, right: geom.list_x + geom.list_w, bottom: geom.list_bot },
                         d2d::D2D1_ANTIALIAS_MODE_ALIASED,
                     );
-                    for (s, prefix, lines, top) in &blocks {
-                        let bh = lines.len() as f32 * line_h + msg_gap;
-                        if *top + bh < vis_top - 0.5 || *top > vis_bot + 0.5 {
+                    for (bi, blk) in lay.blocks.iter().enumerate() {
+                        let bh = blk.h;
+                        if blk.top + bh < vis_top - 0.5 || blk.top > vis_bot + 0.5 {
                             continue;
                         }
-                        let chars: Vec<char> = s.chars().collect();
-                        for (li, (ls, le)) in lines.iter().enumerate() {
-                            let ly = geom.list_top + (*top - y0) + li as f32 * line_h;
+                        let chars: Vec<char> = blk.s.chars().collect();
+                        let sel_range = lr.chat_sel.and_then(|s| {
+                            if s.idx != bi {
+                                return None;
+                            }
+                            let a = s.start.min(s.end).min(chars.len());
+                            let b = s.start.max(s.end).min(chars.len());
+                            if b > a { Some((a, b)) } else { None }
+                        });
+                        for (li, &(ls, le)) in blk.lines.iter().enumerate() {
+                            let ly = geom.list_top + (blk.top - y0) + li as f32 * line_h;
                             if ly + line_h < geom.list_top - 0.5 || ly > geom.list_bot + 0.5 {
                                 continue;
                             }
-                            let mut seg = *ls;
+                            if let Some((a, b)) = sel_range {
+                                let lo = ls.max(a);
+                                let hi = le.min(b);
+                                if hi > lo {
+                                    let x0 = geom.list_x + live_chat_prefix_w(&chars, ls, lo, fsize);
+                                    let x1 = geom.list_x + live_chat_prefix_w(&chars, ls, hi, fsize);
+                                    self.fill_rr(
+                                        x0,
+                                        ly + line_h * 0.08,
+                                        (x1 - x0).max(1.0),
+                                        (line_h * 0.84).max(2.0),
+                                        3.0 * k,
+                                        &solid(&self.ctx, 0.05, 0.24, 0.68, 0.90),
+                                    );
+                                }
+                            }
+                            let mut seg = ls;
                             let mut x = geom.list_x;
-                            while seg < *le {
-                                let is_user = seg < *prefix;
-                                let end = if is_user { (*le).min(*prefix) } else { *le };
+                            while seg < le {
+                                let is_user = seg < blk.prefix;
+                                let end = if is_user { le.min(blk.prefix) } else { le };
                                 if end > seg {
                                     let part: String = chars[seg..end].iter().collect();
                                     let (col, weight) = if is_user { (&user_brush, 500) } else { (&text_brush, 400) };
@@ -13121,11 +13290,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let mut ax = er.0 + 56.0 * k;
             let acy = iy;
             for rk in e_seats.iter().take(3) {
-                let (c_r, c_g, c_b) = live_avatar_rgb(rk.nickname);
                 self.stroke_circle(ax, acy, 14.2 * k, 1.4 * k, &solid(&self.ctx, 0.05, 0.055, 0.08, 1.0));
-                self.fill_circle(ax, acy, 13.2 * k, &solid(&self.ctx, c_r, c_g, c_b, 1.0));
-                let initial: String = rk.nickname.chars().next().map(|c| c.to_string()).unwrap_or_default();
-                self.text(&initial, 11.5 * k, 600, 1, 1, false, ax - 13.2 * k, acy - 13.2 * k, 26.4 * k, 26.4 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
+                self.draw_live_rank_avatar(rk, ax, acy, 13.2 * k, k, 11.5);
                 ax += 24.0 * k;
             }
             if lr.online > 0 {
@@ -22861,6 +23027,29 @@ mod live_room_chrome_tests {
             assert_eq!(row.font.2, 0.0, "放不下时字号胶囊应收起");
         }
         set_live_panel_width(old);
+    }
+
+    #[test]
+    fn live_chat_sel_hit_and_clamp() {
+        let chats = [LiveChatUi { user: "甲", text: "你好世界" }];
+        let cw = 2560.0;
+        let ch = 1440.0;
+        let lay = live_chat_layout(cw, ch, &chats, 0, 0.0, true);
+        let g = &lay.geom;
+        assert!((g.y0).abs() < 0.01);
+        let y = g.list_top + lay.line_h * 0.5;
+        let (idx, pos0) = live_chat_sel_at(cw, ch, &chats, 0, 0.0, true, g.list_x + 1.0, y).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(pos0, 0);
+        let (idx, pos_end) = live_chat_sel_at(cw, ch, &chats, 0, 0.0, true, g.list_x + g.list_w - 1.0, y).unwrap();
+        assert_eq!(idx, 0);
+        assert_eq!(pos_end, 6, "「甲：你好世界」共 6 个字符");
+        // 拖出列表上下边界夹到消息开头/末尾
+        assert_eq!(live_chat_sel_pos_clamped(cw, ch, &chats, 0, 0.0, true, 0, g.list_x, g.list_top - 30.0), Some(0));
+        assert_eq!(live_chat_sel_pos_clamped(cw, ch, &chats, 0, 0.0, true, 0, g.list_x, g.list_bot + 30.0), Some(6));
+        // 点在列表外 / 消息间隙不命中
+        assert!(live_chat_sel_at(cw, ch, &chats, 0, 0.0, true, g.list_x, g.list_top - 4.0).is_none());
+        assert!(live_chat_sel_at(cw, ch, &chats, 0, 0.0, true, g.list_x, g.list_top + lay.line_h + 2.0).is_none());
     }
 
     #[test]

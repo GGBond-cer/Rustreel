@@ -733,6 +733,8 @@ pub struct AudienceRank {
     pub rank: u64,
     pub uid: String,
     pub nickname: String,
+    /// 用户头像 URL（榜单接口/WS 用户结构里的 avatar_thumb，已规范化为可缓存地址）
+    pub avatar: String,
     /// v1.0.85 U07f：财富等级（`user.pay_grade.level`，WS 等无该字段时为 0）
     pub level: u32,
     pub score: u64,
@@ -788,6 +790,8 @@ pub fn parse_paygrade_seats(v: &Value, seats_type: u8) -> Vec<LiveRankGroup> {
                     .or_else(|| u.get("id").map(|x| x.to_string().trim_matches('"').to_string()))
                     .unwrap_or_default();
                 let level = u.pointer("/pay_grade/level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                let avatar_raw = avatar_of(u);
+                let avatar = if avatar_raw.is_empty() { String::new() } else { crate::imgcache::canonical_avatar_url(&avatar_raw) };
                 let score = seat
                     .get("score")
                     .and_then(|x| x.as_u64())
@@ -799,7 +803,7 @@ pub fn parse_paygrade_seats(v: &Value, seats_type: u8) -> Vec<LiveRankGroup> {
                     .and_then(|x| x.as_u64())
                     .or_else(|| u.get("rank").and_then(|x| x.as_u64()))
                     .unwrap_or(i as u64 + 1);
-                seats.push(AudienceRank { rank, uid, nickname, level, score });
+                seats.push(AudienceRank { rank, uid, nickname, avatar, level, score });
             }
         }
         seats.sort_by_key(|r| r.rank);
@@ -830,9 +834,11 @@ pub fn parse_audience_rank_json(v: &Value) -> Vec<AudienceRank> {
                 .or_else(|| u.get("id").map(|x| x.to_string().trim_matches('"').to_string()))
                 .unwrap_or_default();
             let level = u.pointer("/pay_grade/level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+            let avatar_raw = avatar_of(u);
+            let avatar = if avatar_raw.is_empty() { String::new() } else { crate::imgcache::canonical_avatar_url(&avatar_raw) };
             let score = r.get("score").and_then(|x| x.as_u64()).unwrap_or(0);
             let rank = r.get("rank").and_then(|x| x.as_u64()).unwrap_or(i as u64 + 1);
-            out.push(AudienceRank { rank, uid, nickname, level, score });
+            out.push(AudienceRank { rank, uid, nickname, avatar, level, score });
         }
     }
     out.sort_by_key(|r| r.rank);
@@ -856,19 +862,39 @@ fn collapse_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn parse_user(raw: &[u8]) -> (String, String) {
+fn parse_image_url(raw: &[u8]) -> String {
+    let Ok(fs) = crate::feed::pb_fields(raw) else {
+        return String::new();
+    };
+    for f in fs {
+        if f.n == 1 && !f.raw.is_empty() {
+            let s = String::from_utf8_lossy(&f.raw);
+            let t = s.trim();
+            if t.starts_with("http://") || t.starts_with("https://") {
+                return t.to_string();
+            }
+        }
+    }
+    String::new()
+}
+
+fn parse_user(raw: &[u8]) -> (String, String, String) {
     let mut uid = String::new();
     let mut nick = String::new();
+    let mut avatar = String::new();
     if let Ok(fs) = crate::feed::pb_fields(raw) {
         for f in fs {
             if f.n == 1 && f.v != 0 {
                 uid = f.v.to_string();
             } else if f.n == 3 && !f.raw.is_empty() {
                 nick = String::from_utf8_lossy(&f.raw).to_string();
+            } else if f.n == 9 && !f.raw.is_empty() {
+                // Webcast User.avatarThumb = 9，Image.url_list = 1
+                avatar = parse_image_url(&f.raw);
             }
         }
     }
-    (uid, nick.trim().chars().take(40).collect())
+    (uid, nick.trim().chars().take(40).collect(), avatar)
 }
 
 fn parse_chat(payload: &[u8]) -> Option<LiveEvent> {
@@ -918,17 +944,19 @@ fn parse_room_user_seq(payload: &[u8]) -> Option<LiveEvent> {
                 let mut rank = 0u64;
                 let mut uid = String::new();
                 let mut nickname = String::new();
+                let mut avatar = String::new();
                 for r in rf {
                     if r.n == 2 && !r.raw.is_empty() {
-                        let (u, n) = parse_user(&r.raw);
+                        let (u, n, av) = parse_user(&r.raw);
                         uid = u;
                         nickname = n;
+                        avatar = if av.is_empty() { String::new() } else { crate::imgcache::canonical_avatar_url(&av) };
                     } else if r.n == 3 {
                         rank = r.v;
                     }
                 }
                 if rank > 0 && !nickname.is_empty() {
-                    ranks.push(AudienceRank { rank, uid, nickname, level: 0, score: 0 });
+                    ranks.push(AudienceRank { rank, uid, nickname, avatar, level: 0, score: 0 });
                 }
             }
         }
@@ -1234,7 +1262,7 @@ mod tests {
         let v: Value = json!({
             "data": {"stalls": [
                 {"stall_desc": "51级及以上观众", "stall_audience_num": 3, "online": true, "seats": [
-                    {"rank": 2, "score": 123, "user": {"id_str": "1001", "nickname": "甲", "pay_grade": {"level": 55}}},
+                    {"rank": 2, "score": 123, "user": {"id_str": "1001", "nickname": "甲", "avatar_thumb": {"url_list": ["https://p26.douyinpic.com/aweme/100x100/aweme-avatar/a.jpg?x=1"]}, "pay_grade": {"level": 55}}},
                     {"rank": 1, "user": {"nickname": "乙"}}
                 ]},
                 {"stall_desc": "41级到50级观众", "stall_audience_num": 0, "seats": []}
@@ -1249,8 +1277,10 @@ mod tests {
         assert_eq!(g[0].seats[0].rank, 1);
         assert_eq!(g[0].seats[0].nickname, "乙");
         assert_eq!(g[0].seats[1].uid, "1001");
+        assert_eq!(g[0].seats[1].avatar, "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/a.jpg");
         assert_eq!(g[0].seats[1].level, 55);
         assert_eq!(g[0].seats[1].score, 123);
+        assert!(g[0].seats[0].avatar.is_empty());
         assert_eq!(rank_groups_total(&g), 3);
         // 1000贡献用户（seats_type=2）空 desc 时给兜底档名
         let v2: Value = json!({"data": {"stalls": [{"stall_desc": "", "stall_audience_num": 5, "seats": []}]}});
@@ -1265,7 +1295,7 @@ mod tests {
     fn audience_rank_json_parse() {
         // v1.0.85 U07f：「全部」Tab 贡献榜（rank_type=30）JSON 解析（取自实测响应字段）
         let v: Value = json!({"data": {"ranks": [
-            {"rank": 2, "score": 88, "user": {"id_str": "20", "nickname": "B", "pay_grade": {"level": 12}}},
+            {"rank": 2, "score": 88, "user": {"id_str": "20", "nickname": "B", "avatar_thumb": {"url_list": ["https://p3.douyinpic.com/aweme/100x100/aweme-avatar/b.jpeg"]}, "pay_grade": {"level": 12}}},
             {"rank": 1, "score": 999, "user": {"nickname": "A"}},
             {"rank": 3, "score": 1, "user": {"nickname": ""}}
         ]}});
@@ -1274,9 +1304,58 @@ mod tests {
         assert_eq!(r[0].rank, 1);
         assert_eq!(r[0].nickname, "A");
         assert_eq!(r[1].uid, "20");
+        assert_eq!(r[1].avatar, "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/b.jpeg");
         assert_eq!(r[1].level, 12);
         assert_eq!(r[1].score, 88);
         assert!(parse_audience_rank_json(&json!({"data": {}})).is_empty());
+    }
+
+    #[test]
+    fn room_user_seq_rank_avatar_parse() {
+        fn vi(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut x = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 { x |= 0x80; }
+                out.push(x);
+                if v == 0 { break; }
+            }
+            out
+        }
+        fn fv(n: u8, v: u64) -> Vec<u8> {
+            let mut o = vi(((n as u64) << 3) | 0);
+            o.extend(vi(v));
+            o
+        }
+        fn fb(n: u8, d: &[u8]) -> Vec<u8> {
+            let mut o = vi(((n as u64) << 3) | 2);
+            o.extend(vi(d.len() as u64));
+            o.extend_from_slice(d);
+            o
+        }
+        // WebcastRoomUserSeqMessage: f2=Rank{f2=User{f1=id,f3=nickname,f9=Image{f1=url}},f3=rank}, f3=total, f7=total_user
+        let img = fb(1, b"https://p3-webcast-sign.douyinpic.com/aweme/100x100/aweme-avatar/u.jpeg?x=1");
+        let mut user = fv(1, 12345);
+        user.extend(fb(3, "榜一".as_bytes()));
+        user.extend(fb(9, &img));
+        let mut rank = fb(2, &user);
+        rank.extend(fv(3, 1));
+        let mut payload = fv(3, 117);
+        payload.extend(fv(7, 999));
+        payload.extend(fb(2, &rank));
+        let ev = parse_room_user_seq(&payload).expect("parse room user seq");
+        match ev {
+            LiveEvent::Audience { total, total_user, ranks } => {
+                assert_eq!(total, 117);
+                assert_eq!(total_user, 999);
+                assert_eq!(ranks.len(), 1);
+                assert_eq!(ranks[0].uid, "12345");
+                assert_eq!(ranks[0].nickname, "榜一");
+                assert_eq!(ranks[0].avatar, "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/u.jpeg");
+            }
+            _ => panic!("unexpected event"),
+        }
     }
 
     #[test]
