@@ -17,15 +17,16 @@ use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::time::{Duration, Instant};
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{PageLoadEvent, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 use wry::WebViewExtWindows;
 use wry::WebViewBuilderExtWindows;
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_2, ICoreWebView2CookieList};
-use webview2_com::{take_pwstr, GetCookiesCompletedHandler};
+use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2CookieList};
+use webview2_com::{take_pwstr, GetCookiesCompletedHandler, TrySuspendCompletedHandler};
 use windows_core::Interface as _;
 use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -42,6 +43,22 @@ const HOME_URL: &str = "https://www.douyin.com/";
 const PROFILE_PREFIX: &str = "rustdy-webview-";
 const PROFILE_DIR_NAME: &str = "webview2-profile";
 const QR_POLL_MS: u64 = 200;
+
+/// 隐藏页默认视口（逻辑 CSS 像素）：比验证弹窗内容区 960×564 更省内存，同时保留桌面响应式布局。
+const DEFAULT_PAGE_VIEWPORT: (u32, u32) = (800, 450);
+
+/// 隐藏页视口开关：`RUSTDY_PAGE_VIEWPORT=宽x高`（逻辑像素，支持不区分大小写的 `x` 分隔）。
+fn parse_page_viewport(raw: &str) -> Option<(u32, u32)> {
+    let s = raw.trim().to_ascii_lowercase();
+    let (ws, hs) = s.split_once('x')?;
+    let w: u32 = ws.trim().parse().ok()?;
+    let h: u32 = hs.trim().parse().ok()?;
+    if (320..=7680).contains(&w) && (180..=4320).contains(&h) {
+        Some((w, h))
+    } else {
+        None
+    }
+}
 
 /// WebView2 浏览器参数：禁止任何音频输出。wry 0.50 默认 `autoplay=true`
 /// （会追加 `--autoplay-policy=no-user-gesture-required`），隐藏加载的官方首页
@@ -1965,6 +1982,14 @@ pub struct GuardPageFetch {
     last_used: Instant,
     /// 完全空闲且页面已就绪热身时被挂起可见渲染（SetIsVisible(false)）；任何请求/验证前立即恢复。
     idle_suspended: bool,
+    /// 隐藏页物理视口（隐藏回屏幕外时沿用，不随验证弹窗 rect 变化）。
+    page_viewport: (i32, i32),
+    /// 空闲挂起（默认开启，`RUSTDY_PAGE_TRY_SUSPEND=0` 可关闭）：进入空闲隐藏态后延迟调用 WebView2 TrySuspend 回收内存。
+    try_suspend_enabled: bool,
+    try_suspend_idle_ms: u64,
+    idle_hidden_at: Option<Instant>,
+    /// 0=活跃/未挂起 1=TrySuspend 进行中 2=已挂起 3=不支持或失败
+    try_suspend_state: Arc<AtomicU8>,
     /// 页级致命错误（如 12s 加载超时）：shell 看到后回收整页并重建，不在坏页上继续叠请求。
     fatal_error: Option<String>,
     /// 提交/取消阶段产生的即时结果（如脚本注入失败），下次 poll 一并交付。
@@ -1991,7 +2016,42 @@ impl GuardPageFetch {
         profile_dir: PathBuf,
     ) -> Result<GuardPageFetch, String> {
         fs::create_dir_all(&profile_dir).map_err(|e| format!("create profile dir: {}", e))?;
-        let (_px, _py, pw, ph) = physical_rect(rect, scale);
+        let (_px, _py, orig_pw, orig_ph) = physical_rect(rect, scale);
+        let viewport_env = std::env::var("RUSTDY_PAGE_VIEWPORT")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        let (vw, vh, override_used, invalid_raw) = match viewport_env {
+            Some(raw) => match parse_page_viewport(&raw) {
+                Some(vp) => (vp.0, vp.1, true, None),
+                None => (DEFAULT_PAGE_VIEWPORT.0, DEFAULT_PAGE_VIEWPORT.1, false, Some(raw)),
+            },
+            None => (DEFAULT_PAGE_VIEWPORT.0, DEFAULT_PAGE_VIEWPORT.1, false, None),
+        };
+        let pw = ((vw as f32) * scale).round().max(1.0) as i32;
+        let ph = ((vh as f32) * scale).round().max(1.0) as i32;
+        if let Some(raw) = invalid_raw {
+            crate::logln!(
+                "[reply-page] invalid RUSTDY_PAGE_VIEWPORT={:?}; using default {}x{} (orig {}x{}) -> {}x{} physical",
+                raw.chars().take(40).collect::<String>(),
+                DEFAULT_PAGE_VIEWPORT.0,
+                DEFAULT_PAGE_VIEWPORT.1,
+                orig_pw,
+                orig_ph,
+                pw,
+                ph
+            );
+        } else if override_used {
+            crate::logln!(
+                "[reply-page] page viewport override {}x{} (logical) -> {}x{} physical",
+                vw, vh, pw, ph
+            );
+        } else {
+            crate::logln!(
+                "[reply-page] page viewport default {}x{} (logical) -> {}x{} physical",
+                vw, vh, pw, ph
+            );
+        }
         let off_x = -(pw + 32);
         let host = create_host(main, off_x, 0, pw, ph)?;
         let (tx, rx) = channel::<WebLoginEvent>();
@@ -2054,6 +2114,14 @@ impl GuardPageFetch {
         };
         crate::logln!("[reply-page] opened hidden official home with persistent profile ({}x{} physical)", pw, ph);
         ACTIVE_PROFILES.fetch_add(1, Ordering::SeqCst);
+        let try_suspend_enabled = std::env::var("RUSTDY_PAGE_TRY_SUSPEND")
+            .map(|v| v.trim() != "0")
+            .unwrap_or(true);
+        let try_suspend_idle_ms = std::env::var("RUSTDY_PAGE_TRY_SUSPEND_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(3000)
+            .max(300);
         let (dom_tx, dom_rx) = channel::<String>();
         Ok(GuardPageFetch {
             dom_probe_tx: dom_tx,
@@ -2077,6 +2145,11 @@ impl GuardPageFetch {
             last_poll: Instant::now() - Duration::from_millis(500),
             last_used: Instant::now(),
             idle_suspended: false,
+            page_viewport: (pw, ph),
+            try_suspend_enabled,
+            try_suspend_idle_ms,
+            idle_hidden_at: None,
+            try_suspend_state: Arc::new(AtomicU8::new(0)),
             fatal_error: None,
             pending_results: VecDeque::new(),
             passport_token: 0,
@@ -2102,7 +2175,13 @@ impl GuardPageFetch {
     /// - suspend=false：在 `begin_request` / `show_verify` 前自动恢复宿主与 WebView2 可见性，
     ///   保证签名 SDK 请求期间拥有与原先完全一致的 rAF / 定时器 / 页面可见性环境。
     pub fn set_idle_suspended(&mut self, on: bool) {
-        if self.idle_suspended == on || self.host.0.is_null() {
+        if self.idle_suspended == on {
+            if on {
+                self.maybe_try_suspend();
+            }
+            return;
+        }
+        if self.host.0.is_null() {
             return;
         }
         let Some(wv) = self.webview.as_ref() else { return };
@@ -2123,6 +2202,8 @@ impl GuardPageFetch {
                 );
             }
             self.idle_suspended = true;
+            self.idle_hidden_at = Some(Instant::now());
+            self.maybe_try_suspend();
         } else {
             unsafe {
                 let _ = SetWindowPos(
@@ -2140,6 +2221,88 @@ impl GuardPageFetch {
                 return;
             }
             self.idle_suspended = false;
+            self.idle_hidden_at = None;
+            self.resume_from_try_suspend();
+        }
+    }
+
+    /// 空闲隐藏满阈值后尝试 WebView2 TrySuspend（失败/不支持则仅保留可见性挂起，不重试）。
+    fn maybe_try_suspend(&mut self) {
+        if !self.try_suspend_enabled || !self.idle_suspended {
+            return;
+        }
+        if self.try_suspend_state.load(Ordering::SeqCst) != 0 {
+            return;
+        }
+        let Some(since) = self.idle_hidden_at else { return };
+        if since.elapsed() < Duration::from_millis(self.try_suspend_idle_ms) {
+            return;
+        }
+        let Some(wv) = self.webview.as_ref() else { return };
+        let controller = wv.controller();
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(e) => {
+                crate::logln!("[reply-page] TrySuspend skipped: CoreWebView2 unavailable: {}", e);
+                self.try_suspend_state.store(3, Ordering::SeqCst);
+                return;
+            }
+        };
+        let core3 = match core.cast::<ICoreWebView2_3>() {
+            Ok(c) => c,
+            Err(e) => {
+                crate::logln!("[reply-page] TrySuspend unsupported: {}", e);
+                self.try_suspend_state.store(3, Ordering::SeqCst);
+                return;
+            }
+        };
+        self.try_suspend_state.store(1, Ordering::SeqCst);
+        let state = self.try_suspend_state.clone();
+        let core3_cb = core3.clone();
+        let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok: bool| {
+            let mut susp = windows_core::BOOL(0);
+            let is_susp = unsafe { core3_cb.IsSuspended(&mut susp) }.is_ok() && susp.as_bool();
+            crate::logln!("[reply-page] TrySuspend result ok={} suspended={} hr={:?}", ok, is_susp, hr);
+            if ok {
+                match state.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst) {
+                    Ok(_) => {}
+                    Err(0) => {
+                        // TrySuspend 尚未回调完就来了新请求：立即恢复。
+                        let _ = unsafe { core3_cb.Resume() };
+                        crate::logln!("[reply-page] Resume immediately (request arrived while TrySuspend completing)");
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                let _ = state.compare_exchange(1, 3, Ordering::SeqCst, Ordering::SeqCst);
+            }
+            Ok(())
+        }));
+        match unsafe { core3.TrySuspend(&handler) } {
+            Ok(()) => crate::logln!("[reply-page] TrySuspend requested (idle={}ms)", since.elapsed().as_millis()),
+            Err(e) => {
+                crate::logln!("[reply-page] TrySuspend call failed: {}", e);
+                self.try_suspend_state.store(3, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// 任何请求/验证恢复页面时调用：结束 TrySuspend 挂起状态；若挂起请求仍在途，回调里会补一次 Resume。
+    fn resume_from_try_suspend(&mut self) {
+        if !self.try_suspend_enabled {
+            return;
+        }
+        let st = self.try_suspend_state.swap(0, Ordering::SeqCst);
+        if st != 1 && st != 2 {
+            return;
+        }
+        let Some(wv) = self.webview.as_ref() else { return };
+        let controller = wv.controller();
+        let Ok(core) = (unsafe { controller.CoreWebView2() }) else { return };
+        let Ok(core3) = core.cast::<ICoreWebView2_3>() else { return };
+        match unsafe { core3.Resume() } {
+            Ok(()) => crate::logln!("[reply-page] Resume from TrySuspend (prev_state={})", st),
+            Err(e) => crate::logln!("[reply-page] Resume from TrySuspend failed: {}", e),
         }
     }
 
@@ -2255,11 +2418,11 @@ impl GuardPageFetch {
     }
 
     /// 验证结束后把官方页移回屏幕外，保留页面供后续复用。
-    pub fn hide_verify(&mut self, rect: (f32, f32, f32, f32), scale: f32) {
+    pub fn hide_verify(&mut self, _rect: (f32, f32, f32, f32), _scale: f32) {
         if self.host.0.is_null() {
             return;
         }
-        let (_px, _py, pw, ph) = physical_rect(rect, scale);
+        let (pw, ph) = self.page_viewport;
         let x = -(pw + 32);
         unsafe {
             let _ = SetWindowPos(
@@ -2913,6 +3076,17 @@ mod tests {
         assert!(!is_official_url("javascript:alert(1)"));
         assert_eq!(host_of("https://www.douyin.com:443/user/self?secret=1#x"), "www.douyin.com");
         assert_eq!(host_of("https://user:pass@www.douyin.com/x"), "www.douyin.com");
+    }
+
+    #[test]
+    fn page_viewport_default_and_parse() {
+        assert_eq!(DEFAULT_PAGE_VIEWPORT, (800, 450));
+        assert_eq!(parse_page_viewport("1024x576"), Some((1024, 576)));
+        assert_eq!(parse_page_viewport(" 640 X 360 "), Some((640, 360)));
+        assert_eq!(parse_page_viewport("1024*576"), None);
+        assert_eq!(parse_page_viewport("bad"), None);
+        assert_eq!(parse_page_viewport("0x500"), None);
+        assert_eq!(parse_page_viewport("99999x500"), None);
     }
 
     #[test]
