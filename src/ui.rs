@@ -4336,17 +4336,20 @@ pub const COMMENT_BODY_LH: f32 = 22.0;
 /// 主楼正文 / 昵称基础字号（绘制前乘 font_scale）。
 pub const COMMENT_BODY_FONT: f32 = 14.0;
 pub const COMMENT_NICK_FONT: f32 = 13.5;
-/// 子楼正文与昵称基础字号。
-pub const COMMENT_REPLY_SIZE: f32 = 13.0;
-pub const COMMENT_REPLY_LH: f32 = 20.0;
+/// 子楼（二级回复）正文与昵称基础字号：比主楼（14 / 13.5）略小一档，配合缩进强化层级。
+pub const COMMENT_REPLY_SIZE: f32 = 12.5;
+pub const COMMENT_REPLY_LH: f32 = 19.0;
 /// 面板内部水平几何（逻辑 px，不随字号缩放横向放大，保证大字号下正文仍够宽）。
 const C_MAIN_AVATAR_X: f32 = 34.0;
 const C_MAIN_AVATAR_R: f32 = 18.0;
 const C_MAIN_NX: f32 = 68.0;
 const C_RIGHT_PAD: f32 = 18.0;
-const C_SUB_AVATAR_X: f32 = 42.0;
+/// 二级回复缩进：左侧竖线引导（一级头像右缘再内收 2px 处）→ 间隔 12px → 二级头像 → 16px → 正文。
+/// 标准头像档：竖线 x=54，二级头像 66..94，正文 x=110，整块明显缩进到一级头像右侧。
+const C_REPLY_GUIDE_OFF: f32 = 2.0;
+const C_REPLY_INDENT: f32 = 12.0;
+const C_REPLY_AVATAR_TEXT_GAP: f32 = 16.0;
 const C_SUB_AVATAR_R: f32 = 14.0;
-const C_SUB_CNX: f32 = 72.0;
 
 /// 1.0.27: 评论正文文字选中区间（字符下标，按 `comments[idx].text`）。
 #[derive(Clone, Copy, Debug)]
@@ -4448,7 +4451,8 @@ fn comment_reply_wrap_w(rw: f32) -> f32 {
 
 #[inline]
 /// 评论头像档位缩放下的水平几何（绘制/命中/选区/按钮布局共用，保证任何档位下头像与正文间距恒定不重叠）：
-/// 头像左边距恒为 16（子楼 28），正文左起点随头像右缘等距右移，档位 1（100%）与旧版像素级一致。
+/// 一级头像左边距恒为 16，正文左起点随头像右缘等距右移；二级回复整块左缩进对齐一级头像右侧
+/// （竖线引导 + 二级头像 + 16px 间距），档位 1（100%）各级间距恒定。
 #[inline]
 pub fn c_main_avatar_r() -> f32 {
     C_MAIN_AVATAR_R * comment_avatar_scale()
@@ -4457,21 +4461,32 @@ pub fn c_main_avatar_r() -> f32 {
 pub fn c_main_avatar_x_off() -> f32 {
     C_MAIN_AVATAR_X + (c_main_avatar_r() - C_MAIN_AVATAR_R)
 }
+/// 一级头像右缘相对面板左缘的 x（标准档 16 + 2*18 = 52）。
+#[inline]
+pub fn c_main_avatar_right() -> f32 {
+    c_main_avatar_x_off() + c_main_avatar_r()
+}
 #[inline]
 pub fn c_main_nx_rel() -> f32 {
     C_MAIN_NX + 2.0 * (c_main_avatar_r() - C_MAIN_AVATAR_R)
+}
+/// 二级回复左侧竖线引导的中心 x（相对面板左缘，随一级头像档位联动）。
+#[inline]
+pub fn c_reply_guide_x() -> f32 {
+    c_main_avatar_right() + C_REPLY_GUIDE_OFF
 }
 #[inline]
 pub fn c_sub_avatar_r() -> f32 {
     C_SUB_AVATAR_R * comment_avatar_scale()
 }
+/// 二级回复整块缩进：头像左缘落在竖线右侧，保证整块对齐一级头像右侧而非与一级头像列重叠。
 #[inline]
 pub fn c_sub_avatar_x_off() -> f32 {
-    C_SUB_AVATAR_X + (c_sub_avatar_r() - C_SUB_AVATAR_R)
+    c_reply_guide_x() + C_REPLY_INDENT + c_sub_avatar_r()
 }
 #[inline]
 pub fn c_sub_cnx_rel() -> f32 {
-    C_SUB_CNX + 2.0 * (c_sub_avatar_r() - C_SUB_AVATAR_R)
+    c_sub_avatar_x_off() + c_sub_avatar_r() + C_REPLY_AVATAR_TEXT_GAP
 }
 
 fn comment_main_nx(px: f32) -> f32 {
@@ -4769,7 +4784,9 @@ pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout
             // 点击热区宽度保持恒定（不随「收起/展开/加载中」文案长短跳动），避免原地再点落空。
             let tw = (est_text_w(&full_label, 12.5).max(est_text_w(&label, 12.5)).max(80.0) + 44.0).min(content_w + 16.0);
             let tg_y = h + 3.0 * sc;
-            toggle = Some((c_main_nx_rel() - 2.0, tg_y, tw, 26.0 * sc));
+            // 展开/收起按钮与回复列表同层级：文字左缘对齐二级回复正文（短横线落在二级头像列下方），
+            // 收起/展开两态 x 位置一致，原地再点仍命中。
+            toggle = Some((c_sub_cnx_rel() - 20.0, tg_y, tw, 26.0 * sc));
             h = tg_y + 26.0 * sc + 4.0 * sc;
             if c.expanded {
                 let rw = comment_reply_content_w(pw);
@@ -4840,18 +4857,68 @@ pub fn comment_tab_search_rect(cw: f32, ch: f32, fullscreen: bool) -> (f32, f32,
 }
 
 /// 1.0.32: “大家都在搜”拆成纯展示标签 + 仅关键词可点击的热区。
+/// 「大家都在搜：」前缀固定文案与关键词最大展示字数（含省略号最多 12 字，超出截断）。
+pub const COMMENT_SEARCH_LABEL: &str = "大家都在搜：";
+pub const COMMENT_SEARCH_KW_MAX_CHARS: usize = 12;
+const COMMENT_SEARCH_KW_SIZE: f32 = 12.5;
+
+/// 前缀标签可用宽度：随评论字号档位缩放并预留 8px 余量，保证前缀永远完整、不被右侧关键词挤压裁切。
+fn comment_search_label_w() -> f32 {
+    est_text_w(COMMENT_SEARCH_LABEL, 12.0) + 8.0
+}
+
+/// 关键词展示文本：先按最多 12 字（含省略号）截断为前 11 字 +「…」，再按可用宽度兜底截断；
+/// 完整关键词保留给悬停 tooltip 展示。
+fn comment_search_kw_show(kw: &str, max_w: f32) -> String {
+    let n = kw.chars().count();
+    let capped: String = if n > COMMENT_SEARCH_KW_MAX_CHARS {
+        let mut s: String = kw.chars().take(COMMENT_SEARCH_KW_MAX_CHARS - 1).collect();
+        s.push('…');
+        s
+    } else {
+        kw.to_string()
+    };
+    fit_text(&capped, max_w, COMMENT_SEARCH_KW_SIZE)
+}
+
+/// 把一段文本按评论区保守字宽拆成多行（悬停 tooltip 完整展示长关键词用），不丢字符。
+fn comment_wrap_chars(text: &str, size: f32, max_w: f32) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur = String::new();
+    let mut w = 0.0f32;
+    for ch in text.chars() {
+        if ch == '\r' {
+            continue;
+        }
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            w = 0.0;
+            continue;
+        }
+        let cw = comment_char_w(ch, size);
+        if w + cw > max_w && !cur.is_empty() {
+            lines.push(std::mem::take(&mut cur));
+            w = 0.0;
+        }
+        cur.push(ch);
+        w += cw;
+    }
+    if !cur.is_empty() || lines.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}
+
 /// 返回关键词实际绘制/命中矩形（与 draw 共用同一套排版宽度，避免标签区域也被判定为可点击）。
 pub fn comment_tab_search_kw_rect(cw: f32, ch: f32, fullscreen: bool, kw: &str) -> Option<(f32, f32, f32, f32)> {
     if kw.is_empty() {
         return None;
     }
     let sr = comment_tab_search_rect(cw, ch, fullscreen);
-    const LABEL: &str = "大家都在搜：";
-    let lx = sr.0;
-    let kw_x = lx + est_text_w(LABEL, 12.0) + 4.0;
+    let kw_x = sr.0 + comment_search_label_w() + 4.0;
     let max_w = (sr.0 + sr.2 - kw_x).max(1.0);
-    let show = fit_text(kw, max_w, 12.5);
-    let kw_w = est_text_w(&show, 12.5).min(max_w).max(1.0);
+    let show = comment_search_kw_show(kw, max_w);
+    let kw_w = comment_measure_w(&show, COMMENT_SEARCH_KW_SIZE).min(max_w).max(1.0);
     Some((kw_x, sr.1, kw_w, sr.3))
 }
 
@@ -18523,14 +18590,20 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 let _fsg = font_scope(model.font_comment_level);
                 let _cav = comment_avatar_scope(model.comment_avatar_level);
                 let sc = font_scale();
+                let mut search_kw_tip: Option<&str> = None;
                 if let Some(kr) = comment_tab_search_kw_rect(cw, ch, full, model.comment_search_kw) {
                     let sr = comment_tab_search_rect(cw, ch, full);
                     // 1.0.32: 无底框、无左右装饰符号，整体直接融入面板背景；仅关键词可点击。
                     let kw_hover = in_rect(kr);
-                    self.text("大家都在搜：", 12.0, 400, 0, 1, false, sr.0, sr.1, 72.0, sr.3, &self.pal.sub);
+                    // 前缀使用固定预留宽度（随字号档位缩放 + 余量），关键词再长也只在自己的可用宽度内截断。
+                    self.text(COMMENT_SEARCH_LABEL, 12.0, 400, 0, 1, false, sr.0, sr.1, comment_search_label_w(), sr.3, &self.pal.sub);
                     let kw_col = if kw_hover { solid(&self.ctx, 1.0, 0.86, 0.45, 1.0) } else { solid(&self.ctx, 1.0, 0.78, 0.29, 1.0) };
-                    let kw_show = fit_text(model.comment_search_kw, (sr.0 + sr.2 - kr.0).max(1.0), 12.5);
-                    self.text(&kw_show, 12.5, 500, 0, 1, false, kr.0, sr.1, sr.0 + sr.2 - kr.0, sr.3, &kw_col);
+                    let kw_avail = (sr.0 + sr.2 - kr.0).max(1.0);
+                    let kw_show = comment_search_kw_show(model.comment_search_kw, kw_avail);
+                    self.text(&kw_show, COMMENT_SEARCH_KW_SIZE, 500, 0, 1, false, kr.0, sr.1, kw_avail, sr.3, &kw_col);
+                    if kw_hover {
+                        search_kw_tip = Some(model.comment_search_kw);
+                    }
                 }
                 let count_y = py + COMMENT_HEADER + 34.0;
                 let head = format!("全部评论({})", model.comment_total);
@@ -18730,11 +18803,20 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         let lw = est_text_w(&label, 12.5).min(pill_w - 32.0);
                         self.icon(&self.icons.chev_down, tx + 20.0 + lw + 4.0, ty + (th - 12.0) * 0.5, 12.0, col, 1.4);
                     }
-                    // expanded replies：统一头像 + 昵称 › 被回复昵称（谁回复谁） + 干净正文 + meta + 回复/点赞行
+                    // expanded replies：整体缩进到一级头像右侧 + 竖线引导 + 更小字号/更弱昵称色，与主楼拉开层级
                     if c.expanded {
                         let cnx = comment_reply_cnx(px);
                         let rw = comment_reply_content_w(pw);
                         let reply_lh = comment_reply_lh();
+                        // 竖线引导：从首条回复顶延伸到末条回复底，位于二级回复块左侧。
+                        if let (Some(first), Some(last)) = (row.replies.first(), row.replies.last()) {
+                            let gx = px + c_reply_guide_x() - 1.0;
+                            let gy0 = ry + first.y + 2.0 * sc;
+                            let gy1 = ry + last.y + last.h - 6.0 * sc;
+                            if gy1 > gy0 + 8.0 {
+                                self.fill_rr(gx, gy0, 2.0, gy1 - gy0, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+                            }
+                        }
                         for rg in &row.replies {
                             let Some(r) = c.replies.get(rg.r_idx) else { continue };
                             let sy = ry + rg.y;
@@ -18751,7 +18833,8 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                             let reserve_for_rel = if show_rel { 34.0 } else { 0.0 };
                             let nick_max = ((rw - reserve_for_rel - if rbadge.is_empty() { 8.0 } else { 38.0 }) * 0.72).max(40.0).min(rw - reserve_for_rel);
                             let (rname, rname_w) = comment_fit_text(&r.user, COMMENT_REPLY_SIZE, nick_max.max(36.0));
-                            self.text(&rname, COMMENT_REPLY_SIZE, 400, 0, 1, false, cnx, nick_y, (rname_w + 2.0).min(rw), 20.0 * sc, &self.pal.sub);
+                            // 二级回复昵称比主楼昵称（pal.sub）弱一档（pal.weak），层级更清晰。
+                            self.text(&rname, COMMENT_REPLY_SIZE, 400, 0, 1, false, cnx, nick_y, (rname_w + 2.0).min(rw), 20.0 * sc, &self.pal.weak);
                             let mut cur_x = cnx + rname_w + 6.0;
                             if !rbadge.is_empty() && cur_x + 26.0 <= cnx + rw - reserve_for_rel {
                                 let bcol = if rbadge == "作者" { &self.pal.red } else { &self.pal.yellow };
@@ -18775,7 +18858,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                                     }
                                     let target_max = (remain - 12.0).max(20.0);
                                     let (tshow, _) = comment_fit_text(&r.reply_to, COMMENT_REPLY_SIZE, target_max);
-                                    self.text(&tshow, COMMENT_REPLY_SIZE, 400, 0, 1, false, ax + 10.0, nick_y, target_max + 2.0, 20.0 * sc, &self.pal.text);
+                                    self.text(&tshow, COMMENT_REPLY_SIZE, 400, 0, 1, false, ax + 10.0, nick_y, target_max + 2.0, 20.0 * sc, &self.pal.weak);
                                 }
                             }
                             let (body_off, meta_off, _, _) = comment_reply_metrics(rg.lines);
@@ -18851,6 +18934,37 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         }
                         let col = if sel { &self.pal.red } else { &self.pal.text };
                         self.text(COMMENT_SORT_LABELS[i], 12.5, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 12.0, r.1, r.2 - 24.0, r.3, col);
+                    }
+                }
+                // 「大家都在搜」关键词悬停 tooltip：展示完整关键词（超长自动换行），浮在列表/排序层之上。
+                if let Some(kw_full) = search_kw_tip {
+                    let sr = comment_tab_search_rect(cw, ch, full);
+                    let tip_font = 12.0f32;
+                    let tip_pad_x = 10.0f32;
+                    let tip_pad_y = 6.0 * sc;
+                    let tip_line_h = 18.0 * sc;
+                    let tip_max_w = (pw - 32.0).max(120.0);
+                    let text_max_w = (tip_max_w - tip_pad_x * 2.0).max(40.0);
+                    let lines = comment_wrap_chars(kw_full, tip_font, text_max_w);
+                    let mut content_w0 = 0.0f32;
+                    for l in &lines {
+                        content_w0 = content_w0.max(comment_measure_w(l, tip_font));
+                    }
+                    let tip_w = (content_w0 + tip_pad_x * 2.0 + 4.0).clamp(80.0, tip_max_w);
+                    let tip_h = tip_pad_y * 2.0 + lines.len() as f32 * tip_line_h;
+                    let tip_x = sr.0.max(px + 8.0);
+                    let tip_y = sr.1 + sr.3 + 4.0;
+                    self.fill_rr(tip_x, tip_y + 3.0, tip_w, tip_h, 8.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.35));
+                    self.fill_rr(tip_x, tip_y, tip_w, tip_h, 8.0, &solid(&self.ctx, 0.10, 0.11, 0.14, 0.98));
+                    let tip_edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.12);
+                    let tip_rr = d2d::D2D1_ROUNDED_RECT {
+                        rect: d2dc::D2D_RECT_F { left: tip_x + 0.5, top: tip_y + 0.5, right: tip_x + tip_w - 0.5, bottom: tip_y + tip_h - 0.5 },
+                        radiusX: 7.5,
+                        radiusY: 7.5,
+                    };
+                    let _ = self.ctx.DrawRoundedRectangle(&tip_rr, &tip_edge, 1.0, None);
+                    for (i, l) in lines.iter().enumerate() {
+                        self.text(l, tip_font, 500, 0, 1, false, tip_x + tip_pad_x, tip_y + tip_pad_y + i as f32 * tip_line_h, (tip_w - tip_pad_x * 2.0).max(20.0), tip_line_h, &self.pal.text);
                     }
                 }
             }
@@ -21380,6 +21494,113 @@ mod comment_layout_tests {
                 }
             });
         }
+    }
+
+    #[test]
+    fn reply_hierarchy_indents_sub_block_and_aligns_toggle() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        // 二级回复字号必须小于主楼正文与昵称字号。
+        assert!(COMMENT_REPLY_SIZE < COMMENT_BODY_FONT && COMMENT_REPLY_SIZE < COMMENT_NICK_FONT);
+        for font_lv in 0u8..3 {
+            for av_lv in 0u8..3 {
+                with_comment_layout_scale(font_lv, av_lv, || {
+                    let main_right = c_main_avatar_right();
+                    let guide = c_reply_guide_x();
+                    let sub_left = c_sub_avatar_x_off() - c_sub_avatar_r();
+                    let sub_right = c_sub_avatar_x_off() + c_sub_avatar_r();
+                    assert!(guide > main_right, "guide line must sit right of level-1 avatar");
+                    assert!(sub_left - main_right >= 10.0, "level-2 block must be indented past level-1 avatar right edge: {} vs {}", sub_left, main_right);
+                    assert!(sub_left - guide >= 8.0, "guide line must sit left of level-2 avatar");
+                    assert!((c_sub_cnx_rel() - sub_right - 16.0).abs() < 1e-3, "level-2 avatar/text gap stays 16px");
+                    assert!(c_sub_cnx_rel() - c_main_nx_rel() >= 30.0, "level-2 text indent must be obvious");
+                });
+            }
+        }
+        let (px, py, pw_real, _) = comment_panel_rect(1280.0, 900.0, false);
+        let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
+        for expanded in [false, true] {
+            let c = mk_comment("楼主", "主评论正文", vec![mk_comment("回复者", "二级回复正文", vec![], false)], expanded);
+            for font_lv in 0u8..3 {
+                for av_lv in 0u8..3 {
+                    with_comment_layout_scale(font_lv, av_lv, || {
+                        let pw = 360.0;
+                        let lay = comment_list_layout(&[c.clone()], pw);
+                        let t = lay.rows[0].toggle.expect("toggle exists");
+                        // 展开 / 收起两种状态按钮位置一致：文字左缘对齐二级回复正文列（tx + 20）。
+                        assert!((t.0 + 20.0 - c_sub_cnx_rel()).abs() < 1e-3, "toggle text must align with reply text column");
+                        assert!(t.0 >= c_main_nx_rel(), "toggle must not sit at level-1 column");
+                        assert!(t.0 + t.2 <= pw - 4.0, "toggle hit rect must stay inside panel");
+                        if expanded {
+                            let rg = &lay.rows[0].replies[0];
+                            assert!(rg.reply_btn.0 >= c_sub_cnx_rel() - 8.01, "reply action buttons follow reply indent");
+                            assert!(rg.like_btn.0 >= c_sub_cnx_rel(), "like action button follows reply indent");
+                        }
+                    });
+                }
+            }
+            // 滚动后按钮 / 子回复按钮命中区仍与绘制位置一致（不错位）。
+            with_comment_layout_scale(1, 1, || {
+                let lay_r = comment_list_layout(&[c.clone()], pw_real);
+                let t_r = lay_r.rows[0].toggle.expect("toggle exists");
+                let scroll = 37.0f32;
+                let ctx_c = CommentHitCtx {
+                    tab: 0, comments: std::slice::from_ref(&c), scroll,
+                    author_works: &[], author_scroll: 0.0, author_loading: false, author_error: None,
+                    author_subtab: 0, author_mix_open: false, author_mixes_len: 0, author_users_len: 0, author_has_more: false,
+                    emoji_open: false, mention_open: false, mention_nicks: &[], search_kw: "",
+                    has_input_text: false, sort_menu_open: false,
+                    author_collection_available: false, author_collection_open: false, author_collection_rows: 0,
+                };
+                let row_y = rows_top - scroll + lay_r.rows[0].y;
+                let cx = px + t_r.0 + t_r.2 * 0.5;
+                let cy = row_y + t_r.1 + t_r.3 * 0.5;
+                assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx_c, cx, cy), CommentHit::Toggle(0)), "scrolled toggle hit must match drawn position");
+                if expanded {
+                    let rg = &lay_r.rows[0].replies[0];
+                    let bx = px + rg.reply_btn.0 + rg.reply_btn.2 * 0.5;
+                    let by = row_y + rg.reply_btn.1 + rg.reply_btn.3 * 0.5;
+                    assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx_c, bx, by), CommentHit::ReplyTarget(0, 0)), "scrolled reply button hit must match drawn position");
+                    let lx = px + rg.like_btn.0 + rg.like_btn.2 * 0.5;
+                    let ly = row_y + rg.like_btn.1 + rg.like_btn.3 * 0.5;
+                    assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx_c, lx, ly), CommentHit::ReplyLike(0, 0)), "scrolled reply like hit must match drawn position");
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn comment_search_kw_truncates_to_12_chars_keeps_prefix_and_tooltip_full() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        let long_kw = "常常觉得自己不够坚韧却忘了自己才刚长大";
+        assert!(long_kw.chars().count() > COMMENT_SEARCH_KW_MAX_CHARS);
+        let show = comment_search_kw_show(long_kw, 400.0);
+        assert_eq!(show.chars().count(), COMMENT_SEARCH_KW_MAX_CHARS, "display capped at 12 chars incl. ellipsis");
+        assert!(show.ends_with('…'), "overflow must end with ellipsis");
+        assert!(long_kw.starts_with(show.trim_end_matches('…')), "ellipsis keeps the original leading chars");
+        assert_eq!(comment_search_kw_show("广州美食", 400.0), "广州美食", "short keyword unchanged");
+        for font_lv in 0u8..3 {
+            for av_lv in 0u8..3 {
+                with_comment_layout_scale(font_lv, av_lv, || {
+                    let sr = comment_tab_search_rect(1280.0, 900.0, false);
+                    let label_w = comment_search_label_w();
+                    assert!(label_w >= est_text_w(COMMENT_SEARCH_LABEL, 12.0) + 6.0, "prefix width reserves headroom");
+                    let kr = comment_tab_search_kw_rect(1280.0, 900.0, false, long_kw).unwrap();
+                    assert!(kr.0 >= sr.0 + label_w + 3.0, "keyword must start right of the fixed prefix");
+                    assert!(kr.0 - (sr.0 + est_text_w(COMMENT_SEARCH_LABEL, 12.0)) >= 10.0, "prefix + gap never squeezed");
+                    assert!(kr.0 + kr.2 <= sr.0 + sr.2 + 0.01, "keyword incl. ellipsis must not overflow search row");
+                    let kr_short = comment_tab_search_kw_rect(1280.0, 900.0, false, "广州美食").unwrap();
+                    assert!((kr_short.0 - kr.0).abs() < 1e-3, "keyword x does not depend on keyword length");
+                    assert!(kr_short.0 + kr_short.2 <= sr.0 + sr.2 + 0.01);
+                });
+            }
+        }
+        // 悬停 tooltip 用完整关键词：超长时自动换行且不丢字符。
+        let huge = "一个特别特别长的关键词用来验证悬停提示能够自动换行并完整显示所有字符不会丢失";
+        let lines = comment_wrap_chars(huge, 12.0, 120.0);
+        assert!(lines.len() > 1, "tooltip must wrap when wider than panel");
+        assert_eq!(lines.concat(), huge, "tooltip keeps every character");
+        let one = comment_wrap_chars(long_kw, 12.0, 400.0);
+        assert_eq!(one, vec![long_kw.to_string()], "tooltip shows the complete keyword on one line when space allows");
     }
 
     #[test]

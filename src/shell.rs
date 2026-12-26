@@ -10691,16 +10691,24 @@ fn request_feed_more(&mut self, force: bool) {
                         aid, first_page, if first_page { self.comments.len() } else { added }, self.comments.len(), self.comment_total, self.comments_cursor, self.comments_has_more
                     );
                     // log comment rows that carry reply previews (used by the M4 reply-expand screenshot test)
-                    let (cw, ch) = self.logical_size();
-                    let (px, py, pw, _ph) = ui::comment_panel_rect(cw, ch, self.stage_full());
+                    let (cw, _ch) = self.logical_size();
+                    // 按评论面板完全展开（comment_t = 1）的几何计算，避免滑入动画期间的瞬时偏移让自动化点击坐标失真。
+                    let pw = ui::comment_width_for(cw);
+                    let px = cw - pw;
+                    let py = if self.stage_full() || ui::immersive_layout_ctx() { 0.0 } else { ui::TOP_H };
                     let lay = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_list_layout(&self.comments, pw));
                     for row in &lay.rows {
                         if let Some(c) = self.comments.get(row.idx) {
                             if !c.replies.is_empty() {
-                                let cy = if let Some(t) = row.toggle { py + ui::COMMENT_HEADER + t.1 + 11.0 } else { -1.0 };
+                                // 展开/收起按钮中心点（与 comment_hit_at 命中几何一致，含列表顶部偏移与滚动量）。
+                                let rows_top = py + ui::COMMENT_HEADER + ui::COMMENT_TAB_TOP_H;
+                                let (click_x, click_y) = match row.toggle {
+                                    Some(t) => (px + t.0 + t.2 * 0.5, rows_top - self.comments_scroll + row.y + t.1 + t.3 * 0.5),
+                                    None => (-1.0, -1.0),
+                                };
                                 crate::logln!(
                                     "[comments] preview idx={} cid={} total={} preview={} click_x={:.0} click_y={:.0} scroll={:.0}",
-                                    row.idx, c.cid, c.reply_total, c.replies.len(), px + 104.0, cy - self.comments_scroll, self.comments_scroll
+                                    row.idx, c.cid, c.reply_total, c.replies.len(), click_x, click_y, self.comments_scroll
                                 );
                             }
                         }
@@ -11821,17 +11829,50 @@ fn request_feed_more(&mut self, force: bool) {
         self.focus == Some(f)
     }
 
+    /// 生效焦点 → 系统输入法关联的唯一桥接点：无输入焦点时解除本窗口 IME 关联，
+    /// 进入输入框时恢复原 HIMC（跟随系统当前输入法）。焦点槽/模态/页面变化后统一调用。
+    fn sync_focus_ime(&mut self) {
+        let want_ime = self.active_focus().is_some();
+        if !want_ime && (!self.ime_comp.is_empty() || self.ime_owner.is_some()) {
+            self.ime_comp.clear();
+            self.ime_cursor = 0;
+            self.ime_owner = None;
+            self.ui_dirty = true;
+        }
+        render::set_ime_associated(self.hwnd, want_ime);
+    }
+
+    /// 焦点切换唯一入口：写单值槽位、取消旧框未上屏组字，并同步 IME 关联。
+    /// set_focus / blur 只做条件判断，最终都落到这里，禁止在别处直接改 focus。
+    fn apply_focus(&mut self, next: Option<ui::InputFieldId>) {
+        if self.focus == next {
+            // 槽位未变但模态/页面显隐可能改变生效焦点（例如关设置后回到原输入框）。
+            self.sync_focus_ime();
+            return;
+        }
+        let had_focus = self.focus.is_some();
+        self.focus = next;
+        if had_focus {
+            // 同一 HWND 内切框或退出输入不会触发系统失焦：主动取消未上屏组字，防止串字/重复上屏。
+            render::cancel_ime_composition(self.hwnd);
+            self.ime_comp.clear();
+            self.ime_cursor = 0;
+            self.ime_owner = None;
+        }
+        self.sync_focus_ime();
+    }
+
     /// 把焦点交给 `f`（单值槽位，原焦点自动让位，不再需要逐框手动清其它 bool）。
     #[inline]
     fn set_focus(&mut self, f: ui::InputFieldId) {
-        self.focus = Some(f);
+        self.apply_focus(Some(f));
     }
 
     /// 仅当焦点正落在 `f` 上时清空；清别的输入框不影响当前焦点。
     #[inline]
     fn blur(&mut self, f: ui::InputFieldId) {
         if self.focus == Some(f) {
-            self.focus = None;
+            self.apply_focus(None);
         }
     }
 
@@ -28320,6 +28361,8 @@ unsafe fn submit_search(&mut self) {
 
     unsafe fn run(&mut self) -> Result<(), String> {
         self.update_responsive_scale();
+        // 首帧前先按初始焦点（无输入框）解除主窗口 IME 关联，窗口显示后快捷键即可直通。
+        self.sync_focus_ime();
         self.ui_dirty = true;
         let mut last_idle_paint: Option<Instant> = None;
         let mut last_spin_paint: Option<Instant> = None;
@@ -28487,6 +28530,8 @@ unsafe fn submit_search(&mut self) {
             }
             self.maybe_fetch_more();
             self.handle_input();
+            // 每轮事件/轮询结束后按生效焦点统一同步 IME 关联（覆盖模态、抽屉、页面显隐变化）。
+            self.sync_focus_ime();
             self.tick_anims();
             self.tick_plaza_preview();
             self.update_hud(iter_now);

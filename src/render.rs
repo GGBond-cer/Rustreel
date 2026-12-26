@@ -30,9 +30,9 @@ use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
 use windows::Win32::UI::Input::Ime::{
-    ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext, ImmSetCandidateWindow,
-    ImmSetCompositionWindow, CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS, CFS_POINT, CPS_CANCEL,
-    GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, NI_COMPOSITIONSTR,
+    ImmAssociateContext, ImmGetCompositionStringW, ImmGetContext, ImmNotifyIME, ImmReleaseContext,
+    ImmSetCandidateWindow, ImmSetCompositionWindow, CANDIDATEFORM, COMPOSITIONFORM, CFS_CANDIDATEPOS,
+    CFS_POINT, CPS_CANCEL, GCS_COMPSTR, GCS_CURSORPOS, GCS_RESULTSTR, HIMC, NI_COMPOSITIONSTR,
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -574,6 +574,72 @@ static IME_SHARED: Mutex<ImeShared> = Mutex::new(ImeShared {
     seq: 0,
 });
 
+/// 主窗口 IME 关联状态（仅作用本进程窗口）：无输入焦点时保存原 HIMC 并解除关联，
+/// 进入输入框时恢复同一个 HIMC。只改本 HWND 的 IME 上下文，不切换系统输入法/键盘布局，
+/// 因此不会影响其他程序的输入法状态。
+struct ImeAssocState {
+    hwnd: isize,
+    associated: bool,
+    saved_himc: isize,
+}
+
+static IME_ASSOC: Mutex<ImeAssocState> = Mutex::new(ImeAssocState {
+    hwnd: 0,
+    associated: true,
+    saved_himc: 0,
+});
+
+/// 统一同步主窗口 IME 关联（幂等）：`false` 走 ImmAssociateContext(hwnd, NULL) 并保存原 HIMC；
+/// `true` 把保存的 HIMC 原样恢复，跟随系统当前输入法。只在 UI 线程调用。
+pub fn set_ime_associated(hwnd: HWND, want_associated: bool) {
+    let Ok(mut st) = IME_ASSOC.lock() else { return; };
+    let hwnd_raw = hwnd.0 as isize;
+    if st.hwnd != hwnd_raw {
+        // 新窗口默认带系统分配的输入上下文；首次接管从“已关联”开始。
+        st.hwnd = hwnd_raw;
+        st.associated = true;
+        st.saved_himc = 0;
+    }
+    if st.associated == want_associated {
+        return;
+    }
+    // 组字窗/候选窗锚点随关联切换失效，下次进入输入框时由 caret 位置重新下发。
+    LAST_IME_POS.with(|c| c.set((i32::MIN, 0, 0, 0)));
+    if !want_associated {
+        cancel_ime_composition(hwnd);
+        let prev = unsafe { ImmAssociateContext(hwnd, HIMC(std::ptr::null_mut())) };
+        st.saved_himc = prev.0 as isize;
+        st.associated = false;
+        crate::logln!(
+            "[ime] disassociate hwnd=0x{:x} saved_himc=0x{:x}",
+            hwnd.0 as usize, prev.0 as usize
+        );
+    } else {
+        let saved = st.saved_himc;
+        let old = unsafe { ImmAssociateContext(hwnd, HIMC(saved as *mut c_void)) };
+        st.saved_himc = 0;
+        st.associated = true;
+        crate::logln!(
+            "[ime] associate hwnd=0x{:x} restored_himc=0x{:x} replaced=0x{:x}",
+            hwnd.0 as usize, saved, old.0 as usize
+        );
+    }
+}
+
+/// 窗口销毁前把保存的 HIMC 归还给窗口，让系统随窗口一起释放输入上下文。
+fn restore_ime_before_destroy(hwnd: HWND) {
+    let Ok(mut st) = IME_ASSOC.lock() else { return; };
+    if st.hwnd == hwnd.0 as isize && !st.associated {
+        if st.saved_himc != 0 {
+            unsafe {
+                let _ = ImmAssociateContext(hwnd, HIMC(st.saved_himc as *mut c_void));
+            }
+        }
+        st.saved_himc = 0;
+        st.associated = true;
+    }
+}
+
 thread_local! {
     static IME_SYNC_TOUCHED: Cell<bool> = const { Cell::new(false) };
     static KEY_FROM_IME: Cell<bool> = const { Cell::new(false) };
@@ -1023,6 +1089,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_DESTROY => {
+            restore_ime_before_destroy(hwnd);
             tray_remove(hwnd);
             PostQuitMessage(0);
             LRESULT(0)
