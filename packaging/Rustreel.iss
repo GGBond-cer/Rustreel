@@ -46,3 +46,16 @@ Filename: "{app}\{#MyAppExeName}"; Description: "启动 {#MyAppName}"; Flags: no
 [UninstallDelete]
 Type: files; Name: "{app}\douyin-rs.log"
 Type: files; Name: "{app}\douyin-rs.log.prev"
+
+[Code]
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  UpdatesDir: String;
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    { 清理应用内更新下载的安装包与辅助脚本；升级时安装包正在运行、无法删除的部分自动跳过，不报错 }
+    UpdatesDir := ExpandConstant('{localappdata}\douyin-rs\updates');
+    DelTree(UpdatesDir, True, True, True);
+  end;
+end;
