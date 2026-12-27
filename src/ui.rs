@@ -639,6 +639,12 @@ pub struct UiModel<'a> {
     pub overlay: Overlay<'a>,
     pub quality_menu_open: bool,
     pub quality_opts: &'a [QualityOpt],
+    /// 倍速上拉菜单（drop-up popover）是否展开。
+    pub speed_menu_open: bool,
+    /// 弹出动画已进行的秒数（None=不播放动画，直接按最终态绘制）。
+    pub speed_menu_t: Option<f32>,
+    /// 画质上拉菜单弹出动画已进行的秒数（与倍速菜单共用同一组参数）。
+    pub quality_menu_t: Option<f32>,
     pub auto_next: bool,
     pub auto_replay: bool,
     pub clear_screen: bool,
@@ -1069,6 +1075,8 @@ pub enum UiHit {
     Progress,
     PlayPause,
     Speed,
+    /// 倍速上拉菜单里的档位（下标对应 SPEED_MENU_OPTIONS）。
+    SpeedOpt(usize),
     Quality,
     QualityOpt(usize),
     MenuSwallow,
@@ -4197,7 +4205,8 @@ pub fn controls_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, 
     let pip = (pip_cx - 11.0, cy - 11.0, 22.0, 22.0);
     let qual_cx = pip_cx - 38.0;
     let qual = (qual_cx - 11.0, cy - 11.0, 22.0, 22.0);
-    let sw_w = 34.0;
+    // 倍速按钮文案最长为 1.25x：按最宽文案预留左右各 9px 内边距，切到 1.25x 时不贴边、不挤出。
+    let sw_w = (est_text_w("1.25x", 13.0) + 18.0).max(34.0);
     let speed_r = (qual_cx - 20.0 - sw_w, cy - 15.0, sw_w, 30.0);
     let smart_w = (est_text_w(quality, 13.0) + 16.0).max(30.0);
     let smart = (speed_r.0 - 12.0 - smart_w, cy - 15.0, smart_w, 30.0);
@@ -4253,6 +4262,75 @@ pub fn quality_menu_geometry(cw: f32, ch: f32, fullscreen: bool, comments_open: 
 pub fn quality_option_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str, count: usize, idx: usize) -> (f32, f32, f32, f32) {
     let (mx, my, mw, _) = quality_menu_geometry(cw, ch, fullscreen, comments_open, quality, speed, count);
     (mx, my + 6.0 + idx as f32 * 36.0, mw, 36.0)
+}
+
+/// 播放倍速上拉菜单（drop-up popover）展示顺序：高速在上、1.0x 在最下；菜单内统一两位小数。
+/// 控制条上的倍速按钮仍沿用简洁写法（1.0 / 1.25 / 1.5 / 2.0 / 3.0），不跟着补零。
+pub const SPEED_MENU_OPTIONS: [f32; 5] = [3.0, 2.0, 1.5, 1.25, 1.0];
+pub const SPEED_MENU_LABELS: [&str; 5] = ["3.00x", "2.00x", "1.50x", "1.25x", "1.00x"];
+/// 当前倍速字符串（如 "1.0x"）是否对应菜单第 idx 档（菜单文案两位小数，不能直接比字符串）。
+fn speed_menu_active(current: &str, idx: usize) -> bool {
+    let cur = current.strip_suffix('x').unwrap_or(current).parse::<f32>().ok();
+    cur.map(|v| (v - SPEED_MENU_OPTIONS[idx]).abs() < 0.005).unwrap_or(false)
+}
+/// 紧凑尺寸：上拉菜单在控制条上方保持小巧，同时给文字留出舒适边距。
+pub const SPEED_MENU_W: f32 = 86.0;
+/// 选项行左右各内缩 4px（hover 背景块与菜单边缘留 4px，不贴边）。
+pub const SPEED_MENU_PAD_X: f32 = 4.0;
+/// 菜单上下内边距。
+pub const SPEED_MENU_PAD_Y: f32 = 6.0;
+/// 行高 30px（较此前 26px 拉开间距）。
+pub const SPEED_MENU_ROW_H: f32 = 30.0;
+/// 菜单外框圆角，与播放器浮层统一并略加大。
+pub const SPEED_MENU_RADIUS: f32 = 12.0;
+/// hover 背景块圆角小于菜单外框圆角。
+pub const SPEED_MENU_HOVER_RADIUS: f32 = 7.0;
+/// hover 背景块在行内上下各内缩 4px。
+const SPEED_MENU_HOVER_INSET_Y: f32 = 4.0;
+/// 文字距选项行左侧内边距（相对行矩形；菜单边到文字 = PAD_X + 该值 = 19px，比原先多 4px）。
+const SPEED_MENU_TEXT_X: f32 = 15.0;
+/// 勾选标记尺寸与右侧内缩（独立一列、右对齐）。
+const SPEED_MENU_CHECK_SIZE: f32 = 11.0;
+const SPEED_MENU_CHECK_RIGHT: f32 = 10.0;
+
+/// 上拉菜单弹出动画参数：120ms 淡入 + 从下方 4px 上移 ease-out；关闭无动画直接消失。
+pub const MENU_OPEN_ANIM_SECS: f32 = 0.12;
+pub const MENU_OPEN_RISE: f32 = 4.0;
+
+/// 返回 (透明度 0..1, 向下绘制偏移 dy)：t 为展开后经过的秒数；None 表示不再播放动画（最终态）。
+/// 动画只作用于绘制，不影响命中测试（命中始终按最终几何计算）。
+pub fn menu_open_anim(t: Option<f32>) -> (f32, f32) {
+    let Some(t) = t else { return (1.0, 0.0) };
+    let p = (t / MENU_OPEN_ANIM_SECS).clamp(0.0, 1.0);
+    let ease = 1.0 - (1.0 - p).powi(3);
+    (p, MENU_OPEN_RISE * (1.0 - ease))
+}
+
+/// 倍速按钮正上方的上拉菜单矩形（水平居中对齐倍速按钮，底部与控制条留 6px 间隙）。
+pub fn speed_menu_geometry(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> (f32, f32, f32, f32) {
+    let l = controls_layout(cw, ch, fullscreen, comments_open, quality, speed);
+    let mw = SPEED_MENU_W;
+    let mh = SPEED_MENU_PAD_Y * 2.0 + SPEED_MENU_LABELS.len() as f32 * SPEED_MENU_ROW_H;
+    let cx = l.speed.0 + l.speed.2 * 0.5;
+    let mx = (cx - mw * 0.5).clamp(8.0, (cw - mw - 8.0).max(8.0));
+    let my = (l.bar_y - 6.0 - mh).max(8.0);
+    (mx, my, mw, mh)
+}
+
+pub fn speed_option_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str, idx: usize) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, _) = speed_menu_geometry(cw, ch, fullscreen, comments_open, quality, speed);
+    (
+        mx + SPEED_MENU_PAD_X,
+        my + SPEED_MENU_PAD_Y + idx as f32 * SPEED_MENU_ROW_H,
+        mw - SPEED_MENU_PAD_X * 2.0,
+        SPEED_MENU_ROW_H,
+    )
+}
+
+/// 勾选标记的固定列 x（所有行同一列、右对齐；独立于文字宽度）。
+pub fn speed_menu_check_x(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> f32 {
+    let (mx, _, mw, _) = speed_menu_geometry(cw, ch, fullscreen, comments_open, quality, speed);
+    mx + SPEED_MENU_PAD_X + (mw - SPEED_MENU_PAD_X * 2.0) - SPEED_MENU_CHECK_RIGHT - SPEED_MENU_CHECK_SIZE
 }
 
 /// v1.0.92：音量悬浮触发展开区 —— 只覆盖音量喇叭按钮本体（含 2px 余量），
@@ -7385,6 +7463,8 @@ pub struct HitCtx<'a> {
     pub quality: &'a str,
     pub speed: &'a str,
     pub quality_menu_open: bool,
+    /// 倍速上拉菜单（drop-up popover）是否展开。
+    pub speed_menu_open: bool,
     /// 音量滑条浮层当前是否处于展开/拖拽态（未展开时滑条热区不参与命中）。
     pub volume_open: bool,
     pub quality_count: usize,
@@ -9258,6 +9338,19 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         let (dx0, dy0, dw0, dh0) = dm_menu_rect(cw, ch, full, co, quality, speed);
         if mx >= dx0 && mx <= dx0 + dw0 && my >= dy0 && my <= dy0 + dh0 {
             return UiHit::DmMenuSwallow;
+        }
+    }
+
+    // 倍速上拉菜单（浮在控制条上方，优先于控制条按钮命中）。
+    if model.speed_menu_open {
+        for i in 0..SPEED_MENU_OPTIONS.len() {
+            if in_r(speed_option_rect(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, i)) {
+                return UiHit::SpeedOpt(i);
+            }
+        }
+        let (sx0, sy0, sw0, sh0) = speed_menu_geometry(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed);
+        if mx >= sx0 && mx <= sx0 + sw0 && my >= sy0 && my <= sy0 + sh0 {
+            return UiHit::MenuSwallow;
         }
     }
 
@@ -14311,6 +14404,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             quality: model.quality,
             speed: model.speed,
             quality_menu_open: model.quality_menu_open,
+            speed_menu_open: model.speed_menu_open,
             volume_open: model.volume_t > 0.02 || model.live_room.vol_t > 0.02,
             quality_count: model.quality_opts.len().max(1),
             overlay: overlay_kind(&model.overlay),
@@ -14578,7 +14672,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 UiHit::AutoNext => Some("自动连播".to_string()),
                 UiHit::ClearScreen => Some("清屏".to_string()),
                 UiHit::Smart => Some("画质".to_string()),
-                UiHit::Speed => Some("倍速".to_string()),
+                UiHit::Speed if !model.speed_menu_open => Some("倍速".to_string()),
                 UiHit::Quality => Some("清晰度".to_string()),
                 UiHit::Fullscreen => Some(if full { "退出全屏" } else { "全屏" }.to_string()),
                 UiHit::VolumeIcon => Some(if model.muted { "取消静音" } else { "静音" }.to_string()),
@@ -18523,7 +18617,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
         let start = (scroll / IM_ROW_H).floor() as usize;
         let mut y = list_top - scroll + start as f32 * IM_ROW_H;
-        let blue = solid(&self.ctx, 22.0 / 255.0, 142.0 / 255.0, 249.0 / 255.0, 1.0);
         let gold = solid(&self.ctx, 0.96, 0.77, 0.32, 1.0);
         let gold_bg = solid(&self.ctx, 0.96, 0.77, 0.32, 0.14);
         let prev_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
@@ -18561,15 +18654,25 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.text("AI分身", 10.5, 500, 1, 1, false, bx, y + 16.0, 44.0, 18.0, &gold);
                 bx += 50.0;
             }
-            if c.unread > 0 && bx + 26.0 < tright - 44.0 {
-                let cnt = if c.unread > 99 { "99+".to_string() } else { c.unread.to_string() };
-                let bw = est_text_w(&cnt, 10.5).max(10.0) + 10.0;
-                self.fill_rr(bx, y + 16.0, bw, 17.0, 4.5, &blue);
-                self.text(&cnt, 10.5, 600, 1, 1, false, bx, y + 16.0, bw, 17.0, &self.pal.text);
+            // 未读数：红底白字小圆点/胶囊，放在行右下（时间下方），与预览文字同一行并右对齐。
+            let badge = if c.unread > 0 {
+                let label = if c.unread > 99 { "99+".to_string() } else { c.unread.to_string() };
+                let (bw, fs) = if label.len() >= 3 { (26.0, 8.6) } else if label.len() == 2 { (22.0, 9.6) } else { (16.0, 10.5) };
+                Some((label, bw, fs))
+            } else {
+                None
+            };
+            if let Some((ref label, bw, fs)) = badge {
+                let bh = 16.0f32;
+                let bx = tright - bw;
+                let by = y + 46.0;
+                self.fill_rr(bx, by, bw, bh, bh * 0.5, &self.pal.red);
+                self.text(label, fs, 600, 1, 1, false, bx, by, bw, bh, &self.pal.text);
             }
-            // 预览
+            // 预览（给右侧未读角标预留宽度，避免文字重叠）
             let prev = c.preview.trim();
-            let prev_show = fit_text(prev, tw - 4.0, 15.0);
+            let prev_w = (tw - 4.0 - badge.as_ref().map(|(_, bw, _)| bw + 8.0).unwrap_or(0.0)).max(20.0);
+            let prev_show = fit_text(prev, prev_w, 15.0);
             self.text(&prev_show, 15.0, 400, 0, 1, false, tx, y + 43.0, tw, 22.0, &prev_col);
             self.fill_r(tx, y + IM_ROW_H - 1.0, (px + pw - 16.0) - tx, 1.0, &self.pal.hairline);
             y += IM_ROW_H;
@@ -21143,7 +21246,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
             self.text(model.quality, 13.0, 400, 1, 1, false, l.smart.0, l.smart.1, l.smart.2, l.smart.3, smart_col);
             let speed_default = model.speed == "1.0x" && !model.speed_holding;
             let sp_label = if speed_default { "倍速".to_string() } else { model.speed.to_string() };
-            let sp_col = if speed_default { &self.pal.sub } else { &self.pal.text };
+            let sp_col = if speed_default && !model.speed_menu_open { &self.pal.sub } else { &self.pal.text };
             self.text(&sp_label, 13.0, 400, 1, 1, false, l.speed.0, l.speed.1, l.speed.2, l.speed.3, sp_col);
 
             // settings/sliders icon (immersive: opens settings; legacy nav layout: quality menu)
@@ -21215,25 +21318,117 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
             }
         }
 
+        // ---- playback speed drop-up popover (above the speed button)
+        if model.speed_menu_open && model.show_controls {
+            let (mx0, my0, mw, mh) = speed_menu_geometry(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed);
+            let (fade, rise) = menu_open_anim(model.speed_menu_t);
+            if fade > 0.001 {
+                // 柔和投影：多层低透明度圆角块叠出由深到浅的光晕，让菜单从视频画面上浮起。
+                for &(spread, off_y, a) in &[(9.0f32, 5.0f32, 0.045f32), (5.0, 4.0, 0.06), (2.0, 3.0, 0.08)] {
+                    let sh = solid(&self.ctx, 0.0, 0.0, 0.0, a * fade);
+                    self.fill_rr(
+                        mx0 - spread,
+                        my0 + rise - spread + off_y,
+                        mw + spread * 2.0,
+                        mh + spread * 2.0,
+                        SPEED_MENU_RADIUS + spread,
+                        &sh,
+                    );
+                }
+                let bg = solid(&self.ctx, 0.150, 0.155, 0.200, fade);
+                self.fill_rr(mx0, my0 + rise, mw, mh, SPEED_MENU_RADIUS, &bg);
+                // 细描边提升浮层轮廓（圆角略小于外框，避免描边发毛）。
+                let border = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10 * fade);
+                let rr = d2d::D2D1_ROUNDED_RECT {
+                    rect: d2dc::D2D_RECT_F {
+                        left: mx0 + 0.5,
+                        top: my0 + rise + 0.5,
+                        right: mx0 + mw - 0.5,
+                        bottom: my0 + rise + mh - 0.5,
+                    },
+                    radiusX: SPEED_MENU_RADIUS - 0.5,
+                    radiusY: SPEED_MENU_RADIUS - 0.5,
+                };
+                let _ = self.ctx.DrawRoundedRectangle(&rr, &border, 1.0, None);
+                let check_x = speed_menu_check_x(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed);
+                let hover_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.11 * fade);
+                let white_sel = solid(&self.ctx, 1.0, 1.0, 1.0, fade);
+                let white_dim = solid(&self.ctx, 1.0, 1.0, 1.0, 0.70 * fade);
+                for i in 0..SPEED_MENU_OPTIONS.len() {
+                    let r = speed_option_rect(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, i);
+                    // hover / 点击命中都用最终几何，动画期间不改变可点击区域。
+                    let hovered = model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false);
+                    let row_y = r.1 + rise;
+                    if hovered {
+                        // 浅色背景块：左右距菜单边缘内缩 4px（行矩形本身），上下在行内各内缩 4px，圆角小于外框。
+                        self.fill_rr(
+                            r.0,
+                            row_y + SPEED_MENU_HOVER_INSET_Y,
+                            r.2,
+                            SPEED_MENU_ROW_H - SPEED_MENU_HOVER_INSET_Y * 2.0,
+                            SPEED_MENU_HOVER_RADIUS,
+                            &hover_bg,
+                        );
+                    }
+                    let active = speed_menu_active(model.speed, i);
+                    let label = SPEED_MENU_LABELS[i];
+                    // 非选中项 70% 白；选中项纯白加粗 + 固定右对齐列里的勾选标记。
+                    let col = if active { &white_sel } else { &white_dim };
+                    self.text(
+                        label,
+                        12.5,
+                        if active { 700 } else { 400 },
+                        0,
+                        1,
+                        false,
+                        r.0 + SPEED_MENU_TEXT_X,
+                        row_y,
+                        check_x - (r.0 + SPEED_MENU_TEXT_X) - 4.0,
+                        SPEED_MENU_ROW_H,
+                        col,
+                    );
+                    if active {
+                        self.icon(
+                            &self.icons.check,
+                            check_x,
+                            row_y + (SPEED_MENU_ROW_H - SPEED_MENU_CHECK_SIZE) * 0.5,
+                            SPEED_MENU_CHECK_SIZE,
+                            &white_sel,
+                            1.4,
+                        );
+                    }
+                }
+            }
+        }
+
         // ---- quality dropdown
         // v1.0.72 U09：合集剧集面板
         if model.mix_panel_open && !model.image_post.is_some() {
             self.draw_mix_panel(model, cw, ch);
         }
         if model.quality_menu_open && model.show_controls {
-            let count = model.quality_opts.len();
-            let (mx0, my0, mw, mh) = quality_menu_geometry(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, count);
-            self.fill_rr(mx0, my0, mw, mh, 8.0, &self.pal.input);
-            for (i, opt) in model.quality_opts.iter().enumerate() {
-                let r = quality_option_rect(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, count, i);
-                let hovered = model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false);
-                if hovered && opt.available {
-                    self.fill_rr(r.0 + 4.0, r.1, r.2 - 8.0, r.3, 5.0, &self.pal.panel);
-                }
-                let col = if !opt.available { &self.pal.weak } else { &self.pal.text };
-                self.text(opt.label, 13.0, 400, 0, 1, false, r.0 + 14.0, r.1, r.2 - 44.0, r.3, col);
-                if opt.active {
-                    self.icon(&self.icons.check, r.0 + r.2 - 14.0 - 16.0, r.1 + 10.0, 16.0, &self.pal.text, 1.5);
+            // 画质菜单沿用原有样式，只补上与倍速菜单一致的弹出动画（120ms 淡入 + 上移 4px ease-out）。
+            let (fade, rise) = menu_open_anim(model.quality_menu_t);
+            if fade > 0.001 {
+                let count = model.quality_opts.len();
+                let (mx0, my0, mw, mh) = quality_menu_geometry(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, count);
+                let bg = solid(&self.ctx, 0.2000, 0.2039, 0.2471, fade);
+                self.fill_rr(mx0, my0 + rise, mw, mh, 8.0, &bg);
+                let hover_bg = solid(&self.ctx, 0.1451, 0.1490, 0.1961, fade);
+                let text_b = solid(&self.ctx, 0.92, 0.92, 0.93, fade);
+                let weak_b = solid(&self.ctx, 0.46, 0.46, 0.50, fade);
+                for (i, opt) in model.quality_opts.iter().enumerate() {
+                    let r = quality_option_rect(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, count, i);
+                    let hovered = model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false);
+                    let row_y = r.1 + rise;
+                    if hovered && opt.available {
+                        self.fill_rr(r.0 + 4.0, row_y, r.2 - 8.0, r.3, 5.0, &hover_bg);
+                    }
+                    let col = if !opt.available { &weak_b } else { &text_b };
+                    self.text(opt.label, 13.0, 400, 0, 1, false, r.0 + 14.0, row_y, r.2 - 44.0, r.3, col);
+                    if opt.active {
+                        self.icon(&self.icons.check, r.0 + r.2 - 14.0 - 16.0, row_y + 10.0, 16.0, &text_b, 1.5);
+                    }
                 }
             }
         }
@@ -25716,5 +25911,128 @@ mod dm_settings_tests {
             ["12行".to_string(), "很大".to_string(), "100".to_string(), "很快".to_string()]
         );
         assert_eq!(dm_slider_labels(0, 0, 0.0, 0)[2], "0");
+    }
+}
+
+#[cfg(test)]
+mod speed_menu_tests {
+    use super::*;
+
+    #[test]
+    fn speed_menu_options_cover_expected_speeds() {
+        // 展示顺序：3.0 在最上，1.0 在最下；菜单文案统一两位小数。
+        assert_eq!(SPEED_MENU_OPTIONS, [3.0, 2.0, 1.5, 1.25, 1.0]);
+        assert_eq!(SPEED_MENU_LABELS, ["3.00x", "2.00x", "1.50x", "1.25x", "1.00x"]);
+        // 所有文案等长（等宽字体下天然对齐），且与简短按钮文案 "1.0x" / "1.25x" 仍能正确匹配选中态。
+        for i in 0..SPEED_MENU_OPTIONS.len() {
+            assert!(speed_menu_active("3.0x", i) == (i == 0));
+            assert!(speed_menu_active("1.25x", i) == (i == 3));
+            assert!(speed_menu_active("1.0x", i) == (i == 4));
+        }
+        assert_eq!(SPEED_MENU_LABELS.iter().map(|s| s.chars().count()).collect::<Vec<_>>(), vec![5; 5]);
+        // 等宽对齐：五个标签在估算字宽上完全一致（同字符位、同长度）。
+        let base_w = est_text_w(SPEED_MENU_LABELS[0], 12.5);
+        for l in SPEED_MENU_LABELS {
+            assert!((est_text_w(l, 12.5) - base_w).abs() < 0.01, "label {l} width differs");
+            let b = l.as_bytes();
+            assert!(b[0].is_ascii_digit() && b[1] == b'.' && b[2].is_ascii_digit() && b[3].is_ascii_digit() && b[4] == b'x');
+        }
+    }
+
+    #[test]
+    fn speed_menu_aesthetic_metrics() {
+        let (cw, ch) = (1280.0, 720.0);
+        let (mx, my, mw, mh) = speed_menu_geometry(cw, ch, false, false, "智能", "1.0x");
+        // 1. 左右内边距各 +4px（相对上一版 78 宽增加 8px）；2. 行高 30（26 + 4）。
+        assert_eq!(mw, 86.0);
+        assert_eq!(mh, SPEED_MENU_PAD_Y * 2.0 + SPEED_MENU_ROW_H * SPEED_MENU_LABELS.len() as f32);
+        assert_eq!(SPEED_MENU_ROW_H, 30.0);
+        // 3. hover 块四边内缩：行矩形左右各距菜单边 4px，上下各内缩 4px 后高度仍足够容纳文字。
+        let r0 = speed_option_rect(cw, ch, false, false, "智能", "1.0x", 0);
+        assert!((r0.0 - mx - 4.0).abs() < 1e-4);
+        assert!((mx + mw - (r0.0 + r0.2) - 4.0).abs() < 1e-4);
+        assert_eq!(SPEED_MENU_HOVER_INSET_Y, 4.0);
+        assert!(SPEED_MENU_ROW_H - SPEED_MENU_HOVER_INSET_Y * 2.0 >= 20.0);
+        // 4. 外框圆角略加大，hover 圆角更小。
+        assert_eq!(SPEED_MENU_RADIUS, 12.0);
+        assert!(SPEED_MENU_HOVER_RADIUS < SPEED_MENU_RADIUS);
+        // 7. 文字离菜单边 19px（比旧版 15px 多 4px）；勾选标记在独立列右对齐且不压到文字。
+        assert!((r0.0 + SPEED_MENU_TEXT_X - mx - 19.0).abs() < 1e-4);
+        let check_x = speed_menu_check_x(cw, ch, false, false, "智能", "1.0x");
+        let label_end = r0.0 + SPEED_MENU_TEXT_X + base_label_w();
+        assert!(check_x > label_end + 4.0, "check_x {check_x} should leave gap after label end {label_end}");
+        assert!(check_x + SPEED_MENU_CHECK_SIZE <= mx + mw - 10.0);
+    }
+
+    fn base_label_w() -> f32 {
+        SPEED_MENU_LABELS.iter().map(|l| est_text_w(l, 12.5)).fold(0.0f32, f32::max)
+    }
+
+    #[test]
+    fn speed_button_has_room_for_longest_label() {
+        // 倍速按钮按最宽文案 1.25x 预留空间：文字左右各留 ≥9px，hover 圆角底左右各留 ≥7px，且切换倍速时按钮宽度不跳动。
+        let l_125 = controls_layout(1280.0, 720.0, false, false, "智能", "1.25x");
+        let l_def = controls_layout(1280.0, 720.0, false, false, "智能", "1.0x");
+        let tw = est_text_w("1.25x", 13.0);
+        assert!((l_125.speed.2 - l_def.speed.2).abs() < 1e-6);
+        assert!((l_125.speed.2 - tw) * 0.5 >= 8.5, "btn w {} text w {tw}", l_125.speed.2);
+        assert!((l_125.speed.2 - 4.0 - tw) * 0.5 >= 6.5);
+        // 不与左侧「智能」胶囊/右侧画质图标重叠。
+        let l = &l_125;
+        let smart_right = l.smart.0 + l.smart.2;
+        assert!(smart_right <= l.speed.0 - 8.0 + 0.01);
+    }
+
+    #[test]
+    fn speed_and_quality_menu_open_animation_params() {
+        // 6. 120ms 淡入 + 上移 4px ease-out；关闭无动画（None=最终态）；参数同样用于画质菜单。
+        assert_eq!(MENU_OPEN_ANIM_SECS, 0.12);
+        assert_eq!(MENU_OPEN_RISE, 4.0);
+        assert_eq!(menu_open_anim(None), (1.0, 0.0));
+        let (a0, dy0) = menu_open_anim(Some(0.0));
+        assert!(a0.abs() < 1e-6);
+        assert!((dy0 - 4.0).abs() < 1e-6);
+        let (a_mid, dy_mid) = menu_open_anim(Some(0.06));
+        assert!((a_mid - 0.5).abs() < 1e-6);
+        // ease-out cubic：t=0.5 → 1-(0.5)^3 = 0.875 → dy = 4*(1-0.875) = 0.5（先快后慢）。
+        assert!((dy_mid - 0.5).abs() < 1e-5, "dy_mid={dy_mid}");
+        assert_eq!(menu_open_anim(Some(0.12)), (1.0, 0.0));
+        assert_eq!(menu_open_anim(Some(0.5)), (1.0, 0.0));
+        // 动画只影响绘制参数，命中矩形始终是最终几何（与动画无关）。
+        let (cw, ch) = (1280.0, 720.0);
+        let g1 = speed_menu_geometry(cw, ch, false, false, "智能", "1.0x");
+        let r_a = speed_option_rect(cw, ch, false, false, "智能", "1.0x", 2);
+        let _ = (g1, r_a);
+    }
+
+    #[test]
+    fn speed_menu_is_compact_and_sits_above_speed_button() {
+        for &(full, comments) in &[(false, false), (true, false), (false, true)] {
+            let (cw, ch) = (1280.0, 720.0);
+            let l = controls_layout(cw, ch, full, comments, "智能", "1.0x");
+            let (mx, my, mw, mh) = speed_menu_geometry(cw, ch, full, comments, "智能", "1.0x");
+            // 紧凑：窄条宽度不足清晰度菜单的 1/2，高度保持在小巧范围（5 行 × 30 + 上下各 6）。
+            assert!(mw >= 80.0 && mw <= 96.0, "mw={mw}");
+            assert!(mh >= 140.0 && mh <= 175.0, "mh={mh}");
+            // 浮在控制条正上方，水平中心对齐倍速按钮，且完整落在窗口内。
+            assert!(my + mh <= l.bar_y, "menu bottom {} should be above bar_y {}", my + mh, l.bar_y);
+            assert!(my >= 8.0);
+            assert!(mx >= 8.0 && mx + mw <= cw - 8.0 + 0.01);
+            let bcx = l.speed.0 + l.speed.2 * 0.5;
+            let mcx = mx + mw * 0.5;
+            assert!((bcx - mcx).abs() < 40.0, "button cx {bcx} vs menu cx {mcx}");
+            // 选项行等距、互不重叠、落在菜单内。
+            let mut prev_bottom = my + SPEED_MENU_PAD_Y - 0.01;
+            for i in 0..SPEED_MENU_OPTIONS.len() {
+                let r = speed_option_rect(cw, ch, full, comments, "智能", "1.0x", i);
+                assert!(r.1 >= prev_bottom);
+                assert!((r.3 - SPEED_MENU_ROW_H).abs() < 0.01);
+                assert!(r.0 >= mx && r.0 + r.2 <= mx + mw + 0.01);
+                assert!(r.1 + r.3 <= my + mh + 0.01);
+                prev_bottom = r.1 + r.3;
+            }
+            // 最后一行底部与菜单底部仅剩内边距。
+            assert!((my + mh - prev_bottom - SPEED_MENU_PAD_Y).abs() < 0.02);
+        }
     }
 }

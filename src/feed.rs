@@ -5281,16 +5281,37 @@ pub fn load_im_chats_cache(dir: &Path, uid: &str) -> Option<Vec<ChatEntry>> {
         return None;
     }
     let list = v.get("chats").and_then(|x| x.as_array())?;
-    let out: Vec<ChatEntry> = list.iter().filter_map(chat_entry_from_json).collect();
-    if out.is_empty() { None } else { Some(out) }
+    let mut out: Vec<ChatEntry> = list.iter().filter_map(chat_entry_from_json).collect();
+    if out.is_empty() {
+        return None;
+    }
+    // 旧版本没有本地已读基线：升级后首次读缓存/列表时，不把升级前遗留的旧未读重新显示出来；
+    // 把旧未读一次性转成本地已读基线（只影响旧缓存，新消息仍按服务端增量正常显示）。
+    let cache_ver = v.get("read_ver").and_then(|x| x.as_i64()).unwrap_or(0);
+    if cache_ver < IM_CHATS_CACHE_READ_VER {
+        let mut migrated = 0usize;
+        for c in out.iter_mut() {
+            if c.unread > 0 {
+                c.local_cleared = c.local_cleared.saturating_add(c.unread);
+                c.unread = 0;
+                migrated += 1;
+            }
+        }
+        if migrated > 0 {
+            crate::logln!("[im] legacy chats unread migrated to local baseline: {}", migrated);
+        }
+    }
+    Some(out)
 }
+
+const IM_CHATS_CACHE_READ_VER: i64 = 2;
 
 pub fn save_im_chats_cache(dir: &Path, uid: &str, chats: &[ChatEntry]) {
     if uid.is_empty() || chats.is_empty() {
         return;
     }
     let arr: Vec<Value> = chats.iter().take(60).map(chat_entry_to_json).collect();
-    write_cache_json(&im_chats_cache_path(dir), &json!({ "uid": uid, "ts": now_unix_s(), "chats": arr }));
+    write_cache_json(&im_chats_cache_path(dir), &json!({ "uid": uid, "ts": now_unix_s(), "read_ver": IM_CHATS_CACHE_READ_VER, "chats": arr }));
 }
 
 /// 读取某会话上次缓存的最近一页聊天记录（按 uid 隔离）。
@@ -8133,6 +8154,39 @@ mod im_cache_tests {
         assert_eq!(eb[0].name, "[发呆]");
         assert_eq!(eb[0].url, "https://p3-pc-sign.douyinpic.com/x");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn im_chats_legacy_unread_migrates_once_to_local_baseline() {
+        let dir = std::env::temp_dir().join(format!("rustreel-imcache-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // 旧版缓存：无 read_ver，未读直接来自服务端旧值。
+        let legacy = json!({
+            "uid": "u1", "ts": 100,
+            "chats": [
+                {"id": "0:1:1:2", "conv_type": 1, "name": "甲", "unread": 99, "time": 100},
+                {"id": "0:2:3:4", "conv_type": 2, "name": "乙", "unread": 0, "time": 90}
+            ]
+        });
+        write_cache_json(&im_chats_cache_path(&dir), &legacy);
+        let once = load_im_chats_cache(&dir, "u1").expect("legacy cache hit");
+        assert_eq!(once[0].unread, 0);
+        assert_eq!(once[0].local_cleared, 99);
+        assert_eq!(once[1].unread, 0);
+        assert_eq!(once[1].local_cleared, 0);
+
+        // 新版写回后带 read_ver：新到的未读不能再被迁移清零。
+        save_im_chats_cache(&dir, "u1", &once);
+        let raw = read_cache_json(&im_chats_cache_path(&dir)).unwrap();
+        assert_eq!(raw.get("read_ver").and_then(|v| v.as_i64()), Some(IM_CHATS_CACHE_READ_VER));
+        let mut fresh = once.clone();
+        fresh[0].unread = 3;
+        save_im_chats_cache(&dir, "u1", &fresh);
+        let again = load_im_chats_cache(&dir, "u1").expect("v2 cache hit");
+        assert_eq!(again[0].unread, 3);
+        assert_eq!(again[0].local_cleared, 99);
         let _ = fs::remove_dir_all(&dir);
     }
 }

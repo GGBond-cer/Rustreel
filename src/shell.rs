@@ -5292,6 +5292,8 @@ enum Overlay {
     LiveShare,
     Report,
     QualityMenu,
+    /// 倍速按钮上方展开的上拉菜单（1.0x / 1.25x / 1.5x / 2.0x / 3.0x）。
+    SpeedMenu,
     LiveQualityMenu,
     AccountMenu,
     DmMenu,
@@ -6250,6 +6252,10 @@ struct Shell {
     context_menu: Option<(f32, f32)>,
     /// 轻量浮层栈：打开即压栈顶（重复打开会提到栈顶）；Esc / 点击外部从栈顶弹出。
     overlays: Vec<Overlay>,
+    /// 倍速上拉菜单展开时刻（仅用于 120ms 淡入 + 上移动效；关闭即清空，无关闭动画）。
+    speed_menu_opened_at: Option<Instant>,
+    /// 画质上拉菜单展开时刻（与倍速菜单共用同一组动效参数）。
+    quality_menu_opened_at: Option<Instant>,
     share_qr: Option<crate::qr::QrCode>,
     mine: MineState,
     follow_page: FollowPageState,
@@ -8903,6 +8909,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.pending_video_click = None;
         self.flash = None;
         self.close_overlay(Overlay::QualityMenu);
+        self.close_overlay(Overlay::SpeedMenu);
         self.dragging = false;
         self.drag_preview_s = None;
         self.pending_seek = None;
@@ -9221,6 +9228,7 @@ fn request_feed_more(&mut self, force: bool) {
         // The comment drawer stays open across video switches (official behaviour); install_resp
         // reloads it for the new aweme_id once the switch completes.
         self.close_overlay(Overlay::QualityMenu);
+        self.close_overlay(Overlay::SpeedMenu);
         // Official client loads comments lazily: only when the comment panel is opened
         // (X shortcut / comment rail click). Eagerly fetching 20 comments + avatars on every
         // switch added background HTTP/UI work that caused steady frame gaps during fast scrolling.
@@ -9963,7 +9971,8 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     unsafe fn cycle_speed(&mut self) {
-        let speeds = [1.0f32, 1.25, 1.5, 2.0];
+        // 右侧栏跟随页的倍速切换仍按由慢到快的顺序轮换。
+        let speeds = [1.0f32, 1.25, 1.5, 2.0, 3.0];
         let cur = self.play_speed;
         let idx = speeds.iter().position(|s| (s - cur).abs() < 0.01).unwrap_or(0);
         let next = speeds[(idx + 1) % speeds.len()];
@@ -12803,12 +12812,23 @@ fn request_feed_more(&mut self, force: bool) {
     fn push_overlay(&mut self, o: Overlay) {
         self.overlays.retain(|x| *x != o);
         self.overlays.push(o);
+        match o {
+            Overlay::SpeedMenu => self.speed_menu_opened_at = Some(Instant::now()),
+            Overlay::QualityMenu => self.quality_menu_opened_at = Some(Instant::now()),
+            _ => {}
+        }
     }
 
     /// 关闭指定浮层（幂等；栈里没有也安全）。
     #[inline]
     fn close_overlay(&mut self, o: Overlay) {
         self.overlays.retain(|x| *x != o);
+        if o == Overlay::SpeedMenu {
+            self.speed_menu_opened_at = None;
+        }
+        if o == Overlay::QualityMenu {
+            self.quality_menu_opened_at = None;
+        }
         if o == Overlay::DmMenu && self.dm_slider_drag.take().is_some() {
             unsafe {
                 let _ = ReleaseCapture();
@@ -15472,6 +15492,7 @@ fn request_feed_more(&mut self, force: bool) {
             quality: &qdisp,
             speed: &speed,
             quality_menu_open: self.overlay_open(Overlay::QualityMenu) && self.image_view.is_none(),
+            speed_menu_open: self.overlay_open(Overlay::SpeedMenu) && self.image_view.is_none(),
             volume_open: self.volume_dragging || self.anims.value(AnimKey::Volume) > 0.02,
             quality_count: 5,
             overlay: if self.image_view.is_some() { ui::OverlayKind::None } else { self.current_overlay_kind() },
@@ -16176,23 +16197,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
-    fn finish_im_mark_read_ok(&mut self, cid: &str) {
+    fn finish_im_mark_read_ok(&mut self, _cid: &str) {
         self.im_mark_read_fails = 0;
         self.im_mark_read_next_at = None;
-        // 服务端已确认清除：移除本地基线，后续原生未读轮询按服务端最新值走。
-        self.im_local_cleared.remove(cid);
-        if let Some(ch) = self.chats.iter_mut().find(|c| c.id == cid) {
-            ch.local_cleared = 0;
-        }
-        if let Some(c) = self.im_cur.as_mut() {
-            if c.id == cid {
-                c.local_cleared = 0;
-            }
-        }
-        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
-        self.sync_unread_messages_from_chats();
-        self.persist_im_chats_cache();
-        crate::logln!("[im-read] mark read ok");
+        // 不单凭接口回执移除本地已读基线：下一次 FetchChats 返回该会话 unread=0 时才在合并阶段撤掉基线。
+        // 这样即使服务端回执成功但未真正清掉未读，重新打开消息面板也不会把旧未读盖回来。
+        crate::logln!("[im-read] mark read ok (local baseline kept until list confirms)");
         self.log_ctl("\"ev\":\"im_mark_read\",\"ok\":true");
     }
 
@@ -17088,7 +17098,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     return;
                 }
                 let pending = local_cleared_unread_total(&self.im_local_cleared) as u64;
-                let shown = (n as u64).saturating_sub(pending).min(u32::MAX as u64) as u32;
+                // 以本地会话列表已展示的未读数为下限：服务端已清掉的旧未读仍暂存在本地基线时，
+                // 不会被重复扣减导致其余会话的真实未读被压没。
+                let server_shown = (n as u64).saturating_sub(pending);
+                let local_shown = feed::chats_unread_total(&self.chats) as u64;
+                let shown = server_shown.max(local_shown).min(u32::MAX as u64) as u32;
                 if self.unread_messages != shown {
                     self.unread_messages = shown;
                     self.ui_dirty = true;
@@ -24497,6 +24511,32 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
                     }
+                    if self.overlay_open(Overlay::SpeedMenu) {
+                        match hit {
+                            ui::UiHit::SpeedOpt(i) => {
+                                self.close_overlay(Overlay::SpeedMenu);
+                                self.ui_dirty = true;
+                                if let Some(s) = ui::SPEED_MENU_OPTIONS.get(i).copied() {
+                                    self.set_speed(s);
+                                }
+                                continue;
+                            }
+                            // 再点一次倍速按钮 = 收起菜单，不重新展开。
+                            ui::UiHit::Speed => {
+                                self.close_overlay(Overlay::SpeedMenu);
+                                self.ui_dirty = true;
+                                self.log_ctl("\"ev\":\"speed_menu\",\"open\":false");
+                                continue;
+                            }
+                            ui::UiHit::MenuSwallow => continue,
+                            _ => {
+                                self.close_overlay(Overlay::SpeedMenu);
+                                self.ui_dirty = true;
+                                self.log_ctl("\"ev\":\"speed_menu\",\"open\":false");
+                                hit = self.hit_here(cw, ch, x as f32, y as f32);
+                            }
+                        }
+                    }
                     if self.overlay_open(Overlay::QualityMenu) {
                         match hit {
                             ui::UiHit::QualityOpt(i) => {
@@ -24607,7 +24647,14 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::ImgPrev => self.image_step(-1, "arrow_prev"),
                         ui::UiHit::ImgNext => self.image_step(1, "arrow_next"),
                         ui::UiHit::PlayPause => self.toggle_pause(),
-                        ui::UiHit::Speed => self.cycle_speed(),
+                        ui::UiHit::Speed => {
+                            let on = self.toggle_overlay(Overlay::SpeedMenu);
+                            if on {
+                                self.close_overlay(Overlay::QualityMenu);
+                            }
+                            self.ui_dirty = true;
+                            self.log_ctl(&format!("\"ev\":\"speed_menu\",\"open\":{}", on));
+                        }
                         ui::UiHit::Quality => {
                             let on = self.toggle_overlay(Overlay::QualityMenu);
                             self.ui_dirty = true;
@@ -25710,7 +25757,7 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::Retry => self.retry_action(),
                         ui::UiHit::Skip => self.skip_action(),
                         ui::UiHit::Replay => self.replay_action(),
-                        ui::UiHit::None | ui::UiHit::ControlDead | ui::UiHit::MenuSwallow | ui::UiHit::CommentPanel | ui::UiHit::QualityOpt(_) => {}
+                        ui::UiHit::None | ui::UiHit::ControlDead | ui::UiHit::MenuSwallow | ui::UiHit::CommentPanel | ui::UiHit::QualityOpt(_) | ui::UiHit::SpeedOpt(_) => {}
                     }
                 }
                 MouseEv::Move(x, y) => {
@@ -27570,6 +27617,17 @@ unsafe fn submit_search(&mut self) {
             overlay,
             quality_menu_open: self.overlay_open(Overlay::QualityMenu) && cur_v.is_some() && self.image_view.is_none(),
             quality_opts: &qopts,
+            speed_menu_open: self.overlay_open(Overlay::SpeedMenu) && cur_v.is_some() && self.image_view.is_none(),
+            speed_menu_t: if self.overlay_open(Overlay::SpeedMenu) {
+                Some(self.speed_menu_opened_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(ui::MENU_OPEN_ANIM_SECS))
+            } else {
+                None
+            },
+            quality_menu_t: if self.overlay_open(Overlay::QualityMenu) {
+                Some(self.quality_menu_opened_at.map(|t| t.elapsed().as_secs_f32()).unwrap_or(ui::MENU_OPEN_ANIM_SECS))
+            } else {
+                None
+            },
             auto_next: self.auto_next,
             auto_replay: self.auto_replay,
             clear_screen: self.clear_screen,
@@ -27890,6 +27948,7 @@ unsafe fn submit_search(&mut self) {
             || loading_active
             || self.comments_open && (self.comments_loading_more || self.comments_loading)
             || self.overlay_open(Overlay::QualityMenu)
+            || self.overlay_open(Overlay::SpeedMenu)
             || self.focused(ui::InputFieldId::Search)
             || self.overlay_open(Overlay::Report)
             || self.settings_open
@@ -32559,6 +32618,8 @@ pub fn cmd_shell(
             t_start: Instant::now(),
             context_menu: None,
             overlays: Vec::new(),
+            speed_menu_opened_at: None,
+            quality_menu_opened_at: None,
             share_qr: None,
             mine: MineState::default(),
             follow_page: FollowPageState::default(),
