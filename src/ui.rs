@@ -9461,7 +9461,38 @@ pub fn player_chrome_hits(a: &ChromeHits) -> HitTable {
     t
 }
 
+/// 设置中心内容区命中：在弹窗自身的界面文字字号作用域内生成布局，和绘制端保持同一缩放比例。
+fn settings_layout_hit_at(cw: f32, ch: f32, s: &SettingsUi, mx: f32, my: f32) -> Option<UiHit> {
+    let _fg = font_scope(s.font_ui);
+    let lay = settings_layout(cw, ch, s);
+    let in_r = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
+    for e in lay.elems.iter().rev() {
+        if !in_r(e.rect) {
+            continue;
+        }
+        if e.in_body {
+            let b = lay.body;
+            if mx < b.0 || mx > b.0 + b.2 || my < b.1 || my > b.1 + b.3 {
+                continue;
+            }
+        }
+        return Some(match e.hit {
+            SettingsHit::Tab(i) => UiHit::SettingsTab(i),
+            SettingsHit::Close => UiHit::SettingsClose,
+            SettingsHit::Toggle(id) => UiHit::SettingsToggle(id),
+            SettingsHit::Dropdown(id) => UiHit::SettingsDropdownOpen(id),
+            SettingsHit::DropdownOption(id, i) => UiHit::SettingsDropdownPick(id, i),
+            SettingsHit::Button(id) => UiHit::SettingsButton(id),
+            SettingsHit::Row(id) => UiHit::SettingsRow(id),
+        });
+    }
+    None
+}
+
 pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
+    // 点击命中必须与绘制使用同一「界面文字」字号档位：设置页行高、控制条按钮宽等都随 font_scale 自适应。
+    // 悬停路径在 Ui::hit_under 外层已包过 font_scope，但 shell 直接点击走这里，缺少作用域会导致热区错位。
+    let _fg_hit = font_scope(model.settings.font_ui);
     // Geometry helpers that only receive `fullscreen` read the active layout mode from TLS.
     set_immersive_layout(model.immersive);
     set_live_chrome(model.live_room_open, model.live_panel_open, model.live_followed);
@@ -9529,25 +9560,8 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             }
             return UiHit::SettingsConfirmSwallow;
         }
-        for e in lay.elems.iter().rev() {
-            if !in_r(e.rect) {
-                continue;
-            }
-            if e.in_body {
-                let b = lay.body;
-                if mx < b.0 || mx > b.0 + b.2 || my < b.1 || my > b.1 + b.3 {
-                    continue;
-                }
-            }
-            return match e.hit {
-                SettingsHit::Tab(i) => UiHit::SettingsTab(i),
-                SettingsHit::Close => UiHit::SettingsClose,
-                SettingsHit::Toggle(id) => UiHit::SettingsToggle(id),
-                SettingsHit::Dropdown(id) => UiHit::SettingsDropdownOpen(id),
-                SettingsHit::DropdownOption(id, i) => UiHit::SettingsDropdownPick(id, i),
-                SettingsHit::Button(id) => UiHit::SettingsButton(id),
-                SettingsHit::Row(id) => UiHit::SettingsRow(id),
-            };
+        if let Some(hit) = settings_layout_hit_at(cw, ch, &model.settings, mx, my) {
+            return hit;
         }
         let m = lay.modal;
         if mx >= m.0 && mx <= m.0 + m.2 && my >= m.1 && my <= m.1 + m.3 {
@@ -25811,6 +25825,50 @@ mod comment_layout_tests {
             }
         }
         assert_eq!(rects.len(), 8);
+    }
+
+    #[test]
+    fn settings_font_button_hit_follows_ui_font_scale() {
+        let cache = SettingsCacheUi {
+            rows: Vec::new(), total_clearable: 0, session_bytes: 0, search_history_count: 0,
+            reports_count: 0, downloads_count: 0, downloads_bytes: 0,
+            cache_dir: String::new(), downloads_dir: String::new(),
+        };
+        let mk = |font_ui: u8, scroll: f32| SettingsUi {
+            tab: 0, scroll, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
+            cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
+            remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
+            interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
+            cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0,
+            target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
+            font_ui, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
+            font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
+            update: SettingsUpdateUi::default(),
+        };
+        for lv in 0u8..3 {
+            let lay0 = with_font_scale(lv, || settings_layout(1440.0, 900.0, &mk(lv, 0.0)));
+            let s = mk(lv, lay0.max_scroll);
+            let lay = with_font_scale(lv, || settings_layout(1440.0, 900.0, &s));
+            let ids = (0..15u8).map(|k| ST_BTN_FONT_BASE + k)
+                .chain((0..3u8).map(|k| ST_BTN_CAVATAR_BASE + k))
+                .chain((0..3u8).map(|k| ST_BTN_RAIL_SIZE_BASE + k));
+            for id in ids {
+                let e = lay.elems.iter().find(|e| e.hit == SettingsHit::Button(id))
+                    .unwrap_or_else(|| panic!("缺少字体设置按钮 {id} 的命中区"));
+                let (cx, cy) = (e.rect.0 + e.rect.2 * 0.5, e.rect.1 + e.rect.3 * 0.5);
+                assert_eq!(
+                    settings_layout_hit_at(1440.0, 900.0, &s, cx, cy),
+                    Some(UiHit::SettingsButton(id)),
+                    "界面文字档 {lv} 下点击按钮 {id} 中心必须命中自身而不是折叠栏或相邻档位"
+                );
+            }
+            // 折叠入口中心仍应命中折叠按钮，且不能覆盖下方各行按钮。
+            let toggle = lay.elems.iter().find(|e| e.hit == SettingsHit::Button(ST_BTN_FONT_TOGGLE)).unwrap();
+            assert_eq!(
+                settings_layout_hit_at(1440.0, 900.0, &s, toggle.rect.0 + toggle.rect.2 * 0.5, toggle.rect.1 + toggle.rect.3 * 0.5),
+                Some(UiHit::SettingsButton(ST_BTN_FONT_TOGGLE))
+            );
+        }
     }
 
     #[test]
