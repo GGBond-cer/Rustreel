@@ -2578,6 +2578,29 @@ impl FeedState {
     /// 隐藏页不可用或超时则回退原生 ureq（探针 CLI 与无登录态场景仍走这里）。
     fn im_post_raw(&mut self, path: &str, cmd: u64, body: &[u8]) -> Result<(u16, Vec<u8>), String> {
         self.sync_from_jar();
+        let req = Self::build_im_envelope(cmd, body);
+        let url = format!("https://imapi.douyin.com{}", path);
+        if let Some(tx) = self.im_net_tx.clone() {
+            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+            if tx.send(ImNetJob { url: url.clone(), body: req.clone(), reply: reply_tx }).is_ok() {
+                match reply_rx.recv_timeout(Duration::from_secs(14)) {
+                    Ok(Ok((status, bytes))) => {
+                        crate::logln!("[im-net] page post ok path={} http={} bytes={}", path, status, bytes.len());
+                        return Ok((status, bytes));
+                    }
+                    Ok(Err(e)) => {
+                        crate::logln!("[im-net] page post failed path={} err={}; fallback native", path, e.chars().take(100).collect::<String>());
+                    }
+                    Err(_) => {
+                        crate::logln!("[im-net] page post timeout path={}; fallback native", path);
+                    }
+                }
+            }
+        }
+        self.im_post_native_raw(path, &req)
+    }
+
+    fn build_im_envelope(cmd: u64, body: &[u8]) -> Vec<u8> {
         let mut inner = Vec::new();
         pb_bytes(&mut inner, cmd, body);
         let mut req = Vec::new();
@@ -2620,25 +2643,13 @@ impl FeedState {
         pb_uint(&mut req, 18, 1);
         pb_str(&mut req, 21, "douyin_web");
         pb_str(&mut req, 22, "web_sdk");
-        let url = format!("https://imapi.douyin.com{}", path);
-        if let Some(tx) = self.im_net_tx.clone() {
-            let (reply_tx, reply_rx) = std::sync::mpsc::channel();
-            if tx.send(ImNetJob { url: url.clone(), body: req.clone(), reply: reply_tx }).is_ok() {
-                match reply_rx.recv_timeout(Duration::from_secs(14)) {
-                    Ok(Ok((status, bytes))) => {
-                        crate::logln!("[im-net] page post ok path={} http={} bytes={}", path, status, bytes.len());
-                        return Ok((status, bytes));
-                    }
-                    Ok(Err(e)) => {
-                        crate::logln!("[im-net] page post failed path={} err={}; fallback native", path, e.chars().take(100).collect::<String>());
-                    }
-                    Err(_) => {
-                        crate::logln!("[im-net] page post timeout path={}; fallback native", path);
-                    }
-                }
-            }
-        }
+        req
+    }
+
+    /// 原生 ureq 通道（不经过隐藏页）：后台未读探测显式走这里，避免为空闲轮询拉起 WebView2。
+    fn im_post_native_raw(&mut self, path: &str, req: &[u8]) -> Result<(u16, Vec<u8>), String> {
         let cookie = self.cookie_header();
+        let url = format!("https://imapi.douyin.com{}", path);
         let headers = [
             ("Content-Type", "application/x-protobuf"),
             ("Accept", "application/x-protobuf"),
@@ -2648,7 +2659,7 @@ impl FeedState {
             ("Accept-Language", "zh-CN,zh;q=0.9"),
             ("Cookie", cookie.as_str()),
         ];
-        let (status, resp) = self.http.post_bytes(&url, &headers, &req)?;
+        let (status, resp) = self.http.post_bytes(&url, &headers, req)?;
         let mut bytes = Vec::new();
         resp.into_reader().read_to_end(&mut bytes).map_err(|e| format!("{} read: {}", path, e))?;
         Ok((status, bytes))
@@ -3366,6 +3377,24 @@ impl FeedState {
         raw_chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.time.cmp(&a.time)));
         raw_chats.truncate(50);
         Ok(raw_chats)
+    }
+
+    /// 后台私信未读总数：只读、原生 HTTP、不经过隐藏页、不补全用户资料。
+    /// 供主界面消息图标角标低频轮询；失败时由调用方退避/保留旧值，不影响会话列表加载。
+    pub fn fetch_im_unread_total_native(&mut self) -> Result<u32, String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        self.sync_from_jar();
+        let my_uid: i64 = self.login_uid.trim().parse().unwrap_or(0);
+        let mut init_body = Vec::new();
+        let now_us = (now_ms() as u64).saturating_mul(1000);
+        pb_uint(&mut init_body, 1, now_us);
+        pb_uint(&mut init_body, 2, 1);
+        let req = Self::build_im_envelope(2043, &init_body);
+        let (status, body) = self.im_post_native_raw("/v1/message/get_message_by_init", &req)?;
+        let b = Self::im_unwrap_response(2043, status, &body, "/v1/message/get_message_by_init")?;
+        im_unread_total_from_body(&b, my_uid)
     }
 
     /// 群成员 / 参与者列表（只读，cmd=605）。
@@ -4635,6 +4664,26 @@ fn parse_im_emojis(v: &Value) -> Vec<ImEmoji> {
         out.push(ImEmoji { name, uri, url });
     }
     out
+}
+
+fn im_unread_total_from_body(body: &[u8], my_uid: i64) -> Result<u32, String> {
+    let fs = pb_fields(body)?;
+    let mut total: u64 = 0;
+    for f in fs.iter().filter(|f| f.n == 1) {
+        if let Some(ch) = parse_chat_entry(&f.raw, my_uid) {
+            total = total.saturating_add(ch.unread as u64);
+        }
+    }
+    Ok(total.min(u32::MAX as u64) as u32)
+}
+
+/// 会话列表未读汇总（主界面消息角标 / 启动缓存兜底共用）。
+pub fn chats_unread_total(chats: &[ChatEntry]) -> u32 {
+    let mut total: u64 = 0;
+    for c in chats {
+        total = total.saturating_add(c.unread as u64);
+    }
+    total.min(u32::MAX as u64) as u32
 }
 
 fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
@@ -7992,5 +8041,33 @@ mod im_cache_tests {
         assert_eq!(eb[0].url, "https://p3-pc-sign.douyinpic.com/x");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod im_unread_tests {
+    use super::*;
+
+    #[test]
+    fn unread_total_sums_all_chats_and_saturates() {
+        let mut body = Vec::new();
+        for u in [2u64, 3, 0] {
+            let mut info = Vec::new();
+            pb_str(&mut info, 1, &format!("cid-{}", u));
+            pb_uint(&mut info, 10, u);
+            let mut entry = Vec::new();
+            pb_bytes(&mut entry, 1, &info);
+            pb_bytes(&mut body, 1, &entry);
+        }
+        assert_eq!(im_unread_total_from_body(&body, 1).unwrap(), 5);
+        assert_eq!(im_unread_total_from_body(&[], 1).unwrap(), 0);
+
+        let chats = vec![
+            ChatEntry { unread: 2, ..Default::default() },
+            ChatEntry { unread: 3, ..Default::default() },
+        ];
+        assert_eq!(chats_unread_total(&chats), 5);
+        let huge = vec![ChatEntry { unread: u32::MAX, ..Default::default() }, ChatEntry { unread: 1, ..Default::default() }];
+        assert_eq!(chats_unread_total(&huge), u32::MAX);
     }
 }

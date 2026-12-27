@@ -336,6 +336,8 @@ pub enum FeedCmd {
     ImReadIndex { conv_id: String, conv_type: i32, short_id: i64, my_uid: i64, reply: Sender<Result<Option<i64>, String>> },
     FetchImEmojis { reply: Sender<Result<Vec<feed::ImEmoji>, String>> },
     FetchUnread { reply: Sender<Result<u32, String>> },
+    /// 后台私信未读总数（只读、原生 HTTP、不经过隐藏页）。
+    FetchImUnread { reply: Sender<Result<u32, String>> },
     RefreshAweme { aweme_id: String, reply: Sender<Result<Option<Value>, String>> },
     FetchComments { aweme_id: String, cursor: u64, reply: Sender<Result<CommentsPage, String>> },
     FetchDanmaku { aweme_id: String, reply: Sender<Result<Vec<(u64, String)>, String>> },
@@ -692,6 +694,22 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                             }
                             let s = st.as_mut().unwrap();
                             s.fetch_unread()
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchImUnread { reply } => {
+                        let r: Result<u32, String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() {
+                                    s.set_login_cookie(login_cookie.clone());
+                                }
+                                if !login_uid.trim().is_empty() {
+                                    s.set_login_uid(login_uid.clone());
+                                }
+                                st = Some(s);
+                            }
+                            st.as_mut().unwrap().fetch_im_unread_total_native()
                         })();
                         let _ = reply.send(r);
                     }
@@ -2056,6 +2074,13 @@ fn spawn_im_worker(
                         })();
                         let _ = reply.send(r);
                     }
+                    FeedCmd::FetchImUnread { reply } => {
+                        let r: Result<u32, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            st.as_mut().unwrap().fetch_im_unread_total_native()
+                        })();
+                        let _ = reply.send(r);
+                    }
                     _ => {}
                 }
             }
@@ -2666,6 +2691,73 @@ fn is_403_msg(err: &str) -> bool {
 /// The saved login session is no longer accepted by the API (status_code=8 用户未登录).
 fn is_session_expired_err(err: &str) -> bool {
     err.contains("用户未登录") || err.contains("status_code=8") || err.contains("status_code 8")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnreadTask {
+    Notices,
+    Messages,
+}
+
+static UNREAD_JITTER_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+
+/// 0..=max_inclusive 的轻量抖动，避免固定整秒轮询形成明显机器节奏。
+fn unread_jitter_secs(max_inclusive: u64) -> u64 {
+    let mut x = UNREAD_JITTER_STATE.load(Ordering::Relaxed);
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    let next = x.max(1);
+    UNREAD_JITTER_STATE.store(next, Ordering::Relaxed);
+    next % (max_inclusive + 1)
+}
+
+fn unread_notice_interval() -> Duration {
+    Duration::from_secs(30 + unread_jitter_secs(10))
+}
+
+fn unread_message_interval() -> Duration {
+    if crate::render::is_minimized() {
+        Duration::from_secs(120 + unread_jitter_secs(60))
+    } else {
+        Duration::from_secs(60 + unread_jitter_secs(15))
+    }
+}
+
+fn unread_backoff_delay(fails: u32) -> Duration {
+    match fails {
+        1 => Duration::from_secs(60),
+        2 => Duration::from_secs(120),
+        3 => Duration::from_secs(300),
+        _ => Duration::from_secs(600),
+    }
+}
+
+/// 私信未读轮询遇到登录失效/风控验证时暂停，保留旧角标；不能像通知接口那样触发全局会话过期检查。
+fn unread_auth_stop_err(err: &str) -> bool {
+    is_session_expired_err(err)
+        || err.contains("请先登录")
+        || err.contains("未登录")
+        || err.contains("HTTP 401")
+        || err.contains("HTTP 403")
+        || err.contains("需要安全验证")
+        || err.contains("风控")
+        || err.contains("verify")
+        || err.contains("status 4 ")
+        || err.contains("status 8 ")
+}
+
+/// 合并调度：同一时刻只允许一路后台未读请求；通知优先，其次私信。
+fn unread_next_task(now: Instant, notice_due: Option<Instant>, message_due: Option<Instant>, messages_allowed: bool) -> Option<UnreadTask> {
+    let notice_due = notice_due.map(|t| now >= t).unwrap_or(true);
+    let message_due = messages_allowed && message_due.map(|t| now >= t).unwrap_or(true);
+    if notice_due {
+        Some(UnreadTask::Notices)
+    } else if message_due {
+        Some(UnreadTask::Messages)
+    } else {
+        None
+    }
 }
 
 fn quality_cat(label: &str) -> &'static str {
@@ -5254,8 +5346,15 @@ struct Shell {
     im_silent_at: Option<Instant>,
     im_silent_rx: Option<(String, Receiver<Result<feed::ImHistoryPage, String>>)>,
     unread_notices: u32,
-    unread_rx: Option<Receiver<Result<u32, String>>>,
-    last_unread_at: Option<Instant>,
+    /// 主界面消息图标未读总数（后台原生探测 / 会话列表与启动缓存汇总）。
+    unread_messages: u32,
+    /// 后台未读合并调度：单在飞槽；通知约 30s、私信约 60s，错峰启动。
+    unread_rx: Option<(UnreadTask, Receiver<Result<u32, String>>)>,
+    unread_next_notices: Option<Instant>,
+    unread_next_messages: Option<Instant>,
+    unread_notice_fails: u32,
+    unread_message_fails: u32,
+    unread_message_paused: bool,
     open_video_rx: Option<Receiver<Result<Value, String>>>,
     liked: HashSet<String>,
     collected: HashSet<String>,
@@ -12828,6 +12927,19 @@ fn request_feed_more(&mut self, force: bool) {
         self.notices_rx = None;
         self.chats_rx = None;
         self.panel_error = None;
+        self.unread_notices = 0;
+        self.unread_messages = feed::load_im_chats_cache(&self.opts.state_dir, &sess.uid)
+            .map(|c| feed::chats_unread_total(&c))
+            .unwrap_or(0);
+        self.unread_rx = None;
+        self.unread_next_notices = None;
+        self.unread_next_messages = None;
+        self.unread_notice_fails = 0;
+        self.unread_message_fails = 0;
+        self.unread_message_paused = false;
+        if self.unread_messages > 0 {
+            crate::logln!("[panel] unread messages seeded from cache={}", self.unread_messages);
+        }
         let hdr = sess.cookie_header();
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
@@ -13312,8 +13424,13 @@ fn request_feed_more(&mut self, force: bool) {
         self.panel_error = None;
         self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
         self.unread_notices = 0;
+        self.unread_messages = 0;
         self.unread_rx = None;
-        self.last_unread_at = None;
+        self.unread_next_notices = None;
+        self.unread_next_messages = None;
+        self.unread_notice_fails = 0;
+        self.unread_message_fails = 0;
+        self.unread_message_paused = false;
         self.open_video_rx = None;
         self.mine = MineState::default();
         self.clear_context_menu();
@@ -15752,7 +15869,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 打开会话：先同步展示本地缓存的上次聊天记录（如有）实现秒开，同时后台拉最新一页；
     /// 单聊并行查询对方已读游标（只读），查不到时不显示回执。
     fn open_im_chat(&mut self, idx: usize) {
-        let Some(c) = self.chats.get(idx).cloned() else { return; };
+        let Some(mut c) = self.chats.get(idx).cloned() else { return; };
+        // 打开会话即本地清零该会话未读，并同步主界面消息角标。
+        c.unread = 0;
+        if let Some(ch) = self.chats.get_mut(idx) {
+            ch.unread = 0;
+        }
+        self.sync_unread_messages_from_chats();
+        self.persist_im_chats_cache();
         self.im_cur = Some(c.clone());
         self.im_view = 1;
         self.im_tab = 0;
@@ -16180,6 +16304,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
+    fn sync_unread_messages_from_chats(&mut self) {
+        let n = feed::chats_unread_total(&self.chats);
+        if self.unread_messages != n {
+            self.unread_messages = n;
+            self.ui_dirty = true;
+        }
+    }
+
     fn persist_im_chats_cache(&self) {
         let uid = self.login_ui.user_uid.clone();
         if !uid.is_empty() && !self.chats.is_empty() {
@@ -16366,9 +16498,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 if let Some(cached) = feed::load_im_chats_cache(&self.opts.state_dir, &uid) {
                     if !cached.is_empty() {
                         self.chats = cached;
+                        self.sync_unread_messages_from_chats();
                         self.panel_loading = false;
                         showed_cache = true;
-                        crate::logln!("[panel] chats cache hit count={}", self.chats.len());
+                        crate::logln!("[panel] chats cache hit count={} unread_total={}", self.chats.len(), self.unread_messages);
                     }
                 }
             }
@@ -16428,14 +16561,26 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         if let Some(rx) = self.chats_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(list)) => {
+                Ok(Ok(mut list)) => {
+                    // 若用户在列表返回前已点进某个会话，不要把该会话未读重新盖回来。
+                    if self.im_view == 1 {
+                        if let Some(cur_id) = self.im_cur.as_ref().map(|c| c.id.clone()) {
+                            if let Some(ch) = list.iter_mut().find(|c| c.id == cur_id) {
+                                ch.unread = 0;
+                            }
+                        }
+                    }
                     self.chats = list;
+                    self.sync_unread_messages_from_chats();
+                    self.unread_message_fails = 0;
+                    self.unread_message_paused = false;
+                    self.unread_next_messages = Some(Instant::now() + unread_message_interval());
                     self.panel_loading = false;
                     self.panel_error = None;
                     self.persist_im_chats_cache();
                     self.ui_dirty = true;
-                    crate::logln!("[panel] chats loaded count={}", self.chats.len());
-                    self.log_ctl(&format!("\"ev\":\"chats\",\"ok\":true,\"count\":{}", self.chats.len()));
+                    crate::logln!("[panel] chats loaded count={} unread_total={}", self.chats.len(), self.unread_messages);
+                    self.log_ctl(&format!("\"ev\":\"chats\",\"ok\":true,\"count\":{},\"unread\":{}", self.chats.len(), self.unread_messages));
                 }
                 Ok(Err(e)) => {
                     self.panel_loading = false;
@@ -16539,53 +16684,141 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
-    fn request_unread(&mut self) {
-        if !self.login_ui.logged_in || self.unread_rx.is_some() {
-            return;
-        }
+    fn launch_unread_task(&mut self, task: UnreadTask, now: Instant) {
         let (tx, rx) = mpsc::channel();
-        if self.send_im_cmd(FeedCmd::FetchUnread { reply: tx }).is_ok() {
-            self.unread_rx = Some(rx);
-            self.last_unread_at = Some(Instant::now());
+        let cmd = match task {
+            UnreadTask::Notices => FeedCmd::FetchUnread { reply: tx },
+            UnreadTask::Messages => FeedCmd::FetchImUnread { reply: tx },
+        };
+        if self.send_im_cmd(cmd).is_ok() {
+            self.unread_rx = Some((task, rx));
+            let due = now
+                + match task {
+                    UnreadTask::Notices => unread_notice_interval(),
+                    UnreadTask::Messages => unread_message_interval(),
+                };
+            match task {
+                UnreadTask::Notices => self.unread_next_notices = Some(due),
+                UnreadTask::Messages => self.unread_next_messages = Some(due),
+            }
+        } else {
+            self.unread_done_err(task, "后台线程已停止".into(), now);
+        }
+    }
+
+    fn schedule_unread_retry(&mut self, task: UnreadTask, now: Instant, delay: Duration) {
+        match task {
+            UnreadTask::Notices => self.unread_next_notices = Some(now + delay),
+            UnreadTask::Messages => self.unread_next_messages = Some(now + delay),
+        }
+    }
+
+    fn unread_done_ok(&mut self, task: UnreadTask, n: u32, now: Instant) {
+        match task {
+            UnreadTask::Notices => {
+                self.unread_notice_fails = 0;
+                self.unread_next_notices = Some(now + unread_notice_interval());
+                if self.unread_notices != n {
+                    self.unread_notices = n;
+                    self.ui_dirty = true;
+                }
+                crate::logln!("[panel] unread notices={}", n);
+                self.log_ctl(&format!("\"ev\":\"unread\",\"notices\":{}", n));
+            }
+            UnreadTask::Messages => {
+                self.unread_message_fails = 0;
+                self.unread_next_messages = Some(now + unread_message_interval());
+                if self.side_panel == ui::PANEL_MESSAGES {
+                    crate::logln!("[panel] unread messages stale ignored (panel open) total={}", n);
+                    return;
+                }
+                if self.unread_messages != n {
+                    self.unread_messages = n;
+                    self.ui_dirty = true;
+                }
+                crate::logln!("[panel] unread messages={} (native)", n);
+                self.log_ctl(&format!("\"ev\":\"unread\",\"messages\":{}", n));
+            }
+        }
+    }
+
+    fn unread_done_err(&mut self, task: UnreadTask, e: String, now: Instant) {
+        let t: String = e.chars().take(100).collect();
+        match task {
+            UnreadTask::Notices => {
+                self.unread_notice_fails = self.unread_notice_fails.saturating_add(1);
+                crate::logln!("[panel] unread failed: {} (attempt {})", t, self.unread_notice_fails);
+                if is_session_expired_err(&e) {
+                    self.mark_session_expired("unread");
+                }
+                let delay = unread_backoff_delay(self.unread_notice_fails);
+                self.unread_next_notices = Some(now + delay);
+            }
+            UnreadTask::Messages => {
+                if unread_auth_stop_err(&e) {
+                    self.unread_message_paused = true;
+                    self.unread_next_messages = None;
+                    crate::logln!("[panel] unread messages paused (auth/verify): {}", t);
+                    self.log_ctl("\"ev\":\"unread_messages_paused\"");
+                } else {
+                    self.unread_message_fails = self.unread_message_fails.saturating_add(1);
+                    crate::logln!("[panel] unread messages failed: {} (attempt {})", t, self.unread_message_fails);
+                    let delay = unread_backoff_delay(self.unread_message_fails);
+                    self.unread_next_messages = Some(now + delay);
+                }
+            }
         }
     }
 
     fn poll_unread(&mut self) {
         if !self.login_ui.logged_in {
-            if self.unread_notices != 0 {
-                self.unread_notices = 0;
+            let changed = self.unread_notices != 0 || self.unread_messages != 0;
+            self.unread_notices = 0;
+            self.unread_messages = 0;
+            self.unread_rx = None;
+            self.unread_next_notices = None;
+            self.unread_next_messages = None;
+            self.unread_notice_fails = 0;
+            self.unread_message_fails = 0;
+            self.unread_message_paused = false;
+            if changed {
                 self.ui_dirty = true;
             }
-            self.unread_rx = None;
             return;
         }
-        if let Some(rx) = self.unread_rx.take() {
+        let now = Instant::now();
+        if let Some((task, rx)) = self.unread_rx.take() {
             match rx.try_recv() {
-                Ok(Ok(n)) => {
-                    if self.unread_notices != n {
-                        self.unread_notices = n;
-                        self.ui_dirty = true;
-                    }
-                    crate::logln!("[panel] unread notices={}", n);
-                    self.log_ctl(&format!("\"ev\":\"unread\",\"notices\":{}", n));
-                }
-                Ok(Err(e)) => {
-                    let t: String = e.chars().take(100).collect();
-                    crate::logln!("[panel] unread failed: {}", t);
-                    if is_session_expired_err(&e) {
-                        self.mark_session_expired("unread");
-                    }
-                }
+                Ok(Ok(n)) => self.unread_done_ok(task, n, now),
+                Ok(Err(e)) => self.unread_done_err(task, e, now),
                 Err(mpsc::TryRecvError::Empty) => {
-                    self.unread_rx = Some(rx);
+                    self.unread_rx = Some((task, rx));
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.unread_done_err(task, "后台线程已停止".into(), now);
+                }
             }
         }
-        if self.unread_rx.is_none() {
-            let due = self.last_unread_at.map(|t| t.elapsed() > Duration::from_secs(30)).unwrap_or(true);
-            if due {
-                self.request_unread();
+        // 消息面板打开期间由 FetchChats 负责刷新，后台私信轮询让路并顺延到关闭面板之后。
+        if self.side_panel == ui::PANEL_MESSAGES && !self.unread_message_paused {
+            self.unread_next_messages = Some(now + unread_message_interval());
+        }
+        if self.unread_rx.is_some() {
+            return;
+        }
+        let messages_allowed = !self.unread_message_paused && self.side_panel != ui::PANEL_MESSAGES;
+        let both_due = messages_allowed
+            && self.unread_next_notices.map(|t| now >= t).unwrap_or(true)
+            && self.unread_next_messages.map(|t| now >= t).unwrap_or(true);
+        if let Some(task) = unread_next_task(now, self.unread_next_notices, self.unread_next_messages, messages_allowed) {
+            self.launch_unread_task(task, now);
+            if both_due {
+                let other = match task {
+                    UnreadTask::Notices => UnreadTask::Messages,
+                    UnreadTask::Messages => UnreadTask::Notices,
+                };
+                let stagger = Duration::from_secs(3 + unread_jitter_secs(5));
+                self.schedule_unread_retry(other, now, stagger);
             }
         }
     }
@@ -27080,6 +27313,7 @@ unsafe fn submit_search(&mut self) {
             panel_error: self.panel_error.as_deref(),
             panel_scroll: self.panel_scroll,
             unread_notices: self.unread_notices,
+            unread_messages: self.unread_messages,
             ctx_menu: self.context_menu,
             edit_field: cur_input_field,
             edit_caret: self.edit.caret,
@@ -31330,8 +31564,13 @@ pub fn cmd_shell(
             im_silent_at: None,
             im_silent_rx: None,
             unread_notices: 0,
+            unread_messages: 0,
             unread_rx: None,
-            last_unread_at: None,
+            unread_next_notices: None,
+            unread_next_messages: None,
+            unread_notice_fails: 0,
+            unread_message_fails: 0,
+            unread_message_paused: false,
             open_video_rx: None,
             liked: HashSet::new(),
             collected: HashSet::new(),
@@ -32697,5 +32936,47 @@ mod reply_cursor_unit_tests {
         assert_eq!(next_reply_cursor(20, 0, 3, true), 40);
         // 无更多页时不再递增
         assert_eq!(next_reply_cursor(40, 0, 5, false), 40);
+    }
+}
+
+#[cfg(test)]
+mod unread_scheduler_tests {
+    use super::*;
+
+    #[test]
+    fn unread_backoff_and_auth_stop_rules() {
+        assert_eq!(unread_backoff_delay(1), Duration::from_secs(60));
+        assert_eq!(unread_backoff_delay(2), Duration::from_secs(120));
+        assert_eq!(unread_backoff_delay(3), Duration::from_secs(300));
+        assert_eq!(unread_backoff_delay(4), Duration::from_secs(600));
+        assert_eq!(unread_backoff_delay(99), Duration::from_secs(600));
+        assert!(unread_auth_stop_err("未登录"));
+        assert!(unread_auth_stop_err("/v1/message/get_message_by_init HTTP 401"));
+        assert!(unread_auth_stop_err("/v1/message/get_message_by_init HTTP 403"));
+        assert!(unread_auth_stop_err("status 8 用户未登录"));
+        assert!(!unread_auth_stop_err("请求超时"));
+    }
+
+    #[test]
+    fn merged_scheduler_prioritizes_notices_and_respects_gate() {
+        let now = Instant::now();
+        let past = now - Duration::from_secs(1);
+        let future = now + Duration::from_secs(30);
+        assert_eq!(unread_next_task(now, None, None, true), Some(UnreadTask::Notices));
+        assert_eq!(unread_next_task(now, Some(future), None, true), Some(UnreadTask::Messages));
+        assert_eq!(unread_next_task(now, Some(future), Some(past), false), None);
+        assert_eq!(unread_next_task(now, Some(past), Some(past), true), Some(UnreadTask::Notices));
+        assert_eq!(unread_next_task(now, Some(past), Some(future), true), Some(UnreadTask::Notices));
+        assert_eq!(unread_next_task(now, Some(future), Some(future), true), None);
+    }
+
+    #[test]
+    fn unread_intervals_stay_in_jitter_bounds() {
+        for _ in 0..80 {
+            let n = unread_notice_interval().as_secs();
+            assert!((30..=40).contains(&n), "notice interval out of range: {}", n);
+            let m = unread_message_interval().as_secs();
+            assert!((60..=180).contains(&m), "message interval out of range: {}", m);
+        }
     }
 }

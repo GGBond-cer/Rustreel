@@ -701,6 +701,8 @@ pub struct UiModel<'a> {
     pub panel_error: Option<&'a str>,
     pub panel_scroll: f32,
     pub unread_notices: u32,
+    /// 主界面「消息」图标未读总数（私信未读汇总）。
+    pub unread_messages: u32,
     // M8: context menu (right click / "更多"), share panel, "我的" page
     pub ctx_menu: Option<(f32, f32)>,
     /// 统一输入编辑态：当前生效输入框（字符下标 caret / 选区）与输入框右键菜单。
@@ -19603,9 +19605,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if show_top_labels {
                     self.text(labels[i], 10.5, 400, 1, 1, false, r.0 - 2.0, iy + 23.0, r.2 + 4.0, 13.0, if active { &self.pal.text } else { &self.pal.sub });
                 }
-                if i == 0 && model.logged_in && model.unread_notices > 0 {
+                let badge_count = if i == 0 { model.unread_notices } else if i == 1 { model.unread_messages } else { 0 };
+                if model.logged_in && badge_count > 0 {
                     // 1.0.18: adaptive capsule badge (1-2 digits 16x16, 99+ ~26x15) with chrome ring
-                    let label = if model.unread_notices > 99 { "99+".to_string() } else { model.unread_notices.to_string() };
+                    let label = if badge_count > 99 { "99+".to_string() } else { badge_count.to_string() };
                     let bw = if label.len() >= 3 { 26.0 } else if label.len() == 2 { 22.0 } else { 16.0 };
                     let bh = 16.0f32;
                     let bx = r.0 + r.2 - 2.0 - bw;
