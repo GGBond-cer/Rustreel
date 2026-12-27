@@ -4322,6 +4322,10 @@ struct LoginUi {
     status: String,
     status_bad: bool,
     web: Option<crate::weblogin::WebLogin>,
+    /// 旧 WebView2 回收后延后创建登录页：等旧浏览器子进程退出并留出短暂缓冲，避免同 Profile 环境重建时初始化挂死。
+    web_open_due: Option<Instant>,
+    /// 本次延后打开的开始时刻，用于等待旧进程退出超时后的兜底。
+    web_open_wait_since: Option<Instant>,
     cookie_err_count: u32,
     verify: bool,
     page_loaded: bool,
@@ -4371,6 +4375,8 @@ impl Default for LoginUi {
             status: String::new(),
             status_bad: false,
             web: None,
+            web_open_due: None,
+            web_open_wait_since: None,
             cookie_err_count: 0,
             verify: false,
             page_loaded: false,
@@ -4409,6 +4415,8 @@ impl LoginUi {
     fn reset_qr(&mut self) {
         self.pending = None;
         self.pending_cancel.store(true, Ordering::Release);
+        self.web_open_due = None;
+        self.web_open_wait_since = None;
         self.verify = false;
         self.page_loaded = false;
         self.qr = None;
@@ -12898,14 +12906,62 @@ fn request_feed_more(&mut self, force: bool) {
         self.last_cookie_persist = Some(now);
     }
 
+    /// 是否存在本进程直接启动的 WebView2 浏览器子进程（x64 与 x86 运行时同名）。
+    /// 销毁 WebView2 后该进程通常还会存活数百毫秒；等待其退出可避免在旧 Profile 环境尚未收尾时重建而卡死。
+    fn webview2_child_alive() -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        use windows::Win32::System::Threading::GetCurrentProcessId;
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return false;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let me = GetCurrentProcessId();
+            let mut alive = false;
+            if Process32FirstW(snap, &mut entry).is_ok() {
+                loop {
+                    if entry.th32ParentProcessID == me {
+                        let name = String::from_utf16_lossy(&entry.szExeFile);
+                        if name
+                            .trim_end_matches('\0')
+                            .eq_ignore_ascii_case("msedgewebview2.exe")
+                        {
+                            alive = true;
+                            break;
+                        }
+                    }
+                    if Process32NextW(snap, &mut entry).is_err() {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+            alive
+        }
+    }
+
     fn start_login_page(&mut self) {
-        if let Some(mut w) = self.login_ui.web.take() {
+        let had_web = if let Some(mut w) = self.login_ui.web.take() {
             w.destroy();
-        }
-        if let Some(mut gr) = self.guard_refresh.take() {
+            true
+        } else {
+            false
+        };
+        let had_guard = if let Some(mut gr) = self.guard_refresh.take() {
             gr.destroy();
-        }
-        if self.reply_page_fetch.is_some() {
+            true
+        } else {
+            false
+        };
+        let had_hidden = self.reply_page_fetch.is_some();
+        if had_hidden {
             self.recycle_hidden_page("login page opened");
         }
         self.login_ui.reset_qr();
@@ -12917,6 +12973,29 @@ fn request_feed_more(&mut self, force: bool) {
         // 保留持久化 Profile 与 HTTP 缓存：s_v_web_id、ttwid 等安全 SDK 状态与已缓存静态 JS 能让官方 getQrcode 秒回。
         // 旧代码每次打开都 reset_persistent_profile（UI 线程最多重试 ~1.9s 且删缓存），冷启 SPA + 重新设备风控是首码慢的主因；
         // 显式退出登录时 logout_ui 已经清理过 Profile，正常关弹窗再开无需重复清。
+        if had_web || had_guard || had_hidden || Self::webview2_child_alive() {
+            // 不依赖固定毫秒数：轮询到旧 WebView2 浏览器子进程真正退出后再创建，
+            // 并保留 120ms 缓冲让 WebView2 Loader 释放同 Profile 的环境状态。
+            let now = Instant::now();
+            self.login_ui.web_open_due = Some(now + Duration::from_millis(120));
+            self.login_ui.web_open_wait_since = Some(now);
+            crate::logln!(
+                "[login] deferring WebView2 open until previous browser process exits (had_web={} had_guard={} had_hidden={} child_alive={})",
+                had_web,
+                had_guard,
+                had_hidden,
+                Self::webview2_child_alive()
+            );
+            self.ui_dirty = true;
+            return;
+        }
+        self.open_login_web_now();
+    }
+
+    fn open_login_web_now(&mut self) {
+        if !self.login_ui.modal || self.login_ui.web.is_some() {
+            return;
+        }
         let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
         let (cw, ch) = self.logical_size();
         // Hidden full-page layout size; host window is placed offscreen by WebLogin::open.
@@ -12935,11 +13014,58 @@ fn request_feed_more(&mut self, force: bool) {
         self.ui_dirty = true;
     }
 
+    fn tick_login_open_pending(&mut self) {
+        if !self.login_ui.modal || self.login_ui.web.is_some() {
+            self.login_ui.web_open_due = None;
+            self.login_ui.web_open_wait_since = None;
+            return;
+        }
+        let Some(due) = self.login_ui.web_open_due else { return };
+        let now = Instant::now();
+        if now < due {
+            return;
+        }
+        if Self::webview2_child_alive() {
+            let waited = self
+                .login_ui
+                .web_open_wait_since
+                .map(|t| t.elapsed())
+                .unwrap_or_default();
+            if waited >= Duration::from_millis(6000) {
+                crate::logln!(
+                    "[login] deferred WebView2 open timed out after {}ms waiting for previous browser process exit",
+                    waited.as_millis()
+                );
+                self.login_ui.web_open_due = None;
+                self.login_ui.web_open_wait_since = None;
+                self.login_ui.status = "登录页暂时无法打开，请重新点击登录".to_string();
+                self.login_ui.status_bad = true;
+                self.ui_dirty = true;
+            }
+            return;
+        }
+        let waited = self
+            .login_ui
+            .web_open_wait_since
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        self.login_ui.web_open_due = None;
+        self.login_ui.web_open_wait_since = None;
+        crate::logln!(
+            "[login] previous WebView2 browser process exited after {}ms; opening login page",
+            waited.as_millis()
+        );
+        self.open_login_web_now();
+    }
+
     fn open_login_modal(&mut self) {
         if self.login_ui.logged_in && !self.login_ui.expired {
             self.toggle_overlay(Overlay::AccountMenu);
             self.side_panel = ui::PANEL_NONE;
             self.ui_dirty = true;
+            return;
+        }
+        if self.login_ui.web_open_due.is_some() {
             return;
         }
         self.login_ui.modal = true;
@@ -29635,6 +29761,7 @@ unsafe fn submit_search(&mut self) {
             self.poll_unread();
             self.poll_open_video();
             self.poll_mine();
+            self.tick_login_open_pending();
             self.poll_login_events();
             self.poll_session_health();
             self.poll_session_cookies();
