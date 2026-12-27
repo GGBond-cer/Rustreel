@@ -334,6 +334,8 @@ pub enum FeedCmd {
     ImSendText { conv_id: String, conv_type: i32, short_id: i64, ticket: String, text: String, my_uid: i64, reply: Sender<Result<feed::ImMsg, String>> },
     /// 只读查询单聊对方已读游标（cmd=2000）：Some(idx) 已知，None 表示没有对方游标（AI 会话等）。
     ImReadIndex { conv_id: String, conv_type: i32, short_id: i64, my_uid: i64, reply: Sender<Result<Option<i64>, String>> },
+    /// 上报单会话已读（写操作，cmd=2002；只走隐藏官方页同源通道，失败不回退原生）。
+    ImMarkRead { conv_id: String, conv_type: i32, short_id: i64, read_index: i64, conv_unread_count: u32, total_unread_count: u32, reply: Sender<Result<(), String>> },
     FetchImEmojis { reply: Sender<Result<Vec<feed::ImEmoji>, String>> },
     FetchUnread { reply: Sender<Result<u32, String>> },
     /// 后台私信未读总数（只读、原生 HTTP、不经过隐藏页）。
@@ -665,6 +667,20 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                             let s = st.as_mut().unwrap();
                             s.set_im_net_tx(im_net_tx_worker.clone());
                             s.fetch_read_index(&conv_id, conv_type, short_id, my_uid)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::ImMarkRead { conv_id, conv_type, short_id, read_index, conv_unread_count, total_unread_count, reply } => {
+                        let r: Result<(), String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() { s.set_login_cookie(login_cookie.clone()); }
+                                if !login_uid.trim().is_empty() { s.set_login_uid(login_uid.clone()); }
+                                st = Some(s);
+                            }
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx_worker.clone());
+                            s.mark_conversation_read(&conv_id, conv_type, short_id, read_index, conv_unread_count, total_unread_count)
                         })();
                         let _ = reply.send(r);
                     }
@@ -2060,6 +2076,15 @@ fn spawn_im_worker(
                         })();
                         let _ = reply.send(r);
                     }
+                    FeedCmd::ImMarkRead { conv_id, conv_type, short_id, read_index, conv_unread_count, total_unread_count, reply } => {
+                        let r: Result<(), String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx.clone());
+                            s.mark_conversation_read(&conv_id, conv_type, short_id, read_index, conv_unread_count, total_unread_count)
+                        })();
+                        let _ = reply.send(r);
+                    }
                     FeedCmd::FetchImEmojis { reply } => {
                         let r: Result<Vec<feed::ImEmoji>, String> = (|| {
                             ensure_state(&mut st, &login_cookie, &login_uid)?;
@@ -2312,6 +2337,13 @@ fn video_collection_text(v: &VideoItem) -> String {
     } else {
         format!("合集 · {}", v.mix_name)
     }
+}
+
+/// 弹幕设置浮层打开时，浮层优先消费点击：它浮在左下简介上方，
+/// 简介「展开 / 收起」与黄色关键词命中要让位，避免点菜单项穿透到底下简介触发跳转。
+#[inline]
+fn dm_popup_owns_caption_click(overlays: &[Overlay]) -> bool {
+    overlays.contains(&Overlay::DmMenu)
 }
 
 /// 与 UiModel.collection 完全一致的合集胶囊文案口径：仅沉浸布局或舞台全屏展示合集胶囊，其余为空串。
@@ -2758,6 +2790,61 @@ fn unread_next_task(now: Instant, notice_due: Option<Instant>, message_due: Opti
     } else {
         None
     }
+}
+
+/// 待发送的会话已读上报参数（本地已清零，等待隐藏页同源网络上下文回执）。
+#[derive(Clone, Debug)]
+struct PendingMarkRead {
+    conv_id: String,
+    conv_type: i32,
+    short_id: i64,
+    read_index: i64,
+    conv_unread_count: u32,
+    total_unread_count: u32,
+}
+
+/// 已读上报总开关：默认关闭，需显式设置 `RUSTDY_IM_MARK_READ=1` 才启用；`0/false/off/no` 关闭。
+fn im_mark_read_enabled() -> bool {
+    match std::env::var("RUSTDY_IM_MARK_READ") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v.is_empty() || v == "0" || v == "false" || v == "off" || v == "no")
+        }
+        Err(_) => false,
+    }
+}
+
+/// 隐藏页不可用/超时属于可跳过的暂时状态，不计入风控失败。
+fn im_mark_read_page_skip_err(err: &str) -> bool {
+    err.contains("隐藏页")
+}
+
+/// 已读上报普通失败退避（不立即重试，等待用户下次进入或退避窗口结束）。
+fn im_mark_read_backoff_delay(fails: u32) -> Duration {
+    match fails {
+        1 => Duration::from_secs(30),
+        2 => Duration::from_secs(60),
+        3 => Duration::from_secs(120),
+        _ => Duration::from_secs(300),
+    }
+}
+
+/// 会话列表里服务端口径的未读总数（界面未读 + 本地已读待确认额度）。
+fn chats_server_unread_total(chats: &[feed::ChatEntry]) -> u32 {
+    let mut total: u64 = 0;
+    for c in chats {
+        total = total.saturating_add(c.unread as u64).saturating_add(c.local_cleared as u64);
+    }
+    total.min(u32::MAX as u64) as u32
+}
+
+/// 本地待确认已读额度合计：后台原生未读总数减去它，避免服务端旧未读把角标盖回去。
+fn local_cleared_unread_total(map: &std::collections::HashMap<String, u32>) -> u32 {
+    let mut total: u64 = 0;
+    for &v in map.values() {
+        total = total.saturating_add(v as u64);
+    }
+    total.min(u32::MAX as u64) as u32
 }
 
 fn quality_cat(label: &str) -> &'static str {
@@ -5355,6 +5442,18 @@ struct Shell {
     unread_notice_fails: u32,
     unread_message_fails: u32,
     unread_message_paused: bool,
+    /// 本地已读基线：会话 id -> 本地已清但服务端可能仍计入的未读额度（持久化在会话缓存）。
+    im_local_cleared: HashMap<String, u32>,
+    /// 本地已读/已读上报成功会递增；用于丢弃上报前发起的旧原生未读轮询结果。
+    unread_messages_gen: u64,
+    unread_messages_req_gen: u64,
+    /// 服务端已读上报（仅隐藏页同源通道）：单在飞槽 + 去重/退避/风控暂停。
+    im_mark_read_rx: Option<(String, Receiver<Result<(), String>>)>,
+    im_mark_read_pending: Option<PendingMarkRead>,
+    im_mark_read_paused: bool,
+    im_mark_read_fails: u32,
+    im_mark_read_next_at: Option<Instant>,
+    im_mark_read_last: Option<(String, Instant)>,
     open_video_rx: Option<Receiver<Result<Value, String>>>,
     liked: HashSet<String>,
     collected: HashSet<String>,
@@ -5576,8 +5675,12 @@ struct Shell {
     /// 直接命中，省去最多 8 页重复 GET。仅缓存成功结果（含「无弹幕」的空列表）；失败不缓存。
     danmaku_cache: Vec<(String, Vec<(u64, String)>)>,
     danmaku_opacity: f32,
-    danmaku_area: u8,
-    danmaku_scale: u8,
+    /// 弹幕设置四轴：显示行数（1..=12）/ 字号区间档（0..4）/ 弹幕速度档（0..4）。
+    danmaku_rows: u8,
+    danmaku_size: u8,
+    danmaku_speed: u8,
+    /// 正在拖动的弹幕设置滑块行（0=行数 1=字号 2=不透明度 3=速度），None=未拖动。
+    dm_slider_drag: Option<usize>,
     dm_input: String,
     dm_sel_all: bool,
     toast: Option<(String, Instant)>,
@@ -9955,20 +10058,42 @@ fn request_feed_more(&mut self, force: bool) {
         }
     }
 
-    fn dm_setting_action(&mut self, i: usize) {
+    /// 弹幕设置浮层的几何锚点：复用 UiModel 同一套 quality/speed 文案，保证命中与绘制一致。
+    fn dm_menu_anchor(&self, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+        let quality = if self.current.is_some() { smart_button_label(self.quality_pref.as_deref()) } else { String::new() };
+        let speed = fmt_speed(self.play_speed);
+        ui::dm_menu_rect(cw, ch, self.stage_full(), self.comments_vis(), &quality, &speed)
+    }
+
+    /// 根据鼠标 x 更新弹幕设置某个滑块的值（拖动中实时调用；不落盘，松手时统一保存）。
+    fn dm_slider_apply(&mut self, cw: f32, ch: f32, i: usize, mx: f32) {
+        let (px, _, _, _) = self.dm_menu_anchor(cw, ch);
+        let f = ui::dm_slider_fraction(px, mx);
         match i {
-            0 => {
-                self.danmaku_opacity = if self.danmaku_opacity > 0.85 { 0.7 } else if self.danmaku_opacity > 0.55 { 0.4 } else { 1.0 };
-            }
-            1 => self.danmaku_area = (self.danmaku_area + 1) % 3,
-            2 => self.danmaku_scale = (self.danmaku_scale + 1) % 3,
-            _ => {}
+            0 => self.danmaku_rows = ui::dm_rows_from_fraction(f),
+            1 => self.danmaku_size = ui::dm_level_from_fraction(f),
+            2 => self.danmaku_opacity = ui::dm_opacity_from_fraction(f),
+            3 => self.danmaku_speed = ui::dm_level_from_fraction(f),
+            _ => return,
         }
         self.ui_dirty = true;
+    }
+
+    /// 弹幕设置「恢复默认设置」：2 行 / 字号适中 / 不透明度 100 / 速度适中。
+    fn dm_reset_action(&mut self) {
+        self.danmaku_rows = ui::DM_ROWS_DEFAULT;
+        self.danmaku_size = ui::DM_LEVEL_DEFAULT;
+        self.danmaku_opacity = ui::DM_OPACITY_DEFAULT;
+        self.danmaku_speed = ui::DM_LEVEL_DEFAULT;
+        self.ui_dirty = true;
         self.save_prefs();
+        self.log_ctl("\"ev\":\"danmaku_reset\"");
+    }
+
+    fn dm_setting_log(&mut self, i: usize) {
         self.log_ctl(&format!(
-            "\"ev\":\"danmaku_setting\",\"item\":{},\"opacity\":{:.1},\"area\":{},\"scale\":{}",
-            i, self.danmaku_opacity, self.danmaku_area, self.danmaku_scale
+            "\"ev\":\"danmaku_setting\",\"item\":{},\"rows\":{},\"size\":{},\"opacity\":{:.2},\"speed\":{}",
+            i, self.danmaku_rows, self.danmaku_size, self.danmaku_opacity, self.danmaku_speed
         ));
     }
 
@@ -12684,6 +12809,11 @@ fn request_feed_more(&mut self, force: bool) {
     #[inline]
     fn close_overlay(&mut self, o: Overlay) {
         self.overlays.retain(|x| *x != o);
+        if o == Overlay::DmMenu && self.dm_slider_drag.take().is_some() {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+        }
     }
 
     /// 切换浮层开合，返回切换后的状态（供日志 open:true/false 使用）。
@@ -12928,15 +13058,32 @@ fn request_feed_more(&mut self, force: bool) {
         self.chats_rx = None;
         self.panel_error = None;
         self.unread_notices = 0;
-        self.unread_messages = feed::load_im_chats_cache(&self.opts.state_dir, &sess.uid)
-            .map(|c| feed::chats_unread_total(&c))
+        let cached_chats = feed::load_im_chats_cache(&self.opts.state_dir, &sess.uid);
+        self.im_local_cleared.clear();
+        if let Some(chats) = cached_chats.as_ref() {
+            for c in chats {
+                if c.local_cleared > 0 {
+                    self.im_local_cleared.insert(c.id.clone(), c.local_cleared);
+                }
+            }
+        }
+        self.unread_messages = cached_chats
+            .as_ref()
+            .map(|c| feed::chats_unread_total(c))
             .unwrap_or(0);
+        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
         self.unread_rx = None;
         self.unread_next_notices = None;
         self.unread_next_messages = None;
         self.unread_notice_fails = 0;
         self.unread_message_fails = 0;
         self.unread_message_paused = false;
+        self.im_mark_read_rx = None;
+        self.im_mark_read_pending = None;
+        self.im_mark_read_paused = false;
+        self.im_mark_read_fails = 0;
+        self.im_mark_read_next_at = None;
+        self.im_mark_read_last = None;
         if self.unread_messages > 0 {
             crate::logln!("[panel] unread messages seeded from cache={}", self.unread_messages);
         }
@@ -13431,6 +13578,14 @@ fn request_feed_more(&mut self, force: bool) {
         self.unread_notice_fails = 0;
         self.unread_message_fails = 0;
         self.unread_message_paused = false;
+        self.im_local_cleared.clear();
+        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
+        self.im_mark_read_rx = None;
+        self.im_mark_read_pending = None;
+        self.im_mark_read_paused = false;
+        self.im_mark_read_fails = 0;
+        self.im_mark_read_next_at = None;
+        self.im_mark_read_last = None;
         self.open_video_rx = None;
         self.mine = MineState::default();
         self.clear_context_menu();
@@ -15871,10 +16026,23 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn open_im_chat(&mut self, idx: usize) {
         let Some(mut c) = self.chats.get(idx).cloned() else { return; };
         // 打开会话即本地清零该会话未读，并同步主界面消息角标。
+        // 同时把本次清掉的未读累计进本地已读基线：服务端上报失败/未开启时，
+        // 下一次后台原生未读轮询和会话列表刷新都不会把旧未读重新盖回来。
+        let was_unread = c.unread;
+        let had_pending = c.local_cleared;
+        c.local_cleared = c.local_cleared.saturating_add(was_unread);
         c.unread = 0;
         if let Some(ch) = self.chats.get_mut(idx) {
+            ch.local_cleared = c.local_cleared;
             ch.unread = 0;
         }
+        if c.local_cleared > 0 {
+            self.im_local_cleared.insert(c.id.clone(), c.local_cleared);
+        } else {
+            self.im_local_cleared.remove(&c.id);
+        }
+        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
+        self.im_mark_read_pending = None;
         self.sync_unread_messages_from_chats();
         self.persist_im_chats_cache();
         self.im_cur = Some(c.clone());
@@ -15934,8 +16102,114 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.request_im_emojis();
             }
         }
+        // 仅用户点进本地仍有未读（或上次本地已清但待确认）的单个会话时尝试上报一次；
+        // 环境变量开关默认关闭，需先真机自测确认服务端已读协议。
+        if was_unread > 0 || had_pending > 0 {
+            self.queue_im_mark_read(&c);
+        }
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"im_open\",\"ct\":{}", c.conv_type));
+    }
+
+    /// 尝试为刚打开的会话排队一次服务端已读上报（隐藏页同源通道）。
+    fn queue_im_mark_read(&mut self, c: &feed::ChatEntry) {
+        if !im_mark_read_enabled() || self.im_mark_read_paused {
+            return;
+        }
+        if c.local_cleared == 0 {
+            return;
+        }
+        if self.im_mark_read_rx.is_some() {
+            return;
+        }
+        let req = PendingMarkRead {
+            conv_id: c.id.clone(),
+            conv_type: c.conv_type,
+            short_id: c.short_id,
+            read_index: c.last_msg_index,
+            conv_unread_count: c.local_cleared,
+            total_unread_count: chats_server_unread_total(&self.chats),
+        };
+        if req.read_index <= 0 {
+            // 会话条目暂未带出最新消息索引：等历史页返回后用最大消息索引补发。
+            self.im_mark_read_pending = Some(req);
+            return;
+        }
+        self.dispatch_im_mark_read(req);
+    }
+
+    /// 发送已读上报：同会话 10 秒去重、普通失败退避、鉴权/风控暂停、单在飞槽。
+    fn dispatch_im_mark_read(&mut self, req: PendingMarkRead) {
+        if !im_mark_read_enabled() || self.im_mark_read_paused || self.im_mark_read_rx.is_some() {
+            return;
+        }
+        if req.read_index <= 0 || req.conv_id.is_empty() {
+            self.im_mark_read_pending = Some(req);
+            return;
+        }
+        let now = Instant::now();
+        if let Some(t) = self.im_mark_read_next_at {
+            if now < t {
+                return;
+            }
+        }
+        if let Some((cid, at)) = self.im_mark_read_last.as_ref() {
+            if *cid == req.conv_id && now.saturating_duration_since(*at) < Duration::from_secs(10) {
+                return;
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let cmd = FeedCmd::ImMarkRead {
+            conv_id: req.conv_id.clone(),
+            conv_type: req.conv_type,
+            short_id: req.short_id,
+            read_index: req.read_index,
+            conv_unread_count: req.conv_unread_count,
+            total_unread_count: req.total_unread_count,
+            reply: tx,
+        };
+        if self.send_im_cmd(cmd).is_ok() {
+            self.im_mark_read_last = Some((req.conv_id.clone(), now));
+            self.im_mark_read_rx = Some((req.conv_id, rx));
+            self.im_mark_read_pending = None;
+            crate::logln!("[im-read] mark read request sent conv_type={}", req.conv_type);
+        }
+    }
+
+    fn finish_im_mark_read_ok(&mut self, cid: &str) {
+        self.im_mark_read_fails = 0;
+        self.im_mark_read_next_at = None;
+        // 服务端已确认清除：移除本地基线，后续原生未读轮询按服务端最新值走。
+        self.im_local_cleared.remove(cid);
+        if let Some(ch) = self.chats.iter_mut().find(|c| c.id == cid) {
+            ch.local_cleared = 0;
+        }
+        if let Some(c) = self.im_cur.as_mut() {
+            if c.id == cid {
+                c.local_cleared = 0;
+            }
+        }
+        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
+        self.sync_unread_messages_from_chats();
+        self.persist_im_chats_cache();
+        crate::logln!("[im-read] mark read ok");
+        self.log_ctl("\"ev\":\"im_mark_read\",\"ok\":true");
+    }
+
+    fn finish_im_mark_read_err(&mut self, e: String, now: Instant) {
+        let t: String = e.chars().take(100).collect();
+        if unread_auth_stop_err(&e) {
+            self.im_mark_read_paused = true;
+            crate::logln!("[im-read] mark read paused (auth/risk): {}", t);
+            self.log_ctl("\"ev\":\"im_mark_read\",\"paused\":true");
+        } else if im_mark_read_page_skip_err(&e) {
+            crate::logln!("[im-read] mark read skipped (page unavailable): {}", t);
+        } else {
+            self.im_mark_read_fails = self.im_mark_read_fails.saturating_add(1);
+            self.im_mark_read_next_at = Some(now + im_mark_read_backoff_delay(self.im_mark_read_fails));
+            crate::logln!("[im-read] mark read failed: {} (attempt {})", t, self.im_mark_read_fails);
+            self.log_ctl("\"ev\":\"im_mark_read\",\"ok\":false");
+        }
     }
 
     /// 查询单聊对方已读游标（只读接口，不改服务器状态）。
@@ -16082,7 +16356,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             match rx.try_recv() {
                 Ok(Ok(page)) => {
                     let same = self.im_cur.as_ref().map(|c| c.id == cid).unwrap_or(false) && self.im_view == 1;
+                    let page_max_idx = page.msgs.iter().map(|m| m.idx).max().unwrap_or(0);
                     if same {
+                        if page_max_idx > 0 {
+                            if let Some(c) = self.im_cur.as_mut() {
+                                if c.id == cid {
+                                    c.last_msg_index = c.last_msg_index.max(page_max_idx);
+                                }
+                            }
+                            if let Some(ch) = self.chats.iter_mut().find(|x| x.id == cid) {
+                                ch.last_msg_index = ch.last_msg_index.max(page_max_idx);
+                            }
+                        }
                         self.im_msgs = page.msgs;
                         self.im_has_more = page.has_more;
                         self.im_next_cursor = page.next_cursor;
@@ -16094,6 +16379,17 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.persist_im_history_cache(&cid);
                         crate::logln!("[im] history loaded count={} has_more={}", self.im_msgs.len(), self.im_has_more);
                         self.log_ctl(&format!("\"ev\":\"im_history\",\"ok\":true,\"count\":{}", self.im_msgs.len()));
+                        // 会话条目没有带出最新消息索引时，等历史页给出最大索引再补发已读上报。
+                        if let Some(mut req) = self.im_mark_read_pending.take() {
+                            if req.conv_id == cid && req.read_index <= 0 {
+                                req.read_index = page_max_idx;
+                            }
+                            if req.read_index > 0 {
+                                self.dispatch_im_mark_read(req);
+                            } else {
+                                self.im_mark_read_pending = Some(req);
+                            }
+                        }
                     }
                 }
                 Ok(Err(e)) => {
@@ -16277,6 +16573,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.im_read_rx = Some((cid, rx));
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {}
+            }
+        }
+        if let Some((cid, rx)) = self.im_mark_read_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(())) => self.finish_im_mark_read_ok(&cid),
+                Ok(Err(e)) => self.finish_im_mark_read_err(e, Instant::now()),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.im_mark_read_rx = Some((cid, rx));
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.finish_im_mark_read_err("后台线程已停止".into(), Instant::now());
+                }
             }
         }
         if let Some((cid, rx)) = self.im_silent_rx.take() {
@@ -16497,6 +16805,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             if self.chats.is_empty() && !uid.is_empty() {
                 if let Some(cached) = feed::load_im_chats_cache(&self.opts.state_dir, &uid) {
                     if !cached.is_empty() {
+                        for c in &cached {
+                            if c.local_cleared > 0 {
+                                self.im_local_cleared.insert(c.id.clone(), c.local_cleared);
+                            }
+                        }
                         self.chats = cached;
                         self.sync_unread_messages_from_chats();
                         self.panel_loading = false;
@@ -16562,13 +16875,47 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if let Some(rx) = self.chats_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(mut list)) => {
-                    // 若用户在列表返回前已点进某个会话，不要把该会话未读重新盖回来。
-                    if self.im_view == 1 {
-                        if let Some(cur_id) = self.im_cur.as_ref().map(|c| c.id.clone()) {
-                            if let Some(ch) = list.iter_mut().find(|c| c.id == cur_id) {
-                                ch.unread = 0;
+                    // 合并本地已读基线：服务端尚未确认清掉的旧未读不能因列表刷新重新冒出；
+                    // 若用户在列表返回前已点进某个会话，同样把该会话新未读并入本地基线。
+                    let open_id = if self.im_view == 1 {
+                        self.im_cur.as_ref().map(|c| c.id.clone())
+                    } else {
+                        None
+                    };
+                    let mut local_changed = false;
+                    for ch in list.iter_mut() {
+                        ch.local_cleared = 0;
+                        if let Some(&pending) = self.im_local_cleared.get(&ch.id) {
+                            if pending > 0 {
+                                if ch.unread > pending {
+                                    ch.unread -= pending;
+                                    ch.local_cleared = pending;
+                                } else if ch.unread > 0 {
+                                    ch.local_cleared = ch.unread;
+                                    ch.unread = 0;
+                                }
                             }
                         }
+                        if open_id.as_deref() == Some(ch.id.as_str()) && ch.unread > 0 {
+                            ch.local_cleared = ch.local_cleared.saturating_add(ch.unread);
+                            ch.unread = 0;
+                            local_changed = true;
+                        }
+                    }
+                    let mut new_pending = self.im_local_cleared.clone();
+                    for ch in &list {
+                        if ch.local_cleared > 0 {
+                            if new_pending.get(&ch.id).copied() != Some(ch.local_cleared) {
+                                local_changed = true;
+                            }
+                            new_pending.insert(ch.id.clone(), ch.local_cleared);
+                        } else if new_pending.remove(&ch.id).is_some() {
+                            local_changed = true;
+                        }
+                    }
+                    self.im_local_cleared = new_pending;
+                    if local_changed {
+                        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
                     }
                     self.chats = list;
                     self.sync_unread_messages_from_chats();
@@ -16692,6 +17039,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         };
         if self.send_im_cmd(cmd).is_ok() {
             self.unread_rx = Some((task, rx));
+            if task == UnreadTask::Messages {
+                self.unread_messages_req_gen = self.unread_messages_gen;
+            }
             let due = now
                 + match task {
                     UnreadTask::Notices => unread_notice_interval(),
@@ -16726,18 +17076,25 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.log_ctl(&format!("\"ev\":\"unread\",\"notices\":{}", n));
             }
             UnreadTask::Messages => {
+                if self.unread_messages_req_gen != self.unread_messages_gen {
+                    crate::logln!("[panel] unread messages stale ignored (local read changed)");
+                    self.unread_next_messages = Some(now + Duration::from_secs(5 + unread_jitter_secs(5)));
+                    return;
+                }
                 self.unread_message_fails = 0;
                 self.unread_next_messages = Some(now + unread_message_interval());
                 if self.side_panel == ui::PANEL_MESSAGES {
                     crate::logln!("[panel] unread messages stale ignored (panel open) total={}", n);
                     return;
                 }
-                if self.unread_messages != n {
-                    self.unread_messages = n;
+                let pending = local_cleared_unread_total(&self.im_local_cleared) as u64;
+                let shown = (n as u64).saturating_sub(pending).min(u32::MAX as u64) as u32;
+                if self.unread_messages != shown {
+                    self.unread_messages = shown;
                     self.ui_dirty = true;
                 }
-                crate::logln!("[panel] unread messages={} (native)", n);
-                self.log_ctl(&format!("\"ev\":\"unread\",\"messages\":{}", n));
+                crate::logln!("[panel] unread messages={} (native)", shown);
+                self.log_ctl(&format!("\"ev\":\"unread\",\"messages\":{}", shown));
             }
         }
     }
@@ -24002,9 +24359,11 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::None => {}
                         }
                     }
+                    // 弹幕设置浮层打开时，简介「展开 / 收起」与黄色关键词命中要让位给浮层，防止点击穿透跳转。
+                    let dm_popup_open = dm_popup_owns_caption_click(&self.overlays);
                     // 左下简介「展开 / 收起」：优先于黄色关键词与舞台视频点击拦截，避免误跳搜索或延迟触发暂停；
                     // 与绘制共用 detail_caption_layout（同一 font_detail_level 作用域与 slide_dy 偏移）。
-                    if !self.mini && self.current.is_some() {
+                    if !dm_popup_open && !self.mini && self.current.is_some() {
                         let bp = self.browse_page_visible();
                         let imm = self.immersive_layout();
                         let full = self.stage_full();
@@ -24037,7 +24396,7 @@ unsafe fn submit_search(&mut self) {
                         }
                     }
                     // v1.0.92：左下角黄色关键词（#话题 / @提及）点击 -> 跳转搜索该关键词（与绘制共用同一套版式；仅命中可见行）。
-                    if !self.comments_open && !self.mini && self.current.is_some() {
+                    if !dm_popup_open && !self.comments_open && !self.mini && self.current.is_some() {
                         let full = self.stage_full();
                         let imm = self.immersive_layout();
                         let kw_info = self.current.and_then(|i| self.videos.get(i)).map(|v| {
@@ -24154,8 +24513,15 @@ unsafe fn submit_search(&mut self) {
                     }
                     if self.overlay_open(Overlay::DmMenu) {
                         match hit {
-                            ui::UiHit::DmSettingItem(i) => {
-                                self.dm_setting_action(i);
+                            ui::UiHit::DmSlider(i) => {
+                                // 滑块：按下即跳到鼠标位置并进入拖拽，松手再落盘。
+                                self.dm_slider_drag = Some(i);
+                                let _ = SetCapture(self.hwnd);
+                                self.dm_slider_apply(cw, ch, i, x as f32);
+                                continue;
+                            }
+                            ui::UiHit::DmReset => {
+                                self.dm_reset_action();
                                 continue;
                             }
                             ui::UiHit::DmMenuSwallow => continue,
@@ -25065,7 +25431,12 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"danmaku_menu\",\"open\":{}", on));
                         }
-                        ui::UiHit::DmSettingItem(i) => self.dm_setting_action(i),
+                        ui::UiHit::DmSlider(i) => {
+                            self.dm_slider_drag = Some(i);
+                            let _ = SetCapture(self.hwnd);
+                            self.dm_slider_apply(cw, ch, i, fx);
+                        }
+                        ui::UiHit::DmReset => self.dm_reset_action(),
                         ui::UiHit::DmMenuSwallow => {}
                         ui::UiHit::Smart => {
                             let on = self.toggle_overlay(Overlay::QualityMenu);
@@ -25359,6 +25730,11 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         continue;
                     }
+                    // 弹幕设置滑块拖动中：按鼠标 x 实时更新当前行参数（松手时统一落盘）。
+                    if let Some(i) = self.dm_slider_drag {
+                        self.dm_slider_apply(cw, ch, i, x as f32);
+                        continue;
+                    }
                     // 1.0.61：设置中心打开时只更新悬停高亮，不做底层导航/控制条悬停逻辑
                     if self.settings_open && !self.stage_full() {
                         self.ui_dirty = true;
@@ -25521,6 +25897,14 @@ unsafe fn submit_search(&mut self) {
                         self.caret_edit_at = Instant::now();
                         let _ = ReleaseCapture();
                         self.ui_dirty = true;
+                        continue;
+                    }
+                    // 弹幕设置滑块拖动结束：落盘并记录设置日志。
+                    if let Some(i) = self.dm_slider_drag.take() {
+                        let _ = ReleaseCapture();
+                        self.dm_slider_apply(cw, ch, i, x as f32);
+                        self.save_prefs();
+                        self.dm_setting_log(i);
                         continue;
                     }
                     // 直播间侧栏拉伸结束，保存宽度偏好
@@ -27192,8 +27576,9 @@ unsafe fn submit_search(&mut self) {
             danmaku_on: self.danmaku_on,
             danmaku_items: &self.danmaku_items,
             danmaku_opacity: self.danmaku_opacity,
-            danmaku_area: self.danmaku_area,
-            danmaku_scale: self.danmaku_scale,
+            danmaku_rows: self.danmaku_rows,
+            danmaku_size: self.danmaku_size,
+            danmaku_speed: self.danmaku_speed,
             dm_menu_open: self.overlay_open(Overlay::DmMenu) && cur_v.is_some() && self.image_view.is_none(),
             dm_input: &self.dm_input,
             dm_input_focus: self.focused(ui::InputFieldId::Danmaku),
@@ -27783,8 +28168,9 @@ unsafe fn submit_search(&mut self) {
             clear_screen: self.clear_screen,
             danmaku_on: self.danmaku_on,
             danmaku_opacity: self.danmaku_opacity,
-            danmaku_area: self.danmaku_area,
-            danmaku_scale: self.danmaku_scale,
+            danmaku_rows: self.danmaku_rows,
+            danmaku_size: self.danmaku_size,
+            danmaku_speed: self.danmaku_speed,
             perf_hud_pos: self.hud.pos.map(|(x, y)| [x, y]),
             comment_w: crate::ui::comment_width_setting(),
             font_ui: self.font_ui_level.min(2),
@@ -31571,6 +31957,15 @@ pub fn cmd_shell(
             unread_notice_fails: 0,
             unread_message_fails: 0,
             unread_message_paused: false,
+            im_local_cleared: HashMap::new(),
+            unread_messages_gen: 0,
+            unread_messages_req_gen: 0,
+            im_mark_read_rx: None,
+            im_mark_read_pending: None,
+            im_mark_read_paused: false,
+            im_mark_read_fails: 0,
+            im_mark_read_next_at: None,
+            im_mark_read_last: None,
             open_video_rx: None,
             liked: HashSet::new(),
             collected: HashSet::new(),
@@ -31756,12 +32151,14 @@ pub fn cmd_shell(
             danmaku_error: None,
             danmaku_cache: Vec::new(),
             danmaku_opacity: if prefs0.remember_settings {
-                prefs0.danmaku_opacity.clamp(0.2, 1.0)
+                if prefs0.danmaku_opacity.is_finite() { prefs0.danmaku_opacity.clamp(0.0, 1.0) } else { ui::DM_OPACITY_DEFAULT }
             } else {
-                1.0
+                ui::DM_OPACITY_DEFAULT
             },
-            danmaku_area: if prefs0.remember_settings { prefs0.danmaku_area.min(2) } else { 0 },
-            danmaku_scale: if prefs0.remember_settings { prefs0.danmaku_scale.min(2) } else { 1 },
+            danmaku_rows: if prefs0.remember_settings { prefs0.danmaku_rows.clamp(ui::DM_ROWS_MIN, ui::DM_ROWS_MAX) } else { ui::DM_ROWS_DEFAULT },
+            danmaku_size: if prefs0.remember_settings { prefs0.danmaku_size.min(4) } else { ui::DM_LEVEL_DEFAULT },
+            danmaku_speed: if prefs0.remember_settings { prefs0.danmaku_speed.min(4) } else { ui::DM_LEVEL_DEFAULT },
+            dm_slider_drag: None,
             dm_input: String::new(),
             dm_sel_all: false,
             toast: None,
@@ -32978,5 +33375,20 @@ mod unread_scheduler_tests {
             let m = unread_message_interval().as_secs();
             assert!((60..=180).contains(&m), "message interval out of range: {}", m);
         }
+    }
+}
+
+#[cfg(test)]
+mod danmaku_popup_click_tests {
+    use super::*;
+
+    #[test]
+    fn dm_popup_owns_caption_click_only_when_open() {
+        // 浮层未打开：简介的展开/收起与关键词命中照常生效。
+        assert!(!dm_popup_owns_caption_click(&[]));
+        assert!(!dm_popup_owns_caption_click(&[Overlay::QualityMenu]));
+        // 弹幕设置浮层打开：必须先由浮层消费点击，不能穿透到简介触发跳转。
+        assert!(dm_popup_owns_caption_click(&[Overlay::DmMenu]));
+        assert!(dm_popup_owns_caption_click(&[Overlay::QualityMenu, Overlay::DmMenu]));
     }
 }

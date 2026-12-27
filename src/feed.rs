@@ -1160,6 +1160,11 @@ pub struct ChatEntry {
     /// 群主（ParticipantsPage 中 role == 1 的成员），用于群聊里给群主消息加「群主」标签。
     pub owner_uid: i64,
     pub owner_sec: String,
+    /// 会话最新一条消息的会话内索引（MessageBody.index_in_conversation），
+    /// 用于在用户点开会话时上报已读。
+    pub last_msg_index: i64,
+    /// 本地已读但尚未确认服务端清除的未读数（本地基线兜底）。
+    pub local_cleared: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2600,9 +2605,37 @@ impl FeedState {
         self.im_post_native_raw(path, &req)
     }
 
+    /// 仅经隐藏官方页同源通道发送 IM 请求：隐藏页不可用、排队失败或超时都直接返回错误，
+    /// 不回退原生 HTTP。用于已读上报等写操作，避免绕过页面网络上下文。
+    fn im_post_page_only(&mut self, path: &str, req: &[u8]) -> Result<(u16, Vec<u8>), String> {
+        self.sync_from_jar();
+        let Some(tx) = self.im_net_tx.clone() else {
+            return Err("官方隐藏页不可用".into());
+        };
+        let url = format!("https://imapi.douyin.com{}", path);
+        let (reply_tx, reply_rx) = std::sync::mpsc::channel();
+        if tx.send(ImNetJob { url, body: req.to_vec(), reply: reply_tx }).is_err() {
+            return Err("官方隐藏页不可用".into());
+        }
+        match reply_rx.recv_timeout(Duration::from_secs(14)) {
+            Ok(Ok((status, bytes))) => {
+                crate::logln!("[im-net] page request done path={} http={} bytes={}", path, status, bytes.len());
+                Ok((status, bytes))
+            }
+            Ok(Err(e)) => Err(e),
+            Err(_) => Err("隐藏页 IM 请求超时".into()),
+        }
+    }
+
     fn build_im_envelope(cmd: u64, body: &[u8]) -> Vec<u8> {
+        Self::build_im_envelope_with_body_field(cmd, cmd, body)
+    }
+
+    /// 构造 IM 外层信封。绝大多数命令的 RequestBody 内层字段号等于命令号；
+    /// 个别历史字段不同（如 mark_read：外层 cmd=2002，内层 RequestBody 字段=604）。
+    fn build_im_envelope_with_body_field(cmd: u64, body_field: u64, body: &[u8]) -> Vec<u8> {
         let mut inner = Vec::new();
-        pb_bytes(&mut inner, cmd, body);
+        pb_bytes(&mut inner, body_field, body);
         let mut req = Vec::new();
         pb_uint(&mut req, 1, cmd);
         pb_uint(&mut req, 2, 10001);
@@ -2806,6 +2839,34 @@ impl FeedState {
         }
         crate::logln!("[im] read_index conv_type={} peer_known={}", conv_type, peer.is_some());
         Ok(peer)
+    }
+
+    /// 上报单会话已读（写操作，仅隐藏官方页同源通道，失败不回退原生）。
+    /// 官方协议：`/v3/conversation/mark_read`，外层 cmd=2002，RequestBody 内层字段=604；
+    /// `MarkConversationReadRequestBody` 字段：1 conv_id、2 short_id、3 conv_type、
+    /// 4 read_message_index、5 conv_unread_count、6 total_unread_count、8 read_badge_count、
+    /// 11 mute_read_badge_count_infos（子消息 1 message_type=50、2 read_badge_count）。
+    pub fn mark_conversation_read(
+        &mut self,
+        conv_id: &str,
+        conv_type: i32,
+        short_id: i64,
+        read_index: i64,
+        conv_unread_count: u32,
+        total_unread_count: u32,
+    ) -> Result<(), String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        if conv_id.is_empty() || read_index <= 0 {
+            return Err("已读游标缺失".into());
+        }
+        let body = build_mark_read_body(conv_id, conv_type, short_id, read_index, conv_unread_count, total_unread_count);
+        let req = Self::build_im_envelope_with_body_field(2002, 604, &body);
+        let path = "/v3/conversation/mark_read";
+        let (status, bytes) = self.im_post_page_only(path, &req)?;
+        Self::im_unwrap_response(2002, status, &bytes, path)?;
+        Ok(())
     }
 
     fn fetch_live(&mut self, cursor: i64) -> Result<RawFeedPage, String> {
@@ -4521,6 +4582,33 @@ fn pb_str(out: &mut Vec<u8>, field: u64, s: &str) {
     pb_bytes(out, field, s.as_bytes());
 }
 
+/// 构造 `/v3/conversation/mark_read` 的 `MarkConversationReadRequestBody` 字节。
+/// 字段号已按官方前端 protobuf 定义核对：1 conv_id、2 short_id、3 conv_type、
+/// 4 read_message_index、5 conv_unread_count、6 total_unread_count、8 read_badge_count、
+/// 11 mute_read_badge_count_infos（子消息 1 message_type、2 read_badge_count）。
+fn build_mark_read_body(
+    conv_id: &str,
+    conv_type: i32,
+    short_id: i64,
+    read_index: i64,
+    conv_unread_count: u32,
+    total_unread_count: u32,
+) -> Vec<u8> {
+    let mut body = Vec::new();
+    pb_str(&mut body, 1, conv_id);
+    pb_uint(&mut body, 2, short_id.max(0) as u64);
+    pb_uint(&mut body, 3, conv_type.max(0) as u64);
+    pb_uint(&mut body, 4, read_index.max(0) as u64);
+    pb_uint(&mut body, 5, conv_unread_count as u64);
+    pb_uint(&mut body, 6, total_unread_count as u64);
+    pb_uint(&mut body, 8, 0);
+    let mut mute = Vec::new();
+    pb_uint(&mut mute, 1, 50);
+    pb_uint(&mut mute, 2, 0);
+    pb_bytes(&mut body, 11, &mute);
+    body
+}
+
 pub(crate) struct PbField {
     pub(crate) n: u64,
     pub(crate) v: u64,
@@ -4830,6 +4918,8 @@ fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
         ch.peer_uid = 0;
     }
     let mut msgs: Vec<ImMsg> = msg_raws.iter().filter_map(|r| parse_msg_body(r, my_uid)).collect();
+    // 会话条目里的最后一条消息索引；点开会话上报已读时作为 read_message_index。
+    ch.last_msg_index = msgs.iter().map(|m| m.idx).max().unwrap_or(0);
     msgs.sort_by(|a, b| a.time_ms.cmp(&b.time_ms));
     let mut latest: Option<ImMsg> = None;
     for m in msgs.into_iter() {
@@ -5140,7 +5230,8 @@ fn chat_entry_to_json(c: &ChatEntry) -> Value {
         "participants": c.participants, "muted": c.muted, "pinned": c.pinned,
         "notice": c.notice, "desc": c.desc, "is_ai": c.is_ai,
         "peer_uid": c.peer_uid, "peer_sec": c.peer_sec,
-        "owner_uid": c.owner_uid, "owner_sec": c.owner_sec
+        "owner_uid": c.owner_uid, "owner_sec": c.owner_sec,
+        "last_msg_index": c.last_msg_index, "local_cleared": c.local_cleared
     })
 }
 
@@ -5171,6 +5262,8 @@ fn chat_entry_from_json(v: &Value) -> Option<ChatEntry> {
         peer_sec: s("peer_sec"),
         owner_uid: json_i64(v, &["owner_uid"]),
         owner_sec: s("owner_sec"),
+        last_msg_index: json_i64(v, &["last_msg_index"]),
+        local_cleared: json_i64(v, &["local_cleared"]).max(0) as u32,
     })
 }
 
@@ -8069,5 +8162,75 @@ mod im_unread_tests {
         assert_eq!(chats_unread_total(&chats), 5);
         let huge = vec![ChatEntry { unread: u32::MAX, ..Default::default() }, ChatEntry { unread: 1, ..Default::default() }];
         assert_eq!(chats_unread_total(&huge), u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod im_mark_read_tests {
+    use super::*;
+
+    #[test]
+    fn mark_read_body_fields_match_official_schema() {
+        let body = build_mark_read_body("0:1:1:2", 2, 42, 1_700_000_000_000, 7, 9);
+        let fs = pb_fields(&body).unwrap();
+        let get = |n: u64| fs.iter().find(|f| f.n == n).unwrap();
+        assert_eq!(pb_text(get(1)), "0:1:1:2");
+        assert_eq!(get(2).v, 42);
+        assert_eq!(get(3).v, 2);
+        assert_eq!(get(4).v, 1_700_000_000_000);
+        assert_eq!(get(5).v, 7);
+        assert_eq!(get(6).v, 9);
+        assert_eq!(get(8).v, 0);
+        let mute = pb_fields(&get(11).raw).unwrap();
+        assert_eq!(mute.iter().find(|f| f.n == 1).unwrap().v, 50);
+        assert_eq!(mute.iter().find(|f| f.n == 2).unwrap().v, 0);
+    }
+
+    #[test]
+    fn mark_read_envelope_uses_cmd_2002_and_inner_body_field_604() {
+        let body = build_mark_read_body("0:1:1:2", 1, 42, 12345, 2, 3);
+        let req = FeedState::build_im_envelope_with_body_field(2002, 604, &body);
+        let fs = pb_fields(&req).unwrap();
+        assert_eq!(fs.iter().find(|f| f.n == 1).unwrap().v, 2002);
+        let inner = pb_fields(&fs.iter().find(|f| f.n == 8).unwrap().raw).unwrap();
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].n, 604, "RequestBody 内层字段必须是 604，不是命令号 2002");
+        assert_eq!(inner[0].raw, body);
+
+        // 普通命令保持原规则：内层字段号 == 命令号。
+        let plain = FeedState::build_im_envelope(2043, &[1, 2, 3]);
+        let pfs = pb_fields(&plain).unwrap();
+        let pinner = pb_fields(&pfs.iter().find(|f| f.n == 8).unwrap().raw).unwrap();
+        assert_eq!(pinner[0].n, 2043);
+    }
+
+    #[test]
+    fn parse_chat_entry_keeps_latest_message_index_for_mark_read() {
+        let mut info = Vec::new();
+        pb_str(&mut info, 1, "0:1:1:2");
+        pb_uint(&mut info, 2, 42);
+        pb_uint(&mut info, 3, 1);
+        pb_uint(&mut info, 10, 2);
+        let mut m1 = Vec::new();
+        pb_uint(&mut m1, 3, 100);
+        pb_uint(&mut m1, 4, 111);
+        pb_uint(&mut m1, 6, 7);
+        pb_uint(&mut m1, 7, 9);
+        pb_str(&mut m1, 8, "{\"text\":\"old\"}");
+        pb_uint(&mut m1, 10, 1000);
+        let mut m2 = Vec::new();
+        pb_uint(&mut m2, 3, 101);
+        pb_uint(&mut m2, 4, 222);
+        pb_uint(&mut m2, 6, 7);
+        pb_uint(&mut m2, 7, 9);
+        pb_str(&mut m2, 8, "{\"text\":\"new\"}");
+        pb_uint(&mut m2, 10, 2000);
+        let mut entry = Vec::new();
+        pb_bytes(&mut entry, 1, &info);
+        pb_bytes(&mut entry, 2, &m1);
+        pb_bytes(&mut entry, 2, &m2);
+        let ch = parse_chat_entry(&entry, 1).expect("chat parsed");
+        assert_eq!(ch.unread, 2);
+        assert_eq!(ch.last_msg_index, 222, "应取会话消息中的最大会话内索引");
     }
 }

@@ -102,8 +102,10 @@ pub struct Prefs {
     pub clear_screen: bool,
     pub danmaku_on: bool,
     pub danmaku_opacity: f32,
-    pub danmaku_area: u8,
-    pub danmaku_scale: u8,
+    /// 弹幕设置四轴：显示行数（1..=12，默认 2）/ 字号区间档（0..4，默认 2=适中）/ 弹幕速度档（0..4，默认 2=适中）
+    pub danmaku_rows: u8,
+    pub danmaku_size: u8,
+    pub danmaku_speed: u8,
     /// 性能监测小窗左上角逻辑坐标（窗口内位置；None=默认左上角）
     pub perf_hud_pos: Option<[f32; 2]>,
     /// 1.0.70 评论区面板宽度（逻辑像素，默认 360；运行时按窗口宽度自适应并限位 300..=640）
@@ -179,9 +181,10 @@ impl Default for Prefs {
             auto_replay: false,
             clear_screen: false,
             danmaku_on: true,
-            danmaku_opacity: 1.0,
-            danmaku_area: 0,
-            danmaku_scale: 1,
+            danmaku_opacity: crate::ui::DM_OPACITY_DEFAULT,
+            danmaku_rows: crate::ui::DM_ROWS_DEFAULT,
+            danmaku_size: crate::ui::DM_LEVEL_DEFAULT,
+            danmaku_speed: crate::ui::DM_LEVEL_DEFAULT,
             perf_hud_pos: None,
             comment_w: crate::ui::COMMENT_W,
             font_ui: 1,
@@ -246,9 +249,10 @@ pub fn load_from(dir: &Path) -> Prefs {
     if !p.danmaku_opacity.is_finite() {
         p.danmaku_opacity = 1.0;
     }
-    p.danmaku_opacity = p.danmaku_opacity.clamp(0.2, 1.0);
-    p.danmaku_area = p.danmaku_area.min(2);
-    p.danmaku_scale = p.danmaku_scale.min(2);
+    p.danmaku_opacity = p.danmaku_opacity.clamp(0.0, 1.0);
+    p.danmaku_rows = p.danmaku_rows.clamp(crate::ui::DM_ROWS_MIN, crate::ui::DM_ROWS_MAX);
+    p.danmaku_size = p.danmaku_size.min(4);
+    p.danmaku_speed = p.danmaku_speed.min(4);
     if let Some([x, y]) = p.perf_hud_pos {
         if !x.is_finite() || !y.is_finite() {
             p.perf_hud_pos = None;
@@ -444,8 +448,9 @@ mod tests {
         p.clear_screen = true;
         p.danmaku_on = false;
         p.danmaku_opacity = 0.7;
-        p.danmaku_area = 2;
-        p.danmaku_scale = 0;
+        p.danmaku_rows = 5;
+        p.danmaku_size = 4;
+        p.danmaku_speed = 1;
         p.perf_hud_pos = Some([321.0, 123.0]);
         let s = serde_json::to_string(&p).unwrap();
         let back = load_from(std::env::temp_dir().join("rust-dy-prefs-nonexistent").as_path());
@@ -455,6 +460,20 @@ mod tests {
         assert_eq!(parsed.play_speed, 1.5);
         assert_eq!(parsed.quality_pref.as_deref(), Some("720"));
         assert_eq!(parsed.perf_hud_pos, Some([321.0, 123.0]));
+        assert_eq!(parsed.danmaku_rows, 5);
+        assert_eq!(parsed.danmaku_size, 4);
+        assert_eq!(parsed.danmaku_speed, 1);
+    }
+
+    #[test]
+    fn legacy_danmaku_prefs_fall_back_to_new_defaults() {
+        // 旧版 prefs.json 的 danmaku_area / danmaku_scale 不再使用，新版三轴缺省回落默认值（2 行 / 适中 / 适中）。
+        let p: Prefs = serde_json::from_str(r#"{"danmaku_area":2,"danmaku_scale":0,"danmaku_opacity":0.4}"#)
+            .expect("legacy prefs");
+        assert_eq!(p.danmaku_rows, crate::ui::DM_ROWS_DEFAULT);
+        assert_eq!(p.danmaku_size, crate::ui::DM_LEVEL_DEFAULT);
+        assert_eq!(p.danmaku_speed, crate::ui::DM_LEVEL_DEFAULT);
+        assert_eq!(p.danmaku_opacity, 0.4);
     }
 
     #[test]

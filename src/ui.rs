@@ -646,8 +646,10 @@ pub struct UiModel<'a> {
     // 1.0.9: 弹幕 (list from /danmaku/list/, local optimistic send, display settings)
     pub danmaku_items: &'a [(u64, String)],
     pub danmaku_opacity: f32,
-    pub danmaku_area: u8,
-    pub danmaku_scale: u8,
+    /// 弹幕设置四轴：显示行数（1..=12）/ 字号区间档（0..4）/ 速度档（0..4）。
+    pub danmaku_rows: u8,
+    pub danmaku_size: u8,
+    pub danmaku_speed: u8,
     pub dm_menu_open: bool,
     pub dm_input: &'a str,
     pub dm_input_focus: bool,
@@ -1119,7 +1121,10 @@ pub enum UiHit {
     DanmakuInput,
     DanmakuSetting,
     DanmakuSend,
-    DmSettingItem(usize),
+    /// 弹幕设置浮层的滑块行（0=显示行数 1=字号区间 2=不透明度 3=弹幕速度）
+    DmSlider(usize),
+    /// 弹幕设置浮层「恢复默认设置」
+    DmReset,
     DmMenuSwallow,
     AutoNext,
     ClearScreen,
@@ -2486,22 +2491,108 @@ content_h = y;
     lay
 }
 
-/// 1.0.9: 弹幕设置 popover anchored above the second 弹 control-bar glyph.
-pub const DM_MENU_ITEMS: usize = 3;
-pub const DM_MENU_W: f32 = 188.0;
-pub const DM_MENU_ITEM_H: f32 = 36.0;
+/// 弹幕设置浮层：标题 + 恢复默认设置 + 「弹幕展示」分组 + 四行滑块（显示行数 / 字号区间 / 不透明度 / 弹幕速度）。
+/// 发布版按 Cero 反馈整体收小一档（约 0.875×），并采用半透明深色背景（透出视频但保持文字可读）。
+pub const DM_MENU_SLIDERS: usize = 4;
+pub const DM_MENU_W: f32 = 312.0;
+pub const DM_MENU_H: f32 = 280.0;
+const DM_PAD_L: f32 = 12.0;
+const DM_RIGHT_PAD: f32 = 14.0;
+const DM_HEADER_TOP: f32 = 10.0;
+const DM_HEADER_H: f32 = 26.0;
+const DM_RESET_W: f32 = 88.0;
+const DM_RESET_H: f32 = 26.0;
+const DM_DIVIDER_Y: f32 = 58.0;
+const DM_SECTION_TOP: f32 = 70.0;
+const DM_SECTION_H: f32 = 22.0;
+const DM_ROW_TOP: f32 = 102.0;
+const DM_ROW_H: f32 = 42.0;
+const DM_TRACK_X: f32 = 96.0;
+const DM_TRACK_W: f32 = 154.0;
+const DM_TRACK_H: f32 = 2.5;
+const DM_KNOB_R: f32 = 4.5;
+const DM_TICK_R: f32 = 1.4;
+/// 弹幕设置面板底色：深色半透明（不是纯透明，也不是原本的不透明实色）。
+const DM_PANEL_BG_RGBA: (f32, f32, f32, f32) = (0.09, 0.095, 0.13, 0.72);
+const DM_PANEL_EDGE_ALPHA: f32 = 0.10;
+/// 显示行数范围（1..=12 行），默认 2 行。
+pub const DM_ROWS_MIN: u8 = 1;
+pub const DM_ROWS_MAX: u8 = 12;
+pub const DM_ROWS_DEFAULT: u8 = 2;
+/// 字号区间 / 弹幕速度各 5 档（中间档 = 适中，默认）。
+pub const DM_SIZE_LABELS: [&str; 5] = ["很小", "小", "适中", "大", "很大"];
+pub const DM_SPEED_LABELS: [&str; 5] = ["很慢", "慢", "适中", "快", "很快"];
+pub const DM_LEVEL_DEFAULT: u8 = 2;
+pub const DM_OPACITY_DEFAULT: f32 = 1.0;
+/// 字号区间 5 档基础字号（再乘「弹幕文字」字体档位）。
+pub const DM_SIZE_BASE: [f32; 5] = [13.5, 15.5, 18.0, 21.0, 24.0];
+/// 弹幕速度 5 档倍率。
+pub const DM_SPEED_MUL: [f32; 5] = [0.75, 0.875, 1.0, 1.125, 1.25];
+pub const DM_SLIDER_NAMES: [&str; DM_MENU_SLIDERS] = ["显示行数", "字号区间", "不透明度", "弹幕速度"];
 
 pub fn dm_menu_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> (f32, f32, f32, f32) {
     let l = controls_layout(cw, ch, fullscreen, comments_open, quality, speed);
-    let h = 8.0 + DM_MENU_ITEMS as f32 * DM_MENU_ITEM_H + 8.0;
     let x = (l.danmaku_toggle.0 + 30.0).clamp(8.0, (cw - DM_MENU_W - 8.0).max(8.0));
-    let y = (l.bar_y - h - 6.0).max(8.0);
-    (x, y, DM_MENU_W, h)
+    let y = (l.bar_y - DM_MENU_H - 6.0).max(8.0);
+    (x, y, DM_MENU_W, DM_MENU_H)
 }
 
-pub fn dm_menu_item_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str, i: usize) -> (f32, f32, f32, f32) {
+/// 「恢复默认设置」胶囊：右对齐，与右侧数值列同右缘。
+pub fn dm_reset_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> (f32, f32, f32, f32) {
     let (x, y, w, _) = dm_menu_rect(cw, ch, fullscreen, comments_open, quality, speed);
-    (x + 6.0, y + 8.0 + i as f32 * DM_MENU_ITEM_H, w - 12.0, DM_MENU_ITEM_H - 2.0)
+    (x + w - DM_RIGHT_PAD - DM_RESET_W, y + DM_HEADER_TOP, DM_RESET_W, DM_RESET_H)
+}
+
+/// 某一行滑块的可命中条带（轨道左右各留 10px 余量，纵向 36px，相邻行留 6px 间隙）。
+pub fn dm_slider_hit_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str, i: usize) -> (f32, f32, f32, f32) {
+    let (x, y, _, _) = dm_menu_rect(cw, ch, fullscreen, comments_open, quality, speed);
+    let cy = y + DM_ROW_TOP + i.min(DM_MENU_SLIDERS - 1) as f32 * DM_ROW_H + DM_ROW_H * 0.5;
+    (x + DM_TRACK_X - 10.0, cy - 18.0, DM_TRACK_W + 20.0, 36.0)
+}
+
+/// 按鼠标 x 换算滑块 0..=1 比例（只需面板左缘 x，拖动时无需重复计算控制条布局）。
+pub fn dm_slider_fraction(panel_x: f32, mouse_x: f32) -> f32 {
+    ((mouse_x - (panel_x + DM_TRACK_X)) / DM_TRACK_W).clamp(0.0, 1.0)
+}
+
+pub fn dm_rows_from_fraction(f: f32) -> u8 {
+    (DM_ROWS_MIN as f32 + f.clamp(0.0, 1.0) * (DM_ROWS_MAX - DM_ROWS_MIN) as f32).round() as u8
+}
+
+pub fn dm_level_from_fraction(f: f32) -> u8 {
+    (f.clamp(0.0, 1.0) * 4.0).round() as u8
+}
+
+pub fn dm_opacity_from_fraction(f: f32) -> f32 {
+    (f.clamp(0.0, 1.0) * 100.0).round() / 100.0
+}
+
+/// 四行滑块当前值对应的 0..=1 位置（绘制、命中与拖动共用同一口径）。
+pub fn dm_slider_fractions(danmaku_rows: u8, danmaku_size: u8, danmaku_opacity: f32, danmaku_speed: u8) -> [f32; DM_MENU_SLIDERS] {
+    let rows = danmaku_rows.clamp(DM_ROWS_MIN, DM_ROWS_MAX);
+    let size = danmaku_size.min(DM_SIZE_BASE.len() as u8 - 1);
+    let speed = danmaku_speed.min(DM_SPEED_MUL.len() as u8 - 1);
+    let opacity = if danmaku_opacity.is_finite() { danmaku_opacity.clamp(0.0, 1.0) } else { DM_OPACITY_DEFAULT };
+    [
+        (rows - DM_ROWS_MIN) as f32 / (DM_ROWS_MAX - DM_ROWS_MIN) as f32,
+        size as f32 / (DM_SIZE_BASE.len() - 1) as f32,
+        opacity,
+        speed as f32 / (DM_SPEED_MUL.len() - 1) as f32,
+    ]
+}
+
+/// 四行右侧数值文案（与滑块位置同口径）。
+pub fn dm_slider_labels(danmaku_rows: u8, danmaku_size: u8, danmaku_opacity: f32, danmaku_speed: u8) -> [String; DM_MENU_SLIDERS] {
+    let rows = danmaku_rows.clamp(DM_ROWS_MIN, DM_ROWS_MAX);
+    let size = (danmaku_size as usize).min(DM_SIZE_LABELS.len() - 1);
+    let speed = (danmaku_speed as usize).min(DM_SPEED_LABELS.len() - 1);
+    let opacity = if danmaku_opacity.is_finite() { danmaku_opacity.clamp(0.0, 1.0) } else { DM_OPACITY_DEFAULT };
+    [
+        format!("{}行", rows),
+        DM_SIZE_LABELS[size].to_string(),
+        format!("{}", (opacity * 100.0).round() as i32),
+        DM_SPEED_LABELS[speed].to_string(),
+    ]
 }
 
 /// Custom window buttons at the far right of the top bar (0=minimize, 1=maximize/restore, 2=close).
@@ -9150,14 +9241,21 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
     }
 
-    // 1.0.9: 弹幕 settings popover floats above the controls, below dropdowns.
+    // 弹幕设置浮层：恢复默认 / 四行滑块 / 面板空白吞掉点击，浮在控制条与简介之上。
     if model.dm_menu_open {
-        for i in 0..DM_MENU_ITEMS {
-            if in_r(dm_menu_item_rect(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed, i)) {
-                return UiHit::DmSettingItem(i);
+        let full = model.fullscreen;
+        let co = model.comments_open;
+        let quality = model.quality;
+        let speed = model.speed;
+        if in_r(dm_reset_rect(cw, ch, full, co, quality, speed)) {
+            return UiHit::DmReset;
+        }
+        for i in 0..DM_MENU_SLIDERS {
+            if in_r(dm_slider_hit_rect(cw, ch, full, co, quality, speed, i)) {
+                return UiHit::DmSlider(i);
             }
         }
-        let (dx0, dy0, dw0, dh0) = dm_menu_rect(cw, ch, model.fullscreen, model.comments_open, model.quality, model.speed);
+        let (dx0, dy0, dw0, dh0) = dm_menu_rect(cw, ch, full, co, quality, speed);
         if mx >= dx0 && mx <= dx0 + dw0 && my >= dy0 && my <= dy0 + dh0 {
             return UiHit::DmMenuSwallow;
         }
@@ -14544,25 +14642,16 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
         let (sx, sy, sw, sh) = if model.immersive { stage_rect_imm(cw, ch, comments_open) } else { stage_rect(cw, ch, full, comments_open) };
         // v1.0.89：弹幕基础字号叠加「弹幕文字」档位缩放（同时进入下面的 sig，档位切换会自动重建弹幕位图缓存）
-        let base: f32 = match model.danmaku_scale {
-            0 => 15.0,
-            1 => 18.0,
-            _ => 22.0,
-        } * font_level_scale(model.font_danmaku_level);
+        let size_lv = (model.danmaku_size as usize).min(DM_SIZE_BASE.len() - 1);
+        let base: f32 = DM_SIZE_BASE[size_lv] * font_level_scale(model.font_danmaku_level);
         let lh = base * 1.5;
         let top_pad = if full { 18.0 } else { 46.0 };
-        let area_h = match model.danmaku_area {
-            0 => (sh * 0.25).max(lh),
-            1 => (sh * 0.5).max(lh),
-            _ => (sh - 116.0).max(lh),
-        };
-        let lanes = ((area_h / lh).floor() as usize).clamp(1, 16);
+        // 显示行数：用户设定行数，同时受舞台可用高度（控制条以上）上限约束。
+        let max_lanes = (((sh - top_pad - CTRL_H).max(lh)) / lh).floor().clamp(1.0, 16.0) as usize;
+        let lanes = (model.danmaku_rows.max(1) as usize).min(max_lanes);
         let kzoom = (sw / 1100.0).clamp(0.8, 1.6);
-        let spd_k: f32 = match model.danmaku_scale {
-            0 => 0.92,
-            1 => 1.0,
-            _ => 1.08,
-        };
+        let speed_lv = (model.danmaku_speed as usize).min(DM_SPEED_MUL.len() - 1);
+        let spd_k: f32 = DM_SPEED_MUL[speed_lv];
         let speed = 150.0 * kzoom * spd_k;
         let clip_top = sy + top_pad - 4.0;
         let clip_bottom = (sy + top_pad + lanes as f32 * lh).min(sy + sh - CTRL_H);
@@ -14744,32 +14833,63 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.PopAxisAlignedClip();
     }
 
+    /// 弹幕设置浮层：标题 + 恢复默认设置 + 「弹幕展示」分组 + 四行滑块（显示行数 / 字号区间 / 不透明度 / 弹幕速度）。
     unsafe fn draw_dm_menu(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
         let (x, y, w, h) = dm_menu_rect(cw, ch, full, comments_open, model.quality, model.speed);
-        self.fill_rr(x + 1.0, y + 3.0, w, h, 10.0, &self.pal.black_a);
-        self.fill_rr(x, y, w, h, 10.0, &self.pal.panel);
-        let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
+        self.fill_rr(x + 1.0, y + 3.0, w, h, 9.0, &self.pal.black_a);
+        // 半透明深色底：能透出后方视频/简介，但仍压暗到文字清晰可读（不是纯透明）。
+        let panel_bg = solid(&self.ctx, DM_PANEL_BG_RGBA.0, DM_PANEL_BG_RGBA.1, DM_PANEL_BG_RGBA.2, DM_PANEL_BG_RGBA.3);
+        self.fill_rr(x, y, w, h, 9.0, &panel_bg);
+        let edge = solid(&self.ctx, 1.0, 1.0, 1.0, DM_PANEL_EDGE_ALPHA);
         let rr = d2d::D2D1_ROUNDED_RECT {
             rect: d2dc::D2D_RECT_F { left: x + 0.5, top: y + 0.5, right: x + w - 0.5, bottom: y + h - 0.5 },
-            radiusX: 10.0,
-            radiusY: 10.0,
+            radiusX: 9.0,
+            radiusY: 9.0,
         };
         let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
-        let op = if model.danmaku_opacity > 0.85 {
-            "不透明度：100%"
-        } else if model.danmaku_opacity > 0.55 {
-            "不透明度：70%"
-        } else {
-            "不透明度：40%"
-        };
-        let area = ["显示区域：顶部", "显示区域：上半屏", "显示区域：全屏"][(model.danmaku_area as usize).min(2)];
-        let scale = ["字号：小", "字号：标准", "字号：大"][(model.danmaku_scale as usize).min(2)];
-        for (i, label) in [op, area, scale].iter().enumerate() {
-            let r = dm_menu_item_rect(cw, ch, full, comments_open, model.quality, model.speed, i);
-            if hover(model.mouse, r) {
-                self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &self.pal.hover);
+        // 标题 + 右上角「恢复默认设置」胶囊
+        self.text("弹幕设置", 15.5, 600, 0, 1, false, x + DM_PAD_L, y + DM_HEADER_TOP, 120.0, DM_HEADER_H, &self.pal.text);
+        let rs = dm_reset_rect(cw, ch, full, comments_open, model.quality, model.speed);
+        let pill_bg = solid(&self.ctx, 1.0, 1.0, 1.0, if hover(model.mouse, rs) { 0.20 } else { 0.14 });
+        self.fill_rr(rs.0, rs.1, rs.2, rs.3, rs.3 * 0.5, &pill_bg);
+        self.text("恢复默认设置", 11.0, 500, 1, 1, false, rs.0, rs.1, rs.2, rs.3, &self.pal.text);
+        // 分隔线 + 分组标题
+        self.fill_r(x + DM_PAD_L, y + DM_DIVIDER_Y, w - DM_PAD_L - DM_RIGHT_PAD, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+        self.text("弹幕展示", 13.0, 400, 0, 1, false, x + DM_PAD_L, y + DM_SECTION_TOP, 100.0, DM_SECTION_H, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.62));
+        // 四行滑块：左标签 / 中轨道 / 右数值；连续滑块（行数、不透明度）绘制白色已选段，档位滑块（字号、速度）绘制 5 个刻度点。
+        let fracs = dm_slider_fractions(model.danmaku_rows, model.danmaku_size, model.danmaku_opacity, model.danmaku_speed);
+        let labels = dm_slider_labels(model.danmaku_rows, model.danmaku_size, model.danmaku_opacity, model.danmaku_speed);
+        let track_b = solid(&self.ctx, 1.0, 1.0, 1.0, 0.24);
+        let tick_b = solid(&self.ctx, 1.0, 1.0, 1.0, 0.58);
+        let fill_b = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+        for i in 0..DM_MENU_SLIDERS {
+            let cy = y + DM_ROW_TOP + i as f32 * DM_ROW_H + DM_ROW_H * 0.5;
+            self.text(DM_SLIDER_NAMES[i], 15.5, 500, 0, 1, false, x + DM_PAD_L, cy - 13.0, 84.0, 26.0, &self.pal.text);
+            self.text(
+                &labels[i],
+                15.5,
+                500,
+                2,
+                1,
+                false,
+                x + DM_TRACK_X + DM_TRACK_W + 6.0,
+                cy - 13.0,
+                w - DM_RIGHT_PAD - (DM_TRACK_X + DM_TRACK_W + 6.0),
+                26.0,
+                &self.pal.text,
+            );
+            let tx0 = x + DM_TRACK_X;
+            let kx = tx0 + DM_TRACK_W * fracs[i];
+            self.fill_rr(tx0, cy - DM_TRACK_H * 0.5, DM_TRACK_W, DM_TRACK_H, DM_TRACK_H * 0.5, &track_b);
+            if i == 1 || i == 3 {
+                for j in 0..5 {
+                    let tx = tx0 + DM_TRACK_W * j as f32 / 4.0;
+                    self.fill_circle(tx, cy, DM_TICK_R, &tick_b);
+                }
+            } else {
+                self.fill_rr(tx0, cy - DM_TRACK_H * 0.5, kx - tx0, DM_TRACK_H, DM_TRACK_H * 0.5, &fill_b);
             }
-            self.text(label, 14.0, 400, 0, 1, false, r.0 + 12.0, r.1, r.2 - 24.0, r.3, &self.pal.sub);
+            self.fill_circle(kx, cy, DM_KNOB_R, &fill_b);
         }
     }
 
@@ -25528,5 +25648,73 @@ mod im_read_receipt_tests {
         assert!((total_read - total_unread - 22.0).abs() < 0.01, "已读才在气泡下方预留回执行");
         assert!(!im_peer_has_read(&im_with(&msgs, Some(99)), &msgs[0]));
         assert!(im_peer_has_read(&im_with(&msgs, Some(100)), &msgs[0]));
+    }
+}
+
+#[cfg(test)]
+mod dm_settings_tests {
+    use super::*;
+
+    #[test]
+    fn dm_panel_geometry_matches_four_slider_layout() {
+        let old = immersive_layout_ctx();
+        set_immersive_layout(false);
+        let (cw, ch) = (1600.0, 900.0);
+        let (x, y, w, h) = dm_menu_rect(cw, ch, false, false, "智能", "1.0x");
+        assert_eq!((w, h), (DM_MENU_W, DM_MENU_H));
+        assert!(x >= 8.0 && x + w <= cw - 8.0 + 0.001);
+        assert!(y >= 8.0);
+        // 恢复默认：面板右上角、与数值列同右缘，位于分隔线以上。
+        let r = dm_reset_rect(cw, ch, false, false, "智能", "1.0x");
+        assert!((r.0 + r.2 - (x + w - DM_RIGHT_PAD)).abs() < 0.01);
+        assert!(r.1 >= y && r.1 + r.3 < y + DM_DIVIDER_Y);
+        assert!(r.0 > x + 150.0 && r.2 > 0.0);
+        // 四行滑块条带：互不重叠、每行高 36、完整落在面板内，且两端换算为 0/1。
+        let mut prev_bottom = y + DM_SECTION_TOP + DM_SECTION_H;
+        for i in 0..DM_MENU_SLIDERS {
+            let s = dm_slider_hit_rect(cw, ch, false, false, "智能", "1.0x", i);
+            assert!(s.1 >= prev_bottom - 0.01, "row {} overlaps previous row", i);
+            assert!((s.3 - 36.0).abs() < 0.01);
+            assert!(s.0 > x && s.0 + s.2 < x + w);
+            assert!((dm_slider_fraction(x, s.0) - 0.0).abs() < 0.001);
+            assert!((dm_slider_fraction(x, s.0 + s.2) - 1.0).abs() < 0.001);
+            prev_bottom = s.1 + s.3;
+        }
+        assert!(prev_bottom <= y + h);
+        set_immersive_layout(old);
+    }
+
+    #[test]
+    fn dm_slider_values_and_labels_share_one_scale() {
+        // 默认值：2 行 / 适中 / 100 / 适中。
+        assert_eq!(
+            dm_slider_labels(DM_ROWS_DEFAULT, DM_LEVEL_DEFAULT, DM_OPACITY_DEFAULT, DM_LEVEL_DEFAULT),
+            ["2行".to_string(), "适中".to_string(), "100".to_string(), "适中".to_string()]
+        );
+        // 2 行在 1..=12 轨道上位于约 9%（与参考图滑块位置一致）。
+        assert_eq!(dm_rows_from_fraction(1.0 / 11.0), 2);
+        assert_eq!(dm_rows_from_fraction(0.0), DM_ROWS_MIN);
+        assert_eq!(dm_rows_from_fraction(1.0), DM_ROWS_MAX);
+        assert_eq!(dm_rows_from_fraction(9.0), DM_ROWS_MAX);
+        assert_eq!(dm_level_from_fraction(0.0), 0);
+        assert_eq!(dm_level_from_fraction(0.25), 1);
+        assert_eq!(dm_level_from_fraction(0.5), 2);
+        assert_eq!(dm_level_from_fraction(0.75), 3);
+        assert_eq!(dm_level_from_fraction(1.0), 4);
+        assert_eq!(dm_level_from_fraction(-1.0), 0);
+        assert!((dm_opacity_from_fraction(0.537) - 0.54).abs() < 1e-6);
+        assert!((dm_opacity_from_fraction(2.0) - 1.0).abs() < 1e-6);
+        // 绘制位置与标签同口径（默认 100 不透明度在轨道最右端）。
+        let fr = dm_slider_fractions(DM_ROWS_DEFAULT, DM_LEVEL_DEFAULT, DM_OPACITY_DEFAULT, DM_LEVEL_DEFAULT);
+        assert!((fr[0] - 1.0 / 11.0).abs() < 1e-6);
+        assert!((fr[1] - 0.5).abs() < 1e-6);
+        assert!((fr[2] - 1.0).abs() < 1e-6);
+        assert!((fr[3] - 0.5).abs() < 1e-6);
+        // 越界输入不 panic，标签按边界值显示。
+        assert_eq!(
+            dm_slider_labels(99, 9, f32::NAN, 9),
+            ["12行".to_string(), "很大".to_string(), "100".to_string(), "很快".to_string()]
+        );
+        assert_eq!(dm_slider_labels(0, 0, 0.0, 0)[2], "0");
     }
 }
