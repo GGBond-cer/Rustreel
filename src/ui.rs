@@ -3297,20 +3297,27 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
         y += h;
         prev_sender = m.sender_uid;
     }
-    // 已读回执：单聊且已查到对方已读游标时，才在最后一条自己发出的消息下方留出回执行
-    //（游标未知 / AI 会话不预留、不显示，绝不把未读误标为已读）
+    // 已读回执：单聊且已查到对方已读游标时，只有最后一条自己发出的消息已被对方读到才留出回执行；
+    // 未读 / 游标未知 / AI 会话都不预留高度、不显示任何回执文案。
     if !is_group && im.peer_read_idx.is_some() {
         let last_self_row = rows.iter().rposition(|r| {
             !r.is_time && !r.is_notice && im.msgs.get(r.idx).map(|m| m.is_self).unwrap_or(false)
         });
         if let Some(li) = last_self_row {
-            for r in rows.iter_mut().skip(li + 1) {
-                r.y += 22.0;
+            let read = im.msgs.get(rows[li].idx).map(|m| im_peer_has_read(im, m)).unwrap_or(false);
+            if read {
+                for r in rows.iter_mut().skip(li + 1) {
+                    r.y += 22.0;
+                }
+                y += 22.0;
             }
-            y += 22.0;
         }
     }
     (rows, y + 6.0)
+}
+
+fn im_peer_has_read(im: &ImUi, m: &crate::feed::ImMsg) -> bool {
+    m.idx > 0 && im.peer_read_idx.map(|p| p >= m.idx).unwrap_or(false)
 }
 
 pub fn im_chat_max_scroll(im: &ImUi, pw: f32, ph: f32, is_group: bool) -> f32 {
@@ -18604,7 +18611,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 continue;
             }
             let Some(m) = im.msgs.get(row.idx) else { continue };
-            if !is_group && m.is_self && im.peer_read_idx.is_some() {
+            if !is_group && m.is_self && im_peer_has_read(im, m) {
                 last_self_row = Some(row);
             }
             let by = ry + if row.show_name { IM_NAME_ROW_H } else { 0.0 };
@@ -18741,20 +18748,21 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 crate::feed::ImMsgKind::Notice | crate::feed::ImMsgKind::Hidden => {}
             }
         }
-        // 已读回执：单聊且已查到对方已读游标时，在最后一条自己发出的消息下方显示「已读」/「未读」
-        // 判定依据：对方 read_index >= 该消息 idx（消息 idx 与已读游标同为微秒刻度）；本地刚发出、尚未拿到服务器 idx(0) 的消息按未读处理。
+        // 已读回执：单聊且对方已读到这条消息时，才在最后一条自己发出的消息下方显示对方头像 +「已读」；
+        // 未读状态不显示任何回执文案，也不占用高度。
         if !is_group && im.peer_read_idx.is_some() {
             if let Some(lr) = last_self_row {
                 if let Some(lm) = im.msgs.get(lr.idx) {
-                    let read = lm.idx > 0 && im.peer_read_idx.map(|p| p >= lm.idx).unwrap_or(false);
-                    let read_y = vy + lr.y - offset + lr.h + 5.0;
-                    if read_y + 22.0 <= vy + vh && read_y >= vy - 4.0 {
-                        let s = if read { "已读" } else { "未读" };
-                        let w = est_text_w(s, 12.5).max(24.0) + 2.0;
-                        let right = px + pw - IM_CONTENT_R_PAD;
-                        let rx = right - w;
-                        self.text(s, 12.5, 400, 2, 1, false, rx, read_y, w, 22.0, &self.pal.weak);
-                        self.draw_avatar(&cur.avatar, if cur.name.is_empty() { "用户" } else { cur.name.as_str() }, rx - 5.0 - 9.0, read_y + 11.0, 9.0);
+                    if im_peer_has_read(im, lm) {
+                        let read_y = vy + lr.y - offset + lr.h + 5.0;
+                        if read_y + 22.0 <= vy + vh && read_y >= vy - 4.0 {
+                            let s = "已读";
+                            let w = est_text_w(s, 12.5).max(24.0) + 2.0;
+                            let right = px + pw - IM_CONTENT_R_PAD;
+                            let rx = right - w;
+                            self.text(s, 12.5, 400, 2, 1, false, rx, read_y, w, 22.0, &self.pal.weak);
+                            self.draw_avatar(&cur.avatar, if cur.name.is_empty() { "用户" } else { cur.name.as_str() }, rx - 5.0 - 9.0, read_y + 11.0, 9.0);
+                        }
                     }
                 }
             }
@@ -25464,5 +25472,58 @@ mod comment_emoji_tests {
             reply_to: String::new(),
             author_digged: false,
         }
+    }
+}
+
+#[cfg(test)]
+mod im_read_receipt_tests {
+    use super::*;
+
+    fn im_with<'a>(msgs: &'a [crate::feed::ImMsg], peer_read_idx: Option<i64>) -> ImUi<'a> {
+        ImUi {
+            view: 1,
+            tab: 0,
+            cur: None,
+            msgs,
+            members: &[],
+            loading: false,
+            loading_more: false,
+            has_more: false,
+            error: None,
+            scroll: 0.0,
+            input: "",
+            input_focus: false,
+            sending: false,
+            search: "",
+            search_focus: false,
+            muted: false,
+            pinned: false,
+            setting_scroll: 0.0,
+            emojis: &[],
+            emoji_open: false,
+            emoji_loading: false,
+            emoji_error: None,
+            emoji_scroll: 0.0,
+            peer_read_idx,
+        }
+    }
+
+    #[test]
+    fn read_receipt_only_reserves_height_after_peer_read() {
+        let mut m = crate::feed::ImMsg::default();
+        m.idx = 100;
+        m.sender_uid = 1;
+        m.is_self = true;
+        m.kind = crate::feed::ImMsgKind::Text;
+        m.text = "测试".into();
+        m.time_ms = 1_700_000_000_000;
+        let msgs = [m];
+        let (_, total_none) = im_chat_rows(&im_with(&msgs, None), 360.0);
+        let (_, total_unread) = im_chat_rows(&im_with(&msgs, Some(50)), 360.0);
+        let (_, total_read) = im_chat_rows(&im_with(&msgs, Some(100)), 360.0);
+        assert_eq!(total_unread, total_none, "未读/游标未知不预留回执高度");
+        assert!((total_read - total_unread - 22.0).abs() < 0.01, "已读才在气泡下方预留回执行");
+        assert!(!im_peer_has_read(&im_with(&msgs, Some(99)), &msgs[0]));
+        assert!(im_peer_has_read(&im_with(&msgs, Some(100)), &msgs[0]));
     }
 }

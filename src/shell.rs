@@ -481,6 +481,8 @@ pub enum FeedMsg {
 /// 原实现串行抓「原页 + 3 个新页」，实测 4 页 × ~1.95s = 7.7s，把黑屏拖到 11s。
 const REFRESH_FEED_FRESH_PAGES: usize = 2;
 const REFRESH_FEED_BUDGET_MS: u64 = 2500;
+/// 私信工作线程数 = 隐藏页 IM 并发上限：会话列表/历史消息/已读游标/表情各走独立通道并行。
+const IM_WORKER_COUNT: usize = 3;
 
 fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sender<FeedCmd>, Receiver<FeedMsg>, Sender<feed::ImNetJob>, Receiver<feed::ImNetJob>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
@@ -1933,6 +1935,132 @@ fn spawn_write_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sende
             }
         })
         .expect("spawn write-worker");
+    cmd_tx
+}
+
+/// 私信专用工作池：每个线程独立持有 FeedState，通过各自通道并发处理只读/发送 IM 请求，
+/// 避免会话列表、历史消息与已读游标在 feed-worker 上互相排队。
+fn spawn_im_worker(
+    state_dir: PathBuf,
+    jar: crate::login::CookieJar,
+    im_net_tx: Sender<feed::ImNetJob>,
+    idx: usize,
+) -> Sender<FeedCmd> {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+    std::thread::Builder::new()
+        .name(format!("im-worker-{}", idx))
+        .spawn(move || {
+            let mut st: Option<feed::FeedState> = None;
+            let mut login_cookie: String = String::new();
+            let mut login_uid: String = String::new();
+            let ensure_state = |st: &mut Option<feed::FeedState>, cookie: &str, uid: &str| -> Result<(), String> {
+                if st.is_none() {
+                    let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                    if !cookie.trim().is_empty() {
+                        s.set_login_cookie(cookie.to_string());
+                    }
+                    if !uid.trim().is_empty() {
+                        s.set_login_uid(uid.to_string());
+                    }
+                    *st = Some(s);
+                }
+                Ok(())
+            };
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    FeedCmd::Stop => break,
+                    FeedCmd::SetLoginCookie { cookie } => {
+                        login_cookie = cookie;
+                        if let Some(s) = st.as_mut() {
+                            s.set_login_cookie(login_cookie.clone());
+                        }
+                    }
+                    FeedCmd::SetLoginUid { uid } => {
+                        login_uid = uid;
+                        if let Some(s) = st.as_mut() {
+                            s.set_login_uid(login_uid.clone());
+                        }
+                    }
+                    FeedCmd::ReloadGuard => {
+                        if let Some(s) = st.as_mut() {
+                            s.reload_guard();
+                        }
+                    }
+                    FeedCmd::FetchNotices { mark_read, reply } => {
+                        let r: Result<Vec<feed::NoticeEntry>, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            st.as_mut().unwrap().fetch_notices(mark_read)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchChats { reply } => {
+                        let r: Result<Vec<feed::ChatEntry>, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx.clone());
+                            s.fetch_chats()
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::ImHistory { conv_id, conv_type, short_id, direction, anchor, limit, my_uid, reply } => {
+                        let r: Result<feed::ImHistoryPage, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            let my_uid = login_uid.trim().parse::<i64>().unwrap_or(my_uid);
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx.clone());
+                            s.fetch_history(&conv_id, conv_type, short_id, direction, anchor, limit, my_uid)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::ImMembers { conv_id, conv_type, short_id, limit, my_uid, reply } => {
+                        let r: Result<Vec<feed::ImMember>, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            let my_uid = login_uid.trim().parse::<i64>().unwrap_or(my_uid);
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx.clone());
+                            s.fetch_members(&conv_id, conv_type, short_id, limit, my_uid)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::ImSendText { conv_id, conv_type, short_id, ticket, text, my_uid, reply } => {
+                        let r: Result<feed::ImMsg, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            let my_uid = login_uid.trim().parse::<i64>().unwrap_or(my_uid);
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx.clone());
+                            s.send_text(&conv_id, conv_type, short_id, &ticket, &text, my_uid)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::ImReadIndex { conv_id, conv_type, short_id, my_uid, reply } => {
+                        let r: Result<Option<i64>, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            let my_uid = login_uid.trim().parse::<i64>().unwrap_or(my_uid);
+                            let s = st.as_mut().unwrap();
+                            s.set_im_net_tx(im_net_tx.clone());
+                            s.fetch_read_index(&conv_id, conv_type, short_id, my_uid)
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchImEmojis { reply } => {
+                        let r: Result<Vec<feed::ImEmoji>, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            st.as_mut().unwrap().fetch_im_emojis()
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchUnread { reply } => {
+                        let r: Result<u32, String> = (|| {
+                            ensure_state(&mut st, &login_cookie, &login_uid)?;
+                            st.as_mut().unwrap().fetch_unread()
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .expect("spawn im-worker");
     cmd_tx
 }
 
@@ -5030,6 +5158,8 @@ struct Shell {
     cmt_tx: Sender<FeedCmd>,
     search_feed_tx: Sender<FeedCmd>,
     write_tx: Sender<FeedCmd>,
+    im_txs: Vec<Sender<FeedCmd>>,
+    im_worker_rr: usize,
     write_sched: crate::write_queue::Scheduler,
     write_next_id: u64,
     write_job_meta: HashMap<u64, QueuedWriteMeta>,
@@ -5037,7 +5167,7 @@ struct Shell {
     im_net_tx: Sender<feed::ImNetJob>,
     im_net_rx: Receiver<feed::ImNetJob>,
     im_net_queue: VecDeque<feed::ImNetJob>,
-    active_im_net: Option<ActiveImNet>,
+    active_im_nets: Vec<ActiveImNet>,
     write_prewarm_done: bool,
     write_prewarm_not_before: Instant,
     follow_verify_for_write: bool,
@@ -10575,7 +10705,7 @@ fn request_feed_more(&mut self, force: bool) {
         }
         // 写操作/IM/关注优先级高于回复展开拉取：它们排队或在飞时后台预取让位
         if self.active_write_job.is_some() || !self.write_sched.is_empty()
-            || self.active_im_net.is_some() || !self.im_net_queue.is_empty()
+            || !self.active_im_nets.is_empty() || !self.im_net_queue.is_empty()
             || self.follow_page_pending.is_some()
         {
             return;
@@ -12701,10 +12831,17 @@ fn request_feed_more(&mut self, force: bool) {
         let hdr = sess.cookie_header();
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
-        let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr });
+        let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        }
         let _ = self.cmd_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
         let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
         let _ = self.write_tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::SetLoginUid { uid: sess.uid.clone() });
+            let _ = tx.send(FeedCmd::ReloadGuard);
+        }
         let _ = self.cmt_tx.send(FeedCmd::ReloadGuard); let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
         let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
         let _ = self.write_tx.send(FeedCmd::ReloadGuard);
@@ -13149,9 +13286,15 @@ fn request_feed_more(&mut self, force: bool) {
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
         let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
         let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::SetLoginCookie { cookie: String::new() });
+        }
         let _ = self.cmd_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
         let _ = self.cmt_tx.send(FeedCmd::SetLoginUid { uid: String::new() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginUid { uid: String::new() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
         let _ = self.write_tx.send(FeedCmd::SetLoginUid { uid: String::new() });
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::SetLoginUid { uid: String::new() });
+        }
         self.followed.clear();
         self.liked.clear();
         self.collected.clear();
@@ -14040,6 +14183,9 @@ fn request_feed_more(&mut self, force: bool) {
             }
             return;
         }
+        if self.side_panel == ui::PANEL_MESSAGES {
+            return; // 消息面板打开期间保持隐藏页常驻（空闲挂起照常省 CPU），切会话/刷新不必每次重开
+        }
         if self.hidden_page_comment_mode {
             if self.comments_open {
                 return; // 抽屉开着：保持预热页常驻
@@ -14266,7 +14412,10 @@ fn request_feed_more(&mut self, force: bool) {
         let hdr = crate::login::cookie_header(&snapshot);
         let _ = self.cmd_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
         let _ = self.cmt_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.reply_http_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() }); let _ = self.search_feed_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
-        let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr });
+        let _ = self.write_tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::SetLoginCookie { cookie: hdr.clone() });
+        }
         // 只记录变化的键名，不记录值（避免日志泄露会话凭据）。
         crate::logln!(
             "[follow-verify] synced {} page cookie(s) into jar: {}",
@@ -14509,6 +14658,9 @@ fn request_feed_more(&mut self, force: bool) {
                         crate::logln!("[guard-refresh] guard material saved (DPAPI); reloading comment worker signer");
                         let _ = self.cmt_tx.send(FeedCmd::ReloadGuard); let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
                         let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
+                        for tx in &self.im_txs {
+                            let _ = tx.send(FeedCmd::ReloadGuard);
+                        }
                         self.reply_guard_cooldown = None;
                         self.reply_guard_retry_inflight = false;
                         let pending = self.reply_guard_pending.take();
@@ -15675,7 +15827,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             my_uid: 0,
             reply: tx,
         };
-        if self.cmd_tx.send(cmd).is_ok() {
+        if self.send_im_cmd(cmd).is_ok() {
             self.im_read_rx = Some((c.id.clone(), rx));
         }
     }
@@ -15696,7 +15848,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             my_uid: 0,
             reply: tx,
         };
-        if self.cmd_tx.send(cmd).is_ok() {
+        if self.send_im_cmd(cmd).is_ok() {
             self.im_silent_rx = Some((c.id.clone(), rx));
         }
     }
@@ -15713,7 +15865,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             my_uid: 0,
             reply: tx,
         };
-        if self.cmd_tx.send(cmd).is_ok() {
+        if self.send_im_cmd(cmd).is_ok() {
             if fresh {
                 self.im_loading = true;
                 self.im_error = None;
@@ -15740,7 +15892,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             my_uid: 0,
             reply: tx,
         };
-        if self.cmd_tx.send(cmd).is_ok() {
+        if self.send_im_cmd(cmd).is_ok() {
             self.im_members_rx = Some((c.id.clone(), rx));
         }
     }
@@ -15752,7 +15904,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.im_emoji_loading = true;
         self.im_emoji_error = None;
         let (tx, rx) = mpsc::channel();
-        if self.cmd_tx.send(FeedCmd::FetchImEmojis { reply: tx }).is_ok() {
+        if self.send_im_cmd(FeedCmd::FetchImEmojis { reply: tx }).is_ok() {
             self.im_emojis_rx = Some(rx);
         } else {
             self.im_emoji_loading = false;
@@ -15791,7 +15943,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             my_uid: 0,
             reply: tx,
         };
-        if self.cmd_tx.send(cmd).is_ok() {
+        if self.send_im_cmd(cmd).is_ok() {
             self.im_sending = true;
             self.im_send_rx = Some((c.id.clone(), rx));
             self.ui_dirty = true;
@@ -16067,51 +16219,69 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
-    /// 启动下一个 IM 二进制请求（统一隐藏页并发 job，高优先级）：不要求页面空闲，不阻塞回复拉取以外的任务；
-    /// 单请求 11s 超时只取消自己的 job 并回执 Err 让 worker 原生兜底，不再销毁整页。
+    /// 启动下一个 IM 二进制请求（统一隐藏页并发 job，高优先级）：每个请求独立 11s 超时，
+    /// 最多同时 IM_WORKER_COUNT 个在飞请求，互不阻塞且超时只取消自己的 job。
     fn kick_page_im_queue(&mut self) {
-        if let Some(a) = self.active_im_net.as_ref() {
-            if a.started.elapsed() >= Duration::from_secs(11) {
-                let a = self.active_im_net.take().unwrap();
+        const MAX_CONCURRENT_IM_PAGE_JOBS: usize = IM_WORKER_COUNT;
+        if !self.active_im_nets.is_empty() {
+            let mut timed_out = Vec::new();
+            let mut keep = Vec::with_capacity(self.active_im_nets.len());
+            for a in self.active_im_nets.drain(..) {
+                if a.started.elapsed() >= Duration::from_secs(11) {
+                    timed_out.push(a);
+                } else {
+                    keep.push(a);
+                }
+            }
+            self.active_im_nets = keep;
+            for a in timed_out {
                 self.cancel_page_job(a.job_id);
                 crate::logln!("[im-net] page request timeout job={}; cancelled (page kept)", a.job_id);
                 let _ = a.job.reply.send(Err("隐藏页 IM 请求超时".into()));
             }
-            return;
         }
-        if self.im_net_queue.is_empty() || self.im_net_page_busy() {
-            return;
-        }
-        if !self.can_use_page_writes() {
-            if let Some(job) = self.im_net_queue.pop_front() {
-                let _ = job.reply.send(Err("官方隐藏页不可用".into()));
+        while self.active_im_nets.len() < MAX_CONCURRENT_IM_PAGE_JOBS {
+            if self.im_net_queue.is_empty() || self.im_net_page_busy() {
+                break;
             }
-            return;
-        }
-        if self.reply_page_fetch.is_none() {
-            if let Err(e) = self.open_hidden_page() {
+            if !self.can_use_page_writes() {
                 if let Some(job) = self.im_net_queue.pop_front() {
-                    let _ = job.reply.send(Err(format!("隐藏页打开失败：{}", e)));
+                    let _ = job.reply.send(Err("官方隐藏页不可用".into()));
                 }
-                return;
+                break;
             }
-        }
-        let Some(job) = self.im_net_queue.pop_front() else { return; };
-        use base64::Engine as _;
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&job.body);
-        let begin = match self.reply_page_fetch.as_mut() {
-            Some(pf) => pf.begin_im_post(job.url.clone(), b64),
-            None => Err("官方隐藏页未创建".into()),
-        };
-        match begin {
-            Ok(job_id) => {
-                crate::logln!("[im-net] page request start bytes={} queued={} job={}", job.body.len(), self.im_net_queue.len(), job_id);
-                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Im, started: Instant::now() });
-                self.active_im_net = Some(ActiveImNet { job, started: Instant::now(), job_id });
+            if self.reply_page_fetch.is_none() {
+                if let Err(e) = self.open_hidden_page() {
+                    if let Some(job) = self.im_net_queue.pop_front() {
+                        let _ = job.reply.send(Err(format!("隐藏页打开失败：{}", e)));
+                    }
+                    break;
+                }
             }
-            Err(e) => {
-                crate::logln!("[im-net] page begin failed: {}", e.chars().take(100).collect::<String>());
-                let _ = job.reply.send(Err(e));
+            let Some(job) = self.im_net_queue.pop_front() else { break; };
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(&job.body);
+            let begin = match self.reply_page_fetch.as_mut() {
+                Some(pf) => pf.begin_im_post(job.url.clone(), b64),
+                None => Err("官方隐藏页未创建".into()),
+            };
+            match begin {
+                Ok(job_id) => {
+                    crate::logln!(
+                        "[im-net] page request start bytes={} queued={} active={} job={}",
+                        job.body.len(),
+                        self.im_net_queue.len(),
+                        self.active_im_nets.len() + 1,
+                        job_id
+                    );
+                    self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Im, started: Instant::now() });
+                    self.active_im_nets.push(ActiveImNet { job, started: Instant::now(), job_id });
+                }
+                Err(e) => {
+                    crate::logln!("[im-net] page begin failed: {}", e.chars().take(100).collect::<String>());
+                    let _ = job.reply.send(Err(e));
+                    break;
+                }
             }
         }
     }
@@ -16119,15 +16289,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// IM 请求在统一隐藏页上的完成事件：Binary 回执给 worker；其余一律 Err 让 worker 原生兜底。
     fn on_page_im_event(&mut self, job_id: u64, res: crate::weblogin::PageFetchPoll) {
         use crate::weblogin::PageFetchPoll;
-        if self.active_im_net.as_ref().map(|a| a.job_id) != Some(job_id) {
+        let Some(pos) = self.active_im_nets.iter().position(|a| a.job_id == job_id) else {
             crate::logln!("[im-net] stale/unknown job={} event ignored", job_id);
             return;
+        };
+        if matches!(res, PageFetchPoll::Pending) {
+            return;
         }
-        let a = self.active_im_net.take().unwrap();
+        let a = self.active_im_nets.remove(pos);
         match res {
-            PageFetchPoll::Pending => {
-                self.active_im_net = Some(a);
-            }
+            PageFetchPoll::Pending => {}
             PageFetchPoll::Binary { status, body } => {
                 crate::logln!(
                     "[im-net] page request done http={} bytes={} ms={:.0}",
@@ -16155,12 +16326,21 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 隐藏页被回收时丢失的在飞 IM 请求：立刻回执 Err，worker 走原生兜底（不留半截 pending）。
     fn on_page_im_lost(&mut self, job_id: u64, reason: &str) {
-        if self.active_im_net.as_ref().map(|a| a.job_id) == Some(job_id) {
-            if let Some(a) = self.active_im_net.take() {
-                crate::logln!("[im-net] job={} lost on hidden page recycle ({}); native fallback", job_id, reason);
-                let _ = a.job.reply.send(Err(format!("隐藏页已重建：{}", reason)));
-            }
+        if let Some(pos) = self.active_im_nets.iter().position(|a| a.job_id == job_id) {
+            let a = self.active_im_nets.remove(pos);
+            crate::logln!("[im-net] job={} lost on hidden page recycle ({}); native fallback", job_id, reason);
+            let _ = a.job.reply.send(Err(format!("隐藏页已重建：{}", reason)));
         }
+    }
+
+    /// 把私信命令轮询分发到专用 IM 工作池，避免与 feed/评论请求互相排队。
+    fn send_im_cmd(&mut self, cmd: FeedCmd) -> Result<(), ()> {
+        if self.im_txs.is_empty() {
+            return self.cmd_tx.send(cmd).map_err(|_| ());
+        }
+        let i = self.im_worker_rr % self.im_txs.len();
+        self.im_worker_rr = self.im_worker_rr.wrapping_add(1);
+        self.im_txs[i].send(cmd).map_err(|_| ())
     }
 
     fn request_panel_data(&mut self, panel: u8) {
@@ -16200,7 +16380,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.request_im_emojis();
             }
             let (tx, rx) = mpsc::channel();
-            if self.cmd_tx.send(FeedCmd::FetchChats { reply: tx }).is_ok() {
+            if self.send_im_cmd(FeedCmd::FetchChats { reply: tx }).is_ok() {
                 self.chats_rx = Some(rx);
                 if showed_cache {
                     // 已有内容可看，不再进入「正在同步」空态；结果回来直接替换。
@@ -16364,7 +16544,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         let (tx, rx) = mpsc::channel();
-        if self.cmd_tx.send(FeedCmd::FetchUnread { reply: tx }).is_ok() {
+        if self.send_im_cmd(FeedCmd::FetchUnread { reply: tx }).is_ok() {
             self.unread_rx = Some(rx);
             self.last_unread_at = Some(Instant::now());
         }
@@ -16913,13 +17093,42 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.clear_comment_selection();
         self.close_comment_image_view();
         if self.comments_open {
-            self.comments_open = false;
-            self.comment_anim.set_target(0.0);
-            self.reply_pf_prewarm_due = None;
-            ui::set_comment_t(self.comment_anim.value());
+            // 已在评论页签时再次点评论入口 = 收起分栏；
+            // 当前停留在作者主页/相关推荐页签时则切回评论页签并保持展开，不把整栏收起。
+            if self.comment_tab == 0 {
+                self.comments_open = false;
+                self.comment_anim.set_target(0.0);
+                self.reply_pf_prewarm_due = None;
+                ui::set_comment_t(self.comment_anim.value());
+                self.blur(ui::InputFieldId::Comment);
+                self.ui_dirty = true;
+                self.log_ctl(&format!("\"ev\":\"comments\",\"open\":false,\"via\":\"{}\"", via));
+                return;
+            }
+            let aid = match self.current_video() {
+                Some(v) => v.aweme_id.clone(),
+                None => {
+                    self.comments_open = false;
+                    self.comment_anim.set_target(0.0);
+                    self.reply_pf_prewarm_due = None;
+                    ui::set_comment_t(self.comment_anim.value());
+                    self.blur(ui::InputFieldId::Comment);
+                    self.ui_dirty = true;
+                    self.log_ctl(&format!("\"ev\":\"comments\",\"open\":false,\"via\":\"{}\"", via));
+                    return;
+                }
+            };
+            self.comment_tab = 0;
+            self.author_collection_open = false;
+            self.comments_error = None;
             self.blur(ui::InputFieldId::Comment);
+            self.close_overlay(Overlay::CommentEmoji);
+            self.close_overlay(Overlay::CommentMention);
+            self.close_overlay(Overlay::CommentSortMenu);
+            self.request_comments_for(&aid);
+            self.ensure_comment_search_kw();
             self.ui_dirty = true;
-            self.log_ctl(&format!("\"ev\":\"comments\",\"open\":false,\"via\":\"{}\"", via));
+            self.log_ctl(&format!("\"ev\":\"comment_tab\",\"tab\":0,\"via\":\"{}\"", via));
             return;
         }
         let aid = match self.current_video() {
@@ -16950,8 +17159,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn open_author_profile(&mut self) {
-        // P1-3：作者分栏已展开时，再次点击头像 / 按 F = 收起分栏并回到原推荐视频。
-        if self.comments_open && (self.comment_tab == 1 || self.comment_tab == 2) {
+        // P1-3：作者分栏已停在「TA的作品」时，再次点击头像 / 按 F = 收起分栏并回到原推荐视频；
+        // 停留在评论/相关推荐页签时点击作者头像则切到「TA的作品」并保持展开，不整栏收起。
+        if self.comments_open && self.comment_tab == 1 {
             unsafe { self.close_author_profile("toggle"); }
             return;
         }
@@ -17969,7 +18179,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         while let Some(job) = self.im_net_queue.pop_front() {
             let _ = job.reply.send(Err("登录状态已变更".into()));
         }
-        if let Some(a) = self.active_im_net.take() {
+        let active = std::mem::take(&mut self.active_im_nets);
+        for a in active {
             self.cancel_page_job(a.job_id);
             let _ = a.job.reply.send(Err("登录状态已变更".into()));
         }
@@ -23375,6 +23586,9 @@ unsafe fn submit_search(&mut self) {
                                 } else if self.comment_tab == 2 {
                                     self.request_author_related();
                                 } else {
+                                    if let Some(v) = self.current_video() {
+                                        self.request_comments_for(&v.aweme_id);
+                                    }
                                     self.ensure_comment_search_kw();
                                 }
                                 self.ui_dirty = true;
@@ -30439,6 +30653,9 @@ unsafe fn submit_search(&mut self) {
         let _ = self.cmd_tx.send(FeedCmd::Stop);
         let _ = self.cmt_tx.send(FeedCmd::Stop);
         let _ = self.write_tx.send(FeedCmd::Stop);
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::Stop);
+        }
         if let Some(h) = self.slide_prev_held.take() {
             if !h.snap && !h.frm.is_null() {
                 (self.f.av_frame_unref)(h.frm);
@@ -30968,6 +31185,10 @@ pub fn cmd_shell(
         ui::set_live_panel_width(prefs0.live_panel_w);
         let search_history0 = load_search_history();
         let (cmd_tx, msg_rx, im_net_tx, im_net_rx) = spawn_feed_worker(opts.state_dir.clone(), jar.clone());
+        // 私信专用多工作线程：会话列表/历史/已读游标/表情可并行在飞，不再被 feed-worker 串行队列卡住。
+        let im_txs: Vec<Sender<FeedCmd>> = (0..IM_WORKER_COUNT)
+            .map(|i| spawn_im_worker(opts.state_dir.clone(), jar.clone(), im_net_tx.clone(), i))
+            .collect();
         let cmt_tx = spawn_comments_worker(opts.state_dir.clone(), jar.clone());
         let search_feed_tx = spawn_search_feed_worker(opts.state_dir.clone(), jar.clone());
         let reply_http_tx = spawn_reply_worker(opts.state_dir.clone(), jar.clone());
@@ -31018,6 +31239,8 @@ pub fn cmd_shell(
             cmt_tx,
             search_feed_tx,
             write_tx,
+            im_txs,
+            im_worker_rr: 0,
             write_sched: crate::write_queue::Scheduler::new(),
             write_next_id: 1,
             write_job_meta: HashMap::new(),
@@ -31025,7 +31248,7 @@ pub fn cmd_shell(
             im_net_tx,
             im_net_rx,
             im_net_queue: VecDeque::new(),
-            active_im_net: None,
+            active_im_nets: Vec::new(),
             write_prewarm_done: false,
             write_prewarm_not_before: Instant::now() + Duration::from_secs(4),
             follow_verify_for_write: false,

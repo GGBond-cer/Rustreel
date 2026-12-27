@@ -5249,11 +5249,19 @@ fn load_im_users_cache(dir: &Path) -> HashMap<String, (String, String, u64)> {
     out
 }
 
+static IM_USERS_CACHE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn save_im_users_cache(dir: &Path, map: &HashMap<String, (String, String, u64)>) {
     if map.is_empty() {
         return;
     }
-    let mut items: Vec<(&String, &(String, String, u64))> = map.iter().collect();
+    // 私信并发工作线程各自持有用户资料内存缓存：写盘前加锁并合并磁盘已有条目，避免后写覆盖先写。
+    let _guard = IM_USERS_CACHE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let mut merged = load_im_users_cache(dir);
+    for (k, v) in map.iter() {
+        merged.insert(k.clone(), v.clone());
+    }
+    let mut items: Vec<(&String, &(String, String, u64))> = merged.iter().collect();
     items.sort_by(|a, b| b.1.2.cmp(&a.1.2));
     items.truncate(IM_USER_CACHE_MAX);
     let mut obj = serde_json::Map::new();
