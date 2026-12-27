@@ -18,6 +18,7 @@ mod ffi;
 mod guard;
 mod imgcache;
 mod interp;
+mod live_pane;
 mod loudness;
 mod interp_policy;
 mod interp_cache;

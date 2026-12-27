@@ -10,10 +10,11 @@
   <a href="https://github.com/GGBond-cer/Rustreel/stargazers"><img src="https://img.shields.io/github/stars/GGBond-cer/Rustreel?style=social" alt="Stars"></a>
   <img src="https://img.shields.io/badge/Windows%2011-555555?style=flat" alt="Windows 11">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-555555?style=flat" alt="license"></a>
+  <a href="https://github.com/GGBond-cer/Rustreel/issues"><img src="https://img.shields.io/github/issues/GGBond-cer/Rustreel?style=flat&label=Issues&color=22b6ee" alt="Issues"></a>
 </p>
 
 <img width="2133" height="1149" alt="主界面演示图片" src="https://github.com/user-attachments/assets/04f1925b-4bf2-44c8-bf88-8c042e489767" />
-<img width="955" height="693" alt="image" src="https://github.com/user-attachments/assets/a78c0959-301a-4b08-9a88-c39388a36c4f" />
+<img width="951" height="681" alt="image" src="https://github.com/user-attachments/assets/cc944118-83c4-48d7-9deb-fb42bde676ec" />
 
 使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染，仅在登录期间启用 WebView2 完成官方扫码登录。
 

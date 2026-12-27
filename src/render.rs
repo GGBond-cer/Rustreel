@@ -663,6 +663,8 @@ pub fn drain_mouse() -> Vec<MouseEv> {
 /// 只在「窗口所在 HMONITOR 变化」或「显示配置整体变化」时置位，
 /// 同屏内拖动（WM_MOVE 高频）不置位，避免每帧重算插帧档位。
 pub static MONITOR_DIRTY: AtomicBool = AtomicBool::new(false);
+/// per-monitor DPI 变化信号：由 WM_DPICHANGED 置位，主循环重读窗口 DPI 并重算 UI 缩放。
+pub static DPI_DIRTY: AtomicBool = AtomicBool::new(false);
 /// 最近一次已知的窗口 HMONITOR 原始值；0 = 尚未初始化。
 static LAST_HMON: AtomicIsize = AtomicIsize::new(0);
 
@@ -680,6 +682,11 @@ unsafe fn note_monitor(hwnd: HWND) -> bool {
 /// 主循环调用：消费一次跨屏标记（读后清零）。
 pub fn take_monitor_dirty() -> bool {
     MONITOR_DIRTY.swap(false, Ordering::AcqRel)
+}
+
+/// 主循环调用：消费一次 DPI 变化标记（读后清零）。
+pub fn take_dpi_dirty() -> bool {
+    DPI_DIRTY.swap(false, Ordering::AcqRel)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1176,10 +1183,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             MONITOR_DIRTY.store(true, Ordering::Release);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        // per-monitor DPI 变化（跨屏且两屏 DPI 不同时触发）：只用于重算刷新率与提示，
-        // 不在此处改窗口位置/尺寸，避免与 DPI 自适应逻辑互相打架。
+        // per-monitor DPI 变化（跨屏且两屏 DPI 不同时触发）：重算刷新率，并通知主循环
+        // 重读 GetDpiForWindow 更新缩放基准；不在此处改窗口位置/尺寸，避免与 DPI 自适应逻辑互相打架。
         WM_DPICHANGED => {
             MONITOR_DIRTY.store(true, Ordering::Release);
+            DPI_DIRTY.store(true, Ordering::Release);
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_MOUSEWHEEL => {
@@ -3380,6 +3388,93 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         if cas_active {
             self.apply_cas(fg_x, fg_y, fg_w, fg_h)?;
         }
+        Ok(())
+    }
+
+    /// 多屏 pane：把一帧 NV12/P010 画进任意物理像素矩形，不整屏清屏、无模糊底、无 deband/CAS/FSR。
+    /// `fit`: 0=contain（等比留边居中） 1=cover（铺满裁切） 2=fill（拉伸铺满）。
+    /// 调用方负责在画所有 pane 前 clear_black；本函数只改 viewport（cover 时加 scissor）并在结束时恢复。
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn draw_pane_video(
+        &mut self,
+        tex_raw: *mut c_void,
+        slice: u32,
+        fw: i32,
+        fh: i32,
+        tex_w: i32,
+        tex_h: i32,
+        params: &[f32; 8],
+        rx: f32,
+        ry: f32,
+        rw: f32,
+        rh: f32,
+        fit: u8,
+    ) -> Result<(), String> {
+        if rw <= 2.0 || rh <= 2.0 || fw <= 0 || fh <= 0 {
+            return Ok(());
+        }
+        self.ctx.OMSetBlendState(None, None, 0xffffffff);
+        let rtv = self.rtv.as_ref().ok_or("no rtv")?.clone();
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        let vw = fw as f32;
+        let vh = fh as f32;
+        let (vp, scissor): (D3D11_VIEWPORT, Option<RECT>) = match fit {
+            1 => {
+                let cov = (rw / vw).max(rh / vh);
+                let ovw = vw * cov;
+                let ovh = vh * cov;
+                (
+                    D3D11_VIEWPORT {
+                        TopLeftX: rx + (rw - ovw) * 0.5,
+                        TopLeftY: ry + (rh - ovh) * 0.5,
+                        Width: ovw,
+                        Height: ovh,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    },
+                    Some(RECT {
+                        left: rx.floor() as i32,
+                        top: ry.floor() as i32,
+                        right: (rx + rw).ceil() as i32,
+                        bottom: (ry + rh).ceil() as i32,
+                    }),
+                )
+            }
+            2 => (
+                D3D11_VIEWPORT { TopLeftX: rx, TopLeftY: ry, Width: rw, Height: rh, MinDepth: 0.0, MaxDepth: 1.0 },
+                None,
+            ),
+            _ => {
+                let sc = (rw / vw).min(rh / vh);
+                let dw = vw * sc;
+                let dh = vh * sc;
+                (
+                    D3D11_VIEWPORT {
+                        TopLeftX: rx + (rw - dw) * 0.5,
+                        TopLeftY: ry + (rh - dh) * 0.5,
+                        Width: dw,
+                        Height: dh,
+                        MinDepth: 0.0,
+                        MaxDepth: 1.0,
+                    },
+                    None,
+                )
+            }
+        };
+        let nv12 = self.make_nv12_views(tex_raw, slice, fw, fh, tex_w, tex_h)?;
+        self.ctx.OMSetRenderTargets(Some(&[Some(rtv)]), None);
+        self.ctx.RSSetViewports(Some(&[vp]));
+        if let Some(sc) = scissor {
+            self.ctx.RSSetScissorRects(Some(&[sc]));
+            self.ctx.RSSetState(Some(&self.raster_scissor));
+        }
+        self.bind_nv12_views(&nv12, fw, fh, tex_w, tex_h, params, false, 0.0, 0.0)?;
+        self.ctx.Draw(3, 0);
+        self.ctx.PSSetShaderResources(0, Some(&[None, None]));
+        if scissor.is_some() {
+            self.ctx.RSSetState(None);
+        }
+        // 恢复整屏 viewport，避免影响随后的 D2D/合成步骤（它们自带 viewport，但保持不变量）。
         Ok(())
     }
 }

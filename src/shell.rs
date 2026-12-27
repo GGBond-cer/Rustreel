@@ -365,8 +365,10 @@ pub enum FeedCmd {
     FetchAtList { aweme_id: String, reply: Sender<Result<Vec<Value>, String>> },
     /// v1.0.72 U08：用户搜索（discover/search type=1）。
     FetchUserSearch { keyword: String, offset: u32, reply: Sender<Result<(Vec<Value>, i64, bool), String>> },
-    /// 搜索「直播」页签：live/search 只读接口。
-    FetchLiveSearch { keyword: String, offset: i64, search_id: String, reply: Sender<Result<feed::LiveSearchPage, String>> },
+    /// 搜索「直播」页签：live/search 只读接口（`include_offline`=多屏选房：未开播的匹配主播也返回占位条目）。
+    FetchLiveSearch { keyword: String, offset: i64, search_id: String, include_offline: bool, reply: Sender<Result<feed::LiveSearchPage, String>> },
+    /// 多屏选房「常看主播」开播状态检测：按 sec_uid 查用户主页实时 room_id（在播 → 直播间条目，未开播 → None）。
+    FetchUserLiveStatus { sec_uid: String, reply: Sender<Result<Option<Value>, String>> },
     /// 搜索「用户」主页视图：他人主页资料 user/profile/other（只读）。
     FetchUserHomeProfile { sec_uid: String, reply: Sender<Result<Value, String>> },
     /// v1.0.72 U09：合集列表（mix/aweme）。
@@ -477,7 +479,7 @@ fn save_recent_seen(state: &std::path::Path, items: &[(String, u64)]) {
 }
 
 pub enum FeedMsg {
-    Page { videos: Vec<Value>, refresh_index: u64, ads_skipped: u32, skip_fields: Vec<(String, u32)>, source_key: String },
+    Page { videos: Vec<Value>, refresh_index: u64, ads_skipped: u32, skip_fields: Vec<(String, u32)>, has_more: bool, source_key: String },
     Error { message: String, source_key: String },
 }
 
@@ -734,7 +736,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                         // Cold-start: always fetch a fresh recommend page from the network. The old
                         // disk cache preload replayed yesterday's clips before the new page arrived,
                         // which showed up as duplicate/repeated videos on every launch.
-                        let r: Result<(Vec<Value>, u64, u32, Vec<(String, u32)>), String> = (|| {
+                        let r: Result<(Vec<Value>, u64, u32, Vec<(String, u32)>, bool), String> = (|| {
                             if st.is_none() {
                                 match feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone()) {
                                     Ok(mut s) => {
@@ -750,6 +752,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                             let page = s.fetch_source(&current_source, idx, source_cursor)?;
                             source_idx = idx + 1;
                             source_cursor = page.next_cursor;
+                            let has_more = page.has_more;
                             let list = page.items;
                             let mut out = Vec::new();
                             let mut ads_skipped = 0u32;
@@ -780,11 +783,11 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                     out.push(p);
                                 }
                             }
-                            crate::logln!("[feed] page ok idx={} raw={} playable={} ads_skipped={} fields={:?}", idx, list.len(), out.len(), ads_skipped, skip_fields);
-                            Ok((out, idx, ads_skipped, skip_fields))
+                            crate::logln!("[feed] page ok idx={} raw={} playable={} ads_skipped={} fields={:?} has_more={}", idx, list.len(), out.len(), ads_skipped, skip_fields, has_more);
+                            Ok((out, idx, ads_skipped, skip_fields, has_more))
                         })();
                         match r {
-                            Ok((videos, idx, ads_skipped, skip_fields)) => {
+                            Ok((videos, idx, ads_skipped, skip_fields, has_more)) => {
                                 if current_source == feed::FeedSource::Recommend && !videos.is_empty() {
                                     let t_save = std::time::Instant::now();
                                     feed::save_feed_cache(&state_dir, !login_cookie.is_empty(), &videos);
@@ -792,7 +795,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                         videos.len(), feed::feed_cache_len(&state_dir, !login_cookie.is_empty()),
                                         t_save.elapsed().as_secs_f64() * 1000.0);
                                 }
-                                let _ = msg_tx.send(FeedMsg::Page { videos, refresh_index: idx, ads_skipped, skip_fields, source_key: source_key.clone() });
+                                let _ = msg_tx.send(FeedMsg::Page { videos, refresh_index: idx, ads_skipped, skip_fields, has_more, source_key: source_key.clone() });
                             }
                             Err(e) => {
                                 let _ = msg_tx.send(FeedMsg::Error { message: e, source_key });
@@ -1700,7 +1703,7 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Se
                         })();
                         let _ = reply.send(r);
                     }
-                    FeedCmd::FetchLiveSearch { keyword, offset, search_id, reply } => {
+                    FeedCmd::FetchLiveSearch { keyword, offset, search_id, include_offline, reply } => {
                         let r: Result<feed::LiveSearchPage, String> = (|| {
                             if st.is_none() {
                                 let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
@@ -1712,7 +1715,53 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Se
                                 }
                                 st = Some(s);
                             }
-                            let first = st.as_mut().unwrap().fetch_live_search(&keyword, offset, &search_id)?;
+                            // 搜索直播间：优先用户搜索（/discover/search type=1，按主播名找匹配主播，稳定不进安全验证）；
+                            // 命中正在直播的主播直接用；只有未开播/没命中（或翻页 offset>0）时，才再用 live/search 补房间标题命中。
+                            let mut users_done: Option<Vec<Value>> = None;
+                            let mut users_err: Option<String> = None;
+                            if offset == 0 {
+                                match feed::fetch_live_search_users(st.as_mut().unwrap(), &keyword, include_offline) {
+                                    Ok(items) => {
+                                        crate::logln!("[live_multi] search users kw_len={} items={}", keyword.chars().count(), items.len());
+                                        users_done = Some(items);
+                                    }
+                                    Err(e) => {
+                                        crate::logln!("[live_multi] search users err={}", e);
+                                        users_err = Some(e);
+                                    }
+                                }
+                            }
+                            let has_live_user = users_done
+                                .as_ref()
+                                .map(|v| v.iter().any(|x| x.get("live_room").and_then(|b| b.as_bool()).unwrap_or(false)))
+                                .unwrap_or(false);
+                            let first = if has_live_user {
+                                feed::LiveSearchPage {
+                                    items: users_done.unwrap_or_default(),
+                                    next_offset: 0,
+                                    has_more: false,
+                                    search_id: String::new(),
+                                }
+                            } else {
+                                match st.as_mut().unwrap().fetch_live_search(&keyword, offset, &search_id) {
+                                    Ok(p) if !p.items.is_empty() || users_done.is_none() => p,
+                                    Ok(_) => feed::LiveSearchPage {
+                                        // live/search 无命中：保留用户搜索里的「未开播」行
+                                        items: users_done.unwrap_or_default(),
+                                        next_offset: 0,
+                                        has_more: false,
+                                        search_id: String::new(),
+                                    },
+                                    Err(e) => match users_done {
+                                        // 用户搜索可用：live/search 的安全验证拦截不外抛，返回用户搜索已得条目（可能为空/仅未开播）
+                                        Some(items) => feed::LiveSearchPage { items, next_offset: 0, has_more: false, search_id: String::new() },
+                                        None => {
+                                            crate::logln!("[live_multi] search live err={}", e);
+                                            return Err(users_err.unwrap_or(e));
+                                        }
+                                    },
+                                }
+                            };
                             // 首次加载自动连拉补足首屏卡片量：单页含非直播条目与已下播房，单页过滤后常只有十余个房间
                             if offset != 0 || first.items.len() >= 40 || !first.has_more {
                                 return Ok(first);
@@ -1755,6 +1804,22 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Se
                             }
                             crate::logln!("[search] live initial multi-page pages={} rooms={} next_offset={} more={}", pages, all.len(), cur_offset, has_more);
                             Ok(feed::LiveSearchPage { items: all, next_offset: cur_offset, has_more, search_id: sid })
+                        })();
+                        let _ = reply.send(r);
+                    }
+                    FeedCmd::FetchUserLiveStatus { sec_uid, reply } => {
+                        let r: Result<Option<Value>, String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() {
+                                    s.set_login_cookie(login_cookie.clone());
+                                }
+                                if !login_uid.trim().is_empty() {
+                                    s.set_login_uid(login_uid.clone());
+                                }
+                                st = Some(s);
+                            }
+                            feed::fetch_user_live_item(st.as_mut().unwrap(), &sec_uid)
                         })();
                         let _ = reply.send(r);
                     }
@@ -5050,6 +5115,574 @@ struct LiveReturnCtx {
     appended_aweme_ids: Vec<String>,
 }
 
+// ============================================================
+// 测试版：直播间多屏同看（2/3/4 屏）——独立轻量多路管线，不动单屏主播放器
+// ============================================================
+const LIVE_MULTI_MAX_FAILS: u8 = 3;
+/// 串行取流间隔（对齐 dy-live MULTI_START_GAP=420ms）：避免带 Cookie 的 reflow 请求集中触发风控。
+const LIVE_MULTI_START_GAP: Duration = Duration::from_millis(420);
+/// 出队后多久仍无任何解码帧视为启动失败（重新排队并计数）。
+const LIVE_MULTI_START_TIMEOUT: Duration = Duration::from_secs(12);
+
+struct LiveMultiPane {
+    /// 完整房间条目（FetchLiveRoom 回包解析，含 live_tiers / play_url）；空位为 None
+    item: Option<VideoItem>,
+    room_id: String,
+    nickname: String,
+    title: String,
+    avatar: String,
+    online: u64,
+    /// 正在等待 FetchLiveRoom 回包
+    resolving: bool,
+    resolve_rx: Option<Receiver<Result<Value, String>>>,
+    /// 轻量解码 worker 句柄
+    pane: Option<crate::live_pane::LivePane>,
+    started: Option<Instant>,
+    /// 当前持有的最新已解码帧（绘制后归还 worker 复用）
+    cur_frame: Option<crate::live_pane::PaneFrame>,
+    err: String,
+    fails: u8,
+    /// 失败达上限 / 风控停队：不再自动重试，等用户点击重试或重新选择该格
+    given_up: bool,
+    /// 该格手动静音（独立开关；默认仅主格有声）
+    muted: bool,
+    /// 该格独立音量（0.0..=1.0；静音开关与音量分开记忆，各格独立）
+    volume: f32,
+    /// 该格手选画质档位 id（None = 按屏数上限自动选档）
+    quality: Option<String>,
+}
+
+impl LiveMultiPane {
+    fn empty() -> Self {
+        LiveMultiPane {
+            item: None,
+            room_id: String::new(),
+            nickname: String::new(),
+            title: String::new(),
+            avatar: String::new(),
+            online: 0,
+            resolving: false,
+            resolve_rx: None,
+            pane: None,
+            started: None,
+            cur_frame: None,
+            err: String::new(),
+            fails: 0,
+            given_up: false,
+            muted: true,
+            volume: 1.0,
+            quality: None,
+        }
+    }
+    fn has_room(&self) -> bool {
+        !self.room_id.is_empty()
+    }
+}
+
+/// 常看主播（本地观看统计：次数 + 最近观看时间；持久化到 state_dir/live_recent.json）。
+#[derive(Clone)]
+struct LiveRecent {
+    room_id: String,
+    nickname: String,
+    avatar: String,
+    title: String,
+    online: u64,
+    /// 主播 sec_uid（用于打开选房面板时按用户主页查实时开播状态；老记录为空）
+    sec_uid: String,
+    count: u32,
+    last_ts: u64,
+}
+
+fn live_recent_path(state_dir: &std::path::Path) -> std::path::PathBuf {
+    state_dir.join("live_recent.json")
+}
+
+fn load_live_recent(state_dir: &std::path::Path) -> Vec<LiveRecent> {
+    let Ok(txt) = std::fs::read_to_string(live_recent_path(state_dir)) else { return Vec::new() };
+    let Ok(v) = serde_json::from_str::<Value>(&txt) else { return Vec::new() };
+    let Some(arr) = v.as_array() else { return Vec::new() };
+    let mut out: Vec<LiveRecent> = Vec::new();
+    for it in arr {
+        let room_id = it
+            .get("room_id")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_start_matches("live_")
+            .to_string();
+        if room_id.is_empty() || out.iter().any(|r| r.room_id == room_id) {
+            continue;
+        }
+        out.push(LiveRecent {
+            room_id,
+            nickname: it.get("nickname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            avatar: it.get("avatar").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            title: it.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            online: it.get("online").and_then(|x| x.as_u64()).unwrap_or(0),
+            sec_uid: it.get("sec_uid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            count: it.get("count").and_then(|x| x.as_u64()).unwrap_or(1).clamp(1, u32::MAX as u64) as u32,
+            last_ts: it.get("last_ts").and_then(|x| x.as_u64()).unwrap_or(0),
+        });
+    }
+    out.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_ts.cmp(&a.last_ts)));
+    out.truncate(40);
+    out
+}
+
+/// 选房面板「常看主播」最多展示条数（与候选合并后总行数仍受 ui::LIVE_MULTI_PICK_MAX_ROWS 限制）。
+const LIVE_MULTI_PICK_RECENT_MAX: usize = 4;
+
+struct LiveMulti {
+    /// 2 / 3 / 4
+    layout: u8,
+    /// 聚焦（有声）格下标，恒 < layout
+    focus: usize,
+    panes: Vec<LiveMultiPane>,
+    /// 待串行取流队列（pane 下标）
+    queue: Vec<usize>,
+    last_start: Option<Instant>,
+    picker_open: bool,
+    picker_target: usize,
+    /// 默认视图：关注直播 + 已加载直播条目（不含常看主播）
+    picker_rows: Vec<VideoItem>,
+    /// 默认视图顶部「常看主播」（本地统计，已排除多屏中房间）
+    picker_recent: Vec<VideoItem>,
+    /// 常看主播开播状态检测：room_id → None 检测中 / Some(true) 在播 / Some(false) 未开播（缺省 = 状态未知）
+    recent_live: std::collections::HashMap<String, Option<bool>>,
+    /// 常看主播开播状态检测回包队列（room_id, Ok(Some(直播间条目))=在播 / Ok(None)=未开播 / Err）
+    recent_rx: Option<Receiver<(String, Result<Option<VideoItem>, String>)>>,
+    /// 选房面板搜索：输入文本 / 已提交关键词（非空即处于搜索结果视图）/ 结果 / 状态
+    search_text: String,
+    search_kw: String,
+    search_rows: Vec<VideoItem>,
+    search_loading: bool,
+    search_error: Option<String>,
+    search_rx: Option<Receiver<Result<feed::LiveSearchPage, String>>>,
+    flash: Option<(String, Instant)>,
+    /// 窗口最小化：已释放所有 pane、暂停取流队列；恢复后重新入队
+    minimized: bool,
+    /// 风控停队提示（本轮取流被拒后暂停自动取流，用户点重试恢复）
+    halted: Option<String>,
+    /// 正在展开画质上拉菜单的格
+    quality_menu: Option<usize>,
+    /// 正在展开音量滑条弹层的格
+    volume_menu: Option<usize>,
+    /// 正在拖动音量滑条的格
+    vol_drag: Option<usize>,
+    /// 最大化单格：Some(i) 时只播放/显示第 i 格，其余格释放解码暂停
+    maximized: Option<usize>,
+    /// 进入最大化前的各格静音状态（返回多屏时还原非最大化格）
+    pre_max_mute: [bool; 4],
+}
+
+impl LiveMulti {
+    fn new() -> Self {
+        LiveMulti {
+            layout: 2,
+            focus: 0,
+            panes: (0..4).map(|_| LiveMultiPane::empty()).collect(),
+            queue: Vec::new(),
+            last_start: None,
+            picker_open: false,
+            picker_target: 0,
+            picker_rows: Vec::new(),
+            picker_recent: Vec::new(),
+            recent_live: std::collections::HashMap::new(),
+            recent_rx: None,
+            search_text: String::new(),
+            search_kw: String::new(),
+            search_rows: Vec::new(),
+            search_loading: false,
+            search_error: None,
+            search_rx: None,
+            flash: None,
+            minimized: false,
+            halted: None,
+            quality_menu: None,
+            volume_menu: None,
+            vol_drag: None,
+            maximized: None,
+            pre_max_mute: [true; 4],
+        }
+    }
+
+    /// 面板当前可见行 → 对应直播条目（与 UI 视图的行顺序一致：默认 = 常看 + 候选；搜索 = 搜索结果）。
+    fn picker_view_item(&self, row: usize) -> Option<&VideoItem> {
+        if self.search_kw.is_empty() {
+            if row < self.picker_recent.len() {
+                self.picker_recent.get(row)
+            } else {
+                self.picker_rows.get(row - self.picker_recent.len())
+            }
+        } else {
+            self.search_rows.get(row)
+        }
+    }
+
+    /// 关闭并重置选房面板（含搜索状态）。
+    fn picker_reset(&mut self) {
+        self.picker_open = false;
+        self.picker_rows.clear();
+        self.picker_recent.clear();
+        self.recent_live.clear();
+        self.recent_rx = None;
+        self.search_text.clear();
+        self.search_kw.clear();
+        self.search_rows.clear();
+        self.search_loading = false;
+        self.search_error = None;
+        self.search_rx = None;
+    }
+
+    /// 退出搜索结果视图，回到默认候选列表（保留输入框文本）。
+    fn search_reset_mode(&mut self) {
+        self.search_kw.clear();
+        self.search_rows.clear();
+        self.search_error = None;
+        self.search_loading = false;
+        self.search_rx = None;
+    }
+
+    /// 供 UI 显示的单格阶段：0=空位 1=等待/连接中 2=播放中 3=失败可重试
+    fn pane_phase(&self, i: usize) -> u8 {
+        let Some(p) = self.panes.get(i) else { return 0 };
+        if !p.has_room() {
+            return 0;
+        }
+        if p.given_up {
+            return 3;
+        }
+        if let Some(pane) = p.pane.as_ref() {
+            return match pane.shared.state() {
+                // 连接成功但还没解出第一帧时仍显示「正在连接…」，避免黑屏空窗误导。
+                crate::live_pane::STATE_PLAYING if pane.shared.frames() == 0 => 1,
+                crate::live_pane::STATE_PLAYING => 2,
+                crate::live_pane::STATE_STOPPED => 3,
+                _ => 1,
+            };
+        }
+        1
+    }
+
+    fn flash_msg(&mut self, s: impl Into<String>) {
+        self.flash = Some((s.into(), Instant::now()));
+    }
+
+    fn enqueue(&mut self, i: usize) {
+        if i < 4 && !self.queue.contains(&i) {
+            self.queue.push(i);
+        }
+    }
+
+    /// 停止并释放某格解码器（保留房间元数据与 tiers，便于切回时重新入队）。
+    fn release_pane(&mut self, i: usize, clear_room: bool) {
+        self.queue.retain(|&x| x != i);
+        if let Some(p) = self.panes.get_mut(i) {
+            let pane = p.pane.take();
+            if let Some(mut pane) = pane {
+                // 归还 UI 持有的帧后停止 worker（异步 join，不阻塞 UI 线程）
+                if let Some(fr) = p.cur_frame.take() {
+                    pane.give_back(fr);
+                }
+                pane.stop();
+            } else {
+                p.cur_frame = None;
+            }
+            p.started = None;
+            p.resolving = false;
+            p.resolve_rx = None;
+            if clear_room {
+                *p = LiveMultiPane::empty();
+            }
+        }
+    }
+
+    fn release_all(&mut self) {
+        for i in 0..4 {
+            self.release_pane(i, false);
+        }
+        self.queue.clear();
+    }
+
+    fn active_layout(&self) -> usize {
+        self.layout.clamp(2, 4) as usize
+    }
+
+    /// 该格当前是否参与播放/取流：正常 = 布局内可见格；最大化 = 仅最大化那一格。
+    fn pane_active(&self, i: usize) -> bool {
+        if i >= self.active_layout() {
+            return false;
+        }
+        match self.maximized {
+            Some(m) => m == i,
+            None => true,
+        }
+    }
+
+    /// 某格当前应使用的清晰度档位下标：手选优先（找不到则回退默认）；默认按屏数上限（2 屏蓝光/3 屏超清/4 屏高清）。
+    fn pane_tier_index(&self, i: usize) -> Option<usize> {
+        let p = self.panes.get(i)?;
+        let tiers = p.item.as_ref().map(|v| v.live_tiers.as_slice()).unwrap_or(&[]);
+        if tiers.is_empty() {
+            return None;
+        }
+        if let Some(q) = p.quality.as_deref() {
+            if !q.is_empty() {
+                if let Some(idx) = tiers.iter().position(|t| t.id == q || t.name == q) {
+                    return Some(idx);
+                }
+            }
+        }
+        Some(default_live_tier_index(tiers, self.active_layout()))
+    }
+
+    /// 最大化某格：记下各格静音状态，只保留该格解码（其余格立即释放暂停），该格有声。
+    fn maximize_pane(&mut self, i: usize) -> bool {
+        if !self.pane_active(i) || !self.panes[i].has_room() {
+            return false;
+        }
+        let pm = [self.panes[0].muted, self.panes[1].muted, self.panes[2].muted, self.panes[3].muted];
+        self.pre_max_mute = pm;
+        self.maximized = Some(i);
+        self.focus = i;
+        self.quality_menu = None;
+        self.volume_menu = None;
+        self.vol_drag = None;
+        for k in 0..4 {
+            self.panes[k].muted = k != i;
+            if k != i {
+                self.release_pane(k, false);
+                self.panes[k].err.clear();
+                self.panes[k].given_up = false;
+                self.panes[k].fails = 0;
+            }
+        }
+        true
+    }
+
+    /// 退出最大化返回多屏：最大化格继续播放，其余格清掉旧地址并重新入队（刷新播放）。
+    fn restore_from_max(&mut self) -> bool {
+        let Some(mi) = self.maximized.take() else { return false };
+        let layout = self.active_layout();
+        let pm = self.pre_max_mute;
+        self.halted = None;
+        self.quality_menu = None;
+        self.volume_menu = None;
+        self.vol_drag = None;
+        for k in 0..layout {
+            if k == mi {
+                continue;
+            }
+            self.release_pane(k, false);
+            if !self.panes[k].has_room() {
+                continue;
+            }
+            {
+                let p = &mut self.panes[k];
+                p.item = None;
+                p.given_up = false;
+                p.fails = 0;
+                p.err.clear();
+                p.muted = pm[k];
+            }
+            self.enqueue(k);
+        }
+        if mi < 4 {
+            self.panes[mi].muted = false;
+            if self.panes[mi].has_room() && self.panes[mi].pane.is_none() && !self.panes[mi].resolving {
+                {
+                    let p = &mut self.panes[mi];
+                    p.given_up = false;
+                    p.fails = 0;
+                    p.err.clear();
+                }
+                self.enqueue(mi);
+            }
+        }
+        true
+    }
+}
+
+/// 默认档位：2 屏最高蓝光、3 屏最高超清、4 屏最高高清（找不到指定档位时退到最低档）。
+fn default_live_tier_index(tiers: &[LiveTier], layout: usize) -> usize {
+    if tiers.is_empty() {
+        return 0;
+    }
+    let want: &[&str] = match layout {
+        0..=2 => &["uhd", "hd", "sd", "ld", "md"],
+        3 => &["hd", "sd", "ld", "md"],
+        _ => &["sd", "ld", "md"],
+    };
+    for id in want {
+        if let Some(idx) = tiers.iter().position(|t| t.id.eq_ignore_ascii_case(id)) {
+            return idx;
+        }
+    }
+    tiers.len() - 1
+}
+
+/// 从指定档位起按「本档 + 更低档」收集 URL（首选 + 断流重连备用）。
+fn live_multi_urls_from(tiers: &[LiveTier], start_idx: usize) -> Vec<String> {
+    if tiers.is_empty() {
+        return Vec::new();
+    }
+    let start = start_idx.min(tiers.len() - 1);
+    let mut out: Vec<String> = Vec::new();
+    for t in &tiers[start..] {
+        if !t.url.is_empty() && !out.contains(&t.url) {
+            out.push(t.url.clone());
+        }
+    }
+    out
+}
+
+/// 判断取流/解析错误是否属于风控特征（触发后停队，避免继续请求放大风控）。
+fn live_multi_is_risk_err(e: &str) -> bool {
+    let low = e.to_ascii_lowercase();
+    e.contains("风控") || e.contains("签名被拒") || e.contains("empty 200") || e.contains("x-vc-bdturing") || low.contains("captcha") || low.contains("verify")
+}
+
+/// 多屏页面 UI 视图快照（只借用 live_multi 内字段，便于与 self.ui 的可变借用并存）。
+fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_focus: bool) -> ui::LiveMultiUi<'a> {
+    let Some(lm) = lm else {
+        return ui::LiveMultiUi::default();
+    };
+    let layout = lm.layout.clamp(2, 4) as usize;
+    let maxi = lm.maximized.filter(|&m| m < layout);
+    let mut panes: Vec<ui::LiveMultiPaneUi<'a>> = Vec::with_capacity(4);
+    for i in 0..4 {
+        let p = &lm.panes[i];
+        if !p.has_room() {
+            panes.push(ui::LiveMultiPaneUi::default());
+            continue;
+        }
+        let active = i < layout && maxi.map(|m| m == i).unwrap_or(true);
+        let audible = active && !p.muted && !muted_global;
+        let tiers: &'a [LiveTier] = p.item.as_ref().map(|v| v.live_tiers.as_slice()).unwrap_or(&[]);
+        let qlabel: &'a str = lm
+            .pane_tier_index(i)
+            .and_then(|k| tiers.get(k))
+            .map(|t| {
+                let n = t.name.trim();
+                match n.find(' ') {
+                    Some(pos) => &n[..pos],
+                    None => n,
+                }
+            })
+            .unwrap_or("");
+        panes.push(ui::LiveMultiPaneUi {
+            has_room: true,
+            phase: lm.pane_phase(i),
+            nickname: p.nickname.as_str(),
+            title: p.title.as_str(),
+            online: p.online,
+            error: p.err.as_str(),
+            focused: audible,
+            muted: !audible,
+            quality_on: active && tiers.len() > 1,
+            quality_label: qlabel,
+            volume: p.volume.clamp(0.0, 1.0),
+        });
+    }
+    // 画质上拉菜单项（仅当前展开的格，且该格仍在显示位置）
+    let mut quality_menu_items: Vec<ui::LiveMultiQualityUi<'a>> = Vec::new();
+    if let Some(qi) = lm.quality_menu {
+        if qi < layout && maxi.map(|m| m == qi).unwrap_or(true) {
+            if let Some(p) = lm.panes.get(qi) {
+                if let Some(it) = p.item.as_ref() {
+                    let cur = lm.pane_tier_index(qi);
+                    for (k, t) in it.live_tiers.iter().enumerate() {
+                        quality_menu_items.push(ui::LiveMultiQualityUi { label: t.name.as_str(), current: cur == Some(k) });
+                    }
+                }
+            }
+        }
+    }
+    let quality_menu_pane = if quality_menu_items.len() > 1 { lm.quality_menu } else { None };
+    // 音量弹层：仅当该格仍在显示位置且可交互时有效
+    let volume_menu_pane = lm.volume_menu.filter(|&vi| {
+        vi < layout
+            && maxi.map(|m| m == vi).unwrap_or(true)
+            && lm.panes.get(vi).map(|p| p.has_room() && lm.pane_phase(vi) != 3).unwrap_or(false)
+    });
+    let mut picker_rows: Vec<ui::LiveMultiPickUi<'a>> = Vec::new();
+    if lm.picker_open {
+        let in_use = |v: &VideoItem| lm.panes.iter().any(|p| p.has_room() && p.room_id == live_room_key_of(v));
+        if lm.search_kw.is_empty() {
+            for v in lm.picker_recent.iter() {
+                // 开播状态：缺 key = 老记录/未知（沿用旧行为，可点）；None = 检测中；Some(true/false) = 在播/未开播
+                let st = lm.recent_live.get(&live_room_key_of(v));
+                let (live_now, checking) = match st {
+                    None => (v.is_live, false),
+                    Some(None) => (false, true),
+                    Some(Some(true)) => (true, false),
+                    Some(Some(false)) => (false, false),
+                };
+                picker_rows.push(ui::LiveMultiPickUi {
+                    nickname: v.author.as_str(),
+                    title: v.desc.as_str(),
+                    online: v.live_online,
+                    avatar: v.author_avatar.as_str(),
+                    live_now,
+                    checking,
+                    in_use: in_use(v),
+                    section: 0,
+                });
+            }
+            for v in lm.picker_rows.iter() {
+                picker_rows.push(ui::LiveMultiPickUi {
+                    nickname: v.author.as_str(),
+                    title: v.desc.as_str(),
+                    online: v.live_online,
+                    avatar: v.author_avatar.as_str(),
+                    live_now: v.is_live,
+                    checking: false,
+                    in_use: in_use(v),
+                    section: 1,
+                });
+            }
+        } else {
+            for v in lm.search_rows.iter() {
+                picker_rows.push(ui::LiveMultiPickUi {
+                    nickname: v.author.as_str(),
+                    title: v.desc.as_str(),
+                    online: v.live_online,
+                    avatar: v.author_avatar.as_str(),
+                    live_now: v.is_live,
+                    checking: false,
+                    in_use: in_use(v),
+                    section: 2,
+                });
+            }
+        }
+        picker_rows.truncate(ui::LIVE_MULTI_PICK_MAX_ROWS);
+    }
+    let flash_str: Option<&'a str> = lm
+        .flash
+        .as_ref()
+        .filter(|(_, t)| t.elapsed() < Duration::from_millis(3200))
+        .map(|(s, _)| s.as_str());
+    ui::LiveMultiUi {
+        open: true,
+        layout: lm.layout,
+        focus: lm.focus,
+        panes,
+        picker_open: lm.picker_open,
+        picker_target: lm.picker_target,
+        picker_rows,
+        picker_search_text: lm.search_text.as_str(),
+        picker_search_focus: search_focus && lm.picker_open,
+        picker_search_mode: !lm.search_kw.is_empty(),
+        picker_loading: lm.search_loading,
+        picker_error: lm.search_error.as_deref(),
+        flash: flash_str,
+        maximized: maxi,
+        quality_menu_pane,
+        quality_menu_items,
+        volume_menu_pane,
+    }
+}
+
 /// 直播间房间号：优先 live_room_id；旧数据缺失时从 live_<room_id> 形式的 aweme_id 兜底。
 fn live_room_key_of(item: &VideoItem) -> String {
     let id = item.live_room_id.trim().trim_start_matches("live_");
@@ -5360,6 +5993,8 @@ struct Shell {
     startup_cache_ids: HashSet<String>,
     current: Option<usize>,
     fetching: bool,
+    /// 最近一页是否仍有下一页（精选页自动补页据此停止；切源时重置为 true）。
+    feed_has_more: bool,
     feed_pages_ok: u32,
     feed_errors: u32,
     duplicates_skipped: u32,
@@ -5550,7 +6185,7 @@ struct Shell {
     hud: ui::PerfHudUi,
     /// 拖动性能监测小窗时的抓取偏移（鼠标 - 小窗左上角），松手后清空
     perf_hud_drag: Option<(f32, f32)>,
-    /// v1.0.89：字体大小档位（0=小 1=大 2=更大），独立调节
+    /// v1.0.89：字体大小档位（0=小 1=标准 2=更大），独立调节
     font_ui_level: u8,
     font_comment_level: u8,
     font_nav_level: u8,
@@ -5914,6 +6549,8 @@ struct Shell {
     follow_live_scroll_target: f32,
     follow_live_latched: bool,
     base_ui_scale: f32,
+    /// 最近一次打印 `[display] responsive` 时的物理客户区尺寸，避免窗口尺寸变化但缩放不变时漏日志。
+    last_resp_phys: (u32, u32),
     last_ime_seq: u64,
     ime_comp: String,
     ime_cursor: u32,
@@ -6261,6 +6898,12 @@ struct Shell {
     follow_page: FollowPageState,
     live_room: Option<LiveRoomState>,
     live_return: Option<LiveReturnCtx>,
+    /// 测试版：直播间多屏同看（2/3/4 屏）。Some 时窗口由多屏页面独占。
+    live_multi: Option<LiveMulti>,
+    /// 退出多屏回单屏时复用原 live_return（不要用当前空状态覆盖来路快照）。
+    live_reenter_keep_return: bool,
+    /// 常看主播本地统计（按观看次数 + 最近时间排序；state_dir/live_recent.json）。
+    live_recent: Vec<LiveRecent>,
     last_ui_has_video: Option<bool>,
     /// 上一帧是否在画 Rustreel 启动页（用于启动页 ↔ 主界面切换时强制重建静态层缓存）。
     last_splash: Option<bool>,
@@ -8011,11 +8654,12 @@ fn note_video_presented(&mut self, now: Instant) {
     unsafe fn drain_feed_messages(&mut self) {
         loop {
             match self.msg_rx.try_recv() {
-                Ok(FeedMsg::Page { videos, refresh_index, ads_skipped, skip_fields, source_key }) => {
+                Ok(FeedMsg::Page { videos, refresh_index, ads_skipped, skip_fields, has_more, source_key }) => {
                     if source_key != self.feed_source.key() {
                         self.log_feed(&format!("stale page ignored source_key_len={}", source_key.len()));
                         continue;
                     }
+                    self.feed_has_more = has_more;
                     self.fetching = false;
                     let first_net_page = self.feed_pages_ok == 0;
                     if self.reset_on_next_page {
@@ -8567,6 +9211,40 @@ fn request_feed_more(&mut self, force: bool) {
         let near_bottom = m.scroll_h <= 0.0 || (m.scroll_h - self.browse_scroll).max(0.0) < 280.0;
         if near_bottom {
             self.request_search_page(false);
+        }
+    }
+
+    /// 精选页混合信息流是否该自动续拉下一页：可视区未铺满（max_s=0）或已接近底部。
+    fn picks_autofill_needed(cw: f32, ch: f32, n: usize, scroll_target: f32) -> bool {
+        if n == 0 {
+            return false;
+        }
+        let max_s = ui::picks_scroll_max(cw, ch, n);
+        max_s <= 0.0 || (max_s - scroll_target).max(0.0) < 280.0
+    }
+
+    /// 精选页混合信息流未铺满可视区或接近底部时自动续拉下一页。
+    /// 大窗/4K 下首屏 12 条可能撑不满一屏，picks_scroll_max()=0 时滚轮没有滚动空间，
+    /// 不能只靠滚轮分支续拉；与 auto_fill_search_grid 一样由主循环 tick 驱动。
+    fn auto_fill_picks_grid(&mut self) {
+        if self.browse_page_visible() != ui::BROWSE_PICKS {
+            return;
+        }
+        if self.videos.is_empty() || self.fetching || self.feed_error.is_some() {
+            return;
+        }
+        // 服务端已明确没有下一页，或连续两页都去重后 0 条新增时停止，避免空转重试。
+        if !self.feed_has_more || self.empty_feed_pages >= 2 {
+            return;
+        }
+        if let Some(t) = self.fetch_cooldown {
+            if Instant::now() < t {
+                return;
+            }
+        }
+        let (cw, ch) = self.logical_size();
+        if Self::picks_autofill_needed(cw, ch, self.videos.len(), self.browse_scroll_target) {
+            self.request_feed_more(false);
         }
     }
 
@@ -12503,6 +13181,7 @@ fn request_feed_more(&mut self, force: bool) {
             ui::InputFieldId::MineSearch => self.mine.open.then_some(f),
             ui::InputFieldId::FollowSearch => self.follow_page.open.then_some(f),
             ui::InputFieldId::LiveInput => self.live_room.is_some().then_some(f),
+            ui::InputFieldId::LiveMultiSearch => self.live_multi.as_ref().map(|l| l.picker_open).unwrap_or(false).then_some(f),
             ui::InputFieldId::Search | ui::InputFieldId::Comment | ui::InputFieldId::Danmaku => Some(f),
         }
     }
@@ -12583,6 +13262,7 @@ fn request_feed_more(&mut self, force: bool) {
             ui::InputFieldId::ImSearch => &self.im_search,
             ui::InputFieldId::ImInput => &self.im_input,
             ui::InputFieldId::LiveInput => self.live_room.as_ref().map(|l| l.input.as_str()).unwrap_or(""),
+            ui::InputFieldId::LiveMultiSearch => self.live_multi.as_ref().map(|l| l.search_text.as_str()).unwrap_or(""),
         }
     }
 
@@ -12600,6 +13280,7 @@ fn request_feed_more(&mut self, force: bool) {
             ui::InputFieldId::MineSearch => 40,
             ui::InputFieldId::FollowSearch => 40,
             ui::InputFieldId::LiveInput => 60,
+            ui::InputFieldId::LiveMultiSearch => 40,
         }
     }
 
@@ -12619,6 +13300,7 @@ fn request_feed_more(&mut self, force: bool) {
             ui::InputFieldId::ImSearch => Some(f(edit, &mut self.im_search, 40)),
             ui::InputFieldId::ImInput => Some(f(edit, &mut self.im_input, 500)),
             ui::InputFieldId::LiveInput => self.live_room.as_mut().map(|lr| f(edit, &mut lr.input, 60)),
+            ui::InputFieldId::LiveMultiSearch => self.live_multi.as_mut().map(|lm| f(edit, &mut lm.search_text, 40)),
         }
     }
 
@@ -12643,6 +13325,16 @@ fn request_feed_more(&mut self, force: bool) {
                 ui::InputFieldId::ImSearch => {
                     self.panel_scroll = 0.0;
                     self.panel_scroll_target = 0.0;
+                }
+                ui::InputFieldId::LiveMultiSearch => {
+                    // 输入内容被删空时自动退出搜索结果，回到常看/推荐默认列表。
+                    let now_empty = self.live_multi.as_ref().map(|l| l.search_text.trim().is_empty()).unwrap_or(true);
+                    let in_mode = self.live_multi.as_ref().map(|l| !l.search_kw.is_empty()).unwrap_or(false);
+                    if now_empty && in_mode {
+                        if let Some(lm) = self.live_multi.as_mut() {
+                            lm.search_reset_mode();
+                        }
+                    }
                 }
                 _ => {}
             }
@@ -15447,6 +16139,7 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     fn hit_here(&self, cw: f32, ch: f32, x: f32, y: f32) -> ui::UiHit {
+        let live_multi_now = live_multi_ui_view(self.live_multi.as_ref(), self.muted, self.focused(ui::InputFieldId::LiveMultiSearch));
         let speed = fmt_speed(self.play_speed);
         let qdisp = smart_button_label(self.quality_pref.as_deref());
         let bp = self.browse_page_visible();
@@ -15590,6 +16283,7 @@ fn request_feed_more(&mut self, force: bool) {
             live_feat_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().0.len().min(4) } else { 0 },
             live_grid_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { 0 },
             live_follows_len: if bp == ui::BROWSE_LIVE { self.follow_live.len().min(ui::LIVE_MAX_FOLLOWS) } else { 0 },
+            live_multi: &live_multi_now,
         };
         ui::hit_test(cw, ch, &ctx, x, y)
     }
@@ -15937,6 +16631,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
         self.empty_feed_pages = 0;
+        self.feed_has_more = true;
         self.fetching = false;
         self.feed_error = None;
         self.fetch_cooldown = None;
@@ -20376,7 +21071,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// D19：进入直播间全宽沉浸页。来源：关注页「正在直播」/「我的关注」中在播用户。
     unsafe fn enter_live_room(&mut self, live_idx: usize, room_id: String, nickname: String, avatar: String, fallback_item: Option<VideoItem>) {
         // 首次进入直播间（非直播间内上下切换）时记录来路：退出后回到原界面。
-        if self.live_room.is_none() {
+        // 从多屏页退回单屏时保留先前已记录的来路快照，不用当前状态覆盖。
+        let keep_return = std::mem::take(&mut self.live_reenter_keep_return);
+        if self.live_room.is_none() && !keep_return {
             // 直播广场属于浏览网格：退出只清空画面回到广场，不恢复悬停预览的 current。
             let from_plaza = self.browse_page_visible() == ui::BROWSE_LIVE;
             self.live_return = Some(LiveReturnCtx {
@@ -20405,6 +21102,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let room_id = room_id.trim().trim_start_matches("live_").to_string();
         let item = fallback_item.or_else(|| self.follow_live_items.get(live_idx).cloned());
         let room_id_for_state = if room_id.is_empty() { item.as_ref().map(|v| v.live_room_id.clone()).unwrap_or_default() } else { room_id };
+        // 常看主播本地统计：每次进入直播间累计一次观看。
+        let rec_avatar = if !avatar.is_empty() { avatar.clone() } else { item.as_ref().map(|v| v.author_avatar.clone()).unwrap_or_default() };
+        let rec_title = item.as_ref().map(|v| v.desc.clone()).unwrap_or_default();
+        let rec_online = item.as_ref().map(|v| v.live_online).unwrap_or(0);
+        let rec_sec = item.as_ref().map(|v| v.author_sec_uid.clone()).unwrap_or_default();
+        self.record_live_recent(&room_id_for_state, &nickname, &rec_avatar, &rec_title, rec_online, &rec_sec);
         let st = LiveRoomState::new(live_idx, room_id_for_state.clone(), nickname, avatar);
         self.live_room = Some(st);
         self.clear_pref_ready();
@@ -20588,7 +21291,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         // 回到来路界面：清理直播间临时追加到主队列/网格的槽位，并按快照恢复原播放状态。
         // 直播广场只回到网格（current 保持 None）；主推荐/朋友流、关注页、搜索/精选网格恢复原位。
-        let ret = self.live_return.take();
+        // to_multi：进入多屏页面，仅停掉单屏播放器，保留 live_return 以便最终退出多屏时仍回到原始来路。
+        let ret = if reason == "to_multi" { None } else { self.live_return.take() };
         if let Some(ctx) = ret {
             for aid in &ctx.appended_aweme_ids {
                 if let Some(pos) = self.videos.iter().position(|v| &v.aweme_id == aid) {
@@ -20623,6 +21327,1229 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
         crate::logln!("[live] leave reason={}", reason);
         self.log_ctl(&format!("\"ev\":\"live_leave\",\"reason\":\"{}\"", reason));
+    }
+
+    // 测试版：直播间多屏同看（2/3/4 屏）——生命周期 / 取流队列 / 渲染驱动
+    /// 多屏「选房」候选：关注直播 + 已加载到内存的直播条目（去重、排除已在多屏中的房间）。
+    fn live_multi_candidates_for(&self, lm: &LiveMulti) -> Vec<VideoItem> {
+        let mut out: Vec<VideoItem> = Vec::new();
+        let mut seen: std::collections::HashSet<String> = lm
+            .panes
+            .iter()
+            .filter(|p| p.has_room())
+            .map(|p| p.room_id.clone())
+            .collect();
+        let mut push = |v: &VideoItem, out: &mut Vec<VideoItem>, seen: &mut std::collections::HashSet<String>| {
+            if !(v.is_live || !v.live_room_id.is_empty()) {
+                return;
+            }
+            let rid = live_room_key_of(v);
+            if rid.is_empty() || !seen.insert(rid) {
+                return;
+            }
+            out.push(v.clone());
+        };
+        for v in &self.follow_live_items {
+            push(v, &mut out, &mut seen);
+        }
+        for v in &self.videos {
+            push(v, &mut out, &mut seen);
+        }
+        for v in &self.search_live_videos {
+            push(v, &mut out, &mut seen);
+        }
+        if out.len() > ui::LIVE_MULTI_PICK_MAX_ROWS {
+            out.truncate(ui::LIVE_MULTI_PICK_MAX_ROWS);
+        }
+        out
+    }
+
+    /// 从单屏直播间点击「多屏」进入多屏页面：接管当前房间到第 1 格，第 2 格自动填一个不同候选（若有）。
+    unsafe fn enter_live_multi(&mut self) {
+        if self.live_multi.is_some() {
+            return;
+        }
+        let Some(lr) = self.live_room.as_ref() else { return };
+        let cur_item = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .filter(|v| v.is_live && !live_room_key_of(v).is_empty())
+            .cloned()
+            .or_else(|| self.follow_live_items.get(lr.idx).filter(|v| v.is_live).cloned());
+        let room_id = lr.room_id.clone();
+        let nickname = lr.nickname.clone();
+        let avatar = lr.avatar.clone();
+        let cur_title = cur_item.as_ref().map(|v| v.desc.clone()).unwrap_or_default();
+        let cur_online = lr.online.max(cur_item.as_ref().map(|v| v.live_online).unwrap_or(0));
+        // 先离开单屏直播间（停弹幕/主解码/音频，保留 live_return 来路快照）
+        self.leave_live_room("to_multi");
+        let mut lm = LiveMulti::new();
+        {
+            let p = &mut lm.panes[0];
+            p.item = cur_item;
+            p.room_id = room_id.clone();
+            p.nickname = nickname.clone();
+            p.title = cur_title;
+            p.avatar = avatar;
+            p.online = cur_online;
+        }
+        // 第二格自动填一个不同候选直播间；没有候选时保留空位（点卡片添加）
+        if let Some(second) = self.live_multi_candidates_for(&lm).into_iter().next() {
+            let rid = live_room_key_of(&second);
+            let p = &mut lm.panes[1];
+            p.nickname = second.author.clone();
+            p.title = second.desc.clone();
+            p.avatar = second.author_avatar.clone();
+            p.online = second.live_online;
+            p.room_id = rid;
+            p.item = Some(second);
+        }
+        // 新进入时各格独立音量默认取当前播放器音量（避免比单屏突然变响/变轻）
+        let init_vol = if self.volume > 0.001 { self.volume.clamp(0.0, 1.0) } else { 1.0 };
+        // 每格静音独立：默认仅第 1 格有声
+        lm.panes[0].muted = false;
+        for p in lm.panes.iter_mut() {
+            p.volume = init_vol;
+        }
+        for i in 0..lm.layout as usize {
+            if lm.panes[i].has_room() {
+                lm.enqueue(i);
+            }
+        }
+        crate::logln!(
+            "[live_multi] enter pane0={} pane1={}",
+            room_id,
+            lm.panes[1].room_id
+        );
+        self.live_multi = Some(lm);
+        self.ui_dirty = true;
+    }
+
+    /// 退出多屏页面；`to_single=true` 时把聚焦格恢复为单屏直播间（保留最初来路快照）。
+    unsafe fn exit_live_multi(&mut self, to_single: bool) {
+        if self.focused(ui::InputFieldId::LiveMultiSearch) {
+            self.blur(ui::InputFieldId::LiveMultiSearch);
+        }
+        let Some(mut lm) = self.live_multi.take() else { return };
+        let layout = lm.layout.clamp(2, 4) as usize;
+        let fi = lm.focus.min(layout.saturating_sub(1));
+        let target: Option<(String, String, String, VideoItem)> = if to_single && lm.panes.get(fi).map(|p| p.has_room()).unwrap_or(false) {
+            let p = &lm.panes[fi];
+            let item = p
+                .item
+                .clone()
+                .or_else(|| self.follow_live_items.iter().find(|v| live_room_key_of(v) == p.room_id).cloned())
+                .unwrap_or_else(|| Shell::live_multi_fallback_item(&p.room_id, &p.nickname, &p.avatar, &p.title));
+            Some((p.room_id.clone(), p.nickname.clone(), p.avatar.clone(), item))
+        } else {
+            None
+        };
+        lm.release_all();
+        drop(lm);
+        crate::logln!("[live_multi] exit to_single={}", to_single);
+        if let Some((room_id, nickname, avatar, item)) = target {
+            let idx = self
+                .follow_live_items
+                .iter()
+                .position(|v| live_room_key_of(v) == room_id)
+                .unwrap_or(usize::MAX);
+            self.live_reenter_keep_return = true;
+            self.enter_live_room(idx, room_id, nickname, avatar, Some(item));
+        }
+        // 多屏期间没有单屏会话：清掉可能残留的旧帧展示
+        self.held = None;
+        self.ui_dirty = true;
+    }
+
+    /// 切布局（2/3/4 屏）：收缩时释放被隐藏格的解码器（保留房间元数据），扩展时把有房的格重新入队。
+    /// 若正处于单格最大化则先退出最大化（其余格恢复刷新）；仍可见且采用默认档位的格会按新屏数上限重新取流。
+    unsafe fn live_multi_set_layout(&mut self, n: u8) {
+        let n = n.clamp(2, 4);
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        let was_max = lm.maximized.is_some();
+        if was_max {
+            lm.restore_from_max();
+        }
+        if lm.layout == n {
+            if was_max {
+                lm.flash_msg(format!("已返回 {} 屏，其他画面重新加载中…", n));
+                crate::logln!("[live_multi] restore by layout={}", n);
+                self.ui_dirty = true;
+            }
+            return;
+        }
+        lm.layout = n;
+        lm.quality_menu = None;
+        lm.volume_menu = None;
+        lm.vol_drag = None;
+        if lm.focus >= n as usize {
+            lm.focus = 0;
+        }
+        for i in n as usize..4 {
+            lm.release_pane(i, false);
+            lm.panes[i].item = None; // 重新显示时重新解析地址，避免过期 URL
+            lm.panes[i].given_up = false;
+            lm.panes[i].fails = 0;
+            lm.panes[i].err.clear();
+        }
+        for i in 0..n as usize {
+            if !lm.panes[i].has_room() {
+                continue;
+            }
+            lm.panes[i].given_up = false;
+            lm.panes[i].fails = 0;
+            let has_pane = lm.panes[i].pane.is_some();
+            let resolving = lm.panes[i].resolving;
+            let pinned_quality = lm.panes[i].quality.is_some();
+            if has_pane {
+                if pinned_quality {
+                    continue; // 手选画质的格保留当前解码器不动
+                }
+                // 未手选画质的格跟随新屏数的默认码率上限：重启该格解码
+                lm.release_pane(i, false);
+                lm.enqueue(i);
+            } else if !resolving {
+                lm.enqueue(i);
+            }
+        }
+        if !lm.panes[lm.focus].has_room() {
+            if let Some(f) = (0..n as usize).find(|&i| lm.panes[i].has_room()) {
+                lm.focus = f;
+                lm.panes[f].muted = false;
+            }
+        }
+        lm.flash_msg(format!("已切换为 {} 屏", n));
+        crate::logln!("[live_multi] layout={} focus={}", n, lm.focus);
+        self.ui_dirty = true;
+    }
+
+    /// 点击某格画面 → 设为聚焦（唯一有声）格，其余格静音。
+    unsafe fn live_multi_focus(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if !lm.pane_active(i) || !lm.panes[i].has_room() {
+            return;
+        }
+        let layout = lm.active_layout();
+        let changed = lm.focus != i || lm.panes[i].muted || (0..layout).any(|k| k != i && !lm.panes[k].muted);
+        lm.focus = i;
+        for k in 0..4 {
+            lm.panes[k].muted = k != i;
+        }
+        if changed {
+            lm.flash_msg(format!("第 {} 格已设为有声", i + 1));
+            crate::logln!("[live_multi] focus={}", i);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 点击左上角「静音/有声」角标 → 独立切换该格静音（不影响其它格，可多格同时有声）。
+    unsafe fn live_multi_toggle_mute(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if !lm.pane_active(i) || !lm.panes[i].has_room() || lm.pane_phase(i) == 3 {
+            return;
+        }
+        let now_muted = !lm.panes[i].muted;
+        lm.panes[i].muted = now_muted;
+        if !now_muted {
+            // 音量为 0 时取消静音：恢复到 80%，避免“有声”却听不到
+            if lm.panes[i].volume <= 0.001 {
+                lm.panes[i].volume = 0.8;
+            }
+            lm.focus = i;
+        }
+        if lm.maximized == Some(i) {
+            crate::logln!("[live_multi] mute pane={} muted={} (max)", i, now_muted);
+        }
+        lm.flash_msg(if now_muted {
+            format!("第 {} 格已静音", i + 1)
+        } else {
+            format!("第 {} 格已开启声音", i + 1)
+        });
+        crate::logln!("[live_multi] mute pane={} muted={}", i, now_muted);
+        self.ui_dirty = true;
+    }
+
+    /// 点击右上角放大按钮：未最大化 → 放大该格并暂停其它格；已最大化 → 返回多屏并刷新其它格。
+    unsafe fn live_multi_toggle_maximize(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if lm.maximized == Some(i) {
+            if lm.restore_from_max() {
+                let n = lm.active_layout();
+                lm.flash_msg(format!("已返回 {} 屏，其他画面重新加载中…", n));
+                crate::logln!("[live_multi] restore from maximize pane={}", i);
+            }
+        } else if lm.maximize_pane(i) {
+            lm.flash_msg(format!("第 {} 格已放大，其他画面已暂停", i + 1));
+            crate::logln!("[live_multi] maximize pane={} layout={}", i, lm.layout);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 当前多屏某格在逻辑坐标下的卡片矩形（最大化时返回铺满矩形；不可见返回 None）。
+    fn live_multi_pane_rect_at(&self, cw: f32, ch: f32, i: usize) -> Option<(f32, f32, f32, f32)> {
+        let lm = self.live_multi.as_ref()?;
+        let layout = lm.layout.clamp(2, 4) as usize;
+        if i >= layout {
+            return None;
+        }
+        if let Some(m) = lm.maximized.filter(|&m| m < layout) {
+            return if m == i { Some(ui::live_multi_pane_maximized_rect(cw, ch)) } else { None };
+        }
+        Some(ui::live_multi_pane_rect(cw, ch, layout, i))
+    }
+
+    /// 点击某格右下角画质按钮：展开/收起该格的上拉画质菜单。
+    unsafe fn live_multi_toggle_quality_menu(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if !lm.pane_active(i) || !lm.panes[i].has_room() {
+            return;
+        }
+        let n = lm.panes[i].item.as_ref().map(|v| v.live_tiers.len()).unwrap_or(0);
+        if n <= 1 {
+            return;
+        }
+        let open = lm.quality_menu != Some(i);
+        lm.quality_menu = if open { Some(i) } else { None };
+        if open {
+            lm.volume_menu = None;
+            lm.vol_drag = None;
+        }
+        crate::logln!("[live_multi] quality menu pane={} open={}", i, lm.quality_menu.is_some());
+        self.ui_dirty = true;
+    }
+
+    /// 点击某格左上角音量胶囊：展开/收起该格的音量滑条弹层。
+    unsafe fn live_multi_toggle_volume_menu(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if !lm.pane_active(i) || !lm.panes[i].has_room() || lm.pane_phase(i) == 3 {
+            return;
+        }
+        let open = lm.volume_menu != Some(i);
+        lm.volume_menu = if open { Some(i) } else { None };
+        lm.vol_drag = None;
+        if open {
+            lm.quality_menu = None;
+        }
+        crate::logln!("[live_multi] volume menu pane={} open={}", i, open);
+        self.ui_dirty = true;
+    }
+
+    /// 设置某格独立音量（0.0..=1.0）：立即写入该格音频 worker（不重启解码，其它格不受影响）。
+    /// 拖到 0 视为该格静音；调高自动取消该格静音（可多格同时有声）。
+    unsafe fn live_multi_set_pane_volume(&mut self, i: usize, v: f32, force_log: bool) {
+        let global_muted = self.muted;
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if i >= 4 || !lm.pane_active(i) || !lm.panes[i].has_room() {
+            return;
+        }
+        let v = v.clamp(0.0, 1.0);
+        let old = lm.panes[i].volume.clamp(0.0, 1.0);
+        {
+            let p = &mut lm.panes[i];
+            p.volume = v;
+            p.muted = v <= 0.001;
+        }
+        if v > 0.001 {
+            lm.focus = i;
+        }
+        let on = !lm.panes[i].muted && !global_muted;
+        let pvol = if global_muted { 0.0 } else { v };
+        if let Some(pane) = lm.panes[i].pane.as_ref() {
+            pane.set_audio(on, pvol);
+        }
+        let pct_old = (old * 100.0).round() as i32;
+        let pct_new = (v * 100.0).round() as i32;
+        if force_log || pct_old / 5 != pct_new / 5 {
+            crate::logln!("[live_multi] volume pane={} value={:.2}", i, v);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 在音量弹层竖条上按下：开始拖动该格音量并立即按落点设值。
+    unsafe fn live_multi_vol_drag_begin(&mut self, i: usize, my: f32) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if !lm.pane_active(i) || !lm.panes[i].has_room() || lm.pane_phase(i) == 3 {
+            return;
+        }
+        lm.volume_menu = Some(i);
+        lm.vol_drag = Some(i);
+        let _ = SetCapture(self.hwnd);
+        let (cw, ch) = self.logical_size();
+        if let Some(pr) = self.live_multi_pane_rect_at(cw, ch, i) {
+            let v = ui::live_multi_volume_from_y(pr, my);
+            self.live_multi_set_pane_volume(i, v, true);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 画质上拉菜单选中某项：记录该格手选档位并重启该格解码（其它格不受影响）。
+    unsafe fn live_multi_set_quality(&mut self, pi: usize, k: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        lm.quality_menu = None;
+        lm.volume_menu = None;
+        lm.vol_drag = None;
+        if !lm.pane_active(pi) || !lm.panes[pi].has_room() {
+            self.ui_dirty = true;
+            return;
+        }
+        let picked = lm.panes[pi].item.as_ref().and_then(|v| v.live_tiers.get(k)).map(|t| (t.id.clone(), t.name.clone()));
+        let Some((tid, tname)) = picked else {
+            self.ui_dirty = true;
+            return;
+        };
+        if lm.pane_tier_index(pi) == Some(k) {
+            self.ui_dirty = true;
+            return;
+        }
+        lm.panes[pi].quality = Some(tid.clone());
+        lm.halted = None;
+        lm.release_pane(pi, false);
+        {
+            let p = &mut lm.panes[pi];
+            p.given_up = false;
+            p.fails = 0;
+            p.err.clear();
+        }
+        lm.enqueue(pi);
+        lm.flash_msg(format!("第 {} 格画质：{}", pi + 1, tname));
+        crate::logln!("[live_multi] quality pane={} tier={} name={}", pi, tid, tname);
+        self.ui_dirty = true;
+    }
+
+    /// 关闭某格：释放解码并清空房间（回到空位）。
+    unsafe fn live_multi_close_pane(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if !lm.pane_active(i) {
+            return;
+        }
+        let layout = lm.active_layout();
+        let was_max = lm.maximized == Some(i);
+        lm.quality_menu = None;
+        lm.volume_menu = None;
+        if lm.vol_drag == Some(i) {
+            lm.vol_drag = None;
+            let _ = ReleaseCapture();
+        }
+        if was_max {
+            // 关闭最大化格：退出最大化，其余格恢复多屏并重新取流
+            lm.maximized = None;
+            lm.halted = None;
+            let pm = lm.pre_max_mute;
+            for k in 0..layout {
+                if k == i {
+                    continue;
+                }
+                lm.release_pane(k, false);
+                if !lm.panes[k].has_room() {
+                    continue;
+                }
+                {
+                    let p = &mut lm.panes[k];
+                    p.item = None;
+                    p.given_up = false;
+                    p.fails = 0;
+                    p.err.clear();
+                    p.muted = pm[k];
+                }
+                lm.enqueue(k);
+            }
+        }
+        lm.release_pane(i, true);
+        if lm.focus == i || !lm.panes[lm.focus].has_room() {
+            if let Some(f) = (0..layout).find(|&k| k != i && lm.panes[k].has_room()) {
+                lm.focus = f;
+                if was_max {
+                    lm.panes[f].muted = false;
+                }
+            } else {
+                lm.focus = 0;
+            }
+        }
+        lm.flash_msg(format!("已移除第 {} 格", i + 1));
+        self.ui_dirty = true;
+    }
+
+    /// 失败格「点击重试」：解除停队/失败计数，清掉旧房间地址重新解析取流。
+    unsafe fn live_multi_retry_pane(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        if i >= 4 || !lm.pane_active(i) || !lm.panes[i].has_room() {
+            return;
+        }
+        lm.halted = None;
+        lm.quality_menu = None;
+        lm.volume_menu = None;
+        lm.vol_drag = None;
+        lm.release_pane(i, false);
+        {
+            let p = &mut lm.panes[i];
+            p.item = None;
+            p.given_up = false;
+            p.fails = 0;
+            p.err.clear();
+        }
+        // 其它因风控被停队的激活格一并恢复入队
+        for k in 0..lm.active_layout() {
+            if !lm.pane_active(k) {
+                continue;
+            }
+            if lm.panes[k].has_room() && lm.panes[k].pane.is_none() && lm.panes[k].given_up {
+                lm.panes[k].given_up = false;
+                lm.panes[k].fails = 0;
+                lm.panes[k].err.clear();
+                lm.panes[k].item = None;
+                lm.enqueue(k);
+            }
+        }
+        lm.enqueue(i);
+        lm.flash_msg("正在重新取流…");
+        self.ui_dirty = true;
+    }
+
+    /// 选房面板：常看主播候选（本地观看统计，按次数/最近排序，排除已在多屏中的房间；无流地址时由 poll 重新解析）。
+    fn live_multi_recent_for(&self, lm: &LiveMulti) -> Vec<VideoItem> {
+        let mut out: Vec<VideoItem> = Vec::new();
+        for r in &self.live_recent {
+            if lm.panes.iter().any(|p| p.has_room() && p.room_id == r.room_id) {
+                continue;
+            }
+            let title = if r.title.is_empty() {
+                format!("{} 正在直播", if r.nickname.is_empty() { "主播" } else { r.nickname.as_str() })
+            } else {
+                r.title.clone()
+            };
+            let mut it = Shell::live_multi_fallback_item(&r.room_id, &r.nickname, &r.avatar, &title);
+            it.is_live = true;
+            it.live_online = r.online;
+            out.push(it);
+            if out.len() >= LIVE_MULTI_PICK_RECENT_MAX {
+                break;
+            }
+        }
+        out
+    }
+
+    /// 记录一次直播间观看，用于「常看主播」本地统计（次数累加 + 最近时间）。
+    fn record_live_recent(&mut self, room_id: &str, nickname: &str, avatar: &str, title: &str, online: u64, sec_uid: &str) {
+        let rid = room_id.trim().trim_start_matches("live_").to_string();
+        if rid.is_empty() {
+            return;
+        }
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(it) = self.live_recent.iter_mut().find(|r| r.room_id == rid) {
+            it.count = it.count.saturating_add(1);
+            it.last_ts = now_s;
+            if !nickname.is_empty() {
+                it.nickname = nickname.to_string();
+            }
+            if !avatar.is_empty() {
+                it.avatar = avatar.to_string();
+            }
+            if !title.is_empty() {
+                it.title = title.to_string();
+            }
+            if online > 0 {
+                it.online = online;
+            }
+            if !sec_uid.is_empty() {
+                it.sec_uid = sec_uid.to_string();
+            }
+        } else {
+            self.live_recent.push(LiveRecent {
+                room_id: rid.clone(),
+                nickname: nickname.to_string(),
+                avatar: avatar.to_string(),
+                title: title.to_string(),
+                online,
+                sec_uid: sec_uid.to_string(),
+                count: 1,
+                last_ts: now_s,
+            });
+        }
+        self.live_recent.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_ts.cmp(&a.last_ts)));
+        self.live_recent.truncate(40);
+        self.save_live_recent();
+        crate::logln!("[live_recent] record room={} total={}", rid, self.live_recent.len());
+    }
+
+    fn save_live_recent(&self) {
+        let arr: Vec<Value> = self
+            .live_recent
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "room_id": r.room_id,
+                    "nickname": r.nickname,
+                    "avatar": r.avatar,
+                    "title": r.title,
+                    "online": r.online,
+                    "sec_uid": r.sec_uid,
+                    "count": r.count,
+                    "last_ts": r.last_ts,
+                })
+            })
+            .collect();
+        let path = live_recent_path(&self.opts.state_dir);
+        if let Err(e) = std::fs::write(&path, serde_json::to_string(&arr).unwrap_or_default()) {
+            crate::logln!("[live_recent] save fail: {}", e);
+        }
+    }
+
+    /// 打开「添加/更换直播间」候选面板（常看主播 + 关注/推荐；面板内可搜索直播间）。
+    unsafe fn live_multi_open_picker(&mut self, target: usize) {
+        let (rows, recent) = {
+            let Some(lm) = self.live_multi.as_ref() else { return };
+            (self.live_multi_candidates_for(lm), self.live_multi_recent_for(lm))
+        };
+        let recent_ids: std::collections::HashSet<String> = recent.iter().map(live_room_key_of).collect();
+        let rows: Vec<VideoItem> = rows.into_iter().filter(|v| !recent_ids.contains(&live_room_key_of(v))).collect();
+        // 常看主播开播状态检测：按 sec_uid 查用户主页实时 room_id（最多 4 个，串行，不阻塞 UI）
+        let mut tasks: Vec<(String, String)> = Vec::new(); // (room_id, sec_uid)
+        let mut recent_live: std::collections::HashMap<String, Option<bool>> = std::collections::HashMap::new();
+        for v in &recent {
+            let rid = live_room_key_of(v);
+            if rid.is_empty() {
+                continue;
+            }
+            let sec = self
+                .live_recent
+                .iter()
+                .find(|r| r.room_id == rid)
+                .map(|r| r.sec_uid.clone())
+                .unwrap_or_default();
+            if sec.is_empty() {
+                continue; // 老记录没有 sec_uid：不检测，按未知处理（仍可点选，进格后再解析）
+            }
+            recent_live.insert(rid.clone(), None);
+            tasks.push((rid, sec));
+        }
+        let rx = if tasks.is_empty() {
+            None
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let cmd_tx = self.cmt_tx.clone();
+            let spawned = std::thread::Builder::new().name("live-recent-status".into()).spawn(move || {
+                for (rid, sec) in tasks {
+                    let (rtx, rrx) = mpsc::channel();
+                    let res = if cmd_tx.send(FeedCmd::FetchUserLiveStatus { sec_uid: sec, reply: rtx }).is_ok() {
+                        match rrx.recv_timeout(Duration::from_secs(25)) {
+                            Ok(r) => r.map(|opt| opt.and_then(|val| VideoItem::from_value(&val))),
+                            Err(_) => Err("查询开播状态超时".into()),
+                        }
+                    } else {
+                        Err("通道不可用".into())
+                    };
+                    if tx.send((rid, res)).is_err() {
+                        break;
+                    }
+                }
+            });
+            if spawned.is_ok() { Some(rx) } else { None }
+        };
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_rows = rows;
+            lm.picker_recent = recent;
+            lm.recent_live = recent_live;
+            lm.recent_rx = rx;
+            lm.picker_target = target.min(3);
+            lm.picker_open = true;
+            lm.search_text.clear();
+            lm.search_reset_mode();
+            crate::logln!(
+                "[live_multi] picker open target={} recent={} rows={} status_checks={}",
+                lm.picker_target,
+                lm.picker_recent.len(),
+                lm.picker_rows.len(),
+                lm.recent_live.len()
+            );
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 关闭选房面板（失焦搜索框 + 清空面板/搜索状态）。
+    unsafe fn live_multi_close_picker(&mut self) {
+        self.blur(ui::InputFieldId::LiveMultiSearch);
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_reset();
+        }
+        self.ui_dirty = true;
+        crate::logln!("[live_multi] picker close");
+    }
+
+    /// 退出搜索结果视图，回到默认候选列表（保留搜索框文本）。
+    unsafe fn live_multi_exit_search(&mut self) {
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.search_reset_mode();
+        }
+        self.ui_dirty = true;
+        crate::logln!("[live_multi] search exit mode");
+    }
+
+    /// 清空搜索框并回到默认候选列表。
+    unsafe fn live_multi_clear_search(&mut self) {
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.search_text.clear();
+            lm.search_reset_mode();
+        }
+        if self.focused(ui::InputFieldId::LiveMultiSearch) {
+            self.edit.reset(0);
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 选房面板：提交直播搜索（Enter / 点「搜索」），结果由 poll_live_multi 收取。
+    unsafe fn live_multi_submit_search(&mut self) {
+        let kw = match self.live_multi.as_ref() {
+            Some(lm) if lm.picker_open => lm.search_text.trim().to_string(),
+            _ => return,
+        };
+        if kw.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let sent = self
+            .cmt_tx
+            .send(FeedCmd::FetchLiveSearch {
+                keyword: kw.clone(),
+                offset: 0,
+                search_id: String::new(),
+                include_offline: true,
+                reply: tx,
+            })
+            .is_ok();
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.search_kw = kw.clone();
+            lm.search_rows.clear();
+            lm.search_error = if sent { None } else { Some("搜索通道不可用，请稍后重试".into()) };
+            lm.search_loading = sent;
+            lm.search_rx = if sent { Some(rx) } else { None };
+        }
+        crate::logln!("[live_multi] search req kw={} sent={}", kw, sent);
+        self.ui_dirty = true;
+    }
+
+    /// 候选面板选中一行 → 绑定到目标格（未开播条目不绑定，给出提示）。
+    unsafe fn live_multi_pick_row(&mut self, row: usize) {
+        let (target, item) = {
+            let Some(lm) = self.live_multi.as_ref() else { return };
+            let Some(it) = lm.picker_view_item(row).cloned() else { return };
+            (lm.picker_target.min(3), it)
+        };
+        if !item.is_live {
+            if let Some(lm) = self.live_multi.as_mut() {
+                lm.flash_msg("该主播暂未开播，不能加入多屏");
+            }
+            crate::logln!("[live_multi] pick blocked offline nick={}", item.author);
+            self.ui_dirty = true;
+            return;
+        }
+        self.live_multi_close_picker();
+        self.live_multi_assign_room(target, item);
+    }
+
+    /// 把某房间绑定到指定格（替换原内容）；若该格在当前布局可见则入队取流。
+    unsafe fn live_multi_assign_room(&mut self, i: usize, item: VideoItem) {
+        let room_id = live_room_key_of(&item);
+        if room_id.is_empty() {
+            return;
+        }
+        let rec = (item.author.clone(), item.author_avatar.clone(), item.desc.clone(), item.live_online, item.author_sec_uid.clone());
+        let init_vol = if self.volume > 0.001 { self.volume.clamp(0.0, 1.0) } else { 1.0 };
+        {
+            let Some(lm) = self.live_multi.as_mut() else { return };
+            lm.release_pane(i, true);
+            {
+                let p = &mut lm.panes[i];
+                p.item = Some(item);
+                p.room_id = room_id.clone();
+                p.nickname = rec.0.clone();
+                p.title = rec.2.clone();
+                p.avatar = rec.1.clone();
+                p.online = rec.3;
+                p.volume = init_vol;
+            }
+            let layout = lm.active_layout();
+            if i < layout {
+                if !lm.panes[lm.focus].has_room() && lm.pane_phase(lm.focus) != 2 {
+                    lm.focus = i;
+                }
+                if lm.focus == i && lm.maximized.is_none() {
+                    // 新加入的格成为主格：设为唯一有声，其余格静音
+                    for k in 0..4 {
+                        lm.panes[k].muted = k != i;
+                    }
+                }
+                lm.enqueue(i);
+            }
+            lm.flash_msg(format!("第 {} 格：{}", i + 1, rec.0));
+            self.ui_dirty = true;
+        }
+        crate::logln!("[live_multi] assign pane={} room={}", i, room_id);
+        self.record_live_recent(&room_id, &rec.0, &rec.1, &rec.2, rec.3, &rec.4);
+    }
+
+    /// 多屏主轮询（每轮主循环调用，非阻塞）：收解析回包、检查解码器状态、串行出队取流、同步聚焦音频。
+    unsafe fn poll_live_multi(&mut self) {
+        let Some(lm) = self.live_multi.as_ref() else { return };
+        if lm.minimized {
+            return;
+        }
+        let now = Instant::now();
+        let f = self.f;
+        let master_hw = self.master_hw;
+        let cmd_tx = self.cmd_tx.clone();
+        let muted = self.muted;
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        let layout = lm.layout.clamp(2, 4) as usize;
+
+        // 0) 选房面板：收直播搜索回包（最多 LIVE_MULTI_PICK_MAX_ROWS 行，按房间号去重）
+        let mut sdone: Option<Result<feed::LiveSearchPage, String>> = None;
+        if let Some(rx) = lm.search_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(r) => sdone = Some(r),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => sdone = Some(Err("直播搜索通道中断".into())),
+            }
+        }
+        if let Some(res) = sdone {
+            lm.search_rx = None;
+            lm.search_loading = false;
+            match res {
+                Ok(page) => {
+                    let mut rows: Vec<VideoItem> = Vec::new();
+                    for v in &page.items {
+                        let _ = v;
+                        if let Some(it) = VideoItem::from_value(v) {
+                            let key = live_room_key_of(&it);
+                            if key.is_empty() || rows.iter().any(|x| live_room_key_of(x) == key) {
+                                continue;
+                            }
+                            rows.push(it);
+                            if rows.len() >= ui::LIVE_MULTI_PICK_MAX_ROWS {
+                                break;
+                            }
+                        }
+                    }
+                    crate::logln!(
+                        "[live_multi] search resp kw={} items={} rows={}",
+                        lm.search_kw,
+                        page.items.len(),
+                        rows.len()
+                    );
+                    lm.search_rows = rows;
+                    lm.search_error = if lm.search_rows.is_empty() {
+                        Some("没有找到相关直播间，换个关键词试试".into())
+                    } else {
+                        None
+                    };
+                }
+                Err(e) => {
+                    crate::logln!("[live_multi] search err kw={} err={}", lm.search_kw, e);
+                    lm.search_rows.clear();
+                    lm.search_error = Some(e);
+                }
+            }
+        }
+
+        // 0b) 选房面板：常看主播开播状态回包（room_id, 在播条目/未开播/失败）
+        let mut rdone: Vec<(String, Result<Option<VideoItem>, String>)> = Vec::new();
+        if let Some(rx) = lm.recent_rx.as_ref() {
+            loop {
+                match rx.try_recv() {
+                    Ok(x) => rdone.push(x),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => break,
+                }
+            }
+        }
+        for (rid, res) in rdone {
+            match res {
+                Ok(Some(item)) => {
+                    lm.recent_live.insert(rid.clone(), Some(true));
+                    if let Some(v) = lm.picker_recent.iter_mut().find(|v| live_room_key_of(v) == rid) {
+                        let avatar = if item.author_avatar.is_empty() { v.author_avatar.clone() } else { item.author_avatar.clone() };
+                        let nick = if item.author.is_empty() { v.author.clone() } else { item.author.clone() };
+                        v.is_live = true;
+                        v.live_online = item.live_online;
+                        v.live_room_id = item.live_room_id.clone();
+                        v.default_play_url = item.default_play_url.clone();
+                        v.live_tiers = item.live_tiers.clone();
+                        if !avatar.is_empty() {
+                            v.author_avatar = avatar;
+                        }
+                        if !nick.is_empty() {
+                            v.author = nick;
+                        }
+                        if !item.desc.is_empty() {
+                            v.desc = item.desc.clone();
+                        }
+                        if !item.author_sec_uid.is_empty() {
+                            v.author_sec_uid = item.author_sec_uid.clone();
+                        }
+                    }
+                    crate::logln!("[live_multi] recent status room={} live=true", rid);
+                }
+                Ok(None) => {
+                    lm.recent_live.insert(rid.clone(), Some(false));
+                    if let Some(v) = lm.picker_recent.iter_mut().find(|v| live_room_key_of(v) == rid) {
+                        v.is_live = false;
+                        v.live_online = 0;
+                    }
+                    crate::logln!("[live_multi] recent status room={} live=false", rid);
+                }
+                Err(e) => {
+                    lm.recent_live.remove(&rid);
+                    crate::logln!("[live_multi] recent status room={} err={} (keep unknown)", rid, e);
+                }
+            }
+        }
+
+        // 1) 收 FetchLiveRoom 回包
+        for pi in 0..4 {
+            let mut got: Option<Result<Value, String>> = None;
+            if let Some(p) = lm.panes.get_mut(pi) {
+                if let Some(rx) = p.resolve_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(r) => got = Some(r),
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => got = Some(Err("后台线程已停止".into())),
+                    }
+                }
+            }
+            let Some(res) = got else { continue };
+            lm.panes[pi].resolve_rx = None;
+            lm.panes[pi].resolving = false;
+            let res = match res {
+                Ok(val) => match VideoItem::from_value(&val) {
+                    Some(it) => Ok(it),
+                    None => Err("房间数据解析失败".to_string()),
+                },
+                Err(e) => Err(e),
+            };
+            match res {
+                Ok(item) => {
+                    let ok = !item.live_tiers.is_empty() || !item.default_play_url.is_empty();
+                    {
+                        let p = &mut lm.panes[pi];
+                        if p.nickname.is_empty() {
+                            p.nickname = item.author.clone();
+                        }
+                        if p.title.is_empty() {
+                            p.title = item.desc.clone();
+                        }
+                        if p.avatar.is_empty() {
+                            p.avatar = item.author_avatar.clone();
+                        }
+                        if item.live_online > 0 {
+                            p.online = item.live_online;
+                        }
+                        p.item = Some(item);
+                    }
+                    if ok {
+                        lm.panes[pi].err.clear();
+                        if lm.pane_active(pi) {
+                            lm.panes[pi].given_up = false;
+                            lm.enqueue(pi);
+                        }
+                    } else {
+                        Self::live_multi_pane_fail(lm, pi, "直播间暂无可用 H.264 流".into(), layout);
+                    }
+                }
+                Err(e) => {
+                    Self::live_multi_pane_fail(lm, pi, e, layout);
+                }
+            }
+        }
+
+        // 2) 检查解码器状态（意外停止 / 启动超时）
+        for pi in 0..4 {
+            let mut fail_err: Option<String> = None;
+            if let Some(p) = lm.panes.get(pi) {
+                if let Some(pane) = p.pane.as_ref() {
+                    let st = pane.shared.state();
+                    if st == crate::live_pane::STATE_STOPPED {
+                        let e = pane.shared.error();
+                        fail_err = Some(if e.is_empty() { "连接已结束".into() } else { e });
+                    } else if pane.shared.frames() == 0 {
+                        if let Some(t0) = p.started {
+                            if t0.elapsed() >= LIVE_MULTI_START_TIMEOUT {
+                                let e = pane.shared.error();
+                                fail_err = Some(if e.is_empty() { "连接超时".into() } else { e });
+                            }
+                        }
+                    }
+                } else if lm.pane_active(pi) && p.has_room() && !p.resolving && p.resolve_rx.is_none() && !p.given_up && lm.halted.is_none() && !lm.queue.contains(&pi) {
+                    // 缺失入队兜底（如代码分支漏入队）
+                    lm.enqueue(pi);
+                }
+            }
+            if let Some(e) = fail_err {
+                lm.release_pane(pi, false);
+                Self::live_multi_pane_fail(lm, pi, e, layout);
+            }
+        }
+
+        // 3) 每格音频同步（各自独立静音开关与独立音量；最大化时仅放大格有声；原子写，worker ~150ms 内生效）
+        for pi in 0..4 {
+            let on = lm.pane_active(pi) && !lm.panes[pi].muted && !muted;
+            let pvol = if muted { 0.0 } else { lm.panes[pi].volume.clamp(0.0, 1.0) };
+            if let Some(pane) = lm.panes[pi].pane.as_ref() {
+                pane.set_audio(on, pvol);
+            }
+        }
+
+        // 4) 串行出队：解析地址 / 启动轻量解码（间隔 ≥ LIVE_MULTI_START_GAP）
+        if !lm.queue.is_empty() && lm.halted.is_none() {
+            let due = lm.last_start.map(|t| now.duration_since(t) >= LIVE_MULTI_START_GAP).unwrap_or(true);
+            if due {
+                let pi = lm.queue.remove(0);
+                let can = pi < 4 && lm.pane_active(pi) && lm.panes[pi].has_room() && !lm.panes[pi].given_up && lm.panes[pi].pane.is_none() && !lm.panes[pi].resolving;
+                if can {
+                    let need_resolve = lm.panes[pi]
+                        .item
+                        .as_ref()
+                        .map(|v| v.live_tiers.len() < 2 && v.default_play_url.is_empty())
+                        .unwrap_or(true);
+                    if need_resolve {
+                        let room_id = lm.panes[pi].room_id.clone();
+                        let (tx, rx) = mpsc::channel();
+                        if cmd_tx.send(FeedCmd::FetchLiveRoom { room_id, reply: tx }).is_ok() {
+                            lm.panes[pi].resolve_rx = Some(rx);
+                            lm.panes[pi].resolving = true;
+                            lm.last_start = Some(now);
+                        } else {
+                            lm.panes[pi].given_up = true;
+                            lm.panes[pi].err = "后台线程已停止".into();
+                        }
+                    } else {
+                        let tiers = lm.panes[pi].item.as_ref().map(|v| v.live_tiers.clone()).unwrap_or_default();
+                        let urls = match lm.pane_tier_index(pi) {
+                            Some(k) => live_multi_urls_from(&tiers, k),
+                            None => Vec::new(),
+                        };
+                        if urls.is_empty() {
+                            lm.last_start = Some(now);
+                            lm.panes[pi].item = None;
+                            Self::live_multi_pane_fail(lm, pi, "无可用直播流地址".into(), layout);
+                        } else {
+                            let audible = !lm.panes[pi].muted && !muted;
+                            let pvol = if muted { 0.0 } else { lm.panes[pi].volume.clamp(0.0, 1.0) };
+                            match crate::live_pane::LivePane::start(f, urls, master_hw, audible, pvol) {
+                                Ok(p) => {
+                                    let pn = &mut lm.panes[pi];
+                                    pn.pane = Some(p);
+                                    pn.started = Some(now);
+                                    pn.err.clear();
+                                    lm.last_start = Some(now);
+                                    crate::logln!("[live_multi] start pane={} layout={}", pi, layout);
+                                }
+                                Err(e) => {
+                                    lm.last_start = Some(now);
+                                    Self::live_multi_pane_fail(lm, pi, e, layout);
+                                }
+                            }
+                        }
+                    }
+                } else if pi < 4 && lm.panes[pi].has_room() && !lm.panes[pi].given_up && lm.panes[pi].pane.is_none() && !lm.panes[pi].resolving && lm.pane_active(pi) {
+                    // 刚被 layout 隐藏又恢复等竞态：重新入队
+                    lm.enqueue(pi);
+                }
+            }
+        }
+
+        // 5) flash 过期清理（超过 3.2s 置 None，避免 UI 每帧重建）
+        if let Some((_, t)) = lm.flash.as_ref() {
+            if t.elapsed() >= Duration::from_millis(3200) {
+                lm.flash = None;
+            }
+        }
+    }
+
+    /// 多屏渲染一帧：取各格最新帧 → D3D 底层画 4:3 卡片画面 → D2D 叠加层（顶栏/角标/候选面板）→ Present。
+    unsafe fn tick_live_multi(&mut self) {
+        if self.live_multi.is_none() {
+            return;
+        }
+        if let Some(lm) = self.live_multi.as_mut() {
+            static FIRST_LOG: [std::sync::atomic::AtomicBool; 4] = [
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+            ];
+            for (pi, p) in lm.panes.iter_mut().enumerate() {
+                let Some(pane) = p.pane.as_ref() else { continue };
+                if let Some(fr) = pane.take_frame() {
+                    if !FIRST_LOG[pi.min(3)].swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        crate::logln!(
+                            "[live_multi] first frame pane={} {}x{} slice={} tex={}x{}",
+                            pi, fr.fw, fr.fh, fr.slice, fr.tex_w, fr.tex_h
+                        );
+                    }
+                    if let Some(old) = p.cur_frame.replace(fr) {
+                        pane.give_back(old);
+                    }
+                }
+            }
+        }
+        let (cw, ch) = self.logical_size();
+        let s = ui::ui_scale();
+        let mut draw_err: Option<String> = None;
+        if let Some(rr) = self.rend.as_mut() {
+            rr.clear_black();
+            if let Some(lm) = self.live_multi.as_ref() {
+                let layout = lm.layout.clamp(2, 4) as usize;
+                let maxi = lm.maximized.filter(|&m| m < layout);
+                for i in 0..layout {
+                    if let Some(mi) = maxi {
+                        if i != mi {
+                            continue;
+                        }
+                    }
+                    let Some(p) = lm.panes.get(i) else { continue };
+                    let Some(fr) = p.cur_frame.as_ref() else { continue };
+                    let (x, y, w, h) = if maxi.is_some() {
+                        ui::live_multi_pane_maximized_rect(cw, ch)
+                    } else {
+                        ui::live_multi_pane_rect(cw, ch, layout, i)
+                    };
+                    let (params, _, _) = crate::session::color_params(fr.cs, fr.cr, fr.fh as i32);
+                    if let Err(e) = rr.draw_pane_video(
+                        fr.data0,
+                        fr.slice,
+                        fr.fw as i32,
+                        fr.fh as i32,
+                        fr.tex_w as i32,
+                        fr.tex_h as i32,
+                        &params,
+                        x * s,
+                        y * s,
+                        w * s,
+                        h * s,
+                        0, // contain：直播画面完整显示（等比缩放 + 居中留黑边），不裁切遮挡
+                    ) {
+                        if draw_err.is_none() {
+                            draw_err = Some(e);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(e) = draw_err {
+            self.errs += 1;
+            if self.errs < 10 {
+                crate::logln!("[live_multi] draw pane: {}", e);
+            }
+        }
+        self.ui_dirty = true;
+        self.draw_ui_overlay();
+        if let Some(rr) = self.rend.as_mut() {
+            let _ = rr.present();
+        }
+    }
+
+    /// 最小化：释放所有多屏解码器并暂停队列（恢复后重新解析入队）。
+    fn live_multi_on_minimized(&mut self) {
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.minimized = true;
+            lm.release_all();
+            lm.flash = None;
+        }
+    }
+
+    /// 最小化恢复：各格重新解析地址并按串行队列重新取流。
+    fn live_multi_on_restored(&mut self) {
+        let mut any = false;
+        if let Some(lm) = self.live_multi.as_mut() {
+            if lm.minimized {
+                lm.minimized = false;
+                lm.quality_menu = None;
+                lm.volume_menu = None;
+                lm.vol_drag = None;
+                let layout = lm.layout.clamp(2, 4) as usize;
+                for i in 0..layout {
+                    if !lm.pane_active(i) {
+                        continue; // 最大化时只恢复放大格，其余格保持暂停
+                    }
+                    if lm.panes[i].has_room() {
+                        lm.panes[i].given_up = false;
+                        lm.panes[i].fails = 0;
+                        lm.panes[i].item = None;
+                        lm.panes[i].err.clear();
+                        lm.enqueue(i);
+                        any = true;
+                    }
+                }
+            }
+        }
+        if any {
+            self.ui_dirty = true;
+        }
+    }
+
+    /// 失败处理：风控类错误立即停队并把未开播格标为可重试；普通失败累计到上限后停止自动重试。
+    fn live_multi_pane_fail(lm: &mut LiveMulti, pi: usize, err: String, layout: usize) {
+        let risk = live_multi_is_risk_err(&err);
+        if risk {
+            lm.halted = Some(err.clone());
+            lm.queue.clear();
+            for k in 0..4 {
+                let p = &mut lm.panes[k];
+                if p.has_room() && p.pane.is_none() {
+                    p.given_up = true;
+                    p.resolving = false;
+                    p.resolve_rx = None;
+                    if p.err.is_empty() {
+                        p.err = "已暂停取流（风控保护）".into();
+                    }
+                }
+            }
+            if let Some(p) = lm.panes.get_mut(pi) {
+                p.err = "已暂停取流（风控保护）".into();
+                p.given_up = true;
+            }
+            lm.flash_msg("触发风控校验，已暂停取流；稍后点击重试恢复");
+            crate::logln!("[live_multi] halt by risk err={}", err);
+            return;
+        }
+        let mut give_up = false;
+        if let Some(p) = lm.panes.get_mut(pi) {
+            p.err = err.clone();
+            p.fails = p.fails.saturating_add(1);
+            p.started = None;
+            if p.fails >= 2 {
+                // 下一次重新解析地址（URL 可能已过期/被拒）
+                p.item = None;
+            }
+            if p.fails >= LIVE_MULTI_MAX_FAILS {
+                p.given_up = true;
+                give_up = true;
+            }
+        }
+        crate::logln!("[live_multi] pane_fail pane={} err={}", pi, err);
+        if !give_up && pi < layout {
+            lm.enqueue(pi);
+        }
+    }
+
+    /// 退出多屏回单屏时的兜底直播条目（仅缺完整 item 时使用；enter_live_room 会再拉一次房间详情）。
+    fn live_multi_fallback_item(room_id: &str, nickname: &str, avatar: &str, title: &str) -> VideoItem {
+        let desc = if title.is_empty() {
+            format!("{} 正在直播", if nickname.is_empty() { "主播" } else { nickname })
+        } else {
+            title.to_string()
+        };
+        VideoItem::from_value(&serde_json::json!({
+            "aweme_id": format!("live_{}", room_id),
+            "desc": desc,
+            "author": nickname,
+            "author_avatar": avatar,
+            "live_room": true,
+            "live_room_id": room_id,
+        }))
+        .unwrap_or_else(|| VideoItem::from_value(&serde_json::json!({"aweme_id": format!("live_{}", room_id)})).expect("video item"))
     }
 
     /// D19：上下切换直播间（循环跳过无房间项）。
@@ -21985,6 +23912,7 @@ unsafe fn submit_search(&mut self) {
             keyword: kw.clone(),
             offset,
             search_id: sid,
+            include_offline: false,
             reply: tx,
         }).is_ok() {
             self.search_live_rx = Some(rx);
@@ -23004,6 +24932,20 @@ unsafe fn submit_search(&mut self) {
                 }
                 // 输入态由上面的总闸吞掉全部 WM_KEYDOWN（字符由 WM_CHAR 分支插入），杜绝 w/s/h/y/↑↓ 穿透切房间/全屏/折叠面板。
             }
+            ui::InputFieldId::LiveMultiSearch => match k {
+                render::VK_ESCAPE => {
+                    let in_mode = self.live_multi.as_ref().map(|l| !l.search_kw.is_empty()).unwrap_or(false);
+                    if in_mode {
+                        // 第一次 Esc：退出搜索结果，回到常看/推荐默认列表（保留输入文本与焦点）
+                        self.live_multi_exit_search();
+                    } else {
+                        // 已在默认列表：关闭选房面板
+                        self.live_multi_close_picker();
+                    }
+                }
+                0x0D => self.live_multi_submit_search(),
+                _ => {}
+            },
         }
     }
     unsafe fn handle_input(&mut self) {
@@ -23097,6 +25039,62 @@ unsafe fn submit_search(&mut self) {
             // 既不落入下方视频/直播间快捷键，也不依赖每个输入框自己记得清焦点。
             if let Some(field) = self.active_focus() {
                 self.handle_focus_key(field, k, ctrl && !ev.alt, shift, ev.repeat_count);
+                continue;
+            }
+            // 测试版：多屏直播间键盘（Esc 关候选面板 → 再按退出回单屏；1-4 数字键/Tab 切聚焦格）
+            if self.live_multi.is_some() {
+                if hotkey_swallowed_by_modifiers(k, ctrl, ev.alt) {
+                    continue;
+                }
+                match k {
+                    render::VK_ESCAPE => {
+                        let qmenu = self.live_multi.as_ref().map(|l| l.quality_menu.is_some()).unwrap_or(false);
+                        let vmenu = self.live_multi.as_ref().map(|l| l.volume_menu.is_some() || l.vol_drag.is_some()).unwrap_or(false);
+                        let picker = self.live_multi.as_ref().map(|l| l.picker_open).unwrap_or(false);
+                        let maxed = self.live_multi.as_ref().and_then(|l| l.maximized);
+                        if vmenu {
+                            if let Some(lm) = self.live_multi.as_mut() {
+                                if lm.vol_drag.take().is_some() {
+                                    let _ = ReleaseCapture();
+                                }
+                                lm.volume_menu = None;
+                            }
+                            self.ui_dirty = true;
+                        } else if qmenu {
+                            if let Some(lm) = self.live_multi.as_mut() {
+                                lm.quality_menu = None;
+                            }
+                            self.ui_dirty = true;
+                        } else if picker {
+                            self.live_multi_close_picker();
+                        } else if let Some(mi) = maxed {
+                            // 最大化中按 Esc：先还原回多屏（其余格刷新）
+                            self.live_multi_toggle_maximize(mi);
+                        } else {
+                            self.exit_live_multi(true);
+                        }
+                    }
+                    0x31..=0x34 => {
+                        let maxed = self.live_multi.as_ref().map(|l| l.maximized.is_some()).unwrap_or(false);
+                        if !maxed {
+                            self.live_multi_focus((k - 0x31) as usize);
+                        }
+                    }
+                    0x09 => {
+                        let next = self
+                            .live_multi
+                            .as_ref()
+                            .filter(|lm| lm.maximized.is_none())
+                            .and_then(|lm| {
+                                let layout = lm.layout.clamp(2, 4) as usize;
+                                (0..layout).map(|d| (lm.focus + d + 1) % layout).find(|&i| lm.panes[i].has_room())
+                            });
+                        if let Some(i) = next {
+                            self.live_multi_focus(i);
+                        }
+                    }
+                    _ => {}
+                }
                 continue;
             }
             // D19：直播间键盘（Esc 关分享/退出全屏/退出；F11/H 全屏；Y 同网页全屏按钮折叠侧栏；↑↓/W S 切换直播间）
@@ -23432,10 +25430,13 @@ unsafe fn submit_search(&mut self) {
                     if self.settings_open && !self.stage_full() {
                         if self.upd_notes_open {
                             // 更新内容面板打开时：滚轮滚动面板正文，不滚动底层设置页
-                            let total = ui::settings_update_notes_text_h(
-                                &crate::updater::plain_notes(&self.upd_notes_body),
-                                508.0,
-                            );
+                            let s = self.settings_ui_now();
+                            let total = ui::with_font_scale(s.font_ui, || {
+                                ui::settings_update_notes_text_h(
+                                    &crate::updater::plain_notes(&self.upd_notes_body),
+                                    508.0,
+                                )
+                            });
                             let max_s = (total - 404.0).max(0.0);
                             self.upd_notes_scroll_target =
                                 (self.upd_notes_scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 48.0).clamp(0.0, max_s);
@@ -23445,7 +25446,7 @@ unsafe fn submit_search(&mut self) {
                         if self.settings_confirm.is_none() && self.settings_dropdown == 0 {
                             let max_s = {
                                 let s = self.settings_ui_now();
-                                ui::settings_layout(cw, ch, &s).max_scroll
+                                ui::with_font_scale(s.font_ui, || ui::settings_layout(cw, ch, &s).max_scroll)
                             };
                             self.settings_scroll_target =
                                 (self.settings_scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 56.0).clamp(0.0, max_s);
@@ -24444,6 +26445,7 @@ unsafe fn submit_search(&mut self) {
                                     | (ui::InputFieldId::Danmaku, ui::UiHit::DanmakuInput)
                                     | (ui::InputFieldId::ImSearch, ui::UiHit::ImSearch)
                                     | (ui::InputFieldId::ImInput, ui::UiHit::ImInput)
+                                    | (ui::InputFieldId::LiveMultiSearch, ui::UiHit::LiveMultiSearch)
                             );
                             if plain_hit {
                                 let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -24908,6 +26910,82 @@ unsafe fn submit_search(&mut self) {
                             self.toast_msg("会员功能暂未接入");
                             self.log_ctl("\"ev\":\"live_member\"");
                         }
+                        // ── 测试版：直播间多屏同看（2/3/4 屏）──
+                        ui::UiHit::LiveMultiEnter => {
+                            self.enter_live_multi();
+                        }
+                        ui::UiHit::LiveMultiExit => {
+                            self.exit_live_multi(true);
+                        }
+                        ui::UiHit::LiveMultiLayout(n) => {
+                            self.live_multi_set_layout(n as u8);
+                        }
+                        ui::UiHit::LiveMultiPane(i) => {
+                            self.live_multi_focus(i);
+                        }
+                        ui::UiHit::LiveMultiPaneClose(i) => {
+                            self.live_multi_close_pane(i);
+                        }
+                        ui::UiHit::LiveMultiPaneMax(i) => {
+                            self.live_multi_toggle_maximize(i);
+                        }
+                        ui::UiHit::LiveMultiPaneMute(i) => {
+                            self.live_multi_toggle_mute(i);
+                        }
+                        ui::UiHit::LiveMultiPaneVolume(i) => {
+                            self.live_multi_toggle_volume_menu(i);
+                        }
+                        ui::UiHit::LiveMultiVolumeSlider(i) => {
+                            self.live_multi_vol_drag_begin(i, fy);
+                        }
+                        ui::UiHit::LiveMultiVolumeDismiss => {
+                            if let Some(lm) = self.live_multi.as_mut() {
+                                lm.volume_menu = None;
+                                lm.vol_drag = None;
+                            }
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::LiveMultiPaneQuality(i) => {
+                            self.live_multi_toggle_quality_menu(i);
+                        }
+                        ui::UiHit::LiveMultiQualityPick(k) => {
+                            if let Some(pi) = self.live_multi.as_ref().and_then(|lm| lm.quality_menu) {
+                                self.live_multi_set_quality(pi, k);
+                            }
+                        }
+                        ui::UiHit::LiveMultiQualityDismiss => {
+                            if let Some(lm) = self.live_multi.as_mut() {
+                                lm.quality_menu = None;
+                            }
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::LiveMultiPaneRetry(i) => {
+                            self.live_multi_retry_pane(i);
+                        }
+                        ui::UiHit::LiveMultiPaneAdd(i) => {
+                            self.live_multi_open_picker(i);
+                        }
+                        ui::UiHit::LiveMultiPick(i) => {
+                            self.live_multi_pick_row(i);
+                        }
+                        ui::UiHit::LiveMultiPickClose => {
+                            self.live_multi_close_picker();
+                        }
+                        ui::UiHit::LiveMultiSearch => {
+                            if !self.focused(ui::InputFieldId::LiveMultiSearch) {
+                                self.set_focus(ui::InputFieldId::LiveMultiSearch);
+                            }
+                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                            self.input_click_begin(ui::InputFieldId::LiveMultiSearch, fx, fy, shift_held);
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::LiveMultiSearchClear => {
+                            self.live_multi_clear_search();
+                        }
+                        ui::UiHit::LiveMultiSearchSubmit => {
+                            self.live_multi_submit_search();
+                        }
+                        ui::UiHit::LiveMultiSwallow => {}
                         ui::UiHit::LivePanelToggle => {
                             self.clear_live_selection();
                             if let Some(l) = self.live_room.as_mut() {
@@ -25764,6 +27842,15 @@ unsafe fn submit_search(&mut self) {
                     let now = Instant::now();
                     self.mouse = Some((x as f32, y as f32));
                     self.last_activity = now;
+                    // 多屏音量竖条拖动：实时按鼠标 y 换算该格音量（仅影响该格，不重启解码）
+                    if let Some(pi) = self.live_multi.as_ref().and_then(|l| l.vol_drag) {
+                        if let Some(pr) = self.live_multi_pane_rect_at(cw, ch, pi) {
+                            let v = ui::live_multi_volume_from_y(pr, y as f32);
+                            self.live_multi_set_pane_volume(pi, v, false);
+                        }
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 统一输入编辑：左键拖选进行中时按 DirectWrite 实测字形位置更新选区终点
                     // （支持拖出输入框左右两侧：小于 0 归 0，超过末尾归末尾）。
                     if self.edit.dragging {
@@ -26049,6 +28136,15 @@ unsafe fn submit_search(&mut self) {
                         self.volume_changes += 1;
                         self.save_prefs();
                         self.log_ctl(&format!("\"ev\":\"volume\",\"value\":{:.2}", self.volume));
+                        self.ui_dirty = true;
+                    }
+                    if let Some(pi) = self.live_multi.as_ref().and_then(|l| l.vol_drag) {
+                        if let Some(lm) = self.live_multi.as_mut() {
+                            lm.vol_drag = None;
+                        }
+                        let _ = ReleaseCapture();
+                        let v = self.live_multi.as_ref().map(|l| l.panes[pi].volume).unwrap_or(0.0);
+                        crate::logln!("[live_multi] volume pane={} value={:.2}", pi, v);
                         self.ui_dirty = true;
                     }
                 }
@@ -27568,6 +29664,8 @@ unsafe fn submit_search(&mut self) {
             .map(|p| p.aweme_count)
             .unwrap_or(0)
             .max(self.mine.items.len() as u64 * (self.mine.tab == 0) as u64);
+        // 测试版：多屏直播间页面视图快照（只借用 self.live_multi，与 self.ui 可变借用互不冲突）
+        let live_multi_ui = live_multi_ui_view(self.live_multi.as_ref(), self.muted, self.focused(ui::InputFieldId::LiveMultiSearch));
         let model = UiModel {
             title: &title,
             author: &author,
@@ -27897,6 +29995,7 @@ unsafe fn submit_search(&mut self) {
             image_post,
             follow_page: follow_page_ui,
             live_room: live_room_ui,
+            live_multi: live_multi_ui,
             im: ui::ImUi {
                 view: self.im_view,
                 tab: self.im_tab,
@@ -28237,6 +30336,7 @@ unsafe fn submit_search(&mut self) {
             font_nav: self.font_nav_level.min(2),
             font_danmaku: self.font_danmaku_level.min(2),
             font_detail: self.font_detail_level.min(2),
+            font_level_ver: crate::prefs::FONT_LEVEL_VER_CURRENT,
             font_group_collapsed: self.font_group_collapsed,
             comment_avatar_level: self.comment_avatar_level.min(2),
             rail_item_level: self.rail_item_level.min(2),
@@ -29309,7 +31409,7 @@ unsafe fn submit_search(&mut self) {
     }
 
     fn settings_button_action(&mut self, id: u8) {
-        // v1.0.89：字体大小分段按钮（界面 / 评论 / 导航栏 / 弹幕 / 视频详情 × 小 / 大 / 更大）
+        // v1.0.89：字体大小分段按钮（界面 / 评论 / 导航栏 / 弹幕 / 视频详情 × 小 / 标准 / 更大）
         if id >= ui::ST_BTN_FONT_BASE && id < ui::ST_BTN_FONT_BASE + 15 {
             let k = id - ui::ST_BTN_FONT_BASE;
             let cat = (k / 3).min(4);
@@ -30338,25 +32438,62 @@ unsafe fn submit_search(&mut self) {
 
     /// 1.0.13: 按窗口尺寸自适应缩放整套 UI（以 1280×720 为设计基准）。
     /// 大/全屏按比例放大，小/中窗口按比例缩小，避免固定像素 UI 在小窗口显得臃肿。
-    fn update_responsive_scale(&self) {
+    /// 4K 大窗（物理宽 >2560）上限放开到系统 DPI base；2K 及以下维持 1.0.15 的 1.0 上限。
+    /// `force_log`: 强制打印一次结果（启动 / DPI 变更），便于诊断日志核对。
+    fn update_responsive_scale(&mut self, force_log: bool) {
         let (w, h) = render::client_size(self.hwnd);
         if w == 0 || h == 0 {
             return;
         }
         let base = self.base_ui_scale.max(0.5);
+        let (s, factor) = Self::responsive_ui_scale_for(w, h, base);
+        let changed = (s - ui::ui_scale()).abs() > 0.002;
+        if changed {
+            ui::set_ui_scale(s);
+        }
+        let phys_changed = self.last_resp_phys != (w, h);
+        if changed || force_log || phys_changed {
+            self.last_resp_phys = (w, h);
+            crate::logln!(
+                "[display] responsive ui_scale={:.2} base={:.2} factor={:.2} logical={:.0}x{:.0} phys={}x{}",
+                s, base, factor, w as f32 / s, h as f32 / s, w, h
+            );
+        }
+    }
+
+    /// WM_DPICHANGED 后重读窗口所在屏 DPI，只更新缩放基准并重算 UI 缩放；
+    /// 不改窗口位置/尺寸（几何仍由现有窗口缩放/最大化逻辑掌控）。
+    fn sync_dpi_with_window(&mut self) {
+        let dpi = unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(self.hwnd) };
+        if dpi == 0 {
+            return;
+        }
+        let base = (dpi as f32 / 96.0).max(0.5);
+        if (base - self.base_ui_scale).abs() > 0.001 {
+            self.base_ui_scale = base;
+            crate::logln!("[display] dpi_changed hwnd_dpi={} base={:.2}", dpi, base);
+            self.update_responsive_scale(true);
+        }
+    }
+
+    /// 响应式 UI 缩放纯函数（便于单测）：
+    /// - 1.0.13：以 1280×720 为设计基准，小窗等比缩小（factor 保留）；
+    /// - 物理宽 ≤2560（2K/1080p）：上限 1.0，结果逐值保持不变；
+    /// - 物理宽 >2560（4K 大窗）：上限随窗口宽度从 2560 的 1.0 线性升到 3840 的 2.0
+    ///   （`ramp = 1 + (w - 2560) / 1280`），再取 min(base, ramp) 且不低于 1.0，
+    ///   最后 `s = clamp(base * factor, 0.5, cap)`。
+    ///   这样 2560→2600→3200→3840 没有硬跳变，且 4K@150%/200% 的 cap 正好等于 base：
+    ///   4K@150% → 1.50（逻辑 2560 宽），4K@200% → 2.00（逻辑 1920 宽）；
+    ///   4K@100% base=1.0 时不强制放大（已知缺口，不自行加兜底）。
+    fn responsive_ui_scale_for(w: u32, h: u32, base: f32) -> (f32, f32) {
+        let base = base.max(0.5);
         let dip_w = w as f32 / base;
         let dip_h = h as f32 / base;
         let factor = (dip_w / 1280.0).min(dip_h / 720.0).clamp(0.60, 1.0);
-        // 1.0.15: 上限压到 1.0（2K 全屏由 2.0 降为 1.0，正好缩小一半）；
-        // 大屏/全屏保持固定物理像素密度，仅小窗时等比缩小。
-        let s = (base * factor).clamp(0.5, 1.0);
-        if (s - ui::ui_scale()).abs() > 0.002 {
-            ui::set_ui_scale(s);
-            crate::logln!(
-                "[display] responsive ui_scale={:.2} base={:.2} factor={:.2} logical={:.0}x{:.0}",
-                s, base, factor, w as f32 / s, h as f32 / s
-            );
-        }
+        // 平滑上限：≤2560 恒为 1.0（旧公式）；2560→3840 线性升到 2.0；上限再受系统 base 限制。
+        let ramp = 1.0 + (w as f32 - 2560.0) / 1280.0;
+        let cap = ramp.min(base).max(1.0);
+        ((base * factor).clamp(0.5, cap), factor)
     }
 
     unsafe fn handle_resize(&mut self) {
@@ -30365,7 +32502,7 @@ unsafe fn submit_search(&mut self) {
             if w == 0 || h == 0 {
                 return;
             }
-            self.update_responsive_scale();
+            self.update_responsive_scale(false);
             self.ui.drop_surface();
             if let Some(rr) = self.rend.as_mut() {
                 rr.resize(w, h);
@@ -30467,7 +32604,7 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn run(&mut self) -> Result<(), String> {
-        self.update_responsive_scale();
+        self.update_responsive_scale(true);
         // 首帧前先按初始焦点（无输入框）解除主窗口 IME 关联，窗口显示后快捷键即可直通。
         self.sync_focus_ime();
         self.ui_dirty = true;
@@ -30578,6 +32715,10 @@ unsafe fn submit_search(&mut self) {
             if render::take_monitor_dirty() {
                 self.apply_monitor_refresh_change();
             }
+            // WM_DPICHANGED：重读窗口所在屏 DPI，更新缩放基准并重算 UI 缩放（不动窗口几何）。
+            if render::take_dpi_dirty() {
+                self.sync_dpi_with_window();
+            }
             // v1.0.94：实测合成时钟累计足够样本后，把档位基准从「最高屏标称值」切到实测值。
             self.maybe_promote_pacing_base();
             if let Some(d) = self.opts.duration {
@@ -30663,6 +32804,7 @@ unsafe fn submit_search(&mut self) {
             self.poll_search_page();
             self.poll_search_prefetch();
             self.auto_fill_search_grid();
+            self.auto_fill_picks_grid();
             self.sync_interp_live_bypass();
             self.poll_search_hot();
             self.poll_download();
@@ -30678,6 +32820,9 @@ unsafe fn submit_search(&mut self) {
             self.sync_focus_ime();
             self.tick_anims();
             self.tick_plaza_preview();
+            if self.live_multi.is_some() {
+                self.poll_live_multi();
+            }
             self.update_hud(iter_now);
             self.perfmon_tick(Instant::now());
             drop(_sg_poll);
@@ -30700,6 +32845,9 @@ unsafe fn submit_search(&mut self) {
                     self.minimized_handled = true;
                     self.min_events += 1;
                     set_paused_audio(&self.audio, true);
+                    if self.live_multi.is_some() {
+                        self.live_multi_on_minimized();
+                    }
                     // v1.0.77（排序2）：最小化即 Trim 释放驱动暂存显存，降待机功耗。
                     if let Some(rr) = self.rend.as_mut() {
                         unsafe { rr.trim(); }
@@ -30715,6 +32863,9 @@ unsafe fn submit_search(&mut self) {
             } else if self.minimized_handled {
                 self.minimized_handled = false;
                 set_paused_audio(&self.audio, self.paused || self.ended);
+                if self.live_multi.is_some() {
+                    self.live_multi_on_restored();
+                }
                 self.last_master = None;
                 self.wc_base = None;
                 self.ui_dirty = true;
@@ -30785,6 +32936,12 @@ unsafe fn submit_search(&mut self) {
 
             // ---- no session (loading feed / error / open failed): idle UI ----
             if self.s.is_none() {
+                // 测试版：多屏直播间页面独立驱动（各格轻量解码帧 + 自绘 UI），不走主播放管线。
+                if self.live_multi.is_some() {
+                    self.tick_live_multi();
+                    std::thread::sleep(Duration::from_millis(8));
+                    continue;
+                }
                 let now = Instant::now();
                 let loading_feed = self.current.is_none() && self.feed_error.is_none();
                 // 1:1 复刻（D17）：图文播放页在 s=None 的空闲分支里驱动——加载态双点 spinner / 控制条淡入淡出需要约 25–60fps 重绘。
@@ -31945,6 +34102,7 @@ pub fn cmd_shell(
             startup_cache_ids: HashSet::new(),
             current: None,
             fetching: false,
+            feed_has_more: true,
             feed_pages_ok: 0,
             feed_errors: 0,
             duplicates_skipped: 0,
@@ -32384,6 +34542,7 @@ pub fn cmd_shell(
             follow_live_scroll_target: 0.0,
             follow_live_latched: false,
             base_ui_scale: sys_scale,
+            last_resp_phys: (0, 0),
             last_ime_seq: 0,
             ime_comp: String::new(),
             ime_cursor: 0,
@@ -32625,10 +34784,14 @@ pub fn cmd_shell(
             follow_page: FollowPageState::default(),
             live_room: None,
             live_return: None,
+            live_multi: None,
+            live_reenter_keep_return: false,
+            live_recent: Vec::new(),
             last_ui_has_video: None,
             last_splash: None,
             splash_done: false,
         };
+        shell.live_recent = load_live_recent(&shell.opts.state_dir);
         // 评论区 `[表情名]` 内联表情与聊天共用同一份官方表情表：先把磁盘缓存的版本同步给评论布局/绘制。
         ui::set_comment_emojis(&shell.im_emojis);
         if kv.contains_key("--volume") {
@@ -33451,5 +35614,112 @@ mod danmaku_popup_click_tests {
         // 弹幕设置浮层打开：必须先由浮层消费点击，不能穿透到简介触发跳转。
         assert!(dm_popup_owns_caption_click(&[Overlay::DmMenu]));
         assert!(dm_popup_owns_caption_click(&[Overlay::QualityMenu, Overlay::DmMenu]));
+    }
+}
+
+#[cfg(test)]
+mod responsive_ui_scale_tests {
+    use super::*;
+
+    fn legacy_scale(w: u32, h: u32, base: f32) -> f32 {
+        let base = base.max(0.5);
+        let dip_w = w as f32 / base;
+        let dip_h = h as f32 / base;
+        let factor = (dip_w / 1280.0).min(dip_h / 720.0).clamp(0.60, 1.0);
+        (base * factor).clamp(0.5, 1.0)
+    }
+
+    #[test]
+    fn widths_up_to_2560_match_legacy_formula_value_for_value() {
+        // 2K 及以下维持 1.0.15 既有公式，逐值一致（含系统缩放 150%/200% 被钳到 1.0）。
+        for &(w, h) in &[
+            (960u32, 600u32), (1000, 600), (1280, 720), (1580, 910),
+            (1920, 1032), (1920, 1080), (2560, 1392), (2560, 1440), (2560, 1600),
+        ] {
+            for &base in &[0.5f32, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+                let got = Shell::responsive_ui_scale_for(w, h, base).0;
+                let want = legacy_scale(w, h, base);
+                assert!((got - want).abs() < 1e-6, "w={w} h={h} base={base}: got={got} want={want}");
+            }
+        }
+        assert!((Shell::responsive_ui_scale_for(2560, 1440, 1.0).0 - 1.0).abs() < 1e-6);
+        assert!((Shell::responsive_ui_scale_for(2560, 1440, 1.5).0 - 1.0).abs() < 1e-6);
+        assert!((Shell::responsive_ui_scale_for(1920, 1032, 2.0).0 - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn widths_above_2560_follow_system_scale_without_forced_enlarge() {
+        // 4K@100%：不强制放大（已知缺口，故意保留 s=1.0）。
+        let (s100, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.0);
+        assert!((s100 - 1.0).abs() < 1e-6);
+        assert!((3840.0 / s100 - 3840.0).abs() < 0.5);
+        // 4K@150%：跟随系统 base=1.5，逻辑宽 2560。
+        let (s150, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.5);
+        assert!((s150 - 1.5).abs() < 1e-6);
+        assert!((3840.0 / s150 - 2560.0).abs() < 0.5);
+        assert!((2088.0 / s150 - 1392.0).abs() < 0.5);
+        // 4K@200%：跟随系统 base=2.0，逻辑宽 1920。
+        let (s200, _) = Shell::responsive_ui_scale_for(3840, 2088, 2.0);
+        assert!((s200 - 2.0).abs() < 1e-6);
+        assert!((3840.0 / s200 - 1920.0).abs() < 0.5);
+        assert!((2088.0 / s200 - 1044.0).abs() < 0.5);
+        // 125% / 175% 同样按系统 base 生效。
+        let (s125, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.25);
+        assert!((s125 - 1.25).abs() < 1e-6);
+        let (s175, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.75);
+        assert!((s175 - 1.75).abs() < 1e-6);
+        // 极宽 5120@100% 也不自行兜底放大；base=2.0 时按 2.0。
+        assert!((Shell::responsive_ui_scale_for(5120, 1440, 1.0).0 - 1.0).abs() < 1e-6);
+        assert!((Shell::responsive_ui_scale_for(5120, 1440, 2.0).0 - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn widths_above_2560_keep_small_window_factor_shrink() {
+        // 宽而矮的大窗仍保留 DIP 尺寸缩小 factor：3840×1120@200% 的 DIP 高 560，
+        // factor=560/720=0.7778，base*factor=2.0*0.7778=1.5556 < cap=2.0。
+        let (s, factor) = Shell::responsive_ui_scale_for(3840, 1120, 2.0);
+        assert!((factor - 560.0 / 720.0).abs() < 1e-4, "factor={factor}");
+        assert!((s - 2.0 * 560.0 / 720.0).abs() < 1e-4, "s={s}");
+    }
+
+    #[test]
+    fn width_cap_transitions_smoothly_from_2560_to_3840() {
+        // 上限从 2560 的 1.0 线性升到 3840 的 2.0，再受 base 限制：
+        // 2560/2600/3200/3840 在 base=1.25 下应为 1.00/1.03125/1.25/1.25。
+        let got125: Vec<f32> = [2560u32, 2600, 3200, 3840]
+            .iter()
+            .map(|&w| Shell::responsive_ui_scale_for(w, 1440, 1.25).0)
+            .collect();
+        let want125 = [1.0f32, 1.03125, 1.25, 1.25];
+        for (g, w) in got125.iter().zip(want125) {
+            assert!((g - w).abs() < 1e-5, "base=1.25 got={got125:?} want={want125:?}");
+        }
+        // base=1.5 下应为 1.00/1.03125/1.50/1.50；3840 时 cap 正好等于 base。
+        let got150: Vec<f32> = [2560u32, 2600, 3200, 3840]
+            .iter()
+            .map(|&w| Shell::responsive_ui_scale_for(w, 1440, 1.5).0)
+            .collect();
+        let want150 = [1.0f32, 1.03125, 1.5, 1.5];
+        for (g, w) in got150.iter().zip(want150) {
+            assert!((g - w).abs() < 1e-5, "base=1.5 got={got150:?} want={want150:?}");
+        }
+        // 跨过 2560 门槛不跳变：2561 只比 2560 多 1/1280。
+        for &base in &[1.25f32, 1.5] {
+            let s0 = Shell::responsive_ui_scale_for(2560, 1440, base).0;
+            let s1 = Shell::responsive_ui_scale_for(2561, 1440, base).0;
+            assert!((s1 - s0 - 1.0 / 1280.0).abs() < 1e-5, "base={base} s0={s0} s1={s1}");
+        }
+        // 4K@200% 结果保持不变（cap = base = 2.0）。
+        assert!((Shell::responsive_ui_scale_for(3840, 2088, 2.0).0 - 2.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn picks_autofill_triggers_when_first_page_does_not_fill_viewport() {
+        // 逻辑 1920×1044（4K@200% 或不缩放 1080p 高）：12 条首屏滚不到 280px 阈值，必须自动补页。
+        assert!(Shell::picks_autofill_needed(1920.0, 1044.0, 12, 0.0));
+        assert!(Shell::picks_autofill_needed(1920.0, 1032.0, 12, 0.0));
+        // 补到 24 条后首屏离底部足够远，不再触发。
+        assert!(!Shell::picks_autofill_needed(1920.0, 1044.0, 24, 0.0));
+        assert!(!Shell::picks_autofill_needed(1920.0, 1044.0, 0, 0.0));
     }
 }

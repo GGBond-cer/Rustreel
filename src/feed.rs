@@ -3732,7 +3732,11 @@ impl FeedState {
         );
         let v = self.post_json_signed("/aweme/v2/web/module/feed/", &extra, "", "https://www.douyin.com/")?;
         let items = parse_aweme_list(&v);
-        let more = v.get("has_more").and_then(|x| x.as_i64()).unwrap_or(0) != 0;
+        // has_more 兼容 bool/int；字段缺失时按「还有下一页」处理（自动补页遇到连续空页会自行停止）。
+        let more = match v.get("has_more") {
+            Some(x) => x.as_bool().or_else(|| x.as_i64().map(|n| n != 0)).unwrap_or(true),
+            None => true,
+        };
         if items.is_empty() && !more {
             return Err("精选暂无内容".into());
         }
@@ -4430,6 +4434,205 @@ pub fn parse_live_search_items(v: &Value, offset: i64) -> LiveSearchPage {
         .to_string();
     LiveSearchPage { items: uniq, next_offset, has_more, search_id }
 }
+/// 用户对象（discover/search 的 user_info 或 profile/other 的 user）→ 正在直播的直播间条目。
+/// `room_id_str` 非空非 "0" 才表示在播；`room_data` 是内嵌完整房间（含分档拉流地址）的 JSON 字符串/对象，
+/// 把 user_info 的主播身份与房间数据合并后交给 `live_room_to_item`，产出与 live/search 同形的直播间条目。
+fn user_room_item(u: &Value) -> Option<Value> {
+    let mut rid = u.get("room_id_str").map(|x| flex_id(x)).unwrap_or_default();
+    if rid.is_empty() || rid == "0" {
+        rid = u.get("room_id").map(|x| flex_id(x)).unwrap_or_default();
+    }
+    if rid.is_empty() || rid == "0" {
+        return None; // 未开播用户
+    }
+    let nickname = u.get("nickname").and_then(|x| x.as_str()).unwrap_or("抖音主播").to_string();
+    let avatar = u.pointer("/avatar_thumb/url_list/0").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let sec = u.get("sec_uid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let uid = u.get("uid").map(|x| flex_id(x)).unwrap_or_default();
+    let sig: String = u.get("signature").and_then(|x| x.as_str()).unwrap_or("").trim().chars().take(40).collect();
+    let mut room = match u.get("room_data") {
+        Some(Value::String(s)) if !s.trim().is_empty() => serde_json::from_str::<Value>(s.as_str()).unwrap_or(Value::Null),
+        Some(obj @ Value::Object(_)) => obj.clone(),
+        _ => Value::Null,
+    };
+    if !room.is_object() {
+        room = json!({});
+    }
+    if room.get("id_str").and_then(|x| x.as_str()).map(|s| s.is_empty()).unwrap_or(true) {
+        room["id_str"] = json!(rid);
+    }
+    if room.get("id").map(|x| flex_id(x)).unwrap_or_default().is_empty() {
+        room["id"] = json!(rid);
+    }
+    if room.get("title").and_then(|x| x.as_str()).map(|s| s.trim().is_empty()).unwrap_or(true) && !sig.is_empty() {
+        room["title"] = json!(sig);
+    }
+    if !room.get("owner").map(|o| o.is_object()).unwrap_or(false) {
+        room["owner"] = json!({});
+    }
+    if let Some(owner) = room.get_mut("owner").and_then(|o| o.as_object_mut()) {
+        let need = |owner: &serde_json::Map<String, Value>, k: &str| {
+            owner.get(k).map(|x| x.is_null() || x.as_str().map(|s| s.is_empty()).unwrap_or(false)).unwrap_or(true)
+        };
+        if need(owner, "nickname") {
+            owner.insert("nickname".to_string(), json!(nickname));
+        }
+        if need(owner, "sec_uid") {
+            owner.insert("sec_uid".to_string(), json!(sec));
+        }
+        if need(owner, "id_str") {
+            owner.insert("id_str".to_string(), json!(uid));
+        }
+        let has_avatar = owner
+            .get("avatar_thumb")
+            .and_then(|a| a.pointer("/url_list/0"))
+            .and_then(|x| x.as_str())
+            .map(|s| !s.is_empty())
+            .unwrap_or(false);
+        if !has_avatar {
+            owner.insert("avatar_thumb".to_string(), json!({"url_list": [avatar]}));
+        }
+    }
+    let online = room.get("user_count").and_then(|x| x.as_u64()).unwrap_or(0);
+    let avatar_fallback = room.pointer("/owner/avatar_thumb/url_list/0").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let mut item = live_room_to_item(&room).unwrap_or_else(|| {
+        let title = room.get("title").and_then(|x| x.as_str()).unwrap_or("").trim();
+        let desc = if title.is_empty() { format!("{} 正在直播", nickname) } else { format!("直播中 · {}", title) };
+        json!({
+            "aweme_id": format!("live_{}", rid),
+            "desc": desc,
+            "cover": avatar_fallback,
+            "author": nickname,
+            "author_avatar": avatar_fallback,
+            "author_sec_uid": sec,
+            "author_uid": uid,
+            "aweme_type": 0,
+            "create_time": 0,
+            "duration_ms": 0,
+            "play_url": "",
+            "play_backup_urls": [],
+            "gears": [],
+            "digg_count": 0,
+            "live_room": true,
+            "live_room_id": rid,
+            "live_online": online,
+            "live_tiers": [],
+        })
+    });
+    if item.is_object() {
+        item["live_room"] = json!(true);
+        item["live_room_id"] = json!(rid);
+        item["aweme_id"] = json!(format!("live_{}", rid));
+        if online > 0 {
+            item["live_online"] = json!(online);
+        }
+    }
+    Some(item)
+}
+
+/// 未开播的匹配用户 → 占位条目（仅头像/昵称/签名，`live_room=false`、无房间号），
+/// 供「搜索主播」里展示「未开播」状态，点击不会加入多屏。
+fn user_offline_item(u: &Value) -> Value {
+    let nickname = u.get("nickname").and_then(|x| x.as_str()).unwrap_or("抖音主播").to_string();
+    let avatar = u.pointer("/avatar_thumb/url_list/0").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let sec = u.get("sec_uid").and_then(|x| x.as_str()).unwrap_or("").to_string();
+    let uid = u.get("uid").map(|x| flex_id(x)).unwrap_or_default();
+    let sig: String = u.get("signature").and_then(|x| x.as_str()).unwrap_or("").trim().chars().take(40).collect();
+    let idkey = if !uid.is_empty() && uid != "0" { uid.clone() } else { sec.clone() };
+    json!({
+        "aweme_id": format!("user_{}", idkey),
+        "desc": sig,
+        "author": nickname,
+        "author_avatar": avatar,
+        "author_sec_uid": sec,
+        "author_uid": uid,
+        "aweme_type": 0,
+        "live_room": false,
+        "live_room_id": "",
+        "live_online": 0,
+    })
+}
+
+/// 按主播名搜索（`/aweme/v1/web/discover/search/` type=1，稳定可用）。
+/// 命中用户里正在直播的 → 直播间条目；`include_offline=true` 时未开播的匹配用户也生成「未开播」占位条目。
+pub fn fetch_live_search_users(st: &mut FeedState, keyword: &str, include_offline: bool) -> Result<Vec<Value>, String> {
+    let kw_raw = keyword.trim();
+    if kw_raw.is_empty() {
+        return Ok(Vec::new());
+    }
+    let kw = query_escape(kw_raw);
+    let extra = format!(
+        "keyword={}&offset=0&count=10&type=1&search_source=normal_search&query_correct_type=1&is_filter_search=0",
+        kw
+    );
+    let referer = format!("https://www.douyin.com/search/{}", kw);
+    // 搜索接口有风控采样：verify_check 时小退避重试一次，仍被拦则显式报错（避免误报“没有找到”）
+    let mut v = Value::Null;
+    for attempt in 0..2u32 {
+        let got = st.get_json_signed("/aweme/v1/web/discover/search/", &extra, &referer)?;
+        let nil_type = got.pointer("/search_nil_info/search_nil_type").and_then(|x| x.as_str()).unwrap_or("");
+        if nil_type == "verify_check" {
+            if attempt == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(700));
+                continue;
+            }
+            return Err("直播搜索触发安全验证，请稍后再试".to_string());
+        }
+        v = got;
+        break;
+    }
+    let mut out: Vec<Value> = Vec::new();
+    let Some(list) = v.get("user_list").and_then(|x| x.as_array()) else { return Ok(out) };
+    for it in list {
+        let Some(u) = it.get("user_info") else { continue };
+        let item = match user_room_item(u) {
+            Some(live) => live,
+            None if include_offline => user_offline_item(u),
+            None => continue,
+        };
+        let key = item.get("aweme_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        if key.is_empty() || out.iter().any(|x| x.get("aweme_id").and_then(|a| a.as_str()) == Some(key.as_str())) {
+            continue;
+        }
+        out.push(item);
+        if out.len() >= 10 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+/// 按 sec_uid 查主播当前是否在播（`/aweme/v1/web/user/profile/other/` 的 user 自带实时 `room_id_str` / `room_data`）。
+/// 在播 → Ok(Some(直播间条目))；未开播 → Ok(None)。
+/// 该接口网关对 a_bogus 采样放行（单次约三到四成成功、偶发空 200），get_json_signed 内部 3 次尝试之外再补两轮退避，提高判定成功率。
+pub fn fetch_user_live_item(st: &mut FeedState, sec_uid: &str) -> Result<Option<Value>, String> {
+    let sec = sec_uid.trim();
+    if sec.is_empty() {
+        return Ok(None);
+    }
+    let extra = format!(
+        "publish_video_strategy_type=2&source=channel_pc_web&personal_center_strategy=1&sec_user_id={}",
+        query_escape(sec)
+    );
+    let mut last_err = String::new();
+    for round in 0..3u32 {
+        match st.get_json_signed("/aweme/v1/web/user/profile/other/", &extra, "https://www.douyin.com/") {
+            Ok(v) => {
+                let u = v.get("user").cloned().unwrap_or(Value::Null);
+                if u.is_object() {
+                    return Ok(user_room_item(&u));
+                }
+                last_err = "用户资料为空".into();
+            }
+            Err(e) => last_err = e,
+        }
+        if round < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(500 + 300 * (round as u64)));
+        }
+    }
+    Err(last_err)
+}
+
 fn flex_id(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
