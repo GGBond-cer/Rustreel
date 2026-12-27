@@ -979,6 +979,8 @@ pub struct UiModel<'a> {
     pub browse_scroll: f32,
     pub browse_single: bool,
     pub browse_loading: bool,
+    /// 浏览页当前数据源是否还有下一页（精选页用于控制「正在加载更多… / 没有更多了」底部状态）。
+    pub browse_has_more: bool,
     pub browse_error: Option<&'a str>,
     /// 直播广场：顶部频道 tab / 「更多直播」子标签（0=全部）
     pub live_chan: usize,
@@ -8737,6 +8739,9 @@ pub struct PicksCardRect {
     pub hero: bool,
 }
 
+/// 精选页底部结束态（「没有更多了」）预留高度；计入滚动范围，滚到底时文案完整可见。
+pub const PICKS_END_FOOTER_H: f32 = 36.0;
+
 /// 精选页混合信息流：左大卡（3/5 宽）+ 右 2×2 + 底部一排 5 卡 + 后续 5 列网格。
 pub fn picks_top() -> f32 { TOP_H + 48.0 }
 
@@ -8791,9 +8796,14 @@ pub fn picks_card_rects(cw: f32, n: usize) -> Vec<PicksCardRect> {
     out
 }
 
-pub fn picks_scroll_max(cw: f32, ch: f32, n: usize) -> f32 {
+pub fn picks_content_bottom(cw: f32, n: usize) -> f32 {
     let rects = picks_card_rects(cw, n);
-    let bottom = rects.iter().map(|r| r.y + r.h).fold(picks_top(), f32::max);
+    rects.iter().map(|r| r.y + r.h).fold(picks_top(), f32::max)
+}
+
+pub fn picks_scroll_max(cw: f32, ch: f32, n: usize) -> f32 {
+    // 卡片底部之下预留结束态页脚高度，避免滚到底时「没有更多了」被窗口底边裁掉。
+    let bottom = picks_content_bottom(cw, n) + PICKS_END_FOOTER_H;
     (bottom - (ch - 16.0) + 8.0).max(0.0)
 }
 
@@ -17091,38 +17101,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     self.text(&meta, 14.5, 500, 0, 1, false, r.x + 20.0, y + r.thumb_h - 132.0, r.w - 40.0, 22.0, &self.pal.text);
                     let title = fit_title_two(&c.title, 19.0, r.w - 48.0);
                     self.text(&title, 19.0, 600, 0, 0, true, r.x + 20.0, y + r.thumb_h - 106.0, r.w - 40.0, 52.0, &self.pal.text);
-                    // 播放进度条 + 控件栏
-                    let by = y + r.thumb_h - 36.0;
-                    self.fill_rr(r.x + 20.0, by, r.w - 40.0, 3.0, 1.5, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.26));
-                    self.fill_rr(r.x + 20.0, by, (r.w - 40.0) * 0.16, 3.0, 1.5, &self.pal.red);
-                    self.fill_circle(r.x + 20.0 + (r.w - 40.0) * 0.16, by + 1.5, 4.5, &self.pal.text);
-                    let cy = y + r.thumb_h - 20.0;
-                    // 播放态图标（两竖条）
-                    self.fill_rr(r.x + 22.0, cy - 7.0, 3.5, 14.0, 1.0, &self.pal.text);
-                    self.fill_rr(r.x + 28.5, cy - 7.0, 3.5, 14.0, 1.0, &self.pal.text);
-                    let ds = fmt_time((c.duration_ms / 1000).max(0) as f64);
-                    let ts = format!("00:00 / {}", ds);
-                    self.text(&ts, 12.5, 500, 0, 1, false, r.x + 42.0, cy - 10.0, 140.0, 20.0, &self.pal.text);
-                    // 右侧小控件图标：列表 / 音量 / 放大
-                    let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
-                    let gy = cy - 6.0;
-                    let gx = r.x + r.w - 82.0;
-                    for k in 0..3 {
-                        let ly = gy + k as f32 * 6.0 - 2.0;
-                        let lw = if k == 2 { 8.0 } else { 13.0 };
-                        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: gx, y: ly }, d2dc::D2D_POINT_2F { x: gx + lw, y: ly }, &self.pal.text, 1.5, &st);
-                    }
-                    let vx = gx + 38.0;
-                    let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: vx + 1.0, y: gy - 2.0 }, d2dc::D2D_POINT_2F { x: vx + 5.0, y: gy - 6.0 }, &self.pal.text, 1.5, &st);
-                    let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: vx + 1.0, y: gy + 4.0 }, d2dc::D2D_POINT_2F { x: vx + 5.0, y: gy + 8.0 }, &self.pal.text, 1.5, &st);
-                    self.fill_rr(vx - 5.0, gy - 1.0, 5.0, 5.0, 1.0, &self.pal.text);
-                    let ex = gx + 72.0;
-                    for (ox, oy, sx, sy) in [(0.0f32, 0.0f32, 1.0f32, 1.0f32), (10.0, 0.0, -1.0, 1.0), (0.0, 10.0, 1.0, -1.0), (10.0, 10.0, -1.0, -1.0)] {
-                        let px = ex + ox;
-                        let py = gy - 2.0 + oy;
-                        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: px, y: py }, d2dc::D2D_POINT_2F { x: px + sx * 4.0, y: py }, &self.pal.text, 1.5, &st);
-                        let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: px, y: py }, d2dc::D2D_POINT_2F { x: px, y: py + sy * 4.0 }, &self.pal.text, 1.5, &st);
-                    }
+                    // 真实信息角标：点赞数与真实时长（仅展示元数据，不绘制假进度条/假时间/暂停或装饰控件）。
+                    self.browse_thumb_badges(r.x, y, r.w, r.thumb_h, c.digg, c.duration_ms);
                     let _ = self.ctx.PopAxisAlignedClip();
                 } else {
                     // 普通卡片：封面 + 标题 + 作者
@@ -17147,6 +17127,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let ty = ch - 22.0;
                 self.fill_r(NAV_W, ty, cw - NAV_W, 22.0, &page_bg);
                 self.text("正在加载更多…", 12.0, 400, 1, 1, false, NAV_W, ty, cw - NAV_W, 22.0, &self.pal.weak);
+            } else if !model.browse_loading && !model.browse_has_more {
+                // 列表末尾页脚：随内容滚动，滚到底才出现，避免固定底栏遮住最后一行卡片。
+                let fy = picks_content_bottom(cw, n) - model.browse_scroll + 4.0;
+                if fy + 24.0 >= clip_top - 2.0 && fy <= ch + 2.0 {
+                    self.text("没有更多了", 12.0, 400, 1, 1, false, NAV_W, fy, (cw - NAV_W).max(0.0), 24.0, &self.pal.weak);
+                }
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
@@ -27432,5 +27418,23 @@ mod picks_layout_tests {
         let rects = picks_card_rects(3840.0, 12);
         assert!(rects[1].thumb_h > 190.0, "right thumb_h={}", rects[1].thumb_h);
         assert!(rects[5].thumb_h > 200.0, "grid thumb_h={}", rects[5].thumb_h);
+    }
+
+    #[test]
+    fn picks_scroll_max_reserves_end_footer_space() {
+        // 结束态页脚高度计入滚动范围：滚到底后卡片底部上方让出 FOOTER_H，文案完整可见且不被底边裁切。
+        for &(cw, ch, n) in &[(1920.0f32, 1044.0f32, 24usize), (2560.0, 1440.0, 24), (1280.0, 720.0, 24)] {
+            let max_s = picks_scroll_max(cw, ch, n);
+            let content_bottom = picks_content_bottom(cw, n);
+            assert!(max_s > 0.0, "cw={cw} ch={ch} n={n} max_s={max_s}");
+            let reserved_bottom = content_bottom + PICKS_END_FOOTER_H - max_s;
+            assert!(
+                (reserved_bottom - (ch - 24.0)).abs() < 0.01,
+                "cw={cw} ch={ch} reserved_bottom={reserved_bottom} want={}",
+                ch - 24.0
+            );
+            let footer_bottom = content_bottom - max_s + 4.0 + 24.0;
+            assert!(footer_bottom <= ch - 16.0 + 0.01, "footer_bottom={footer_bottom} ch={ch}");
+        }
     }
 }

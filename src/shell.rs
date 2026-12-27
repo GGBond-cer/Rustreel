@@ -5939,6 +5939,10 @@ enum Overlay {
     CommentImageView,
 }
 
+/// 精选页自动补页连续失败上限：达到后停止自动重试，避免断网时每 1.5s 无限发请求；
+/// 手动滚轮触发、切分类或切 feed source 仍可恢复。
+const PICKS_AUTOFILL_MAX_FAILURES: u32 = 3;
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -6006,6 +6010,9 @@ struct Shell {
     recent_seen_saved_at: Option<Instant>,
     /// 连续“去重后 0 条新内容”的页数，推荐流据此继续翻页而不是误判刷完。
     empty_feed_pages: u32,
+    /// 精选自动补页连续失败次数：达到 PICKS_AUTOFILL_MAX_FAILURES 后停自动重试；
+    /// 成功拉到一页、滚轮手动触发成功或切分类/切源时清零。
+    picks_autofill_failures: u32,
     feed_log: Vec<String>,
     login_ui: LoginUi,
     /// Shared cookie jar (Set-Cookie 续期) shared by feed/comment workers and UI.
@@ -8661,6 +8668,11 @@ fn note_video_presented(&mut self, now: Instant) {
                     }
                     self.feed_has_more = has_more;
                     self.fetching = false;
+                    if matches!(self.feed_source, feed::FeedSource::Picks(_)) && self.picks_autofill_failures > 0 {
+                        let was = self.picks_autofill_failures;
+                        self.picks_autofill_failures = 0;
+                        self.log_feed(&format!("picks autofill failures reset after page ok (was={})", was));
+                    }
                     let first_net_page = self.feed_pages_ok == 0;
                     if self.reset_on_next_page {
                         self.reset_on_next_page = false;
@@ -8727,6 +8739,15 @@ fn note_video_presented(&mut self, now: Instant) {
                     self.log_feed(&msg);
                     if new_count == 0 {
                         self.empty_feed_pages = self.empty_feed_pages.saturating_add(1);
+                        // 精选页：返回空页或整页都是已见条目时立刻进入结束态，滚动到底显示「没有更多了」，
+                        // 不再自动补页；否则 4K 大窗会每帧重发请求形成风暴。
+                        if matches!(self.feed_source, feed::FeedSource::Picks(_)) && self.feed_has_more {
+                            self.feed_has_more = false;
+                            self.log_feed(&format!(
+                                "picks page empty/no new items (streak={}) -> autofill end state",
+                                self.empty_feed_pages
+                            ));
+                        }
                         let recommend_retry = is_recommend
                             && (self.videos.is_empty() || self.empty_feed_pages <= 5);
                         if recommend_retry {
@@ -8776,6 +8797,16 @@ fn note_video_presented(&mut self, now: Instant) {
                     self.feed_errors += 1;
                     let trunc: String = e.chars().take(180).collect();
                     self.log_feed(&format!("ERROR {}", trunc));
+                    if matches!(self.feed_source, feed::FeedSource::Picks(_)) {
+                        let prev = self.picks_autofill_failures;
+                        self.picks_autofill_failures = prev.saturating_add(1);
+                        if prev < PICKS_AUTOFILL_MAX_FAILURES && self.picks_autofill_failures >= PICKS_AUTOFILL_MAX_FAILURES {
+                            self.log_feed(&format!(
+                                "picks autofill retry capped after {} consecutive failures (manual wheel / tab switch still recovers)",
+                                self.picks_autofill_failures
+                            ));
+                        }
+                    }
                     if is_session_expired_err(&e) {
                         self.mark_session_expired("feed");
                     }
@@ -8845,6 +8876,11 @@ fn request_feed_more(&mut self, force: bool) {
             return;
         }
         if self.fetching && !force {
+            return;
+        }
+        // 精选页已到结束态（服务端 has_more=false，或空页/无新条目）后，非强制补页一律停发，
+        // 包括滚轮滚到底直接触发的补页；切分类/切源走 force=true 并已重置结束态。
+        if !force && !self.feed_has_more && matches!(self.feed_source, feed::FeedSource::Picks(_)) {
             return;
         }
         if !force {
@@ -9223,6 +9259,11 @@ fn request_feed_more(&mut self, force: bool) {
         max_s <= 0.0 || (max_s - scroll_target).max(0.0) < 280.0
     }
 
+    /// 精选自动补页是否允许继续自动重试：连续失败达到上限后停止，等手动动作恢复。
+    fn picks_autofill_retry_allowed(consecutive_failures: u32) -> bool {
+        consecutive_failures < PICKS_AUTOFILL_MAX_FAILURES
+    }
+
     /// 精选页混合信息流未铺满可视区或接近底部时自动续拉下一页。
     /// 大窗/4K 下首屏 12 条可能撑不满一屏，picks_scroll_max()=0 时滚轮没有滚动空间，
     /// 不能只靠滚轮分支续拉；与 auto_fill_search_grid 一样由主循环 tick 驱动。
@@ -9230,20 +9271,28 @@ fn request_feed_more(&mut self, force: bool) {
         if self.browse_page_visible() != ui::BROWSE_PICKS {
             return;
         }
-        if self.videos.is_empty() || self.fetching || self.feed_error.is_some() {
+        // fetching 中、无更多（服务端 has_more=false 或空页/无新条目已置结束态）时不发请求。
+        if self.videos.is_empty() || self.fetching || !self.feed_has_more {
             return;
         }
-        // 服务端已明确没有下一页，或连续两页都去重后 0 条新增时停止，避免空转重试。
-        if !self.feed_has_more || self.empty_feed_pages >= 2 {
+        // 连续失败达到上限后停止自动重试（手动滚轮 / 切分类 / 切源不受此限，可恢复）。
+        if !Self::picks_autofill_retry_allowed(self.picks_autofill_failures) {
             return;
         }
+        // 报错后沿用现有 fetch_cooldown（1.5s）退避，不因 feed_error 长期阻断，也不会每帧重试。
         if let Some(t) = self.fetch_cooldown {
             if Instant::now() < t {
                 return;
             }
         }
         let (cw, ch) = self.logical_size();
-        if Self::picks_autofill_needed(cw, ch, self.videos.len(), self.browse_scroll_target) {
+        let n = self.videos.len();
+        let max_s = ui::picks_scroll_max(cw, ch, n);
+        if Self::picks_autofill_needed(cw, ch, n, self.browse_scroll_target) {
+            crate::logln!(
+                "[browse] picks autofill trigger n={} max_s={:.0} scroll={:.0} phys={}x{}",
+                n, max_s, self.browse_scroll_target, self.last_resp_phys.0, self.last_resp_phys.1
+            );
             self.request_feed_more(false);
         }
     }
@@ -16630,7 +16679,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
         }
+        if self.picks_autofill_failures > 0 {
+            self.log_feed(&format!(
+                "picks autofill failures reset on source switch (was={})",
+                self.picks_autofill_failures
+            ));
+        }
         self.empty_feed_pages = 0;
+        self.picks_autofill_failures = 0;
         self.feed_has_more = true;
         self.fetching = false;
         self.feed_error = None;
@@ -29968,7 +30024,12 @@ unsafe fn submit_search(&mut self) {
             browse_cards: &browse_cards,
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
-            browse_loading: self.fetching || (self.videos.is_empty() && self.feed_error.is_none() && !self.search_empty_done),
+            browse_loading: self.fetching
+                || (self.videos.is_empty()
+                    && self.feed_error.is_none()
+                    && !self.search_empty_done
+                    && !(matches!(self.feed_source, feed::FeedSource::Picks(_)) && !self.feed_has_more)),
+            browse_has_more: self.feed_has_more,
             browse_error: if self.videos.is_empty() { self.feed_error.as_deref() } else { None },
             live_chan: self.live_chan,
             live_sub: self.live_sub,
@@ -34112,6 +34173,7 @@ pub fn cmd_shell(
             recent_seen: recent_seen0,
             recent_seen_saved_at: None,
             empty_feed_pages: 0,
+            picks_autofill_failures: 0,
             feed_log: Vec::new(),
             login_ui: LoginUi::default(),
             jar,
@@ -35721,5 +35783,19 @@ mod responsive_ui_scale_tests {
         // 补到 24 条后首屏离底部足够远，不再触发。
         assert!(!Shell::picks_autofill_needed(1920.0, 1044.0, 24, 0.0));
         assert!(!Shell::picks_autofill_needed(1920.0, 1044.0, 0, 0.0));
+    }
+
+    #[test]
+    fn picks_autofill_stops_after_three_consecutive_failures() {
+        // 连续失败 0/1/2 次仍允许自动补页，第 3 次起停止自动重试，避免断网时无限轮询。
+        assert_eq!(PICKS_AUTOFILL_MAX_FAILURES, 3);
+        assert!(Shell::picks_autofill_retry_allowed(0));
+        assert!(Shell::picks_autofill_retry_allowed(1));
+        assert!(Shell::picks_autofill_retry_allowed(2));
+        assert!(!Shell::picks_autofill_retry_allowed(3));
+        assert!(!Shell::picks_autofill_retry_allowed(4));
+        assert!(!Shell::picks_autofill_retry_allowed(u32::MAX));
+        // 成功页到达 / 切源后计数清零，恢复允许自动重试。
+        assert!(Shell::picks_autofill_retry_allowed(0));
     }
 }

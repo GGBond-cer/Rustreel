@@ -3732,7 +3732,7 @@ impl FeedState {
         );
         let v = self.post_json_signed("/aweme/v2/web/module/feed/", &extra, "", "https://www.douyin.com/")?;
         let items = parse_aweme_list(&v);
-        // has_more 兼容 bool/int；字段缺失时按「还有下一页」处理（自动补页遇到连续空页会自行停止）。
+        // has_more 兼容 bool/int；字段缺失时按「还有下一页」处理（精选自动补页遇到空页/无新条目会立刻停止）。
         let more = match v.get("has_more") {
             Some(x) => x.as_bool().or_else(|| x.as_i64().map(|n| n != 0)).unwrap_or(true),
             None => true,
