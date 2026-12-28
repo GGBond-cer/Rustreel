@@ -8,6 +8,10 @@
 //! 署名/出处：算法移植自 MyDouyin（Apache-2.0，https://github.com/nya-owo/cloudy 上游同源实现）
 //! internal/sign/abogus.go、sm3.go；请求参数/头与 MyDouyin internal/dy/client.go 一致。
 
+use crate::im_unread::{
+    display_total, parse_read_index_self_cursor, unread_count_from_messages,
+    unread_from_read_cursor, SelfReadCursor,
+};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -1152,13 +1156,6 @@ pub struct NoticeEntry {
     pub time: i64,
 }
 
-/// 服务端返回的本人已读游标（ConversationSettingInfo 的 read_index/read_seq）。
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SelfReadCursor {
-    pub read_index: i64,
-    pub read_seq: i64,
-}
-
 #[derive(Clone, Debug, Default)]
 pub struct ChatEntry {
     pub id: String,
@@ -1170,6 +1167,7 @@ pub struct ChatEntry {
     pub preview: String,
     pub last_sender_sec: String,
     pub time: i64,
+    /// 服务端已读游标推导出的真实未读（会话列表显示用；口径见 crate::im_unread 顶部说明）。
     pub unread: u32,
     pub participants: u32,
     pub muted: bool,
@@ -1192,7 +1190,7 @@ pub struct ChatEntry {
     pub last_msg_sender_uid: i64,
     /// 会话设置里返回的本人已读游标（field 51 的字段 5/14）。
     pub self_read: Option<SelfReadCursor>,
-    /// 本地已读但尚未确认服务端清除的未读数（本地基线兜底）。
+    /// 本地已读但服务端尚未确认清除的额度（UnreadLedger 账本的物化镜像，随会话缓存持久化）。
     pub local_cleared: u32,
 }
 
@@ -3468,23 +3466,22 @@ impl FeedState {
         Ok(parse_unread(&v))
     }
 
+    /// init 请求公共体：CurrentTime(微秒) + field 2 = 1。
+    fn chat_init_request_body() -> Vec<u8> {
+        let mut body = Vec::new();
+        let now_us = (now_ms() as u64).saturating_mul(1000);
+        pb_uint(&mut body, 1, now_us);
+        pb_uint(&mut body, 2, 1);
+        body
+    }
+
     pub fn fetch_chats(&mut self) -> Result<Vec<ChatEntry>, String> {
         if !self.has_login() {
             return Err("请先登录".into());
         }
         let my_uid: i64 = self.login_uid.trim().parse().unwrap_or(0);
-        let mut init_body = Vec::new();
-        let now_us = (now_ms() as u64).saturating_mul(1000);
-        pb_uint(&mut init_body, 1, now_us);
-        pb_uint(&mut init_body, 2, 1);
-        let b = self.im_call("/v1/message/get_message_by_init", 2043, &init_body)?;
-        let fs = pb_fields(&b)?;
-        let mut raw_chats: Vec<ChatEntry> = Vec::new();
-        for f in fs.iter().filter(|f| f.n == 1) {
-            if let Some(ch) = parse_chat_entry(&f.raw, my_uid) {
-                raw_chats.push(ch);
-            }
-        }
+        let b = self.im_call("/v1/message/get_message_by_init", 2043, &Self::chat_init_request_body())?;
+        let mut raw_chats = parse_chat_entries_from_init(&b, my_uid)?;
         let ids: Vec<String> = raw_chats.iter().filter_map(|c| {
             if c.conv_type == 1 && !c.peer_sec.is_empty() { Some(c.peer_sec.clone()) }
             else if c.conv_type == 2 && !c.last_sender_sec.is_empty() { Some(c.last_sender_sec.clone()) }
@@ -3518,6 +3515,8 @@ impl FeedState {
         // 置顶优先，其次按最近消息时间倒序。
         raw_chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.time.cmp(&a.time)));
         raw_chats.truncate(50);
+        // 列表允许部分会话的游标回退查询失败：保留其余会话的真实未读先返回，失败项按 0 显示；
+        // 后台总量轮询则要求整批成功，避免角标在部分失败时回退（见 fetch_im_unread_total_native）。
         if let Err(e) = self.hydrate_chat_unreads_native(&mut raw_chats, my_uid) {
             let t: String = e.chars().take(120).collect();
             crate::logln!("[im] chats unread read_index partially failed: {}", t);
@@ -3533,21 +3532,17 @@ impl FeedState {
         }
         self.sync_from_jar();
         let my_uid: i64 = self.login_uid.trim().parse().unwrap_or(0);
-        let mut init_body = Vec::new();
-        let now_us = (now_ms() as u64).saturating_mul(1000);
-        pb_uint(&mut init_body, 1, now_us);
-        pb_uint(&mut init_body, 2, 1);
+        let init_body = Self::chat_init_request_body();
         let req = Self::build_im_envelope(2043, &init_body);
         let (status, body) = self.im_post_native_raw("/v1/message/get_message_by_init", &req)?;
         let b = Self::im_unwrap_response(2043, status, &body, "/v1/message/get_message_by_init")?;
         let mut chats = parse_chat_entries_from_init(&b, my_uid)?;
-        let hydrate = self.hydrate_chat_unreads_native(&mut chats, my_uid);
-        let total = chats_unread_total(&chats);
-        if let Err(e) = hydrate {
+        if let Err(e) = self.hydrate_chat_unreads_native(&mut chats, my_uid) {
             let t: String = e.chars().take(120).collect();
             crate::logln!("[im] unread total read_index failed: {}", t);
             return Err(format!("私信已读索引查询失败：{}", t));
         }
+        let total = display_total(&chats);
         crate::logln!("[im] unread total(server read cursor)={} chats={}", total, chats.len());
         Ok(total)
     }
@@ -5041,94 +5036,6 @@ fn parse_im_emojis(v: &Value) -> Vec<ImEmoji> {
     out
 }
 
-/// 解析 get_read_index 响应，取本人在该会话的已读游标。
-/// 响应结构：repeated field 1 { 1: uid, 3: read_index, 4: read_seq }。
-fn parse_read_index_self_cursor(resp: &[u8], my_uid: i64) -> Option<SelfReadCursor> {
-    if resp.is_empty() {
-        return None;
-    }
-    let fs = pb_fields(resp).ok()?;
-    let mut best: Option<SelfReadCursor> = None;
-    let mut fallback: Option<SelfReadCursor> = None;
-    for f in fs.iter().filter(|f| f.n == 1 && !f.raw.is_empty()) {
-        let Ok(inner) = pb_fields(&f.raw) else { continue };
-        let mut uid = 0i64;
-        let mut cur = SelfReadCursor::default();
-        for g in inner {
-            match g.n {
-                1 => uid = g.v as i64,
-                3 => cur.read_index = g.v as i64,
-                4 => cur.read_seq = g.v as i64,
-                _ => {}
-            }
-        }
-        if uid != 0 && fallback.is_none() {
-            fallback = Some(cur);
-        }
-        if my_uid != 0 && uid == my_uid {
-            if best.map(|b| cur.read_seq > b.read_seq).unwrap_or(true) {
-                best = Some(cur);
-            }
-        }
-    }
-    best.or_else(|| if my_uid == 0 { fallback } else { None })
-}
-
-/// 真实未读 = 会话最新消息序号 - 本人已读序号（两者同为 seq 尺度）。
-/// 没有本人已读记录（空响应）按 0 处理；缺少 seq 时用会话内索引差 / 10000 兜底。
-fn unread_from_read_cursor(last_seq: i64, last_idx: i64, cursor: Option<SelfReadCursor>) -> u32 {
-    let Some(c) = cursor else { return 0 };
-    let unread: i64 = if last_seq > 0 {
-        (last_seq - c.read_seq).max(0)
-    } else if last_idx > 0 && c.read_index > 0 {
-        ((last_idx - c.read_index) / 10_000).max(0)
-    } else {
-        0
-    };
-    unread.min(u32::MAX as i64) as u32
-}
-
-/// 只有用户可见的普通消息才计入未读；系统提示和带 do_not_increase_unread 标记的不算。
-fn msg_counts_unread(m: &ImMsg) -> bool {
-    !m.no_unread_increase && !matches!(m.kind, ImMsgKind::Hidden | ImMsgKind::Notice)
-}
-
-/// 用 init 响应里自带的最近消息计算真实未读：
-/// 统计 seq 大于本人已读 seq 且会提升未读的可见消息；若最近消息窗口未覆盖到已读游标，
-/// 则用 seq 差减去窗口内已知的免未读消息做保守估计。
-fn unread_count_from_messages(msgs: &[ImMsg], cursor: SelfReadCursor, last_seq: i64, last_idx: i64) -> u32 {
-    let has_seq = msgs.iter().any(|m| m.seq > 0) && last_seq > 0;
-    if !has_seq {
-        return unread_from_read_cursor(last_seq, last_idx, Some(cursor));
-    }
-    let mut count: i64 = 0;
-    let mut suppressed: i64 = 0;
-    let mut oldest = i64::MAX;
-    for m in msgs {
-        if m.seq > 0 {
-            oldest = oldest.min(m.seq);
-        }
-        if m.seq > cursor.read_seq {
-            if msg_counts_unread(m) {
-                count += 1;
-            } else {
-                suppressed += 1;
-            }
-        }
-    }
-    if oldest == i64::MAX {
-        return 0;
-    }
-    let covered = oldest <= cursor.read_seq.saturating_add(1);
-    let unread = if covered {
-        count
-    } else {
-        let total_new = (last_seq - cursor.read_seq).max(0);
-        total_new.saturating_sub(suppressed).max(count)
-    };
-    unread.max(0).min(u32::MAX as i64) as u32
-}
-
 fn parse_chat_entries_from_init(body: &[u8], my_uid: i64) -> Result<Vec<ChatEntry>, String> {
     let fs = pb_fields(body)?;
     let mut out = Vec::new();
@@ -5138,15 +5045,6 @@ fn parse_chat_entries_from_init(body: &[u8], my_uid: i64) -> Result<Vec<ChatEntr
         }
     }
     Ok(out)
-}
-
-/// 会话列表未读汇总（主界面消息角标 / 启动缓存兜底共用）。
-pub fn chats_unread_total(chats: &[ChatEntry]) -> u32 {
-    let mut total: u64 = 0;
-    for c in chats {
-        total = total.saturating_add(c.unread as u64);
-    }
-    total.min(u32::MAX as u64) as u32
 }
 
 fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
@@ -5185,7 +5083,7 @@ fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
                             }
                             if uid == my_uid && my_uid != 0 {
                                 // 自己
-                            } else if parts_page_uid == 0 && uid != 0 || (parts_page_uid == 0 && !sec.is_empty()) {
+                            } else if parts_page_uid == 0 && (uid != 0 || !sec.is_empty()) {
                                 parts_page_uid = uid;
                                 parts_page_sec = sec;
                             }
@@ -5705,7 +5603,8 @@ pub fn load_im_chats_cache(dir: &Path, uid: &str) -> Option<Vec<ChatEntry>> {
     }
     // 未读口径升级：旧缓存里的 unread/local_cleared 来自错误的字段 10/本地补丁，
     // 不再可信。一次性置零，随后按服务端已读游标与最近消息重新计算填充；
-    // 新口径下用户点开会话产生的本地基线（local_cleared）仍照常保留。
+    // 新口径下用户点开会话产生的本地待确认额度（local_cleared）仍照常保留。
+    // 账本合并规则统一见 crate::im_unread::UnreadLedger。
     let cache_ver = v.get("read_ver").and_then(|x| x.as_i64()).unwrap_or(0);
     if cache_ver < IM_CHATS_CACHE_READ_VER {
         let mut cleared_unread = 0usize;
@@ -7766,7 +7665,7 @@ pub fn cmd_improbe(_pos: &[String], kv: &std::collections::HashMap<String, Strin
                 );
             }
         }
-        println!("chats_total={} chats_count={}", chats_unread_total(&chats), chats.len());
+        println!("chats_total={} chats_count={}", display_total(&chats), chats.len());
         let native = st.fetch_im_unread_total_native()?;
         println!("native_total={}", native);
         return Ok(());
@@ -8717,10 +8616,10 @@ mod im_unread_tests {
             ChatEntry { unread: 2, ..Default::default() },
             ChatEntry { unread: 3, ..Default::default() },
         ];
-        assert_eq!(chats_unread_total(&chats), 5);
+        assert_eq!(display_total(&chats), 5);
         let huge = vec![ChatEntry { unread: u32::MAX, ..Default::default() }, ChatEntry { unread: 1, ..Default::default() }];
-        assert_eq!(chats_unread_total(&huge), u32::MAX);
-        assert_eq!(chats_unread_total(&[]), 0);
+        assert_eq!(display_total(&huge), u32::MAX);
+        assert_eq!(display_total(&[]), 0);
         assert_eq!(parse_chat_entries_from_init(&[], 1).unwrap().len(), 0);
     }
 }

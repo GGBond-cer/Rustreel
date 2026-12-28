@@ -14,6 +14,7 @@ mod cas_selftest;
 mod scaling_selftest;
 mod fsr_selftest;
 mod feed;
+mod im_unread;
 mod ffi;
 mod guard;
 mod imgcache;

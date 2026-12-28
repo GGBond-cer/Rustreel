@@ -16,6 +16,7 @@ use crate::anim::{AnimKey, AnimStore, Spring};
 use crate::audio::AudioEngine;
 use crate::feed;
 use crate::ffi::*;
+use crate::im_unread::{self, PendingMarkRead, UnreadLedger, UnreadTask};
 use crate::render::{self, MouseEv};
 use crate::session::{color_params, OpenPrio, Session};
 use crate::ui::{self, Ui, UiModel};
@@ -3552,130 +3553,8 @@ fn is_403_msg(err: &str) -> bool {
 }
 
 /// The saved login session is no longer accepted by the API (status_code=8 用户未登录).
-fn is_session_expired_err(err: &str) -> bool {
+pub(crate) fn is_session_expired_err(err: &str) -> bool {
     err.contains("用户未登录") || err.contains("status_code=8") || err.contains("status_code 8")
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum UnreadTask {
-    Notices,
-    Messages,
-}
-
-static UNREAD_JITTER_STATE: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
-
-/// 0..=max_inclusive 的轻量抖动，避免固定整秒轮询形成明显机器节奏。
-fn unread_jitter_secs(max_inclusive: u64) -> u64 {
-    let mut x = UNREAD_JITTER_STATE.load(Ordering::Relaxed);
-    x ^= x << 13;
-    x ^= x >> 7;
-    x ^= x << 17;
-    let next = x.max(1);
-    UNREAD_JITTER_STATE.store(next, Ordering::Relaxed);
-    next % (max_inclusive + 1)
-}
-
-fn unread_notice_interval() -> Duration {
-    Duration::from_secs(30 + unread_jitter_secs(10))
-}
-
-fn unread_message_interval() -> Duration {
-    if crate::render::is_minimized() {
-        Duration::from_secs(120 + unread_jitter_secs(60))
-    } else {
-        Duration::from_secs(60 + unread_jitter_secs(15))
-    }
-}
-
-fn unread_backoff_delay(fails: u32) -> Duration {
-    match fails {
-        1 => Duration::from_secs(60),
-        2 => Duration::from_secs(120),
-        3 => Duration::from_secs(300),
-        _ => Duration::from_secs(600),
-    }
-}
-
-/// 私信未读轮询遇到登录失效/风控验证时暂停，保留旧角标；不能像通知接口那样触发全局会话过期检查。
-fn unread_auth_stop_err(err: &str) -> bool {
-    is_session_expired_err(err)
-        || err.contains("请先登录")
-        || err.contains("未登录")
-        || err.contains("HTTP 401")
-        || err.contains("HTTP 403")
-        || err.contains("需要安全验证")
-        || err.contains("风控")
-        || err.contains("verify")
-        || err.contains("status 4 ")
-        || err.contains("status 8 ")
-}
-
-/// 合并调度：同一时刻只允许一路后台未读请求；通知优先，其次私信。
-fn unread_next_task(now: Instant, notice_due: Option<Instant>, message_due: Option<Instant>, messages_allowed: bool) -> Option<UnreadTask> {
-    let notice_due = notice_due.map(|t| now >= t).unwrap_or(true);
-    let message_due = messages_allowed && message_due.map(|t| now >= t).unwrap_or(true);
-    if notice_due {
-        Some(UnreadTask::Notices)
-    } else if message_due {
-        Some(UnreadTask::Messages)
-    } else {
-        None
-    }
-}
-
-/// 待发送的会话已读上报参数（本地已清零，等待隐藏页同源网络上下文回执）。
-#[derive(Clone, Debug)]
-struct PendingMarkRead {
-    conv_id: String,
-    conv_type: i32,
-    short_id: i64,
-    read_index: i64,
-    conv_unread_count: u32,
-    total_unread_count: u32,
-}
-
-/// 已读上报总开关：默认关闭，需显式设置 `RUSTDY_IM_MARK_READ=1` 才启用；`0/false/off/no` 关闭。
-fn im_mark_read_enabled() -> bool {
-    match std::env::var("RUSTDY_IM_MARK_READ") {
-        Ok(v) => {
-            let v = v.trim().to_ascii_lowercase();
-            !(v.is_empty() || v == "0" || v == "false" || v == "off" || v == "no")
-        }
-        Err(_) => false,
-    }
-}
-
-/// 隐藏页不可用/超时属于可跳过的暂时状态，不计入风控失败。
-fn im_mark_read_page_skip_err(err: &str) -> bool {
-    err.contains("隐藏页")
-}
-
-/// 已读上报普通失败退避（不立即重试，等待用户下次进入或退避窗口结束）。
-fn im_mark_read_backoff_delay(fails: u32) -> Duration {
-    match fails {
-        1 => Duration::from_secs(30),
-        2 => Duration::from_secs(60),
-        3 => Duration::from_secs(120),
-        _ => Duration::from_secs(300),
-    }
-}
-
-/// 会话列表里服务端口径的未读总数（界面未读 + 本地已读待确认额度）。
-fn chats_server_unread_total(chats: &[feed::ChatEntry]) -> u32 {
-    let mut total: u64 = 0;
-    for c in chats {
-        total = total.saturating_add(c.unread as u64).saturating_add(c.local_cleared as u64);
-    }
-    total.min(u32::MAX as u64) as u32
-}
-
-/// 本地待确认已读额度合计：后台原生未读总数减去它，避免服务端旧未读把角标盖回去。
-fn local_cleared_unread_total(map: &std::collections::HashMap<String, u32>) -> u32 {
-    let mut total: u64 = 0;
-    for &v in map.values() {
-        total = total.saturating_add(v as u64);
-    }
-    total.min(u32::MAX as u64) as u32
 }
 
 fn quality_cat(label: &str) -> &'static str {
@@ -7895,8 +7774,8 @@ struct Shell {
     unread_notice_fails: u32,
     unread_message_fails: u32,
     unread_message_paused: bool,
-    /// 本地已读基线：会话 id -> 本地已清但服务端可能仍计入的未读额度（持久化在会话缓存）。
-    im_local_cleared: HashMap<String, u32>,
+    /// 本地已读待确认账本（持久化镜像在会话缓存的 local_cleared 字段）。
+    im_ledger: UnreadLedger,
     /// 本地已读/已读上报成功会递增；用于丢弃上报前发起的旧原生未读轮询结果。
     unread_messages_gen: u64,
     unread_messages_req_gen: u64,
@@ -16520,17 +16399,10 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.panel_error = None;
         self.unread_notices = 0;
         let cached_chats = feed::load_im_chats_cache(&self.opts.state_dir, &sess.uid);
-        self.im_local_cleared.clear();
-        if let Some(chats) = cached_chats.as_ref() {
-            for c in chats {
-                if c.local_cleared > 0 {
-                    self.im_local_cleared.insert(c.id.clone(), c.local_cleared);
-                }
-            }
-        }
+        self.im_ledger.seed_from_chats(cached_chats.as_deref().unwrap_or(&[]));
         self.unread_messages = cached_chats
             .as_ref()
-            .map(|c| feed::chats_unread_total(c))
+            .map(|c| im_unread::display_total(c))
             .unwrap_or(0);
         self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
         self.unread_rx = None;
@@ -17043,7 +16915,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.unread_notice_fails = 0;
         self.unread_message_fails = 0;
         self.unread_message_paused = false;
-        self.im_local_cleared.clear();
+        self.im_ledger.clear();
         self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
         self.im_mark_read_rx = None;
         self.im_mark_read_pending = None;
@@ -19577,20 +19449,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn open_im_chat(&mut self, idx: usize) {
         let Some(mut c) = self.chats.get(idx).cloned() else { return; };
         // 打开会话即本地清零该会话未读，并同步主界面消息角标。
-        // 同时把本次清掉的未读累计进本地已读基线：服务端上报失败/未开启时，
+        // 同时把本次清掉的未读累计进本地已读账本：服务端上报失败/未开启时，
         // 下一次后台原生未读轮询和会话列表刷新都不会把旧未读重新盖回来。
-        let was_unread = c.unread;
-        let had_pending = c.local_cleared;
-        c.local_cleared = c.local_cleared.saturating_add(was_unread);
-        c.unread = 0;
+        let opened = self.im_ledger.clear_on_open(&mut c);
         if let Some(ch) = self.chats.get_mut(idx) {
             ch.local_cleared = c.local_cleared;
-            ch.unread = 0;
-        }
-        if c.local_cleared > 0 {
-            self.im_local_cleared.insert(c.id.clone(), c.local_cleared);
-        } else {
-            self.im_local_cleared.remove(&c.id);
+            ch.unread = c.unread;
         }
         self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
         self.im_mark_read_pending = None;
@@ -19653,9 +19517,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.request_im_emojis();
             }
         }
-        // 仅用户点进本地仍有未读（或上次本地已清但待确认）的单个会话时尝试上报一次；
+        // 仅用户点进仍有本地待确认额度的单个会话时尝试上报一次；
         // 环境变量开关默认关闭，需先真机自测确认服务端已读协议。
-        if was_unread > 0 || had_pending > 0 {
+        if opened.pending_total > 0 {
             self.queue_im_mark_read(&c);
         }
         self.ui_dirty = true;
@@ -19664,7 +19528,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 尝试为刚打开的会话排队一次服务端已读上报（隐藏页同源通道）。
     fn queue_im_mark_read(&mut self, c: &feed::ChatEntry) {
-        if !im_mark_read_enabled() || self.im_mark_read_paused {
+        if !im_unread::im_mark_read_enabled() || self.im_mark_read_paused {
             return;
         }
         if c.local_cleared == 0 {
@@ -19673,14 +19537,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.im_mark_read_rx.is_some() {
             return;
         }
-        let req = PendingMarkRead {
-            conv_id: c.id.clone(),
-            conv_type: c.conv_type,
-            short_id: c.short_id,
-            read_index: c.last_msg_index,
-            conv_unread_count: c.local_cleared,
-            total_unread_count: chats_server_unread_total(&self.chats),
-        };
+        let req = im_unread::pending_mark_read(c, &self.chats);
         if req.read_index <= 0 {
             // 会话条目暂未带出最新消息索引：等历史页返回后用最大消息索引补发。
             self.im_mark_read_pending = Some(req);
@@ -19691,7 +19548,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 发送已读上报：同会话 10 秒去重、普通失败退避、鉴权/风控暂停、单在飞槽。
     fn dispatch_im_mark_read(&mut self, req: PendingMarkRead) {
-        if !im_mark_read_enabled() || self.im_mark_read_paused || self.im_mark_read_rx.is_some() {
+        if !im_unread::im_mark_read_enabled() || self.im_mark_read_paused || self.im_mark_read_rx.is_some() {
             return;
         }
         if req.read_index <= 0 || req.conv_id.is_empty() {
@@ -19738,15 +19595,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     fn finish_im_mark_read_err(&mut self, e: String, now: Instant) {
         let t: String = e.chars().take(100).collect();
-        if unread_auth_stop_err(&e) {
+        if im_unread::unread_auth_stop_err(&e) {
             self.im_mark_read_paused = true;
             crate::logln!("[im-read] mark read paused (auth/risk): {}", t);
             self.log_ctl("\"ev\":\"im_mark_read\",\"paused\":true");
-        } else if im_mark_read_page_skip_err(&e) {
+        } else if im_unread::im_mark_read_page_skip_err(&e) {
             crate::logln!("[im-read] mark read skipped (page unavailable): {}", t);
         } else {
             self.im_mark_read_fails = self.im_mark_read_fails.saturating_add(1);
-            self.im_mark_read_next_at = Some(now + im_mark_read_backoff_delay(self.im_mark_read_fails));
+            self.im_mark_read_next_at = Some(now + im_unread::im_mark_read_backoff_delay(self.im_mark_read_fails));
             crate::logln!("[im-read] mark read failed: {} (attempt {})", t, self.im_mark_read_fails);
             self.log_ctl("\"ev\":\"im_mark_read\",\"ok\":false");
         }
@@ -20153,7 +20010,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn sync_unread_messages_from_chats(&mut self) {
-        let n = feed::chats_unread_total(&self.chats);
+        let n = im_unread::display_total(&self.chats);
         if self.unread_messages != n {
             self.unread_messages = n;
             self.ui_dirty = true;
@@ -20345,11 +20202,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             if self.chats.is_empty() && !uid.is_empty() {
                 if let Some(cached) = feed::load_im_chats_cache(&self.opts.state_dir, &uid) {
                     if !cached.is_empty() {
-                        for c in &cached {
-                            if c.local_cleared > 0 {
-                                self.im_local_cleared.insert(c.id.clone(), c.local_cleared);
-                            }
-                        }
+                        self.im_ledger.remember_chats(&cached);
                         self.chats = cached;
                         self.sync_unread_messages_from_chats();
                         self.panel_loading = false;
@@ -20415,45 +20268,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if let Some(rx) = self.chats_rx.take() {
             match rx.try_recv() {
                 Ok(Ok(mut list)) => {
-                    // 合并本地已读基线：服务端尚未确认清掉的旧未读不能因列表刷新重新冒出；
-                    // 若用户在列表返回前已点进某个会话，同样把该会话新未读并入本地基线。
+                    // 合并本地已读账本：服务端尚未确认清掉的旧未读不能因列表刷新重新冒出；
+                    // 若用户在列表返回前已点进某个会话，同样把该会话新未读并入账本。
                     let open_id = if self.im_view == 1 {
                         self.im_cur.as_ref().map(|c| c.id.clone())
                     } else {
                         None
                     };
-                    let mut local_changed = false;
-                    for ch in list.iter_mut() {
-                        ch.local_cleared = 0;
-                        if let Some(&pending) = self.im_local_cleared.get(&ch.id) {
-                            if pending > 0 {
-                                if ch.unread > pending {
-                                    ch.unread -= pending;
-                                    ch.local_cleared = pending;
-                                } else if ch.unread > 0 {
-                                    ch.local_cleared = ch.unread;
-                                    ch.unread = 0;
-                                }
-                            }
-                        }
-                        if open_id.as_deref() == Some(ch.id.as_str()) && ch.unread > 0 {
-                            ch.local_cleared = ch.local_cleared.saturating_add(ch.unread);
-                            ch.unread = 0;
-                            local_changed = true;
-                        }
-                    }
-                    let mut new_pending = self.im_local_cleared.clone();
-                    for ch in &list {
-                        if ch.local_cleared > 0 {
-                            if new_pending.get(&ch.id).copied() != Some(ch.local_cleared) {
-                                local_changed = true;
-                            }
-                            new_pending.insert(ch.id.clone(), ch.local_cleared);
-                        } else if new_pending.remove(&ch.id).is_some() {
-                            local_changed = true;
-                        }
-                    }
-                    self.im_local_cleared = new_pending;
+                    let local_changed = self.im_ledger.apply_server_list(&mut list, open_id.as_deref());
                     if local_changed {
                         self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
                     }
@@ -20461,7 +20283,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     self.sync_unread_messages_from_chats();
                     self.unread_message_fails = 0;
                     self.unread_message_paused = false;
-                    self.unread_next_messages = Some(Instant::now() + unread_message_interval());
+                    self.unread_next_messages = Some(Instant::now() + im_unread::unread_message_interval());
                     self.panel_loading = false;
                     self.panel_error = None;
                     self.persist_im_chats_cache();
@@ -20584,8 +20406,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
             let due = now
                 + match task {
-                    UnreadTask::Notices => unread_notice_interval(),
-                    UnreadTask::Messages => unread_message_interval(),
+                    UnreadTask::Notices => im_unread::unread_notice_interval(),
+                    UnreadTask::Messages => im_unread::unread_message_interval(),
                 };
             match task {
                 UnreadTask::Notices => self.unread_next_notices = Some(due),
@@ -20607,7 +20429,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         match task {
             UnreadTask::Notices => {
                 self.unread_notice_fails = 0;
-                self.unread_next_notices = Some(now + unread_notice_interval());
+                self.unread_next_notices = Some(now + im_unread::unread_notice_interval());
                 if self.unread_notices != n {
                     self.unread_notices = n;
                     self.ui_dirty = true;
@@ -20618,21 +20440,20 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             UnreadTask::Messages => {
                 if self.unread_messages_req_gen != self.unread_messages_gen {
                     crate::logln!("[panel] unread messages stale ignored (local read changed)");
-                    self.unread_next_messages = Some(now + Duration::from_secs(5 + unread_jitter_secs(5)));
+                    self.unread_next_messages = Some(now + Duration::from_secs(5 + im_unread::unread_jitter_secs(5)));
                     return;
                 }
                 self.unread_message_fails = 0;
-                self.unread_next_messages = Some(now + unread_message_interval());
+                self.unread_next_messages = Some(now + im_unread::unread_message_interval());
                 if self.side_panel == ui::PANEL_MESSAGES {
                     crate::logln!("[panel] unread messages stale ignored (panel open) total={}", n);
                     return;
                 }
-                let pending = local_cleared_unread_total(&self.im_local_cleared) as u64;
-                // 以本地会话列表已展示的未读数为下限：服务端已清掉的旧未读仍暂存在本地基线时，
-                // 不会被重复扣减导致其余会话的真实未读被压没。
-                let server_shown = (n as u64).saturating_sub(pending);
-                let local_shown = feed::chats_unread_total(&self.chats) as u64;
-                let shown = server_shown.max(local_shown).min(u32::MAX as u64) as u32;
+                let shown = im_unread::badge_from_native(
+                    n,
+                    self.im_ledger.pending_total(),
+                    im_unread::display_total(&self.chats),
+                );
                 if self.unread_messages != shown {
                     self.unread_messages = shown;
                     self.ui_dirty = true;
@@ -20652,11 +20473,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 if is_session_expired_err(&e) {
                     self.mark_session_expired("unread");
                 }
-                let delay = unread_backoff_delay(self.unread_notice_fails);
+                let delay = im_unread::unread_backoff_delay(self.unread_notice_fails);
                 self.unread_next_notices = Some(now + delay);
             }
             UnreadTask::Messages => {
-                if unread_auth_stop_err(&e) {
+                if im_unread::unread_auth_stop_err(&e) {
                     self.unread_message_paused = true;
                     self.unread_next_messages = None;
                     crate::logln!("[panel] unread messages paused (auth/verify): {}", t);
@@ -20664,7 +20485,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 } else {
                     self.unread_message_fails = self.unread_message_fails.saturating_add(1);
                     crate::logln!("[panel] unread messages failed: {} (attempt {})", t, self.unread_message_fails);
-                    let delay = unread_backoff_delay(self.unread_message_fails);
+                    let delay = im_unread::unread_backoff_delay(self.unread_message_fails);
                     self.unread_next_messages = Some(now + delay);
                 }
             }
@@ -20702,7 +20523,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         // 消息面板打开期间由 FetchChats 负责刷新，后台私信轮询让路并顺延到关闭面板之后。
         if self.side_panel == ui::PANEL_MESSAGES && !self.unread_message_paused {
-            self.unread_next_messages = Some(now + unread_message_interval());
+            self.unread_next_messages = Some(now + im_unread::unread_message_interval());
         }
         if self.unread_rx.is_some() {
             return;
@@ -20711,14 +20532,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let both_due = messages_allowed
             && self.unread_next_notices.map(|t| now >= t).unwrap_or(true)
             && self.unread_next_messages.map(|t| now >= t).unwrap_or(true);
-        if let Some(task) = unread_next_task(now, self.unread_next_notices, self.unread_next_messages, messages_allowed) {
+        if let Some(task) = im_unread::unread_next_task(now, self.unread_next_notices, self.unread_next_messages, messages_allowed) {
             self.launch_unread_task(task, now);
             if both_due {
                 let other = match task {
                     UnreadTask::Notices => UnreadTask::Messages,
                     UnreadTask::Messages => UnreadTask::Notices,
                 };
-                let stagger = Duration::from_secs(3 + unread_jitter_secs(5));
+                let stagger = Duration::from_secs(3 + im_unread::unread_jitter_secs(5));
                 self.schedule_unread_retry(other, now, stagger);
             }
         }
@@ -37141,7 +36962,7 @@ pub fn cmd_shell(
             unread_notice_fails: 0,
             unread_message_fails: 0,
             unread_message_paused: false,
-            im_local_cleared: HashMap::new(),
+            im_ledger: UnreadLedger::default(),
             unread_messages_gen: 0,
             unread_messages_req_gen: 0,
             im_mark_read_rx: None,
@@ -38543,48 +38364,6 @@ mod reply_cursor_unit_tests {
         assert_eq!(next_reply_cursor(20, 0, 3, true), 40);
         // 无更多页时不再递增
         assert_eq!(next_reply_cursor(40, 0, 5, false), 40);
-    }
-}
-
-#[cfg(test)]
-mod unread_scheduler_tests {
-    use super::*;
-
-    #[test]
-    fn unread_backoff_and_auth_stop_rules() {
-        assert_eq!(unread_backoff_delay(1), Duration::from_secs(60));
-        assert_eq!(unread_backoff_delay(2), Duration::from_secs(120));
-        assert_eq!(unread_backoff_delay(3), Duration::from_secs(300));
-        assert_eq!(unread_backoff_delay(4), Duration::from_secs(600));
-        assert_eq!(unread_backoff_delay(99), Duration::from_secs(600));
-        assert!(unread_auth_stop_err("未登录"));
-        assert!(unread_auth_stop_err("/v1/message/get_message_by_init HTTP 401"));
-        assert!(unread_auth_stop_err("/v1/message/get_message_by_init HTTP 403"));
-        assert!(unread_auth_stop_err("status 8 用户未登录"));
-        assert!(!unread_auth_stop_err("请求超时"));
-    }
-
-    #[test]
-    fn merged_scheduler_prioritizes_notices_and_respects_gate() {
-        let now = Instant::now();
-        let past = now - Duration::from_secs(1);
-        let future = now + Duration::from_secs(30);
-        assert_eq!(unread_next_task(now, None, None, true), Some(UnreadTask::Notices));
-        assert_eq!(unread_next_task(now, Some(future), None, true), Some(UnreadTask::Messages));
-        assert_eq!(unread_next_task(now, Some(future), Some(past), false), None);
-        assert_eq!(unread_next_task(now, Some(past), Some(past), true), Some(UnreadTask::Notices));
-        assert_eq!(unread_next_task(now, Some(past), Some(future), true), Some(UnreadTask::Notices));
-        assert_eq!(unread_next_task(now, Some(future), Some(future), true), None);
-    }
-
-    #[test]
-    fn unread_intervals_stay_in_jitter_bounds() {
-        for _ in 0..80 {
-            let n = unread_notice_interval().as_secs();
-            assert!((30..=40).contains(&n), "notice interval out of range: {}", n);
-            let m = unread_message_interval().as_secs();
-            assert!((60..=180).contains(&m), "message interval out of range: {}", m);
-        }
     }
 }
 
