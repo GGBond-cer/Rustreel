@@ -2,7 +2,7 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use windows::core::{w, Interface, PCSTR, PCWSTR};
 use windows::Win32::Foundation::{BOOL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -204,9 +204,6 @@ pub fn set_search_dropdown_open(open: bool) {
     SEARCH_DROPDOWN_OPEN.store(open, Ordering::Release);
 }
 
-pub fn search_dropdown_open() -> bool {
-    SEARCH_DROPDOWN_OPEN.load(Ordering::Acquire)
-}
 static MINI_MODE: AtomicBool = AtomicBool::new(false);
 // 1.0.9: hover cursor kind. true = hand (clickable control / progress bar), false = arrow.
 static CURSOR_HAND: AtomicBool = AtomicBool::new(false);
@@ -446,6 +443,26 @@ pub unsafe fn window_close(hwnd: HWND) {
 pub unsafe fn quit_window(hwnd: HWND) {
     tray_remove(hwnd);
     let _ = DestroyWindow(hwnd);
+}
+
+/// 安装器请求退出以覆盖更新时使用的注册窗口消息名（与 packaging/Rustreel.iss 保持一致）。
+pub const INSTALLER_QUIT_MESSAGE_NAME: &str = "Rustreel.InstallerQuitForUpdate";
+
+/// 注册窗口消息号：由系统按字符串分配，进程内缓存一次；返回 0 表示注册失败。
+pub fn installer_quit_message() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| {
+        let wide: Vec<u16> = INSTALLER_QUIT_MESSAGE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) }
+    })
+}
+
+/// 判断是否安装器专用退出消息（排除 0 与普通 WM_CLOSE/WM_APP）。
+pub fn is_installer_quit_message(msg: u32) -> bool {
+    msg != 0 && msg == installer_quit_message()
 }
 
 /// 从托盘恢复并置前主窗口（托盘左键 / 单击更新通知共用）。
@@ -975,6 +992,14 @@ pub const VK_F: u32 = 0x46;
 pub const VK_F11: u32 = 0x7A;
 
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // 安装器专用退出通道：即使开启 tray_close 也走与 Shift+Q 一致的 quit_window 正常退出链，
+    // 不进入 WM_CLOSE 的隐藏到托盘分支；普通 WM_CLOSE（点 × / Alt+F4）行为完全不变。
+    if is_installer_quit_message(msg) {
+        crate::logln!("[win] installer quit message received, quitting via quit_window");
+        save_window_geom(hwnd);
+        quit_window(hwnd);
+        return LRESULT(0);
+    }
     match msg {
         WM_NCCALCSIZE => {
             // Keep the full window rect as client area: no native caption, no thick-frame inset.
@@ -2237,11 +2262,6 @@ impl Renderer {
         }
     }
 
-    /// 自测/门控用：当前 FSR 开关状态。
-    pub fn fsr_easu_enabled(&self) -> bool {
-        self.fsr_easu
-    }
-
     /// 切视频交叉淡化：设置仅作用于下一次 stage 绘制的 alpha（0..=1；None 或 >=0.999 = 不透明覆盖）。
     /// draw_stage_ex / draw_stage_rgba 入口会 take() 掉它，只影响那一次调用。
     pub fn set_stage_fade(&mut self, a: Option<f32>) {
@@ -2758,7 +2778,8 @@ impl Renderer {
         tex_h: i32,
         params: &[f32; 8],
     ) -> Result<(), String> {
-        let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
+        // 借用解码池纹理：ManuallyDrop 防止任意 `?` 早退多 Release 一次导致引用计数击穿/UAF。
+        let tex: std::mem::ManuallyDrop<ID3D11Texture2D> = std::mem::ManuallyDrop::new(Interface::from_raw(tex_raw));
         let res: ID3D11Resource = tex.cast().map_err(|e| format!("cast texture: {}", e))?;
 
         let srv_dim = windows::Win32::Graphics::Direct3D::D3D_SRV_DIMENSION(5); // D3D11_SRV_DIMENSION_TEXTURE2DARRAY
@@ -2794,7 +2815,6 @@ impl Renderer {
             .CreateShaderResourceView(&res, Some(&duv), Some(&mut srv_uv_opt))
             .map_err(|e| format!("SRV UV: {}", e))?;
         let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
-        std::mem::forget(tex);
 
         let mut cb: [f32; 12] = [0.0; 12];
         cb[..8].copy_from_slice(params);
@@ -2968,7 +2988,8 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         tex_w: i32,
         tex_h: i32,
     ) -> Result<Nv12Views, String> {
-        let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
+        // 借用解码池纹理：ManuallyDrop 防止任意 `?` 早退多 Release 一次导致引用计数击穿/UAF。
+        let tex: std::mem::ManuallyDrop<ID3D11Texture2D> = std::mem::ManuallyDrop::new(Interface::from_raw(tex_raw));
         let res: ID3D11Resource = tex.cast().map_err(|e| format!("cast texture: {}", e))?;
         let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
         tex.GetDesc(&mut td);
@@ -3016,7 +3037,6 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             .CreateShaderResourceView(&res, Some(&duv), Some(&mut srv_uv_opt))
             .map_err(|e| format!("SRV UV: {}", e))?;
         let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
-        std::mem::forget(tex);
         Ok(Nv12Views { srv_y, srv_uv, is_p010 })
     }
 
@@ -3559,14 +3579,6 @@ impl Renderer {
         s.upload(&device, &ctx, slot, tex_raw, slice, fw, fh, tex_w, tex_h, params)
     }
 
-    /// 场景切换检测：返回全图平均 |A-B|（0..255 亮度域）。
-    pub unsafe fn interp_cut_score(&mut self) -> Result<f32, String> {
-        let device = self.device.clone();
-        let ctx = self.ctx.clone();
-        let s = self.interp.as_mut().ok_or("interp not created")?;
-        s.cut_score(&device, &ctx)
-    }
-
     /// v1.1.1：切镜分数 + 光流可靠性分母（同一次 GPU 扫描读回）。
     pub unsafe fn interp_cut_stats(&mut self) -> Result<crate::interp::CutStat, String> {
         let device = self.device.clone();
@@ -3628,12 +3640,6 @@ impl Renderer {
         let s = self.interp.as_mut().ok_or("interp not created")?;
         let scale_px = if flow_scale > 0.0 { 1.0 / flow_scale } else { 1.0 };
         s.synthesize(&ctx, t, scale_px, max_flow_px)
-    }
-
-
-    /// P0-A：上一对真实帧的缩略平均帧差（0..255 亮度域）；尚未读回时为 None。
-    pub fn interp_last_diff(&self) -> Option<f32> {
-        self.interp.as_ref().and_then(|s| s.last_diff())
     }
 
     /// v1.1.3：非阻塞读取当前对刚计算的缩略帧差（无 1 对滞后）。
@@ -4092,5 +4098,61 @@ mod fsr_policy_tests {
         assert!((f32::from_bits(pad[0]) - 0.75).abs() < 1e-6, "viewport 比例不随纹理 padding 变化");
         assert!((f32::from_bits(pad[5]) - 1.0 / 1088.0).abs() < 1e-9, "采样归一化用实际纹理高度");
         assert!((f32::from_bits(pad[13]) - 4.0 / 1088.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod installer_quit_message_tests {
+    use super::{
+        installer_quit_message, is_installer_quit_message, INSTALLER_QUIT_MESSAGE_NAME,
+    };
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_APP, WM_CLOSE};
+
+    #[test]
+    fn installer_quit_message_registers_stable_nonzero_id() {
+        let id = installer_quit_message();
+        assert_ne!(id, 0, "RegisterWindowMessageW must succeed");
+        assert_eq!(installer_quit_message(), id, "cached message id must be stable");
+        assert_ne!(id, WM_CLOSE);
+        assert!(id >= WM_APP, "registered messages live in 0x8000..=0xBFFF range");
+
+        let wide: Vec<u16> = INSTALLER_QUIT_MESSAGE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let direct = unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) };
+        assert_eq!(direct, id, "must match system RegisterWindowMessage for the same name");
+    }
+
+    #[test]
+    fn installer_quit_predicate_ignores_normal_close_and_zero() {
+        let id = installer_quit_message();
+        assert!(is_installer_quit_message(id));
+        assert!(!is_installer_quit_message(0));
+        assert!(!is_installer_quit_message(WM_CLOSE));
+        assert!(!is_installer_quit_message(WM_APP));
+    }
+
+    #[test]
+    fn wndproc_and_iss_wiring_guard() {
+        let src = include_str!("render.rs");
+        let anchor = "fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {";
+        let start = src.find(&anchor).expect("wndproc found");
+        let tail = &src[start..];
+        let close_idx = tail.find("WM_CLOSE => {").expect("WM_CLOSE arm found");
+        let head = &tail[..close_idx];
+        assert!(head.contains("if is_installer_quit_message(msg) {"));
+        assert!(head.contains("save_window_geom(hwnd);"));
+        assert!(head.contains("quit_window(hwnd);"));
+        assert!(head.contains("return LRESULT(0);"));
+        assert!(!head.contains("prefs::load().tray_close"));
+
+        let iss = include_str!("../packaging/Rustreel.iss");
+        assert!(iss.contains("RegisterWindowMessageW@user32.dll stdcall"));
+        assert!(iss.contains("INSTALLER_QUIT_MESSAGE = 'Rustreel.InstallerQuitForUpdate';"));
+        assert!(iss.contains("RegisterWindowMessageW(INSTALLER_QUIT_MESSAGE)"));
+        assert!(iss.contains("if I = 5 then"));
+        assert!(iss.contains("PostMessage(Wnd, WM_CLOSE, 0, 0);"));
     }
 }

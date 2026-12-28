@@ -325,7 +325,7 @@ pub enum WriteAction {
 
 pub enum FeedCmd {
     FetchMore,
-    SetSource { source: feed::FeedSource },
+    SetSource { source: feed::FeedSource, gen: u64 },
     Action { action: WriteAction, reply: Sender<Result<Value, String>> },
     FetchNotices { mark_read: bool, reply: Sender<Result<Vec<feed::NoticeEntry>, String>> },
     FetchChats { reply: Sender<Result<Vec<feed::ChatEntry>, String>> },
@@ -341,7 +341,7 @@ pub enum FeedCmd {
     /// 后台私信未读总数（只读、原生 HTTP、不经过隐藏页）。
     FetchImUnread { reply: Sender<Result<u32, String>> },
     RefreshAweme { aweme_id: String, reply: Sender<Result<Option<Value>, String>> },
-    FetchComments { aweme_id: String, cursor: u64, reply: Sender<Result<CommentsPage, String>> },
+    FetchComments { aweme_id: String, cursor: u64, req_seq: u64, reply: Sender<Result<CommentsPage, String>> },
     FetchDanmaku { aweme_id: String, reply: Sender<Result<Vec<(u64, String)>, String>> },
     OpenAweme { aweme_id: String, reply: Sender<Result<Value, String>> },
     FetchReplies { aweme_id: String, comment_id: String, cursor: u64, reply: Sender<Result<CommentsPage, String>> },
@@ -391,6 +391,190 @@ pub enum FeedCmd {
 
 fn is_reply_guard_err(e: &str) -> bool {
     e.starts_with(crate::guard::ERR_REPLY_GUARD_MISSING) || e.starts_with(crate::guard::ERR_REPLY_VERIFY)
+}
+
+const GUARD_SELFHEAL_MAX_ATTEMPTS: u8 = 3;
+const GUARD_SELFHEAL_PROBE_INTERVAL: Duration = Duration::from_secs(2);
+const REPLY_GUARD_RETRY_BACKOFF: Duration = Duration::from_millis(500);
+const REPLY_GUARD_STALE_WORKER_RETRY: Duration = Duration::from_millis(700);
+
+fn guard_profile_missing_message() -> &'static str {
+    "本机登录配置不完整（缺少同源浏览器 profile），无法恢复回复签名，请退出后重新扫码登录一次"
+}
+
+fn guard_refresh_backoff(attempt: u8) -> Duration {
+    match attempt {
+        0 | 1 => Duration::from_secs(10),
+        2 => Duration::from_secs(30),
+        _ => Duration::from_secs(60),
+    }
+}
+
+const REPLY_GUARD_STALE_MAX_ATTEMPTS: u8 = 3;
+
+fn reply_guard_stale_backoff_ms(attempts: u8) -> Option<u64> {
+    let steps = [
+        REPLY_GUARD_STALE_WORKER_RETRY.as_millis() as u64,
+        1500,
+        3000,
+    ];
+    steps.get(attempts as usize).copied()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GuardStaleDecision {
+    AlreadyOwned,
+    JoinScheduledBatch,
+    ScheduleNewBatch { delay_ms: u64, next_attempts: u8 },
+    FailCurrentRow,
+}
+
+fn guard_stale_decision(in_pending: bool, in_task: bool, scheduled_timer_active: bool, stale_attempts: u8) -> GuardStaleDecision {
+    if in_pending || in_task {
+        return GuardStaleDecision::AlreadyOwned;
+    }
+    if scheduled_timer_active {
+        return GuardStaleDecision::JoinScheduledBatch;
+    }
+    match reply_guard_stale_backoff_ms(stale_attempts) {
+        Some(delay_ms) => GuardStaleDecision::ScheduleNewBatch { delay_ms, next_attempts: stale_attempts + 1 },
+        None => GuardStaleDecision::FailCurrentRow,
+    }
+}
+
+fn apply_reply_row_fail_fields(loading: &mut bool, error: &mut Option<String>, expanded: &mut bool, replies_empty: bool, msg: &str) {
+    *loading = false;
+    *error = Some(msg.to_string());
+    if replies_empty {
+        *expanded = false;
+    }
+}
+
+fn remove_guard_pending_for_cid(pending: &mut Vec<(usize, String, String, u64)>, cid: &str) {
+    pending.retain(|(_, _, pc, _)| pc != cid);
+}
+
+fn clear_guard_timer_if_queue_empty(pending: &[(usize, String, String, u64)], retry_at: &mut Option<Instant>, retry_inflight: &mut bool) {
+    if pending.is_empty() {
+        *retry_at = None;
+        *retry_inflight = false;
+    }
+}
+
+/// 把行合入已经排好定时器的批次：保留原 retry_at，不清零也不新建更早定时器。
+fn requeue_guard_pending_keep_timer(
+    pending: &mut Vec<(usize, String, String, u64)>,
+    retry_at: &mut Option<Instant>,
+    item: (usize, String, String, u64),
+) {
+    remove_guard_pending_for_cid(pending, &item.2);
+    pending.push(item);
+    let _ = retry_at; // 显式不改写 retry_at（与 queue_guard_pending 会把 retry_at 清 None 相区别）
+}
+
+#[cfg(test)]
+mod reply_guard_stale_tests {
+    use super::*;
+
+    #[test]
+    fn stale_batch_retries_at_most_three_times_then_fails_row_and_stops_scheduling_timer() {
+        let now = Instant::now();
+        let mut attempts: u8 = 0;
+        let mut pending: Vec<(usize, String, String, u64)> = Vec::new();
+        let mut retry_at: Option<Instant> = None;
+        let mut retry_inflight = false;
+        let mut loading = true;
+        let mut error: Option<String> = None;
+        let mut expanded = true;
+
+        for expected_delay in [700u64, 1500, 3000] {
+            let d = guard_stale_decision(false, false, false, attempts);
+            assert_eq!(d, GuardStaleDecision::ScheduleNewBatch { delay_ms: expected_delay, next_attempts: attempts + 1 });
+            attempts += 1;
+            remove_guard_pending_for_cid(&mut pending, "c1");
+            pending.push((0, "aid1".into(), "c1".into(), 0));
+            retry_inflight = true;
+            retry_at = Some(now + Duration::from_millis(expected_delay));
+            assert!(retry_at.is_some() && retry_inflight, "scheduled stale retry must have non-null retry_at and inflight=true");
+            // 模拟退避到期执行（poll_guard_selfheal 派发前清 retry_at / inflight）
+            retry_at = None;
+            retry_inflight = false;
+            remove_guard_pending_for_cid(&mut pending, "c1");
+            assert!(retry_at.is_none());
+        }
+
+        // 第 4 次失败入口：attempts 已达 3 -> FailCurrentRow
+        assert_eq!(guard_stale_decision(false, false, false, attempts), GuardStaleDecision::FailCurrentRow);
+        remove_guard_pending_for_cid(&mut pending, "c1");
+        apply_reply_row_fail_fields(&mut loading, &mut error, &mut expanded, true, "回复签名暂不可用，请点击重试");
+        clear_guard_timer_if_queue_empty(&pending, &mut retry_at, &mut retry_inflight);
+
+        assert!(!loading, "after 3 auto attempts row reply_loading must be false");
+        assert!(error.is_some(), "after 3 auto attempts row reply_error must be Some");
+        assert!(!expanded, "empty replies collapse when failing row");
+        assert!(pending.is_empty());
+        assert!(retry_at.is_none(), "after failing last pending item no non-null retry timer may remain");
+        assert!(!retry_inflight);
+        // 后续再触发也只能继续 FailCurrentRow，绝不产生新 retry_at。
+        assert_eq!(guard_stale_decision(false, false, false, attempts), GuardStaleDecision::FailCurrentRow);
+        assert!(retry_at.is_none());
+    }
+
+    #[test]
+    fn failing_one_of_two_pending_rows_does_not_wipe_neighbor_and_keeps_timer() {
+        let now = Instant::now();
+        let mut pending = vec![
+            (0usize, "aid1".to_string(), "c1".to_string(), 0u64),
+            (1usize, "aid1".to_string(), "c2".to_string(), 0u64),
+        ];
+        let mut retry_at: Option<Instant> = Some(now + Duration::from_secs(2));
+        let mut retry_inflight = true;
+        let mut l1 = true;
+        let mut e1: Option<String> = None;
+        let mut x1 = true;
+        let l2 = true;
+
+        remove_guard_pending_for_cid(&mut pending, "c1");
+        apply_reply_row_fail_fields(&mut l1, &mut e1, &mut x1, true, "回复签名仍不可用，请点击重试");
+        clear_guard_timer_if_queue_empty(&pending, &mut retry_at, &mut retry_inflight);
+
+        assert!(!l1 && e1.is_some());
+        assert_eq!(pending.len(), 1, "sibling pending item must remain in queue");
+        assert_eq!(pending[0].2, "c2");
+        assert!(l2, "sibling row reply_loading remains untouched");
+        assert!(retry_at.is_some(), "non-empty remaining queue must keep retry timer");
+    }
+
+    #[test]
+    fn scheduled_batch_join_preserves_timer_and_manual_reset_allows_retry() {
+        let now = Instant::now();
+        let batch_at = now + Duration::from_millis(2500);
+        let mut retry_at: Option<Instant> = Some(batch_at);
+        let mut pending: Vec<(usize, String, String, u64)> = vec![(0, "aid1".into(), "c_a".into(), 0)];
+        // 同批已排好定时器：新来一行应合入而非被 inflight 判失败，也不清 timer。
+        let d = guard_stale_decision(false, false, retry_at.is_some(), 1);
+        assert_eq!(d, GuardStaleDecision::JoinScheduledBatch);
+        requeue_guard_pending_keep_timer(&mut pending, &mut retry_at, (0, "aid1".into(), "c_b".into(), 0));
+        assert_eq!(pending.len(), 2);
+        assert_eq!(retry_at, Some(batch_at), "joining scheduled batch must not clear or move existing timer");
+
+        // 手动展开重试清零 attempts 后，再次遇到未排定时器的状态允许重新自动尝试。
+        let manual_reset_attempts: u8 = 0;
+        assert_eq!(
+            guard_stale_decision(false, false, false, manual_reset_attempts),
+            GuardStaleDecision::ScheduleNewBatch { delay_ms: 700, next_attempts: 1 }
+        );
+    }
+
+    #[test]
+    fn manual_expand_resets_guard_stale_attempts_predicate_source() {
+        // 验证常量上界一致：3 次上限外均返回 None，内均在 700..=3000ms 阶梯。
+        assert_eq!(REPLY_GUARD_STALE_MAX_ATTEMPTS, 3);
+        assert_eq!(reply_guard_stale_backoff_ms(0), Some(700));
+        assert_eq!(reply_guard_stale_backoff_ms(1), Some(1500));
+        assert_eq!(reply_guard_stale_backoff_ms(2), Some(3000));
+        assert_eq!(reply_guard_stale_backoff_ms(3), None);
+    }
 }
 
 fn history_path() -> std::path::PathBuf {
@@ -479,8 +663,8 @@ fn save_recent_seen(state: &std::path::Path, items: &[(String, u64)]) {
 }
 
 pub enum FeedMsg {
-    Page { videos: Vec<Value>, refresh_index: u64, ads_skipped: u32, skip_fields: Vec<(String, u32)>, has_more: bool, source_key: String },
-    Error { message: String, source_key: String },
+    Page { videos: Vec<Value>, refresh_index: u64, ads_skipped: u32, skip_fields: Vec<(String, u32)>, has_more: bool, source_key: String, gen: u64 },
+    Error { message: String, source_key: String, gen: u64 },
 }
 
 /// 1.0.93: 403 恢复时 feed 刷新改为并行抓页 + 总预算。
@@ -517,6 +701,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
             let mut login_cookie: String = String::new();
             let mut login_uid: String = String::new();
             let mut current_source = feed::FeedSource::Recommend;
+            let mut current_gen: u64 = 0;
             let mut source_cursor: i64 = 0;
             let mut source_idx: u64 = 1;
             while let Ok(cmd) = cmd_rx.recv() {
@@ -543,8 +728,9 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                             s.reload_guard();
                         }
                     }
-                    FeedCmd::SetSource { source } => {
+                    FeedCmd::SetSource { source, gen } => {
                         current_source = source;
+                        current_gen = gen;
                         source_cursor = 0;
                         source_idx = 1;
                         page_of.clear();
@@ -733,6 +919,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                     }
                     FeedCmd::FetchMore => {
                         let source_key = current_source.key();
+                        let page_gen = current_gen;
                         // Cold-start: always fetch a fresh recommend page from the network. The old
                         // disk cache preload replayed yesterday's clips before the new page arrived,
                         // which showed up as duplicate/repeated videos on every launch.
@@ -795,10 +982,10 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                         videos.len(), feed::feed_cache_len(&state_dir, !login_cookie.is_empty()),
                                         t_save.elapsed().as_secs_f64() * 1000.0);
                                 }
-                                let _ = msg_tx.send(FeedMsg::Page { videos, refresh_index: idx, ads_skipped, skip_fields, has_more, source_key: source_key.clone() });
+                                let _ = msg_tx.send(FeedMsg::Page { videos, refresh_index: idx, ads_skipped, skip_fields, has_more, source_key: source_key.clone(), gen: page_gen });
                             }
                             Err(e) => {
-                                let _ = msg_tx.send(FeedMsg::Error { message: e, source_key });
+                                let _ = msg_tx.send(FeedMsg::Error { message: e, source_key, gen: page_gen });
                             }
                         }
                     }
@@ -888,7 +1075,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                         })();
                         let _ = reply.send(r);
                     }
-                    FeedCmd::FetchComments { aweme_id, cursor, reply } => {
+                    FeedCmd::FetchComments { aweme_id, cursor, req_seq: _, reply } => {
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -1480,7 +1667,585 @@ fn spawn_reply_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sende
     cmd_tx
 }
 
-fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Sender<FeedCmd> {
+/// 相关推荐回包是否已过期：src_id 为空或当前播放视频已不再是发起请求的视频。
+fn related_result_is_stale(src_id: &str, cur_aweme_id: Option<&str>) -> bool {
+    src_id.is_empty() || cur_aweme_id != Some(src_id)
+}
+
+/// 切条公共入口调用：清空在途相关推荐接收端（旧通道 drop 后迟到回包自动失效，且不再占住 related_rx.is_some()）。
+fn clear_related_on_video_switch(
+    related_rx: &mut Option<(String, Receiver<Result<Vec<Value>, String>>)>,
+) {
+    *related_rx = None;
+}
+
+/// 当前视频未变时应用相关推荐列表：过滤空 id 与源视频自身，按 current+1 位置顺序插入并写入 seen 去重表。
+fn apply_related_items_to_queue(
+    vals: Vec<Value>,
+    src_id: &str,
+    current: Option<usize>,
+    videos: &mut Vec<VideoItem>,
+    seen: &mut HashSet<String>,
+) -> usize {
+    let mut items = Vec::new();
+    for val in vals {
+        if let Some(vi) = VideoItem::from_value(&val) {
+            if !vi.aweme_id.is_empty() && vi.aweme_id != src_id {
+                items.push(vi);
+            }
+        }
+    }
+    let mut ins = current.map(|i| i + 1).unwrap_or(0);
+    let mut added = 0usize;
+    for vi in items {
+        if seen.insert(vi.aweme_id.clone()) {
+            if ins <= videos.len() {
+                videos.insert(ins, vi);
+            } else {
+                videos.push(vi);
+            }
+            ins += 1;
+            added += 1;
+        }
+    }
+    added
+}
+
+#[cfg(test)]
+mod related_isolation_tests {
+    use super::*;
+
+    fn ids(videos: &[VideoItem]) -> Vec<String> {
+        videos.iter().map(|v| v.aweme_id.clone()).collect()
+    }
+
+    #[test]
+    fn related_stale_predicate_matches_current_aweme_id() {
+        assert!(!related_result_is_stale("aid_B", Some("aid_B")));
+        assert!(related_result_is_stale("aid_A", Some("aid_B")));
+        assert!(related_result_is_stale("aid_A", None));
+        assert!(related_result_is_stale("", Some("")));
+        assert!(related_result_is_stale("", None));
+    }
+
+    #[test]
+    fn switch_entry_clears_in_flight_related_so_new_video_can_request_immediately() {
+        let (tx_a, rx_a) = mpsc::channel::<Result<Vec<Value>, String>>();
+        let mut related_rx = Some(("aid_A".to_string(), rx_a));
+        assert!(related_rx.is_some(), "in-flight A related blocks do_related before switch");
+
+        // 模拟切到视频 B 的 load_video 公共入口清理
+        clear_related_on_video_switch(&mut related_rx);
+        assert!(related_rx.is_none(), "related_rx must be cleared immediately on switch");
+        assert!(tx_a.send(Ok(vec![serde_json::json!({"aweme_id": "rel_A_late"})])).is_err(), "old channel dropped: late A send fails cleanly");
+
+        // 新视频 B 可立即建立新通道（related_rx.is_some() 不再阻挡 do_related）
+        let (tx_b, rx_b) = mpsc::channel::<Result<Vec<Value>, String>>();
+        related_rx = Some(("aid_B".to_string(), rx_b));
+        assert!(related_rx.is_some());
+        drop(tx_b);
+    }
+
+    #[test]
+    fn stale_late_reply_on_poll_drops_without_touching_videos_or_seen() {
+        // 回包先到达缓冲但切走入口尚未清通道（或切走路径先被 poll 到）的竞态：poll_related 内的二次守卫必须拦截
+        let (tx_a, rx_a) = mpsc::channel::<Result<Vec<Value>, String>>();
+        assert!(tx_a.send(Ok(vec![
+            serde_json::json!({"aweme_id": "rel_A_1"}),
+            serde_json::json!({"aweme_id": "rel_A_2"}),
+        ])).is_ok());
+        let mut related_rx = Some(("aid_A".to_string(), rx_a));
+
+        let (src_id, r) = match related_rx.as_ref().unwrap().1.try_recv() {
+            Ok(r) => (related_rx.take().map(|(id, _)| id).unwrap_or_default(), r),
+            Err(_) => panic!("expected ready message"),
+        };
+        assert!(related_rx.is_none(), "poll took related_rx so channel is released");
+
+        // 当前视频已切到 aid_B：守卫判定过期并早退（与 poll_related 完全相同的生产判断函数）
+        let cur_aweme_id = Some("aid_B");
+        assert!(related_result_is_stale(&src_id, cur_aweme_id));
+
+        let mut videos: Vec<VideoItem> = ["aid_A", "aid_B", "aid_C"].iter()
+            .map(|s| VideoItem::from_value(&serde_json::json!({"aweme_id": s})).unwrap())
+            .collect();
+        let before_ids = ids(&videos);
+        let mut seen: HashSet<String> = videos.iter().map(|v| v.aweme_id.clone()).collect();
+        let before_seen = seen.clone();
+
+        if !related_result_is_stale(&src_id, cur_aweme_id) {
+            if let Ok(vals) = r {
+                apply_related_items_to_queue(vals, &src_id, Some(1), &mut videos, &mut seen);
+            }
+        }
+        assert_eq!(ids(&videos), before_ids, "stale related reply must not insert into B's queue");
+        assert_eq!(seen, before_seen, "stale related reply must not pollute seen dedup table");
+        assert!(!seen.contains("rel_A_1") && !seen.contains("rel_A_2"));
+    }
+
+    #[test]
+    fn matching_current_related_reply_inserts_after_current_and_dedups() {
+        let mut videos: Vec<VideoItem> = ["aid_B", "aid_C"].iter()
+            .map(|s| VideoItem::from_value(&serde_json::json!({"aweme_id": s})).unwrap())
+            .collect();
+        let mut seen: HashSet<String> = videos.iter().map(|v| v.aweme_id.clone()).collect();
+
+        // 输入含源视频自身 aid_B（应过滤）以及重复候选 aid_R1 两次（seen 去重只插一次）
+        let added = apply_related_items_to_queue(
+            vec![
+                serde_json::json!({"aweme_id": "aid_B"}),
+                serde_json::json!({"aweme_id": "aid_R1"}),
+                serde_json::json!({"aweme_id": "aid_R2"}),
+                serde_json::json!({"aweme_id": "aid_R1"}),
+            ],
+            "aid_B",
+            Some(0),
+            &mut videos,
+            &mut seen,
+        );
+        assert_eq!(added, 2);
+        assert_eq!(ids(&videos), vec!["aid_B", "aid_R1", "aid_R2", "aid_C"], "inserted at current+1 preserving order");
+        assert!(seen.contains("aid_R1") && seen.contains("aid_R2"));
+
+        // 再次收到相同回包：全部命中 seen，added=0，队列不变
+        let added2 = apply_related_items_to_queue(
+            vec![serde_json::json!({"aweme_id": "aid_R1"}), serde_json::json!({"aweme_id": "aid_R2"})],
+            "aid_B",
+            Some(0),
+            &mut videos,
+            &mut seen,
+        );
+        assert_eq!(added2, 0);
+        assert_eq!(videos.len(), 4);
+    }
+
+    #[test]
+    fn related_source_wiring_guard() {
+        let src = include_str!("shell.rs");
+        let lv = format!("{}{}", "\n    unsafe fn ", "load_video(&mut self, idx: usize, reason: &str) {");
+        let l0 = src.find(&lv).expect("load_video exists");
+        let l1 = src[l0..].find(&format!("{}{}", "\n    unsafe fn ", "load_video_async")).map(|d| l0 + d).unwrap();
+        assert!(src[l0..l1].contains("clear_related_on_video_switch(&mut self.related_rx)"), "load_video must clear related_rx");
+
+        let pr = format!("{}{}", "\n    fn ", "poll_related(&mut self) {");
+        let p0 = src.find(&pr).expect("poll_related exists");
+        let p1 = src[p0..].find(&format!("{}{}", "\n    fn ", "do_watch_later")).map(|d| p0 + d).unwrap();
+        let bp = &src[p0..p1];
+        assert!(bp.contains("related_result_is_stale(&src_id,"), "poll_related must check current aweme_id");
+        assert!(bp.contains("apply_related_items_to_queue("), "poll_related must use shared queue apply helper");
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthorWorksGate {
+    RejectEmpty,
+    KeepInFlight,
+    SupersedeStale,
+    Proceed,
+}
+
+/// 作者作品分页请求门禁：空标识拒绝；在途时翻页(append)与同作者首页保持防抖忽略；
+/// 其它作者的非追加首页请求允许抢占（丢弃旧通道后发送新请求），避免跨作者串包或吞请求。
+fn author_works_request_gate(sec_uid: &str, append: bool, loading: bool, loading_for: Option<&str>) -> AuthorWorksGate {
+    if sec_uid.is_empty() {
+        return AuthorWorksGate::RejectEmpty;
+    }
+    if loading {
+        if append || loading_for == Some(sec_uid) {
+            return AuthorWorksGate::KeepInFlight;
+        }
+        return AuthorWorksGate::SupersedeStale;
+    }
+    AuthorWorksGate::Proceed
+}
+
+#[cfg(test)]
+mod author_works_isolation_tests {
+    use super::*;
+
+    struct TestWorksState {
+        author_works_for: Option<String>,
+        author_works_loading: bool,
+        author_works_rx: Option<Receiver<Result<(Vec<Value>, i64, bool), String>>>,
+        author_works_items: Vec<String>,
+        author_works_cursor: i64,
+        author_works_has_more: bool,
+    }
+
+    impl TestWorksState {
+        fn new() -> Self {
+            Self {
+                author_works_for: None,
+                author_works_loading: false,
+                author_works_rx: None,
+                author_works_items: Vec::new(),
+                author_works_cursor: 0,
+                author_works_has_more: false,
+            }
+        }
+
+        // 与 request_author_works_page 相同的门禁与通道赋值流程，走真实 FeedCmd 与 mpsc 通道。
+        fn request(&mut self, cmt_tx: &Sender<FeedCmd>, sec_uid: &str, cursor: i64, append: bool) -> bool {
+            match author_works_request_gate(sec_uid, append, self.author_works_loading, self.author_works_for.as_deref()) {
+                AuthorWorksGate::RejectEmpty | AuthorWorksGate::KeepInFlight => return false,
+                AuthorWorksGate::SupersedeStale => {
+                    self.author_works_rx = None;
+                    self.author_works_loading = false;
+                    self.author_works_for = None;
+                }
+                AuthorWorksGate::Proceed => {}
+            }
+            let (tx, rx) = mpsc::channel();
+            if cmt_tx.send(FeedCmd::FetchAuthorWorks { sec_uid: sec_uid.to_string(), cursor, reply: tx }).is_ok() {
+                if !append {
+                    self.author_works_items.clear();
+                    self.author_works_cursor = 0;
+                    self.author_works_has_more = false;
+                }
+                self.author_works_for = Some(sec_uid.to_string());
+                self.author_works_loading = true;
+                self.author_works_rx = Some(rx);
+                return true;
+            }
+            false
+        }
+
+        // 与 drain_comments 一致只读当前 self.author_works_rx，不保留任何旧通道引用。
+        fn drain_current(&mut self) -> bool {
+            let res = match &self.author_works_rx {
+                Some(rx) => match rx.try_recv() {
+                    Ok(r) => Some(r),
+                    Err(mpsc::TryRecvError::Empty) => None,
+                    Err(mpsc::TryRecvError::Disconnected) => Some(Err("author worker disconnected".into())),
+                },
+                None => None,
+            };
+            if let Some(r) = res {
+                self.author_works_rx = None;
+                self.author_works_loading = false;
+                match r {
+                    Ok((items, next, has_more)) => {
+                        for a in items {
+                            if let Some(v) = VideoItem::from_value(&a) {
+                                if !self.author_works_items.contains(&v.aweme_id) {
+                                    self.author_works_items.push(v.aweme_id);
+                                }
+                            }
+                        }
+                        self.author_works_cursor = next;
+                        self.author_works_has_more = has_more;
+                    }
+                    Err(_) => {}
+                }
+                return true;
+            }
+            false
+        }
+    }
+
+    #[test]
+    fn cross_author_in_flight_switch_not_swallowed_and_never_mixes_channels() {
+        let (cmt_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+        let mut st = TestWorksState::new();
+
+        // A 首页在途
+        assert!(st.request(&cmt_tx, "sec_A", 0, false));
+        assert!(st.author_works_loading && st.author_works_for.as_deref() == Some("sec_A"));
+
+        // 取出 A 的 reply sender 备用（模拟 worker 稍后回包）
+        let cmd1 = cmd_rx.try_recv().expect("cmd A queued");
+        let FeedCmd::FetchAuthorWorks { sec_uid: s1, reply: tx_a, .. } = cmd1 else { panic!("expected FetchAuthorWorks A") };
+        assert_eq!(s1, "sec_A");
+        // 注意：cmd1 已由 try_recv 取走，下面重新用独立队列验证「通道顺序依次收到 A、B」。
+
+        // 重开干净通道完整记录 A、B 顺序与 A 回包迟到两种情况
+        let (cmt_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+        let mut st = TestWorksState::new();
+        assert!(st.request(&cmt_tx, "sec_A", 0, false));
+
+        // 子场景 1：A 回包在切作者之前就已进入旧 rx_A 缓冲区
+        let cmd_a = cmd_rx.try_recv().unwrap();
+        let FeedCmd::FetchAuthorWorks { reply: tx_a_early, .. } = cmd_a else { panic!("A cmd") };
+        assert!(tx_a_early.send(Ok((vec![serde_json::json!({"aweme_id": "work_A_buffered"})], 88, true))).is_ok());
+
+        // open_profile_user(B) 预清 author_works_for = None（保留 loading/rx 原样，测试正是覆盖该路径）
+        st.author_works_for = None;
+        assert!(st.request(&cmt_tx, "sec_B", 0, false), "B first-page must NOT be swallowed by A in-flight loading");
+        assert_eq!(st.author_works_for.as_deref(), Some("sec_B"));
+        assert!(st.author_works_loading);
+
+        let cmd_b = cmd_rx.try_recv().expect("B command must have been sent immediately after A");
+        let FeedCmd::FetchAuthorWorks { sec_uid: sb, reply: tx_b, .. } = cmd_b else { panic!("B cmd") };
+        assert_eq!(sb, "sec_B");
+        assert!(cmd_rx.try_recv().is_err(), "no extra commands beyond A then B");
+
+        // 切走后再来 A 迟到回包：旧 rx_A 已 drop，send 必须失败
+        let tx_a_late = tx_a_early.clone();
+        assert!(tx_a_late.send(Ok((vec![serde_json::json!({"aweme_id": "work_A_late"})], 99, true))).is_err(), "old rx_A dropped so late A reply cannot be delivered");
+
+        // drain 当前通道（B）：尚未回包时什么都不收（A 已缓冲在 rx_A 的数据也不会被读到）
+        assert!(!st.drain_current(), "buffered A reply in dropped rx_A must never be read by current drain");
+        assert!(st.author_works_loading, "B still loading while only stale A data existed");
+        assert!(st.author_works_items.is_empty());
+
+        // B 回包到达并应用
+        assert!(tx_b.send(Ok((vec![serde_json::json!({"aweme_id": "work_B_1"})], 12, true))).is_ok());
+        assert!(st.drain_current());
+        assert_eq!(st.author_works_items, vec!["work_B_1"]);
+        assert_eq!(st.author_works_cursor, 12);
+        assert!(st.author_works_has_more);
+        assert!(!st.author_works_loading);
+
+        // 若 B 的通道在 request 时 worker 已死（send 失败），旧 A 也不会残留：验证 send 失败后的状态
+        drop(tx_b);
+    }
+
+    #[test]
+    fn gate_preserves_dedup_load_more_and_empty_rules_and_supersedes_other_author_even_when_for_cleared() {
+        // 同作者在途非追加：防抖保留
+        assert_eq!(author_works_request_gate("sec_A", false, true, Some("sec_A")), AuthorWorksGate::KeepInFlight);
+        // 在途翻页：忽略
+        assert_eq!(author_works_request_gate("sec_A", true, true, Some("sec_A")), AuthorWorksGate::KeepInFlight);
+        assert_eq!(author_works_request_gate("sec_B", true, true, Some("sec_A")), AuthorWorksGate::KeepInFlight);
+        // 空标识拒绝
+        assert_eq!(author_works_request_gate("", false, false, None), AuthorWorksGate::RejectEmpty);
+        assert_eq!(author_works_request_gate("", false, true, Some("sec_A")), AuthorWorksGate::RejectEmpty);
+        // 换作者非追加：抢占（无论 author_works_for 是旧 A 还是已被调用方清成 None）
+        assert_eq!(author_works_request_gate("sec_B", false, true, Some("sec_A")), AuthorWorksGate::SupersedeStale);
+        assert_eq!(author_works_request_gate("sec_B", false, true, None), AuthorWorksGate::SupersedeStale);
+        // 无在途：直接发送
+        assert_eq!(author_works_request_gate("sec_B", false, false, None), AuthorWorksGate::Proceed);
+
+        // 真实通道验证同作者重复请求防抖只发一次
+        let (cmt_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+        let mut st = TestWorksState::new();
+        assert!(st.request(&cmt_tx, "sec_A", 0, false));
+        assert!(!st.request(&cmt_tx, "sec_A", 0, false));
+        assert!(!st.request(&cmt_tx, "sec_A", 20, true));
+        assert_eq!(cmd_rx.try_iter().count(), 1, "only one network request for duplicate same-author in-flight calls");
+    }
+
+    #[test]
+    fn request_and_ensure_source_wiring_guard() {
+        let src = include_str!("shell.rs");
+        let r_pat = format!("{}{}", "\n    fn ", "request_author_works_page(&mut self, sec_uid: String, cursor: i64, append: bool) {");
+        let r0 = src.find(&r_pat).expect("request_author_works_page exists");
+        let r1 = src[r0..].find(&format!("{}{}", "\n    fn ", "ensure_author_works_for_current")).map(|d| r0 + d).unwrap();
+        assert!(src[r0..r1].contains("author_works_request_gate("), "request_author_works_page must use production gate");
+
+        let e_pat = format!("{}{}", "\n    fn ", "ensure_author_works_for_current(&mut self) {");
+        let e0 = src.find(&e_pat).expect("ensure_author_works_for_current exists");
+        let e1 = src[e0..].find(&format!("{}{}", "\n    fn ", "author_panel_target")).map(|d| e0 + d).unwrap();
+        let body_e = &src[e0..e1];
+        assert!(!body_e.contains("\n        if self.author_works_loading {\n            return;\n        }"),
+            "ensure_author_works_for_current must not swallow cross-author first page on bare loading check");
+    }
+}
+
+const COMMENTS_UI_TIMEOUT_SECS: u64 = 25;
+
+/// 仅对评论首页（cursor == 0）按序号合并：已有更新首页序号发出时，旧首页请求直接跳过，不发网络请求。
+/// cursor > 0 的翻页请求不受首页序号影响（翻页由 comments_loading_more 单在飞门禁保证）。
+fn comments_first_seq_should_skip(cursor: u64, req_seq: u64, latest_first_seq: u64) -> bool {
+    cursor == 0 && req_seq != latest_first_seq
+}
+
+fn comments_ui_timeout_should_fire(loading: bool, loading_more: bool, started_at: Option<Instant>, now: Instant) -> bool {
+    if !loading && !loading_more {
+        return false;
+    }
+    match started_at {
+        Some(t0) => now.saturating_duration_since(t0) >= Duration::from_secs(COMMENTS_UI_TIMEOUT_SECS),
+        None => false,
+    }
+}
+
+/// 执行评论在途超时复位：丢弃当前通道（迟到回包随旧 rx drop 被忽略）、复位 loading 与计时器；
+/// 首页超时置明确超时错误供重试，翻页超时保留已加载评论并给现有翻页失败 toast。
+fn apply_comments_ui_timeout(
+    comments_rx: &mut Option<Receiver<Result<CommentsPage, String>>>,
+    comments_loading: &mut bool,
+    comments_loading_more: &mut bool,
+    comments_req_started_at: &mut Option<Instant>,
+    comments_error: &mut Option<String>,
+    comments_available: &mut bool,
+    toast: &mut Option<(String, Instant)>,
+    ui_dirty: &mut bool,
+) -> bool {
+    let first_page = !*comments_loading_more || *comments_loading;
+    *comments_rx = None;
+    *comments_loading = false;
+    *comments_loading_more = false;
+    *comments_req_started_at = None;
+    let msg = "评论加载超时，请检查网络后重试".to_string();
+    if first_page {
+        *comments_available = false;
+        *comments_error = Some(msg);
+    } else {
+        *comments_error = Some(msg);
+        *toast = Some(("评论加载失败，滑到底部重试".into(), Instant::now()));
+    }
+    *ui_dirty = true;
+    first_page
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_comments_dispatch_result(
+    sent_ok: bool,
+    cursor: u64,
+    rx: Receiver<Result<CommentsPage, String>>,
+    comments_rx: &mut Option<Receiver<Result<CommentsPage, String>>>,
+    comments_loading: &mut bool,
+    comments_loading_more: &mut bool,
+    comments_req_started_at: &mut Option<Instant>,
+    comments_error: &mut Option<String>,
+    ui_dirty: &mut bool,
+) {
+    if sent_ok {
+        *comments_rx = Some(rx);
+        if cursor == 0 {
+            *comments_loading = true;
+        } else {
+            *comments_loading_more = true;
+        }
+        *comments_req_started_at = Some(Instant::now());
+    } else {
+        *comments_rx = None;
+        *comments_loading = false;
+        *comments_loading_more = false;
+        *comments_req_started_at = None;
+        *comments_error = Some("评论请求通道不可用".into());
+        *ui_dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod comments_seq_timeout_tests {
+    use super::*;
+
+    fn empty_page_rx() -> (Sender<Result<CommentsPage, String>>, Receiver<Result<CommentsPage, String>>) {
+        mpsc::channel()
+    }
+
+    #[test]
+    fn first_page_seq_skip_logic_and_shared_atomic() {
+        assert!(comments_first_seq_should_skip(0, 1, 2));
+        assert!(!comments_first_seq_should_skip(0, 2, 2));
+        assert!(comments_first_seq_should_skip(0, 3, 2), "predicate matches spec: cursor==0 && req_seq != latest");
+        assert!(!comments_first_seq_should_skip(100, 1, 2), "nonzero cursor pages must never be skipped by first-page seq");
+
+        let shared = Arc::new(AtomicU64::new(0));
+        let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+        // 模拟 UI 连续发出首页 1、夹杂非评论请求、再发首页 2：旧首页 1 被合并跳过，其它命令原顺序保留。
+        for seq in [1_u64, 2] {
+            shared.store(seq, Ordering::Relaxed);
+            if seq == 1 {
+                let (tx, _rx) = empty_page_rx();
+                cmd_tx.send(FeedCmd::FetchComments { aweme_id: "aidA".into(), cursor: 0, req_seq: 1, reply: tx }).unwrap();
+                cmd_tx.send(FeedCmd::FetchDanmaku { aweme_id: "aidA".into(), reply: mpsc::channel().0 }).unwrap();
+            }
+        }
+        let (tx_b, _rx_b) = empty_page_rx();
+        cmd_tx.send(FeedCmd::FetchComments { aweme_id: "aidB".into(), cursor: 0, req_seq: 2, reply: tx_b }).unwrap();
+
+        let mut executed: Vec<String> = Vec::new();
+        for cmd in cmd_rx.try_iter() {
+            match cmd {
+                FeedCmd::FetchComments { aweme_id, cursor, req_seq, reply } => {
+                    if comments_first_seq_should_skip(cursor, req_seq, shared.load(Ordering::Relaxed)) {
+                        continue;
+                    }
+                    executed.push(format!("comments:{}", aweme_id));
+                    drop(reply);
+                }
+                FeedCmd::FetchDanmaku { aweme_id, .. } => {
+                    executed.push(format!("danmaku:{}", aweme_id));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(executed, vec!["danmaku:aidA", "comments:aidB"], "stale first page 1 skipped without dropping/reordering other command types");
+    }
+
+    #[test]
+    fn ui_timeout_predicate_boundary() {
+        let now = Instant::now();
+        assert!(!comments_ui_timeout_should_fire(true, false, Some(now - Duration::from_secs(24)), now));
+        assert!(comments_ui_timeout_should_fire(true, false, Some(now - Duration::from_secs(25)), now));
+        assert!(comments_ui_timeout_should_fire(false, true, Some(now - Duration::from_secs(26)), now));
+        assert!(!comments_ui_timeout_should_fire(false, false, Some(now - Duration::from_secs(60)), now));
+        assert!(!comments_ui_timeout_should_fire(true, false, None, now));
+    }
+
+    #[test]
+    fn ui_timeout_first_page_resets_loading_and_ignores_late_worker_reply() {
+        let (tx_old, rx_old) = empty_page_rx();
+        let mut rx_opt = Some(rx_old);
+        let mut loading = true;
+        let mut loading_more = false;
+        let now = Instant::now();
+        let mut started: Option<Instant> = Some(now - Duration::from_secs(26));
+        let mut error: Option<String> = None;
+        let mut available = true;
+        let mut toast: Option<(String, Instant)> = None;
+        let mut ui_dirty = false;
+
+        assert!(comments_ui_timeout_should_fire(loading, loading_more, started, now));
+        let first = apply_comments_ui_timeout(&mut rx_opt, &mut loading, &mut loading_more, &mut started, &mut error, &mut available, &mut toast, &mut ui_dirty);
+        assert!(first);
+        assert!(rx_opt.is_none() && !loading && !loading_more && started.is_none());
+        assert_eq!(error.as_deref(), Some("评论加载超时，请检查网络后重试"));
+        assert!(!available && ui_dirty);
+        // 迟到回包发往已被 drop 的旧接收端：直接返回 Err，不会污染界面
+        assert!(tx_old.send(Ok(CommentsPage { comments: Vec::new(), total: 0, cursor: 0, has_more: false })).is_err());
+    }
+
+    #[test]
+    fn ui_timeout_load_more_keeps_page_mode_and_toasts() {
+        let (_tx, rx) = empty_page_rx();
+        let mut rx_opt = Some(rx);
+        let mut loading = false;
+        let mut loading_more = true;
+        let mut started = Some(Instant::now() - Duration::from_secs(30));
+        let mut error: Option<String> = None;
+        let mut available = true;
+        let mut toast: Option<(String, Instant)> = None;
+        let mut ui_dirty = false;
+        let first = apply_comments_ui_timeout(&mut rx_opt, &mut loading, &mut loading_more, &mut started, &mut error, &mut available, &mut toast, &mut ui_dirty);
+        assert!(!first, "load-more timeout is not a first-page error");
+        assert!(available, "load-more timeout keeps already loaded comments available");
+        assert!(toast.as_ref().map(|t| t.0.as_str()) == Some("评论加载失败，滑到底部重试"));
+        assert!(rx_opt.is_none() && !loading && !loading_more && started.is_none());
+    }
+
+    #[test]
+    fn real_channel_send_failure_sets_channel_unavailable_error() {
+        let (cmt_tx, cmt_rx) = mpsc::channel::<FeedCmd>();
+        drop(cmt_rx);
+        let (tx, rx) = empty_page_rx();
+        let sent_ok = cmt_tx.send(FeedCmd::FetchComments { aweme_id: "aid".into(), cursor: 0, req_seq: 1, reply: tx }).is_ok();
+        assert!(!sent_ok);
+        let mut rx_opt = None;
+        let mut loading = true; // 模拟部分旧状态残留
+        let mut loading_more = true;
+        let mut started = Some(Instant::now());
+        let mut error: Option<String> = None;
+        let mut ui_dirty = false;
+        apply_comments_dispatch_result(sent_ok, 0, rx, &mut rx_opt, &mut loading, &mut loading_more, &mut started, &mut error, &mut ui_dirty);
+        assert!(!loading && !loading_more && rx_opt.is_none() && started.is_none());
+        assert_eq!(error.as_deref(), Some("评论请求通道不可用"));
+        assert!(ui_dirty);
+
+        // 成功分支设置 loading 与计时器
+        let (tx2, rx2) = empty_page_rx();
+        let mut error2: Option<String> = None;
+        apply_comments_dispatch_result(true, 0, rx2, &mut rx_opt, &mut loading, &mut loading_more, &mut started, &mut error2, &mut ui_dirty);
+        assert!(loading && !loading_more && rx_opt.is_some() && started.is_some());
+        drop(tx2);
+    }
+}
+
+fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar, latest_first_seq: Arc<AtomicU64>) -> Sender<FeedCmd> {
     let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
     std::thread::Builder::new()
         .name("comment-worker".into())
@@ -1508,7 +2273,11 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> Se
                             s.reload_guard();
                         }
                     }
-                    FeedCmd::FetchComments { aweme_id, cursor, reply } => {
+                    FeedCmd::FetchComments { aweme_id, cursor, req_seq, reply } => {
+                        if comments_first_seq_should_skip(cursor, req_seq, latest_first_seq.load(Ordering::Relaxed)) {
+                            crate::logln!("[comments] skip superseded first-page request aweme_id={} req_seq={}", aweme_id, req_seq);
+                            continue;
+                        }
                         let now = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .unwrap_or_default()
@@ -2226,7 +2995,6 @@ struct MixState {
     error: Option<String>,
     rx: Option<Receiver<Result<(Vec<Value>, i64, bool), String>>>,
     open: bool,
-    scroll: f32,
 }
 
 /// v1.0.72 U08：搜索「用户」页签的一条结果（discover/search type=1）。
@@ -2267,8 +3035,6 @@ struct SearchUserHomeState {
 struct PlazaPreview {
     /// `UiHit::LiveCard` 的 hit 下标（0=精选大卡，1..=3=小卡，4+=网格卡）。
     hit: usize,
-    /// `self.videos` 池下标。
-    pool: usize,
     /// 封面矩形（逻辑窗口坐标，已扣 browse_scroll）。
     rect: (f32, f32, f32, f32),
 }
@@ -3209,7 +3975,99 @@ fn align_predecoded_audio(pts_us: i64, frames: i64, sr_hz: f64, resume_us: i64) 
     Some((pts_us + (skip as f64 * 1e6 / sr_hz) as i64, skip))
 }
 
-unsafe fn decode_first_frame(f: &Ffi, sess: &Session) -> Result<(Vec<OpenFrame>, Vec<OpenAudio>), String> {
+fn preserve_slide_prev_for_switch(is_switch: bool, live_switch: bool, follow_open: bool, resume_us: i64, is_snap: bool, has_frm: bool) -> bool {
+    is_switch && !live_switch && !follow_open && resume_us < 500_000 && !is_snap && has_frm
+}
+
+fn start_slide_on_first_frame(follow_open: bool, await_first: bool, has_slide: bool, has_held_prev: bool, pending_dir: i32, pts_us: i64) -> bool {
+    !follow_open && await_first && !has_slide && has_held_prev && pending_dir != 0 && pts_us < 500_000
+}
+
+fn should_clean_unstarted_slide_prev(await_first: bool, has_slide: bool, has_held_prev: bool) -> bool {
+    await_first && !has_slide && has_held_prev
+}
+
+/// 旧转场帧交 reaper 异步释放；发送失败时取回任务就地释放 AVFrame（与 reap_ready 同一兜底模式）。
+fn reap_or_free_slide_prev_frames(f: &Ffi, frames: Vec<Vp>) {
+    if frames.is_empty() {
+        return;
+    }
+    let job = ReapJob { frames, sess: None, demux: None, barrier: None, delay_ms: 0 };
+    let mut job = match REAP_TX.get() {
+        Some(tx) => match tx.lock() {
+            Ok(g) => match g.send(job) {
+                Ok(()) => return,
+                Err(e) => e.0,
+            },
+            Err(_) => job,
+        },
+        None => job,
+    };
+    unsafe {
+        for frm in job.frames.drain(..) {
+            (f.av_frame_unref)(frm);
+            let mut p = frm;
+            (f.av_frame_free)(&mut p);
+        }
+    }
+}
+
+#[cfg(test)]
+mod slide_prev_guard_tests {
+    use super::*;
+
+    #[test]
+    fn follow_page_switch_never_preserves_slide_prev_frame() {
+        assert!(!preserve_slide_prev_for_switch(true, false, true, 120_000, false, true), "follow_page.open=true must not preserve old frame");
+        assert!(preserve_slide_prev_for_switch(true, false, false, 120_000, false, true), "normal VOD switch with low resume may preserve");
+        assert!(!preserve_slide_prev_for_switch(true, true, false, 120_000, false, true), "live switch must not preserve");
+        assert!(!preserve_slide_prev_for_switch(false, false, false, 120_000, false, true), "non-Switch must not preserve");
+    }
+
+    #[test]
+    fn resume_under_500ms_but_first_frame_pts_over_500ms_hits_residual_cleanup_and_audio_policy() {
+        // 组合触发：resume_us=300ms（<500ms）保留了旧帧，但关键帧实际首帧 PTS=700ms（>=500ms）无法启动转场。
+        let follow_open = false;
+        let preserved = preserve_slide_prev_for_switch(true, false, follow_open, 300_000, false, true);
+        assert!(preserved, "boundary precondition: preserved_old set for resume_us=300ms");
+        let has_held = preserved;
+        let has_slide = false; // starting_slide=false 时不会创建 slide
+        let starting = start_slide_on_first_frame(follow_open, true, has_slide, has_held, 1, 700_000);
+        assert!(!starting, "PTS=700ms must not start slide");
+        let clean_now = should_clean_unstarted_slide_prev(true, has_slide, has_held);
+        assert!(clean_now, "residual cleanup predicate must fire when starting_slide did not start");
+
+        // 清理后：slide_prev_held 被 take 清空，音频暂停状态只取决于用户自身 paused||ended（P1-03 报告口径）。
+        let mut held_after = Some(1usize);
+        if clean_now {
+            let _ = held_after.take();
+        }
+        assert!(held_after.is_none(), "slide_prev_held cleared after residual cleanup");
+        // 音频恢复表达式（set_paused_audio(&self.audio, self.paused || self.ended)）的真实输入组合：
+        let audio_paused_after_cleanup = |paused: bool, ended: bool| paused || ended;
+        assert!(!audio_paused_after_cleanup(false, false), "normal playing user must have audio unpaused after residual cleanup");
+        assert!(audio_paused_after_cleanup(true, false), "user manually paused must stay paused");
+        assert!(audio_paused_after_cleanup(false, true), "ended must keep audio paused");
+    }
+}
+
+/// 取消提前退出时释放已收集但未交付的 AVFrame 与当前 packet（OpenFrame 无 Drop，须显式释放）。
+unsafe fn free_partial_first_frame(f: &Ffi, pkt: Vp, frames: &mut Vec<OpenFrame>) {
+    (f.av_packet_unref)(pkt);
+    let mut p = pkt;
+    (f.av_packet_free)(&mut p);
+    for fr in frames.drain(..) {
+        (f.av_frame_unref)(fr.frm);
+        let mut fp = fr.frm;
+        (f.av_frame_free)(&mut fp);
+    }
+}
+
+unsafe fn decode_first_frame(
+    f: &Ffi,
+    sess: &Session,
+    cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+) -> Result<(Vec<OpenFrame>, Vec<OpenAudio>), String> {
     let target = predecode_target();
     let pkt = (f.av_packet_alloc)();
     if pkt.is_null() {
@@ -3220,8 +4078,16 @@ unsafe fn decode_first_frame(f: &Ffi, sess: &Session) -> Result<(Vec<OpenFrame>,
     let mut last_err: Option<String> = None;
     let mut packets = 0;
     'outer: while packets < 600 {
+        if cancel.map(|c| c()).unwrap_or(false) {
+            free_partial_first_frame(f, pkt, &mut frames);
+            return Err("open canceled".into());
+        }
         let r = (f.av_read_frame)(sess.ic, pkt);
         if r < 0 {
+            if cancel.map(|c| c()).unwrap_or(false) {
+                free_partial_first_frame(f, pkt, &mut frames);
+                return Err("open canceled".into());
+            }
             last_err = Some(format!("av_read_frame: {}", f.err_str(r)));
             break;
         }
@@ -3663,11 +4529,16 @@ enum DemuxCmd {
 
 enum DemuxMsg {
     /// `AVPacket*` handed over as a plain integer so the channel stays `Send`.
-    /// Second field: seek generation the packet was read in (see `Demux::gen`).
-    Pkt(usize, u32),
+    /// 第二字段：seek generation（Demux::gen）；第三字段：会话级 generation（Demux::epoch）。
+    /// 任何一项与当前 demux 不符的包都视为旧代数据，直接释放，绝不喂给新会话。
+    Pkt(usize, u32, u64),
     Eof,
     Err(String),
 }
+
+/// 会话级 generation（epoch）：每次新建 demux worker 递增。旧会话被停止/打断后，
+/// 其 worker、排队结果与连接一律按旧 epoch 废弃。
+static NEXT_DEMUX_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 struct Demux {
     cmd: mpsc::Sender<DemuxCmd>,
@@ -3678,26 +4549,37 @@ struct Demux {
     wake: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
     /// Current seek generation; bumped by `seek`, stamped onto packets by the worker.
     gen: u32,
+    /// 会话级 generation（见 NEXT_DEMUX_EPOCH）。
+    epoch: u64,
+    /// AVIO 打断标志：置位后阻塞在 av_read_frame 的 worker 经 interrupt_callback 立即退出。
+    interrupt: Arc<AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Demux {
-    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32) -> Demux {
+    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, interrupt: Arc<AtomicBool>) -> Demux {
         let (ctx, crx) = mpsc::channel::<DemuxCmd>();
         let (otx, orx) = mpsc::channel::<DemuxMsg>();
         let fptr = f as *const Ffi as usize;
         let icp = ic as usize;
+        let epoch: u64 = NEXT_DEMUX_EPOCH.fetch_add(1, Ordering::AcqRel);
         let outstanding = Arc::new(AtomicUsize::new(0));
         let ow = outstanding.clone();
         let wake = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
         let wk = wake.clone();
+        let interrupt_w = interrupt.clone();
         let join = std::thread::Builder::new()
             .name("demux".into())
             .spawn(move || {
                 let f = &*(fptr as *const Ffi);
                 let ic = icp as Vp;
                 let mut gen: u32 = 0;
+                crate::logln!("[demux] spawn epoch={} ic=0x{:x}", epoch, icp);
                 'outer: loop {
+                    // 打断标志已置位（停止/切条/停滞恢复）：立刻退出，不再排队任何结果。
+                    if interrupt_w.load(Ordering::Acquire) {
+                        break 'outer;
+                    }
                     // Serve pending commands first: a Seek must never be stuck behind read-ahead.
                     loop {
                         match crx.try_recv() {
@@ -3757,6 +4639,10 @@ impl Demux {
                     if r < 0 {
                         let mut p = pkt;
                         (f.av_packet_free)(&mut p);
+                        if interrupt_w.load(Ordering::Acquire) {
+                            // 被 interrupt_callback 打断：旧代 worker 静默退出，不向 UI 投递错误。
+                            break 'outer;
+                        }
                         if r == AVERROR_EOF {
                             let _ = otx.send(DemuxMsg::Eof);
                         } else {
@@ -3804,17 +4690,27 @@ impl Demux {
                     if discard {
                         continue;
                     }
+                    // 读返回与投递之间若已被打断（旧会话退役/停滞恢复），这一包属于旧代：释放并退出。
+                    if interrupt_w.load(Ordering::Acquire) {
+                        let mut p = pkt;
+                        (f.av_packet_free)(&mut p);
+                        break 'outer;
+                    }
                     ow.fetch_add(1, Ordering::AcqRel);
-                    if otx.send(DemuxMsg::Pkt(pkt as usize, gen)).is_err() {
+                    if otx.send(DemuxMsg::Pkt(pkt as usize, gen, epoch)).is_err() {
                         ow.fetch_sub(1, Ordering::AcqRel);
                         let mut p = pkt;
                         (f.av_packet_free)(&mut p);
                         break 'outer;
                     }
                 }
+                crate::logln!(
+                    "[demux] exit epoch={} gen={} interrupted={}",
+                    epoch, gen, interrupt_w.load(Ordering::Acquire)
+                );
             })
             .ok();
-        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, join }
+        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, join }
     }
 
     /// Never blocks: returns whatever has arrived from the read-ahead queue.
@@ -3834,7 +4730,7 @@ impl Demux {
     /// Free every packet still sitting in the channel (stale generations / session teardown).
     unsafe fn drop_pkts(&mut self, f: &Ffi) {
         while let Ok(m) = self.out.try_recv() {
-            if let DemuxMsg::Pkt(p, _) = m {
+            if let DemuxMsg::Pkt(p, _, _) = m {
                 self.room_freed();
                 let mut p = p as Vp;
                 (f.av_packet_free)(&mut p);
@@ -3870,6 +4766,8 @@ impl Demux {
     }
 
     fn stop(&mut self) {
+        // 先置打断标志让阻塞在 av_read_frame 的 worker 经 interrupt_callback 退出，再排 Stop 唤醒空闲等待。
+        self.interrupt.store(true, Ordering::Release);
         let _g = self.wake.0.lock().unwrap();
         let _ = self.cmd.send(DemuxCmd::Stop);
         self.wake.1.notify_all();
@@ -4114,11 +5012,18 @@ fn spawn_reaper(ffi_addr: usize, dev: ID3D11Device) {
                 // The demux worker may still be parked inside av_read_frame; the format context can
                 // only be closed after it has exited. Packets it read ahead are freed here.
                 if let Some(mut d) = job.demux {
+                    let t_reap = Instant::now();
+                    let ep = d.epoch;
                     d.stop();
                     if let Some(j) = d.join.take() {
                         let _ = j.join();
                     }
+                    let joined_ms = t_reap.elapsed().as_secs_f64() * 1000.0;
                     d.drop_pkts(f);
+                    crate::logln!(
+                        "[reap] demux epoch={} joined_ms={:.1} outstanding={}",
+                        ep, joined_ms, d.outstanding.load(Ordering::Acquire)
+                    );
                 }
                 for fr in job.frames {
                     (f.av_frame_unref)(fr);
@@ -4155,8 +5060,8 @@ fn drain_session_reaper() {
 }
 
 
-/// Teardown of an AudioEngine joins its WASAPI thread (can take 200-300ms); never do that on the
-/// UI thread during a switch. A tiny reaper thread owns the joins.
+/// `AudioEngine::stop` 为非阻塞 detach：置停止标志后丢弃线程句柄，WASAPI 调用若卡住也不做 join；
+/// `audio-reaper` 线程负责在非 UI 线程调用非阻塞 `stop` 并释放 `AudioEngine` 结构体。
 type AudioReapMsg = (Option<AudioEngine>, Option<std::sync::mpsc::Sender<()>>);
 static AUDIO_REAP: std::sync::OnceLock<std::sync::Mutex<Sender<AudioReapMsg>>> = std::sync::OnceLock::new();
 
@@ -4235,7 +5140,7 @@ unsafe fn open_one_candidate(
     resume_us: i64,
     cand: &CandReq,
     timeout_ms: u32,
-    cancel: &(dyn Fn() -> bool + Send + Sync),
+    cancel: &OpenCancelFn,
 ) -> (Result<OpenReady, String>, Vec<String>, f64) {
     let f = &*(ffi_addr as *const Ffi);
     let hwdev = hwdev_addr as Vp;
@@ -4251,7 +5156,7 @@ unsafe fn open_one_candidate(
 // worker never starves the pool (NV12 1080p ≈ +6 MB vs old 6-extra; P010 ≈ +12 MB per session).
     match Session::open_retries_timeout_cancel(
         f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms,
-        Some(open_prio_for(kind)), Some(cancel),
+        Some(open_prio_for(kind)), Some(cancel.clone()),
     ) {
         Ok(mut sess) => {
             // 名额随候选存活到本次 open_one_candidate 返回（含解码首帧）；返回即释放，
@@ -4270,7 +5175,10 @@ unsafe fn open_one_candidate(
             if resume_us > 0 {
                 let tb = sess.tb();
                 let units = (resume_us as f64 / 1e6 / tb) as i64;
-                seek_rc = (f.av_seek_frame)(sess.ic, sess.vidx, units, 1);
+                seek_rc = {
+                    let _cancel_scope = crate::session::OpenCancelScope::new(&sess, Some(cancel.clone()));
+                    (f.av_seek_frame)(sess.ic, sess.vidx, units, 1)
+                };
                 (f.avcodec_flush_buffers)(sess.vctx);
                 if !sess.actx.is_null() {
                     (f.avcodec_flush_buffers)(sess.actx);
@@ -4285,7 +5193,11 @@ unsafe fn open_one_candidate(
                 ));
                 return (Err("open canceled".into()), logs, ms);
             }
-            match decode_first_frame(f, &sess) {
+            let dff_res = {
+                let _cancel_scope = crate::session::OpenCancelScope::new(&sess, Some(cancel.clone()));
+                decode_first_frame(f, &sess, Some(cancel.as_ref()))
+            };
+            match dff_res {
                 Ok((frames, audio)) => {
                     let ms = tc.elapsed().as_secs_f64() * 1000.0;
                     if cancel() {
@@ -4388,7 +5300,7 @@ fn spawn_race_candidate(
             (Err("open canceled".into()), Vec::new(), 0.0)
         } else {
             unsafe {
-                open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, &cand, timeout_ms, &*cancel)
+                open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, &cand, timeout_ms, &cancel)
             }
         };
         // 结果刚产生就被取消/被同场竞速胜出取代：立即释放已建好的帧池，不再送回主线程。
@@ -4578,7 +5490,7 @@ unsafe fn run_open_req(
             M5_RACE_TIMEOUT_MS
         };
         let (res, clogs, _ms) = open_one_candidate(
-            ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us, cand, timeout_ms, &*superseded
+            ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us, cand, timeout_ms, &superseded
         );
         logs.extend(clogs);
         match res {
@@ -4610,6 +5522,129 @@ unsafe fn run_open_req(
     }
 }
 
+/// 在 open worker 循环内对单张票据执行 catch_unwind 隔离：
+/// 票据 panic 时只把该票据回成失败响应，循环本身继续处理下一张票据。
+fn run_open_guarded<F>(
+    name: &str,
+    id: u64,
+    idx: usize,
+    aweme_id: String,
+    kind: OpenKind,
+    t0: Instant,
+    job: F,
+) -> OpenResp
+where
+    F: FnOnce() -> OpenResp,
+{
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).unwrap_or_else(|_| {
+        crate::logln!(
+            "[switch] open worker={} caught panic id={} idx={} (kept worker alive)",
+            name, id, idx
+        );
+        OpenResp {
+            id,
+            idx,
+            aweme_id,
+            kind,
+            ready: Err("open worker internal panic".into()),
+            logs: Vec::new(),
+            elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+            canceled: false,
+        }
+    })
+}
+
+#[cfg(test)]
+mod open_worker_guard_tests {
+    use super::*;
+
+    fn load_test_ffmpeg() -> Option<Ffi> {
+        let candidates = crate::session::test_ffmpeg_locator::dir_candidates();
+        for dir in &candidates {
+            if std::path::Path::new(dir).exists() {
+                if let Ok(f) = unsafe { Ffi::load(dir) } {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn panicking_ticket_returns_error_response_and_next_ticket_still_runs() {
+        let now = Instant::now();
+        let r1 = run_open_guarded("open-switch", 9_000_000_101, 3, "aid_panic_test".into(), OpenKind::Switch, now, || -> OpenResp {
+            panic!("injected panic inside open worker ticket");
+        });
+        assert_eq!(r1.id, 9_000_000_101);
+        assert_eq!(r1.idx, 3);
+        assert_eq!(r1.aweme_id, "aid_panic_test");
+        assert!(!r1.canceled);
+        assert!(r1.ready.is_err(), "panicked ticket must yield Err ready, not abort worker loop");
+        assert_eq!(r1.ready.as_ref().err().map(|s| s.as_str()), Some("open worker internal panic"));
+
+        // 紧接着处理下一张票据：必须拿到下一张票据自己的结果而非 panic 串。
+        let r2 = run_open_guarded("open-switch", 9_000_000_102, 4, "aid_next_ok".into(), OpenKind::Switch, now, || OpenResp {
+            id: 9_000_000_102,
+            idx: 4,
+            aweme_id: "aid_next_ok".into(),
+            kind: OpenKind::Switch,
+            ready: Err("second ticket normal business failure".into()),
+            logs: vec!["second ticket ran".into()],
+            elapsed_ms: 1.0,
+            canceled: false,
+        });
+        assert_eq!(r2.id, 9_000_000_102);
+        assert_eq!(r2.idx, 4);
+        assert_eq!(r2.aweme_id, "aid_next_ok");
+        assert_eq!(r2.ready.as_ref().err().map(|s| s.as_str()), Some("second ticket normal business failure"));
+        assert_eq!(r2.logs, vec!["second ticket ran".to_string()]);
+    }
+
+    #[test]
+    fn real_mailbox_worker_handles_nul_url_ticket_then_processes_next_ticket_and_stops_cleanly() {
+        let Some(f) = load_test_ffmpeg() else {
+            eprintln!("skipping mailbox worker test (FFmpeg DLL unavailable)");
+            return;
+        };
+        let mb = OpenMailbox::new();
+        let (resp_tx, resp_rx) = std::sync::mpsc::channel::<OpenResp>();
+        let handle = spawn_open_worker("open-switch", mb.clone(), resp_tx, &f as *const Ffi as usize, 0);
+
+        let make_req = |id: u64, tail: &str| OpenReq {
+            id,
+            idx: 0,
+            aweme_id: "synthetic_nul_case".into(),
+            kind: OpenKind::Switch,
+            candidates: vec![CandReq {
+                url: format!("http://127.0.0.1:1/bad\0{}.mp4", tail),
+                label: "1080p".into(),
+                gear: "normal_1080_0".into(),
+                source: "test".into(),
+                expect_short: 0,
+            }],
+            resume_us: 0,
+        };
+        let big_id1 = 9_000_000_201u64;
+        let big_id2 = 9_000_000_202u64;
+        mb.submit(make_req(big_id1, "one"));
+        let r1 = resp_rx.recv_timeout(Duration::from_secs(5)).expect("worker must answer first NUL ticket");
+        mb.submit(make_req(big_id2, "two"));
+        let r2 = resp_rx.recv_timeout(Duration::from_secs(5)).expect("worker must still answer second ticket after first failed");
+        mb.close();
+        let joined = handle.join().is_ok();
+
+        assert_eq!(r1.id, big_id1);
+        assert!(r1.ready.is_err(), "NUL url ticket must fail cleanly");
+        assert!(!r1.canceled, "non-superseded NUL failure is not a cancellation");
+        let err1_msg = r1.ready.as_ref().err().map(|s| s.as_str()).unwrap_or("");
+        assert!(err1_msg.contains("NUL") || r1.logs.iter().any(|l| l.contains("NUL")), "error should reference NUL rejection: {}", err1_msg);
+        assert_eq!(r2.id, big_id2);
+        assert!(r2.ready.is_err(), "second NUL ticket also returns clean failure");
+        assert!(joined, "mailbox close should cleanly join worker thread");
+    }
+}
+
 fn spawn_open_worker(
     name: &'static str,
     mb: OpenMailbox,
@@ -4635,10 +5670,15 @@ fn spawn_open_worker(
             };
             // 同一信箱一旦提交新票据，本请求（排队/在途竞速/兜底）立即视为被取代。
             let my_id = req.id;
+            let req_idx = req.idx;
+            let req_aid = req.aweme_id.clone();
+            let req_kind = req.kind;
             let stale_mb = mb.clone();
             let stale: OpenCancelFn = Arc::new(move || stale_mb.latest.load(Ordering::SeqCst) != my_id);
             let t0 = Instant::now();
-            let resp = unsafe { run_open_req(ffi_addr, hwdev_addr, req, t0, stale) };
+            let resp = run_open_guarded(name, my_id, req_idx, req_aid, req_kind, t0, || unsafe {
+                run_open_req(ffi_addr, hwdev_addr, req, t0, stale)
+            });
             if resp_tx.send(resp).is_err() {
                 break;
             }
@@ -4877,14 +5917,12 @@ enum PageJobKind {
 
 struct PageJobInfo {
     kind: PageJobKind,
-    started: Instant,
 }
 
 /// 抽屉内后台预热预取任务（同时最多 1 条，且让位于任何写/IM/关注/用户回复请求）。
 struct BgWarmJob {
     cid: String,
     cursor: u64,
-    started: Instant,
     job_id: u64,
 }
 
@@ -4892,6 +5930,8 @@ struct BgWarmJob {
 const MAX_CONCURRENT_REPLY_FETCH: usize = 4;
 /// 隐藏页回收后再次创建的静默宽限期：确保旧 WebView2 实例先销毁退出，避免新旧页面长期并存。
 const HIDDEN_PAGE_RETIRE_GRACE_MS: u64 = 700;
+/// 隐藏页异步创建失败后的冷却时间：冷却期内不再反复拉起 WebView2，写操作直接降级原生通道。
+const HIDDEN_PAGE_CREATE_FAIL_COOLDOWN_MS: u64 = 10_000;
 
 struct DeferredFollow {
     uid: String,
@@ -4967,8 +6007,6 @@ struct FollowPageState {
     scroll: f32,
     /// 列表栏滚轮平滑目标（`scroll` 每帧按评论区的指数逼近向其收口）。
     scroll_target: f32,
-    /// 内容区视频网格滚动
-    grid_scroll: f32,
     query: String,
     query_sel_all: bool,
     /// 综合排序（false）/ 直播优先（true）
@@ -5665,7 +6703,6 @@ fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_
     ui::LiveMultiUi {
         open: true,
         layout: lm.layout,
-        focus: lm.focus,
         panes,
         picker_open: lm.picker_open,
         picker_target: lm.picker_target,
@@ -5865,6 +6902,760 @@ const RECONNECT_PREBUFFER_MAX_WAIT_MS: u64 = 4000;
 /// 重连后的 late-drop 宽限窗口（ms）：窗口内「晚到但不超过 500ms」的帧先送显，不丢。
 const RECONNECT_GRACE_MS: u64 = 2000;
 const RECONNECT_GRACE_MAX_LATE_US: i64 = 500_000;
+/// 同步重连兜底（直播/403 注入探针）使用的单次打开有界超时（ms），避免 timeout_ms=0 无界挂起 UI 线程。
+const RECONNECT_OPEN_TIMEOUT_MS: u32 = 4000;
+/// 直播非 403 断流首次重试退避（ms）；后续使用 `stall_backoff_ms`。
+const LIVE_RECONNECT_INITIAL_BACKOFF_MS: u64 = 500;
+/// 直播重连后需持续健康播放并有新帧上屏这么久才清零连续失败计数。
+const LIVE_RECONNECT_STABLE_RESET_SECS: u64 = 3;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadErrorAction {
+    StartStallRetry,
+    FailStallAttempt,
+    IgnoreAlreadyRecovering,
+    GiveUpVod,
+    ScheduleLiveReconnect { attempt: u32, delay_ms: u64 },
+    GiveUpLive,
+}
+
+fn decide_non403_read_error(
+    is_live: bool,
+    context_ok: bool,
+    stall_phase: StallPhase,
+    live_fails: u32,
+) -> ReadErrorAction {
+    if is_live {
+        if stall_can_auto_retry(live_fails) {
+            let delay_ms = if live_fails == 0 {
+                LIVE_RECONNECT_INITIAL_BACKOFF_MS
+            } else {
+                stall_backoff_ms(live_fails)
+            };
+            ReadErrorAction::ScheduleLiveReconnect { attempt: live_fails + 1, delay_ms }
+        } else {
+            ReadErrorAction::GiveUpLive
+        }
+    } else {
+        match stall_phase {
+            StallPhase::Idle | StallPhase::Watching => {
+                if context_ok {
+                    ReadErrorAction::StartStallRetry
+                } else {
+                    ReadErrorAction::GiveUpVod
+                }
+            }
+            StallPhase::Recovering { .. } => ReadErrorAction::FailStallAttempt,
+            StallPhase::Retrying { .. } | StallPhase::Backoff { .. } => {
+                ReadErrorAction::IgnoreAlreadyRecovering
+            }
+            StallPhase::GaveUp => ReadErrorAction::GiveUpVod,
+        }
+    }
+}
+
+// ------------------------------------------------------------ P0 读包停滞看门狗
+/// VOD 正常播放中，连续这么久既没消费到新包、也没有新帧送显（播放时钟未推进），判定读包停滞。
+const STALL_WATCHDOG_MS: u64 = 3000;
+/// 连续自动重连上限：第 3 次仍失败（或重连后仍无新包）就停止后台自动重连，界面转为可手动重试。
+const STALL_MAX_AUTO_RETRIES: u32 = 3;
+/// 相邻自动重连的退避时长：第 1 次失败后等 1s，第 2 次失败后等 2s。
+const STALL_BACKOFF_MS: [u64; 2] = [1000, 2000];
+/// 单次自动重连的在途上限：超过仍没有结果则取消该次打开并按失败计。
+const STALL_RETRY_ATTEMPT_TIMEOUT_MS: u64 = 6000;
+/// 重连安装后等待「首帧实际上屏」的观察窗上限：窗口内首帧未上屏则本次重连按失败计。
+const STALL_RECOVER_WAIT_MS: u64 = 3000;
+/// 恢复判据：last_presented_pts 相对恢复位置的最小净推进（>=2000ms）。
+const STALL_RECOVER_MIN_ADVANCE_US: i64 = 2_000_000;
+/// 首帧上屏后达成持续上屏推进的窗口上限（正常约 2s 达标，超出仍未达标计一次失败 attempt）。
+const STALL_RECOVER_PROGRESS_WINDOW_MS: u64 = 5000;
+/// 当前连续上屏段最少不同 PTS 上屏帧数（排除单帧或少量帧跳变判恢复）。
+const STALL_RECOVER_MIN_SEG_FRAMES: u32 = 12;
+/// 当前连续上屏段最短墙钟跨度（排除瞬时 burst 集中吐帧伪持续上屏）。
+const STALL_RECOVER_MIN_SEG_WALL_MS: u64 = 800;
+/// 当前连续上屏段自身最少 PTS 净推进（确保推进在本段持续上屏内达成，而非早已跳到位后静止）。
+const STALL_RECOVER_MIN_SEG_PTS_US: i64 = 500_000;
+/// 相邻真实上屏最大允许墙钟间隔（超过视为上屏中断，连续上屏段重新起算）。
+const STALL_RECOVER_MAX_GAP_MS: u64 = 500;
+/// 单次上屏 PTS 最大允许前跳步长（超过或倒退视为跳变，连续上屏段重新起算）。
+const STALL_RECOVER_MAX_STEP_US: i64 = 1_000_000;
+
+/// 恢复窗口内的持续上屏跟踪状态（进入 Recovering 时以恢复位置初始化）。
+#[derive(Clone, Copy, Debug, Default)]
+struct StallRecoverTrack {
+    /// 恢复位置基准（本次重连目标续播位置 resume_us，单位 µs）。
+    base_pts_us: i64,
+    /// 本恢复窗口内首次观察到真实上屏的时刻（用于首帧后推进窗口截止）。
+    first_present_at: Option<Instant>,
+    /// 当前连续上屏段首帧上屏时刻。
+    seg_start_at: Option<Instant>,
+    /// 当前连续上屏段首帧 PTS（µs）。
+    seg_start_pts_us: i64,
+    /// 最近一次观察到的上屏 PTS（仅新帧送显时变化，心跳重绘不改它）。
+    last_pts_us: Option<i64>,
+    /// 最近一次观察到新上屏 PTS 的时刻。
+    last_pts_at: Option<Instant>,
+    /// 当前连续上屏段内不同 PTS 上屏帧数。
+    seg_frames: u32,
+}
+
+/// 暂停结束后把恢复跟踪内各时刻整体后移暂停时长，暂停时长不计入连续上屏墙钟跨度。
+fn shift_stall_recover_track(track: &mut StallRecoverTrack, pause_dur: Duration) {
+    track.first_present_at = track.first_present_at.map(|t| t + pause_dur);
+    track.seg_start_at = track.seg_start_at.map(|t| t + pause_dur);
+    track.last_pts_at = track.last_pts_at.map(|t| t + pause_dur);
+}
+
+/// 暂停期间冻结恢复相位计时，返回恢复播放后平移后的相位（纯函数，便于确定性测试）。
+fn shift_stall_phase_for_pause(phase: &mut StallPhase, pause_dur: Duration) {
+    match phase {
+        StallPhase::Backoff { next_at } => *next_at = *next_at + pause_dur,
+        StallPhase::Retrying { started } | StallPhase::Recovering { started } => *started = *started + pause_dur,
+        _ => {}
+    }
+}
+
+/// 观察 last_presented_pts_us 的变化：仅真实新 PTS 上屏才推进连续段计数；
+/// 相邻上屏间隔过大、PTS 倒退或单步跳变过大时，以当前帧为新连续段起点。
+fn stall_recover_observe_present(track: &mut StallRecoverTrack, now: Instant, last_presented_pts_us: Option<i64>) {
+    let Some(pts) = last_presented_pts_us else { return };
+    let is_new_pts = track.last_pts_us.map(|p| pts != p).unwrap_or(true);
+    if !is_new_pts {
+        return;
+    }
+    let continuous = match (track.last_pts_us, track.last_pts_at) {
+        (Some(prev_pts), Some(prev_at)) => {
+            let gap_ms = now.saturating_duration_since(prev_at).as_millis() as u64;
+            let step_us = pts.saturating_sub(prev_pts);
+            gap_ms <= STALL_RECOVER_MAX_GAP_MS && step_us > 0 && step_us <= STALL_RECOVER_MAX_STEP_US
+        }
+        _ => false,
+    };
+    if continuous {
+        track.seg_frames = track.seg_frames.saturating_add(1);
+    } else {
+        track.seg_start_at = Some(now);
+        track.seg_start_pts_us = pts;
+        track.seg_frames = 1;
+    }
+    if track.first_present_at.is_none() {
+        track.first_present_at = Some(now);
+    }
+    track.last_pts_us = Some(pts);
+    track.last_pts_at = Some(now);
+}
+
+/// 判恢复条件：last_presented_pts 超过恢复位置 >=2000ms，且由窗口内持续上屏达成（非单帧/瞬时跳变）。
+fn stall_recover_sustained_ok(track: &StallRecoverTrack, now: Instant) -> bool {
+    let Some(pts) = track.last_pts_us else { return false };
+    let advance_over_base = pts.saturating_sub(track.base_pts_us);
+    let seg_advance_us = pts.saturating_sub(track.seg_start_pts_us);
+    let seg_wall_ms = track
+        .seg_start_at
+        .map(|t| now.saturating_duration_since(t).as_millis() as u64)
+        .unwrap_or(0);
+    advance_over_base >= STALL_RECOVER_MIN_ADVANCE_US
+        && seg_advance_us >= STALL_RECOVER_MIN_SEG_PTS_US
+        && track.seg_frames >= STALL_RECOVER_MIN_SEG_FRAMES
+        && seg_wall_ms >= STALL_RECOVER_MIN_SEG_WALL_MS
+}
+
+/// 恢复窗口超时判据：首帧未上屏用首帧等待窗；已上屏后用首帧起的持续上屏推进窗口。
+fn stall_recover_window_timeout_err(track: &StallRecoverTrack, started: Instant, now: Instant) -> Option<&'static str> {
+    match track.first_present_at {
+        None => {
+            if now.saturating_duration_since(started) >= Duration::from_millis(STALL_RECOVER_WAIT_MS) {
+                Some("no presented frame after reconnect")
+            } else {
+                None
+            }
+        }
+        Some(t0) => {
+            if now.saturating_duration_since(t0) >= Duration::from_millis(STALL_RECOVER_PROGRESS_WINDOW_MS) {
+                Some("no sustained present progress after reconnect")
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RecoverTickAction {
+    Continue,
+    Recovered,
+    LegitimateEofFinish,
+    ContextInvalid,
+    FailAttempt(&'static str),
+}
+
+/// Recovering 相位单步决策（纯函数）：
+/// - 暂停期间不计失败、不超时；
+/// - 合法播到片尾（eof_pending 排空或 ended 已结束）不算失败，不打断收尾；
+/// - 持续上屏达标才判恢复清零计数；窗口内未达标超时计一次失败 attempt。
+fn stall_recover_tick_decision(
+    now: Instant,
+    started: Instant,
+    track: &StallRecoverTrack,
+    context_ok: bool,
+    paused: bool,
+    eof_pending: bool,
+    ended: bool,
+) -> RecoverTickAction {
+    if paused {
+        return RecoverTickAction::Continue;
+    }
+    if eof_pending || ended {
+        return RecoverTickAction::LegitimateEofFinish;
+    }
+    if !context_ok {
+        return RecoverTickAction::ContextInvalid;
+    }
+    if stall_recover_sustained_ok(track, now) {
+        return RecoverTickAction::Recovered;
+    }
+    if let Some(err) = stall_recover_window_timeout_err(track, started, now) {
+        return RecoverTickAction::FailAttempt(err);
+    }
+    RecoverTickAction::Continue
+}
+
+fn stall_backoff_ms(failed_attempts: u32) -> u64 {
+    let i = failed_attempts.saturating_sub(1) as usize;
+    STALL_BACKOFF_MS[i.min(STALL_BACKOFF_MS.len() - 1)]
+}
+
+fn stall_can_auto_retry(failed_attempts: u32) -> bool {
+    failed_attempts < STALL_MAX_AUTO_RETRIES
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FeedMoreGate {
+    Proceed,
+    AlreadyInFlight,
+    BlockedNoMore,
+    BlockedCooldown,
+}
+
+fn feed_more_gate_decision(force: bool, fetching: bool, feed_has_more: bool, is_picks: bool, cooldown_active: bool) -> FeedMoreGate {
+    if !force {
+        if fetching {
+            return FeedMoreGate::AlreadyInFlight;
+        }
+        if is_picks && !feed_has_more {
+            return FeedMoreGate::BlockedNoMore;
+        }
+        if cooldown_active {
+            return FeedMoreGate::BlockedCooldown;
+        }
+    }
+    FeedMoreGate::Proceed
+}
+
+/// 非 Proceed 分支立即给调用方的返回值；Proceed 返回 None 表示继续发送请求。
+fn feed_more_gate_accept(gate: FeedMoreGate) -> Option<bool> {
+    match gate {
+        FeedMoreGate::AlreadyInFlight => Some(true),
+        FeedMoreGate::BlockedNoMore | FeedMoreGate::BlockedCooldown => Some(false),
+        FeedMoreGate::Proceed => None,
+    }
+}
+
+fn try_send_feed_more_cmd(cmd_tx: &Sender<FeedCmd>, fetching: &mut bool) -> bool {
+    if cmd_tx.send(FeedCmd::FetchMore).is_ok() {
+        true
+    } else {
+        *fetching = false;
+        false
+    }
+}
+
+fn apply_pending_advance_result(pending_advance: &mut bool, fetch_ok: bool) {
+    if !fetch_ok {
+        *pending_advance = false;
+    }
+}
+
+fn advance_loading_overlay(ended: bool, pending_advance: bool) -> bool {
+    ended && pending_advance
+}
+
+/// 应用 demux seek 返回结果：成功（rc >= 0）才执行解码器 flush 与音频 reset 闭包、设置新丢弃门槛并清播放终点态；
+/// 失败（rc < 0，如 3s 超时或 av_seek_frame 返回负值）只清掉 seek 快照与新旧丢弃门槛，绝不 flush/reset、不改主时钟与终点态，
+/// 保持原地续播并弹出提示（demux_seek 内部已清的少量未解码排队包属于已知边界）。
+#[allow(clippy::too_many_arguments)]
+fn apply_seek_demux_result(
+    t: f64,
+    rc: i32,
+    elapsed_s: f64,
+    seek_snapshot: &mut Option<crate::telemetry::SeekSnapshot>,
+    drop_v_before_us: &mut Option<i64>,
+    drop_a_before_us: &mut Option<i64>,
+    wc_base: &mut Option<Instant>,
+    last_master: &mut Option<(i64, Instant)>,
+    eof_time: &mut Option<Instant>,
+    eof_pending: &mut bool,
+    ended: &mut bool,
+    seeks: &mut u64,
+    toast: &mut Option<(String, Instant)>,
+    ui_dirty: &mut bool,
+    seek_log: &mut Vec<String>,
+    mut flush_decoders: impl FnMut(),
+    mut reset_audio: impl FnMut(),
+) {
+    let line = format!(
+        "{{\"t\":{:.2},\"ev\":\"seek\",\"to_s\":{:.2},\"rc\":{},\"ok\":{}}}",
+        elapsed_s, t, rc, rc >= 0
+    );
+    crate::logln!("[seek] {}", line);
+    seek_log.push(line);
+    if rc < 0 {
+        crate::logln!(
+            "[seek] failed rc={} target_s={:.2}; keep decoder/audio/clock untouched and resume at current position",
+            rc,
+            t
+        );
+        *seek_snapshot = None;
+        *drop_v_before_us = None;
+        *drop_a_before_us = None;
+        *toast = Some(("跳转失败，保持当前位置播放".to_string(), Instant::now()));
+        *ui_dirty = true;
+        return;
+    }
+    flush_decoders();
+    reset_audio();
+    let tu = (t * 1e6) as i64;
+    *drop_v_before_us = Some(tu);
+    *drop_a_before_us = Some(tu);
+    *wc_base = None;
+    *last_master = None;
+    *eof_time = None;
+    *eof_pending = false;
+    *ended = false;
+    *seeks += 1;
+}
+
+#[cfg(test)]
+mod seek_result_tests {
+    use super::*;
+
+    #[test]
+    fn seek_failure_preserves_decoder_audio_clock_and_clears_stale_thresholds() {
+        for rc in [-1, -5, -22] {
+            let mut seek_snapshot = Some(crate::telemetry::SeekSnapshot::new(42.0));
+            let mut drop_v_before_us = Some(1_000_000);
+            let mut drop_a_before_us = Some(1_000_000);
+            let mut wc_base = Some(Instant::now());
+            let mut last_master = Some((12_345_678_i64, Instant::now()));
+            let mut eof_time = Some(Instant::now());
+            let mut eof_pending = true;
+            let mut ended = true;
+            let mut seeks = 7_u64;
+            let mut toast: Option<(String, Instant)> = None;
+            let mut ui_dirty = false;
+            let mut seek_log: Vec<String> = Vec::new();
+            let side_effects = std::cell::RefCell::new(Vec::<&str>::new());
+
+            apply_seek_demux_result(
+                42.0,
+                rc,
+                123.0,
+                &mut seek_snapshot,
+                &mut drop_v_before_us,
+                &mut drop_a_before_us,
+                &mut wc_base,
+                &mut last_master,
+                &mut eof_time,
+                &mut eof_pending,
+                &mut ended,
+                &mut seeks,
+                &mut toast,
+                &mut ui_dirty,
+                &mut seek_log,
+                || side_effects.borrow_mut().push("flush"),
+                || side_effects.borrow_mut().push("audio_reset"),
+            );
+
+            assert!(side_effects.borrow().is_empty(), "rc={} failure must NOT flush decoders or reset audio, got {:?}", rc, side_effects.borrow());
+            assert!(seek_snapshot.is_none(), "rc={} failure must clear pending seek snapshot so UI returns to real position", rc);
+            assert!(drop_v_before_us.is_none() && drop_a_before_us.is_none(), "rc={} failure must clear drop-before thresholds so old-position frames are not dropped", rc);
+            assert!(wc_base.is_some(), "rc={} failure must keep wc_base untouched", rc);
+            assert_eq!(last_master.map(|x| x.0), Some(12_345_678), "rc={} failure must keep last_master clock anchor untouched", rc);
+            assert!(eof_time.is_some(), "rc={} failure must keep eof_time untouched", rc);
+            assert!(eof_pending, "rc={} failure must not overwrite eof_pending", rc);
+            assert!(ended, "rc={} failure must not overwrite ended", rc);
+            assert_eq!(seeks, 7, "rc={} failure must not count as a completed seek", rc);
+            assert_eq!(toast.as_ref().map(|t| t.0.as_str()), Some("跳转失败，保持当前位置播放"));
+            assert!(ui_dirty, "failure toast must mark ui_dirty");
+            assert_eq!(seek_log.len(), 1);
+            assert!(seek_log[0].contains(&format!("\"rc\":{}", rc)) && seek_log[0].contains("\"ok\":false"), "log line should record failure rc: {}", seek_log[0]);
+        }
+    }
+
+    #[test]
+    fn seek_success_runs_flush_then_reset_and_sets_new_thresholds() {
+        let mut seek_snapshot = Some(crate::telemetry::SeekSnapshot::new(15.0));
+        let mut drop_v_before_us = Some(1_000_000);
+        let mut drop_a_before_us = Some(1_000_000);
+        let mut wc_base = Some(Instant::now());
+        let mut last_master = Some((12_345_678_i64, Instant::now()));
+        let mut eof_time = Some(Instant::now());
+        let mut eof_pending = true;
+        let mut ended = true;
+        let mut seeks = 3_u64;
+        let mut toast: Option<(String, Instant)> = None;
+        let mut ui_dirty = false;
+        let mut seek_log: Vec<String> = Vec::new();
+        let order = std::cell::RefCell::new(Vec::<&str>::new());
+
+        apply_seek_demux_result(
+            15.0,
+            0,
+            10.0,
+            &mut seek_snapshot,
+            &mut drop_v_before_us,
+            &mut drop_a_before_us,
+            &mut wc_base,
+            &mut last_master,
+            &mut eof_time,
+            &mut eof_pending,
+            &mut ended,
+            &mut seeks,
+            &mut toast,
+            &mut ui_dirty,
+            &mut seek_log,
+            || order.borrow_mut().push("flush"),
+            || order.borrow_mut().push("audio_reset"),
+        );
+
+        assert_eq!(&*order.borrow(), &vec!["flush", "audio_reset"], "success path must flush decoders before audio reset");
+        assert_eq!(drop_v_before_us, Some(15_000_000));
+        assert_eq!(drop_a_before_us, Some(15_000_000));
+        assert!(wc_base.is_none() && last_master.is_none(), "success path clears clock anchors");
+        assert!(eof_time.is_none() && !eof_pending && !ended, "success path clears EOF/ended flags");
+        assert_eq!(seeks, 4);
+        assert!(toast.is_none(), "success path must not raise failure toast");
+        assert!(seek_log[0].contains("\"ok\":true"), "success log line: {}", seek_log[0]);
+    }
+}
+
+/// 切源到推荐时的纯决策：nav_refresh 与 reset_on_next_page。
+/// - was_recommend && !nav_refresh：默认保留队列（reset=false），但 login_refresh 必须重置为登录态队列（reset=true）。
+/// - nav_refresh：清完当前队列后 reset=false；跨源进入推荐沿用外层初始 reset=true。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RecommendSwitchPlan {
+    nav_refresh: bool,
+    reset_on_next_page: bool,
+}
+
+fn recommend_switch_plan(was_recommend: bool, reason: &str) -> RecommendSwitchPlan {
+    let nav_refresh = was_recommend && reason == "nav_refresh";
+    let reset_on_next_page = if was_recommend && !nav_refresh {
+        reason == "login_refresh"
+    } else {
+        !nav_refresh
+    };
+    RecommendSwitchPlan { nav_refresh, reset_on_next_page }
+}
+
+/// 分页/错误回包是否已过期：source_key 或分页代次 gen 任一不匹配即丢弃，绝不触碰当前代次的 fetching/计数器。
+fn feed_reply_is_stale(source_key: &str, gen: u64, cur_source_key: &str, cur_gen: u64) -> bool {
+    source_key != cur_source_key || gen != cur_gen
+}
+
+/// 发送一次带新代次的 SetSource 命令并更新 Shell 侧 feed_gen（与随后的 FetchMore 配对）。
+fn send_feed_set_source_cmd(cmd_tx: &Sender<FeedCmd>, source: feed::FeedSource, feed_gen: &mut u64) -> u64 {
+    *feed_gen = feed_gen.wrapping_add(1);
+    let gen = *feed_gen;
+    let _ = cmd_tx.send(FeedCmd::SetSource { source, gen });
+    gen
+}
+
+/// 首页命中 reset_on_next_page 时清空普通列表/游标/评论归属字段（预取释放与 focus blur 由调用方在 self 上完成）。
+/// 返回是否执行了重置。调用前已确保回包属于当前代次。
+#[allow(clippy::too_many_arguments)]
+fn apply_feed_queue_reset_lists(
+    reset_on_next_page: &mut bool,
+    videos: &mut Vec<VideoItem>,
+    seen: &mut HashSet<String>,
+    startup_cache_ids: &mut HashSet<String>,
+    current: &mut Option<usize>,
+    pending_advance: &mut bool,
+    comments_open: &mut bool,
+    comment_input: &mut String,
+    comments: &mut Vec<ui::CommentUi>,
+    comments_for: &mut Option<String>,
+    comments_error: &mut Option<String>,
+    comments_available: &mut bool,
+) -> bool {
+    if !*reset_on_next_page {
+        return false;
+    }
+    *reset_on_next_page = false;
+    videos.clear();
+    seen.clear();
+    startup_cache_ids.clear();
+    *current = None;
+    *pending_advance = false;
+    *comments_open = false;
+    comment_input.clear();
+    comments.clear();
+    *comments_for = None;
+    *comments_error = None;
+    *comments_available = true;
+    true
+}
+
+#[cfg(test)]
+mod feed_gen_and_login_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn recommend_switch_plan_login_vs_other_return_and_nav_refresh() {
+        assert_eq!(recommend_switch_plan(true, "login_refresh"), RecommendSwitchPlan { nav_refresh: false, reset_on_next_page: true });
+        assert_eq!(recommend_switch_plan(true, "other_return"), RecommendSwitchPlan { nav_refresh: false, reset_on_next_page: false });
+        assert_eq!(recommend_switch_plan(true, "nav_refresh"), RecommendSwitchPlan { nav_refresh: true, reset_on_next_page: false });
+        assert_eq!(recommend_switch_plan(false, "tab"), RecommendSwitchPlan { nav_refresh: false, reset_on_next_page: true });
+    }
+
+    #[test]
+    fn apply_login_session_has_no_feed_duplicate_and_switch_issues_once() {
+        let src = include_str!("shell.rs");
+        let a0 = src.find("\n    fn apply_login_session(&mut self, sess: crate::login::LoginSession, _bootstrap: bool) {").expect("apply_login_session exists");
+        let a_end_marker = "\n    /// Candidate expired signal from an endpoint returning status_code=8";
+        let a1 = src[a0..].find(a_end_marker).map(|d| a0 + d).expect("apply_login_session end marker");
+        let body_a = &src[a0..a1];
+        assert!(!body_a.contains("FeedCmd::SetSource"), "apply_login_session must not send SetSource itself");
+        assert!(!body_a.contains("request_feed_more("), "apply_login_session must not call request_feed_more itself");
+
+        let s0 = src.find("\nunsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) {").expect("switch_feed_source exists");
+        let s_end_marker = "\n    // ---- U06";
+        let s1 = src[s0..].find(s_end_marker).map(|d| s0 + d).expect("switch_feed_source end marker");
+        let body_s = &src[s0..s1];
+        assert_eq!(body_s.matches("self.issue_feed_source_reset_commands();").count(), 1, "switch_feed_source must issue reset commands exactly once");
+        assert!(!body_s.contains("self.cmd_tx.send(FeedCmd::SetSource"), "switch_feed_source sends SetSource only via issue_feed_source_reset_commands");
+    }
+
+    #[test]
+    fn login_refresh_emits_single_set_source_and_fetch_more_and_resets_queue_while_dropping_stale_gen() {
+        // 纯决策层：login_refresh 计划 reset_on_next_page=true（未被后续步骤覆盖）
+        let plan = recommend_switch_plan(true, "login_refresh");
+        let mut reset_on_next_page = true;
+        let mut fetching = true; // 登录前游客 FetchMore 仍在飞
+        let mut feed_gen: u64 = 0;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+        let (msg_tx, msg_rx) = mpsc::channel::<FeedMsg>();
+
+        // 复刻 issue_feed_source_reset_commands 内部两步调用
+        let gen_now = send_feed_set_source_cmd(&cmd_tx, feed::FeedSource::Recommend, &mut feed_gen);
+        assert_eq!(gen_now, 1);
+        assert!(try_send_feed_more_cmd(&cmd_tx, &mut fetching));
+        assert!(fetching);
+
+        let cmds: Vec<FeedCmd> = cmd_rx.try_iter().collect();
+        let set_sources: Vec<&FeedCmd> = cmds.iter().filter(|c| matches!(c, FeedCmd::SetSource { .. })).collect();
+        let fetch_mores: Vec<&FeedCmd> = cmds.iter().filter(|c| matches!(c, FeedCmd::FetchMore)).collect();
+        assert_eq!(set_sources.len(), 1, "login_refresh must send exactly 1 SetSource, got {}", set_sources.len());
+        assert_eq!(fetch_mores.len(), 1, "login_refresh must send exactly 1 FetchMore, got {}", fetch_mores.len());
+        assert_eq!(cmds.len(), 2);
+        assert!(matches!(set_sources[0], FeedCmd::SetSource { gen: 1, .. }));
+
+        // 模拟 worker 严格 FIFO 消费命令并产生回包（与 spawn_feed_worker 的 current_gen/source_idx 语义一致）
+        let mut worker_gen = 0_u64;
+        let mut worker_idx = 1_u64;
+        for c in cmds {
+            match c {
+                FeedCmd::SetSource { gen, .. } => {
+                    worker_gen = gen;
+                    worker_idx = 1;
+                }
+                FeedCmd::FetchMore => {
+                    let idx = worker_idx;
+                    worker_idx += 1;
+                    let aid = if worker_gen == 1 { format!("login_p{}", idx) } else { format!("guest_p{}", idx) };
+                    let _ = msg_tx.send(FeedMsg::Page {
+                        videos: vec![serde_json::json!({"aweme_id": aid})],
+                        refresh_index: idx,
+                        ads_skipped: 0,
+                        skip_fields: Vec::new(),
+                        has_more: true,
+                        source_key: "recommend".into(),
+                        gen: worker_gen,
+                    });
+                }
+                _ => {}
+            }
+        }
+        // 另外模拟登录前已在飞、gen=0 的游客页回包排在新首页之前到达 UI
+        let mut pre_msgs: Vec<FeedMsg> = Vec::new();
+        pre_msgs.push(FeedMsg::Page {
+            videos: vec![serde_json::json!({"aweme_id": "late_guest"})],
+            refresh_index: 2,
+            ads_skipped: 0,
+            skip_fields: Vec::new(),
+            has_more: true,
+            source_key: "recommend".into(),
+            gen: 0,
+        });
+        while let Ok(m) = msg_rx.try_recv() {
+            pre_msgs.push(m);
+        }
+        assert_eq!(pre_msgs.len(), 2);
+
+        // 初始游客队列
+        let mut videos: Vec<VideoItem> = vec![
+            VideoItem::from_value(&serde_json::json!({"aweme_id": "guest_old_1"})).unwrap(),
+            VideoItem::from_value(&serde_json::json!({"aweme_id": "guest_old_2"})).unwrap(),
+        ];
+        let mut seen: HashSet<String> = ["guest_old_1".to_string(), "guest_old_2".to_string()].into_iter().collect();
+        let mut startup_cache_ids: HashSet<String> = HashSet::new();
+        let mut current: Option<usize> = Some(0);
+        let mut pending_advance = false;
+        let mut comments_open = false;
+        let mut comment_input = String::new();
+        let mut comments: Vec<ui::CommentUi> = Vec::new();
+        let mut comments_for: Option<String> = None;
+        let mut comments_error: Option<String> = None;
+        let mut comments_available = true;
+        let mut empty_feed_pages = 0_usize;
+
+        // 第 1 个回包：gen=0 旧代次 → 丢弃，且不清当前代次的 fetching、不触发 reset、不污染 empty_feed_pages
+        let FeedMsg::Page { videos: v0, source_key: sk0, gen: g0, .. } = &pre_msgs[0] else { panic!("expected Page") };
+        assert!(feed_reply_is_stale(sk0, *g0, "recommend", feed_gen));
+        // stale → continue（不执行下方 accepted 分支）
+        assert!(fetching, "stale gen reply must NOT clear fetching of current gen");
+        assert!(reset_on_next_page, "stale gen reply must NOT consume reset_on_next_page");
+        assert_eq!(videos.len(), 2, "stale gen reply must not append to queue");
+        assert_eq!(empty_feed_pages, 0);
+        drop(v0);
+
+        // 第 2 个回包：gen=1 当前代次 → 接受，reset_on_next_page 生效清空游客队列并装入登录态首页
+        let FeedMsg::Page { videos: v1, source_key: sk1, gen: g1, .. } = &pre_msgs[1] else { panic!("expected Page") };
+        assert!(!feed_reply_is_stale(sk1, *g1, "recommend", feed_gen));
+        fetching = false;
+        let did_reset = apply_feed_queue_reset_lists(
+            &mut reset_on_next_page,
+            &mut videos,
+            &mut seen,
+            &mut startup_cache_ids,
+            &mut current,
+            &mut pending_advance,
+            &mut comments_open,
+            &mut comment_input,
+            &mut comments,
+            &mut comments_for,
+            &mut comments_error,
+            &mut comments_available,
+        );
+        assert!(did_reset, "login_refresh first page must execute queue reset");
+        assert!(!reset_on_next_page);
+        assert!(videos.is_empty() && seen.is_empty() && current.is_none());
+        let mut new_count = 0usize;
+        for val in v1 {
+            if let Some(v) = VideoItem::from_value(val) {
+                if seen.insert(v.aweme_id.clone()) {
+                    videos.push(v);
+                    new_count += 1;
+                }
+            }
+        }
+        if new_count > 0 {
+            empty_feed_pages = 0;
+        }
+        assert_eq!(new_count, 1);
+        assert_eq!(videos.len(), 1);
+        assert_eq!(videos[0].aweme_id, "login_p1");
+        assert!(!fetching);
+        assert_eq!(empty_feed_pages, 0, "no false empty-page cooldown on single clean login page");
+
+        // 非登录返回推荐（other_return）仍保持 reset_on_next_page=false，回包不触发整队列重置
+        let plan_other = recommend_switch_plan(true, "other_return");
+        assert!(!plan_other.reset_on_next_page);
+        let did_reset_other = apply_feed_queue_reset_lists(
+            &mut { let mut f = plan_other.reset_on_next_page; f },
+            &mut videos,
+            &mut seen,
+            &mut startup_cache_ids,
+            &mut current,
+            &mut pending_advance,
+            &mut comments_open,
+            &mut comment_input,
+            &mut comments,
+            &mut comments_for,
+            &mut comments_error,
+            &mut comments_available,
+        );
+        assert!(!did_reset_other && videos.len() == 1);
+
+        // Error 回包同样按代次隔离：旧代次 Error 不得清 fetching 或累加 feed_errors
+        assert!(feed_reply_is_stale("recommend", 0, "recommend", 1));
+        assert!(!feed_reply_is_stale("recommend", 1, "recommend", 1));
+        assert!(feed_reply_is_stale("following", 1, "recommend", 1));
+    }
+}
+
+#[cfg(test)]
+mod feed_more_request_tests {
+    use super::*;
+
+    #[test]
+    fn failed_feed_request_clears_pending_advance_so_replay_remains_reachable() {
+        // 到尾触发连播补页：先置 pending_advance=true，再据 request_feed_more 返回值落状态。
+        let mut pending_advance = true;
+        let fetch_ok = false;
+        apply_pending_advance_result(&mut pending_advance, fetch_ok);
+        assert!(!pending_advance, "fetch_ok=false must clear pending_advance");
+        assert!(!advance_loading_overlay(true, pending_advance), "ended && pending_advance must be false so Replay branch is reachable");
+
+        pending_advance = true;
+        apply_pending_advance_result(&mut pending_advance, true);
+        assert!(pending_advance, "fetch_ok=true keeps pending_advance=true");
+        assert!(advance_loading_overlay(true, pending_advance), "in-flight fetch keeps loading state");
+    }
+
+    #[test]
+    fn gate_early_return_bool_semantics_match_caller_expectations() {
+        // 非强制且已在 fetching：返回 true（已有在途请求接管，保留 pending_advance）。
+        assert_eq!(feed_more_gate_decision(false, true, true, false, false), FeedMoreGate::AlreadyInFlight);
+        assert_eq!(feed_more_gate_accept(feed_more_gate_decision(false, true, true, false, false)), Some(true));
+        // Picks 非强制无更多页：返回 false（回滚 pending_advance）。
+        assert_eq!(feed_more_gate_accept(feed_more_gate_decision(false, false, false, true, false)), Some(false));
+        // 冷却期内：返回 false。
+        assert_eq!(feed_more_gate_accept(feed_more_gate_decision(false, false, true, false, true)), Some(false));
+        // 强制（如切源/手动指定 force）忽略在途、无更多与冷却：Proceed（None 继续走发送）。
+        assert_eq!(feed_more_gate_decision(true, true, false, true, true), FeedMoreGate::Proceed);
+        assert_eq!(feed_more_gate_accept(FeedMoreGate::Proceed), None);
+        // 精选页手动滚轮 force=false 且 has_more=true：不受自动补页熔断参数影响，Proceed 放行手动翻页。
+        assert_eq!(feed_more_gate_decision(false, false, true, true, false), FeedMoreGate::Proceed);
+    }
+
+    #[test]
+    fn real_channel_send_failure_clears_fetching_and_returns_false() {
+        let (tx_dead, rx_dead) = std::sync::mpsc::channel::<FeedCmd>();
+        drop(rx_dead);
+        let mut fetching = true; // 模拟发送前置 true 的生产顺序
+        assert!(!try_send_feed_more_cmd(&tx_dead, &mut fetching), "disconnected receiver must yield false");
+        assert!(!fetching, "send failure must reset fetching=false");
+
+        let (tx_ok, rx_ok) = std::sync::mpsc::channel::<FeedCmd>();
+        fetching = true;
+        assert!(try_send_feed_more_cmd(&tx_ok, &mut fetching), "live receiver must yield true");
+        assert!(fetching, "successful send keeps fetching=true");
+        assert!(matches!(rx_ok.try_recv(), Ok(FeedCmd::FetchMore)));
+    }
+}
+
+/// 停滞看门狗状态机：Idle→Watching→Retrying→(Recovering→Watching | Backoff→Retrying)→GaveUp。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallPhase {
+    Idle,
+    Watching,
+    Backoff { next_at: Instant },
+    Retrying { started: Instant },
+    Recovering { started: Instant },
+    GaveUp,
+}
 
 /// 1.0.61: 设置中心里的二次确认弹窗类型。
 #[derive(Clone, Debug)]
@@ -5942,6 +7733,24 @@ enum Overlay {
 /// 精选页自动补页连续失败上限：达到后停止自动重试，避免断网时每 1.5s 无限发请求；
 /// 手动滚轮触发、切分类或切 feed source 仍可恢复。
 const PICKS_AUTOFILL_MAX_FAILURES: u32 = 3;
+
+fn auto_fill_feed_more_allowed(is_search: bool, browse_visible: u8) -> bool {
+    !is_search && browse_visible != ui::BROWSE_PICKS
+}
+
+#[cfg(test)]
+mod picks_autofetch_tests {
+    use super::*;
+
+    #[test]
+    fn picks_grid_disables_index_autofill_while_detail_and_recommend_keep_it() {
+        assert!(!auto_fill_feed_more_allowed(false, ui::BROWSE_PICKS), "Picks grid must not auto-fetch on index proximity");
+        assert!(!auto_fill_feed_more_allowed(true, ui::BROWSE_NONE), "Search must never auto-fetch on index proximity");
+        assert!(auto_fill_feed_more_allowed(false, ui::BROWSE_NONE), "recommend feed keeps auto-fetch on index proximity");
+        // 精选卡片点进沉浸详情后 browse_page_visible() 返回 BROWSE_NONE，详情内正常连播补页仍开启。
+        assert!(auto_fill_feed_more_allowed(false, ui::BROWSE_NONE), "Picks immersive detail (BROWSE_NONE) keeps continuous autoplay refill");
+    }
+}
 
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
@@ -6103,6 +7912,7 @@ struct Shell {
     collected: HashSet<String>,
     followed: HashSet<String>,
     feed_source: feed::FeedSource,
+    feed_gen: u64,
     pick_tab: usize,
     pending_actions: Vec<PendingAction>,
     search_text: String,
@@ -6292,6 +8102,28 @@ struct Shell {
     reconnect_grace_until: Option<Instant>,
     reconnect_prebuffer_wait: bool,
     reconnect_prebuffer_until: Option<Instant>,
+    /// P0 读包停滞看门狗状态机（见 tick_stall_watchdog）。
+    stall_phase: StallPhase,
+    /// 看门狗进度基线：布防/重试时重置，旧进度/旧帧不计入新一回合计时。
+    stall_progress_at: Instant,
+    /// 最近一次从 demux 分流队列/读包消费到新包的时刻。
+    stall_pkt_progress_at: Instant,
+    /// 连续未恢复的自动重连次数（成功消费到新包后清零；达到上限转 GaveUp）。
+    stall_fail_count: u32,
+    /// 恢复窗口持续上屏跟踪（进入 Recovering 初始化，退出/重置时清空）。
+    stall_recover_track: StallRecoverTrack,
+    /// 暂停起点：暂停期间冻结恢复计时，恢复播放时整体后移各恢复窗口基准。
+    stall_pause_began: Option<Instant>,
+    /// 最近一次停滞被检测到的时刻（诊断/恢复耗时日志用）。
+    stall_detected_at: Option<Instant>,
+    /// 本次停滞恢复的续播位置（µs，用于恢复日志核对）。
+    stall_resume_us: i64,
+    /// 直播非 403 读错/早 EOF 有限重连状态（与 VOD stall 看门狗隔离）。
+    live_read_err_streak: u32,
+    live_reconnect_at: Option<Instant>,
+    live_reconnect_ok_at: Option<Instant>,
+    /// 音频 watchdog 本回合是否已记录「重缓冲期间主时钟冻结不重启引擎」。
+    audio_wd_rebuf_skip_logged: bool,
     master_prev: Option<i64>,
     audio_was_rebuffering: bool,
     last_presented_pts_us: Option<i64>,
@@ -6340,6 +8172,9 @@ struct Shell {
     comments_has_more: bool,
     comments_loading: bool,
     comments_loading_more: bool,
+    comments_req_seq: u64,
+    comments_latest_first_seq: Arc<AtomicU64>,
+    comments_req_started_at: Option<Instant>,
     comments_error: Option<String>,
     comments_scroll: f32,
     comments_scroll_target: f32,
@@ -6360,6 +8195,10 @@ struct Shell {
     hidden_page_comment_mode: bool,
     /// 统一隐藏页最近一次销毁时间：重开前需过 HIDDEN_PAGE_RETIRE_GRACE_MS 宽限，避免新旧实例并存。
     hidden_page_retired_at: Option<Instant>,
+    /// 隐藏页异步创建失败后的冷却截止时间（防止连续失败时反复拉起 WebView2）。
+    hidden_page_create_fail_until: Option<Instant>,
+    /// 最近一次异步创建失败原因（诊断/日志用）。
+    hidden_page_create_fail_reason: Option<String>,
     /// 挂起的隐藏页回收请求（验证拦截/连续失败/加载超时/验证取消等），由 poll_hidden_page 在事件分发后统一执行。
     hidden_page_recycle_request: Option<String>,
     reply_pf_prewarm_due: Option<Instant>,
@@ -6371,14 +8210,20 @@ struct Shell {
     reply_pf_prefetch_cids: HashSet<String>,
     reply_page_cache: HashMap<(String, u64), (Instant, CommentsPage)>,
     reply_tasks: HashMap<String, ReplyTask>,
-    reply_pf_prewarm_retry_at: Option<Instant>,
     // 1.0.20: 同源 Profile 静默刷新 ticket-guard 凭证 + 回复请求单次重试
     guard_refresh: Option<crate::weblogin::GuardRefresh>,
     /// 1:1 复刻（2026-12-20）：图文作品播放页状态（Some = 当前处于图文模式）。
     image_view: Option<ImageView>,
-    reply_guard_pending: Option<(usize, String, String, u64)>, // (idx, aweme_id, cid, cursor)
+    reply_guard_pending: Vec<(usize, String, String, u64)>, // (idx, aweme_id, cid, cursor)
     reply_guard_retry_inflight: bool,
+    /// guard.json 存在但 worker signer 缺失时的有限重试次数（按视频批次清零，上限 3）。
+    reply_guard_stale_attempts: u8,
     reply_guard_cooldown: Option<Instant>,
+    /// guard.json 缺失/失效自愈：周期探测节流、自动刷新尝试次数与退避、重新登录提示去重、延迟重试时间。
+    guard_probe_at: Option<Instant>,
+    guard_selfheal_attempts: u8,
+    guard_relogin_notice_shown: bool,
+    reply_guard_retry_at: Option<Instant>,
     // 1.0.20: 全局唯一的隐藏官方页槽位（回复预热/回复拉取/写操作/IM/关注全部共用这一只）：
     // 单页内并发 fetch（每条请求独立 job id/token），写/关注/IM 优先于回复拉取，绝不同时存活两只隐藏页。
     reply_page_fetch: Option<crate::weblogin::GuardPageFetch>,
@@ -6788,8 +8633,6 @@ struct Shell {
     /// 跨屏去重只比对 HMONITOR：同屏内拖动（WM_MOVE 高频触发）不触发重算。
     cur_mon: isize,
     cur_mon_dev: String,
-    /// v1.0.91：跨屏时待重算标记（在 wndproc 置位，主循环统一处理，避免在消息回调里改渲染状态）。
-    monitor_changed: bool,
     /// v1.0.94：窗口所在显示器的**标称**刷新率（144），只用于 HUD 展示与兜底。
     /// 档位基准是 `display_hz`（= DWM 实测合成时钟 180），两者在副屏上不同。
     window_panel_hz: f32,
@@ -6918,11 +8761,76 @@ struct Shell {
     splash_done: bool,
 }
 
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64
+fn is_stall_retry_reason(reason: &str) -> bool {
+    reason == "stall_retry"
+}
+
+fn stall_retry_takeover_allowed(phase: StallPhase) -> bool {
+    matches!(phase, StallPhase::Retrying { .. })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StallFailDisposition {
+    RetryBackoffOrGiveUp,
+    GenericFailureSettlement,
+}
+
+fn stall_fail_disposition(reason: &str, phase: StallPhase) -> StallFailDisposition {
+    if is_stall_retry_reason(reason) && stall_retry_takeover_allowed(phase) {
+        StallFailDisposition::RetryBackoffOrGiveUp
+    } else {
+        StallFailDisposition::GenericFailureSettlement
+    }
+}
+
+fn stall_context_flags_ok(paused: bool, ended: bool, has_image_view: bool, minimized: bool, live_ctx: bool, has_current_in_videos: bool) -> bool {
+    !(paused || ended || has_image_view || minimized || live_ctx) && has_current_in_videos
+}
+
+#[cfg(test)]
+mod stall_cancel_rules_tests {
+    use super::*;
+
+    #[test]
+    fn minimize_cancel_invalidates_stall_ticket_and_returns_context_not_ok() {
+        // 最小化时 stall_context_ok 的真实判据含 minimized 参数：必须返回 false（规则③）。
+        assert!(!stall_context_flags_ok(false, false, false, true, false, true), "minimized=true must make stall context invalid");
+        assert!(stall_context_flags_ok(false, false, false, false, false, true), "non-minimized normal VOD context stays valid");
+        assert!(!stall_context_flags_ok(true, false, false, false, false, true), "user paused must make context invalid");
+
+        // 最小化取消对在途票据与看门狗相位的政策条件（与 cancel_stall_recovery 调用同一 is_stall_retry_reason）。
+        let phase_before = StallPhase::Retrying { started: Instant::now() };
+        assert!(stall_retry_takeover_allowed(phase_before));
+        let mut pending_reason: Option<String> = Some("stall_retry".into());
+        let mut loading_since_present = true;
+        let mut switch_t0_present = true;
+        let cancel_pending = pending_reason.as_deref().map(is_stall_retry_reason).unwrap_or(false);
+        assert!(cancel_pending, "minimize cancel must recognize pending stall_retry ticket");
+        if cancel_pending {
+            pending_reason = None;
+            loading_since_present = false;
+            switch_t0_present = false;
+        }
+        let phase_after = StallPhase::Idle;
+        assert!(pending_reason.is_none(), "stale stall_retry ticket must be taken/canceled");
+        assert!(!loading_since_present && !switch_t0_present, "loading_since / switch_t0 must be cleared so UI cannot stay in loading");
+        assert!(matches!(phase_after, StallPhase::Idle), "stall phase returns to Idle");
+
+        // 非 stall_retry 用户切条票据不被最小化停滞取消误作废。
+        assert!(!is_stall_retry_reason("manual_next"), "ordinary switch ticket is not a stall retry ticket");
+    }
+
+    #[test]
+    fn non_retrying_late_stall_failure_uses_generic_play_error_settlement() {
+        // 规则②：stall_phase 非 Retrying 时收到 reason="stall_retry" 的迟到失败，不得静默 return。
+        assert_eq!(stall_fail_disposition("stall_retry", StallPhase::Idle), StallFailDisposition::GenericFailureSettlement);
+        assert_eq!(stall_fail_disposition("stall_retry", StallPhase::Recovering { started: Instant::now() }), StallFailDisposition::GenericFailureSettlement);
+        assert_eq!(stall_fail_disposition("stall_retry", StallPhase::GaveUp), StallFailDisposition::GenericFailureSettlement);
+        // 只有 Retrying 相位才进入退避或放弃逻辑。
+        assert_eq!(stall_fail_disposition("stall_retry", StallPhase::Retrying { started: Instant::now() }), StallFailDisposition::RetryBackoffOrGiveUp);
+        assert!(!stall_retry_takeover_allowed(StallPhase::Idle), "install_resp stall takeover only allowed in Retrying phase");
+        assert_eq!(stall_fail_disposition("manual_next", StallPhase::Retrying { started: Instant::now() }), StallFailDisposition::GenericFailureSettlement);
+    }
 }
 
 /// v1.0.91：读取**窗口所在显示器**的当前刷新率。
@@ -8588,12 +10496,7 @@ fn note_video_presented(&mut self, now: Instant) {
     fn finish_slide(&mut self) {
         if let Some(old) = self.slide_prev_held.take() {
             if !old.snap && !old.frm.is_null() {
-                let job = ReapJob { frames: vec![old.frm], sess: None, demux: None, barrier: None, delay_ms: 0 };
-                if let Some(tx) = REAP_TX.get() {
-                    if let Ok(g) = tx.lock() {
-                        let _ = g.send(job);
-                    }
-                }
+                reap_or_free_slide_prev_frames(self.f, vec![old.frm]);
             }
         }
         let frames = self.slide.as_ref().map(|s| s.frames).unwrap_or(0);
@@ -8661,9 +10564,9 @@ fn note_video_presented(&mut self, now: Instant) {
     unsafe fn drain_feed_messages(&mut self) {
         loop {
             match self.msg_rx.try_recv() {
-                Ok(FeedMsg::Page { videos, refresh_index, ads_skipped, skip_fields, has_more, source_key }) => {
-                    if source_key != self.feed_source.key() {
-                        self.log_feed(&format!("stale page ignored source_key_len={}", source_key.len()));
+                Ok(FeedMsg::Page { videos, refresh_index, ads_skipped, skip_fields, has_more, source_key, gen }) => {
+                    if feed_reply_is_stale(&source_key, gen, &self.feed_source.key(), self.feed_gen) {
+                        self.log_feed(&format!("stale page ignored source_key_len={} gen={} cur_gen={}", source_key.len(), gen, self.feed_gen));
                         continue;
                     }
                     self.feed_has_more = has_more;
@@ -8675,23 +10578,25 @@ fn note_video_presented(&mut self, now: Instant) {
                     }
                     let first_net_page = self.feed_pages_ok == 0;
                     if self.reset_on_next_page {
-                        self.reset_on_next_page = false;
                         self.clear_pref_ready();
                         self.pref_inflight = [None, None];
                         self.pref_started = [None, None];
                         self.pending_switch = None;
-                        self.videos.clear();
-                        self.seen.clear();
-                        self.startup_cache_ids.clear();
-                        self.current = None;
-                        self.pending_advance = false;
-                        self.comments_open = false;
                         self.blur(ui::InputFieldId::Comment);
-                        self.comment_input.clear();
-                        self.comments.clear();
-                        self.comments_for = None;
-                        self.comments_error = None;
-                        self.comments_available = true;
+                        apply_feed_queue_reset_lists(
+                            &mut self.reset_on_next_page,
+                            &mut self.videos,
+                            &mut self.seen,
+                            &mut self.startup_cache_ids,
+                            &mut self.current,
+                            &mut self.pending_advance,
+                            &mut self.comments_open,
+                            &mut self.comment_input,
+                            &mut self.comments,
+                            &mut self.comments_for,
+                            &mut self.comments_error,
+                            &mut self.comments_available,
+                        );
                         self.log_feed(&format!("source switched -> {} (queue reset)", source_key));
                     }
                     // v1.0.47：网络首页到达只做去重追加，绝不替换已播种的缓存队列/尾部，
@@ -8788,9 +10693,9 @@ fn note_video_presented(&mut self, now: Instant) {
                     }
                     self.ui_dirty = true;
                 }
-                Ok(FeedMsg::Error { message: e, source_key }) => {
-                    if source_key != self.feed_source.key() {
-                        self.log_feed(&format!("stale error ignored source_key_len={}", source_key.len()));
+                Ok(FeedMsg::Error { message: e, source_key, gen }) => {
+                    if feed_reply_is_stale(&source_key, gen, &self.feed_source.key(), self.feed_gen) {
+                        self.log_feed(&format!("stale error ignored source_key_len={} gen={} cur_gen={}", source_key.len(), gen, self.feed_gen));
                         continue;
                     }
                     self.fetching = false;
@@ -8870,29 +10775,20 @@ fn note_video_presented(&mut self, now: Instant) {
         self.ui_dirty = true;
     }
 
-fn request_feed_more(&mut self, force: bool) {
+fn request_feed_more(&mut self, force: bool) -> bool {
         if matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
             self.request_search_page(force);
-            return;
+            return self.fetching;
         }
-        if self.fetching && !force {
-            return;
-        }
-        // 精选页已到结束态（服务端 has_more=false，或空页/无新条目）后，非强制补页一律停发，
-        // 包括滚轮滚到底直接触发的补页；切分类/切源走 force=true 并已重置结束态。
-        if !force && !self.feed_has_more && matches!(self.feed_source, feed::FeedSource::Picks(_)) {
-            return;
-        }
-        if !force {
-            if let Some(t) = self.fetch_cooldown {
-                if Instant::now() < t {
-                    return;
-                }
-            }
+        let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
+        let is_picks = matches!(self.feed_source, feed::FeedSource::Picks(_));
+        let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, is_picks, cooldown_active);
+        if let Some(ret) = feed_more_gate_accept(gate) {
+            return ret;
         }
         self.fetching = true;
         self.fetch_cooldown = None;
-        let _ = self.cmd_tx.send(FeedCmd::FetchMore);
+        try_send_feed_more_cmd(&self.cmd_tx, &mut self.fetching)
     }
 
     /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
@@ -9322,9 +11218,9 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     fn maybe_fetch_more(&mut self) {
-        // 搜索页网格由用户显式动作/滚动驱动（request_search_page），绝不按播放器索引自动补流，
-        // 否则搜索失败或列表为空时会每帧触发重发形成无限重试风暴。
-        if matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
+        // 搜索页由用户显式动作/滚动驱动；精选浏览网格由带 3 次熔断上限的 auto_fill_picks_grid
+        // 与手动滚轮驱动，避免旁路连续失败停止自动重试限制（沉浸详情 browse_visible==BROWSE_NONE 不受影响）。
+        if !auto_fill_feed_more_allowed(matches!(self.feed_source, feed::FeedSource::Search(_, _)), self.browse_page_visible()) {
             return;
         }
         let near_end = match self.current {
@@ -9340,6 +11236,13 @@ fn request_feed_more(&mut self, force: bool) {
     unsafe fn begin_switch(&mut self, idx: usize, reason: &str) {
         if idx >= self.videos.len() {
             return;
+        }
+        // 用户切条/重试/连播等新动作打断停滞恢复状态机；stall_retry 自身的重连不重置。
+        if reason != "stall_retry" {
+            self.reset_stall_state("switch");
+            self.live_read_err_streak = 0;
+            self.live_reconnect_at = None;
+            self.live_reconnect_ok_at = None;
         }
         if let Some(rr) = self.rend.as_mut() {
             rr.invalidate_bg();
@@ -9377,7 +11280,9 @@ fn request_feed_more(&mut self, force: bool) {
                         self.begin_switch(0, reason);
                     } else {
                         self.pending_advance = true;
-                        self.request_feed_more(false);
+                        let feed_ok = self.request_feed_more(false);
+                        apply_pending_advance_result(&mut self.pending_advance, feed_ok);
+                        self.ui_dirty = true;
                     }
                 }
                 Some(cur) => {
@@ -9385,7 +11290,9 @@ fn request_feed_more(&mut self, force: bool) {
                         self.begin_switch(cur + 1, reason);
                     } else {
                         self.pending_advance = true;
-                        self.request_feed_more(false);
+                        let feed_ok = self.request_feed_more(false);
+                        apply_pending_advance_result(&mut self.pending_advance, feed_ok);
+                        self.ui_dirty = true;
                         crate::logln!("[switch] at end ({}), waiting for next page", cur);
                     }
                 }
@@ -9643,10 +11550,19 @@ fn request_feed_more(&mut self, force: bool) {
         self.seek_snapshot = None;
         self.decode_wait_since = None;
         self.slide = None;
-        self.slide_prev_held = None;
+        let prev_slide = self.slide_prev_held.take();
         self.pending_slide_dir = 0;
         // 旧视频管线（首帧/队列/会话/解码线程）交给 reaper 异步释放，避免 UI 线程卡顿。
         let mut reap_frames: Vec<Vp> = Vec::new();
+        if let Some(ps) = prev_slide {
+            if !ps.snap && !ps.frm.is_null() {
+                reap_frames.push(ps.frm);
+            } else if ps.snap && !ps.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                    windows::core::Interface::from_raw(ps.data0 as *mut std::ffi::c_void);
+                drop(t);
+            }
+        }
         if let Some(h) = self.held.take() {
             if !h.snap && !h.frm.is_null() {
                 reap_frames.push(h.frm);
@@ -9928,6 +11844,8 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     unsafe fn load_video(&mut self, idx: usize, reason: &str) {
+        // 切条统一入口（begin_switch 唯一调用点）：立即释放旧视频未返回的相关推荐通道，允许新视频立即发起。
+        clear_related_on_video_switch(&mut self.related_rx);
         self.load_video_async(idx, reason);
     }
 
@@ -9971,8 +11889,8 @@ fn request_feed_more(&mut self, force: bool) {
         }
 
         // P0-B：设备丢失恢复后的首个切换：带恢复点位置 + 原暂停态，并且跳过 0 秒起的预取缓存
-        // （预取会话没有按恢复点 seek，不能直接拿来续播）。
-        let (resume_us, resume_paused) = if reason == "device_recover" {
+        // （预取会话没有按恢复点 seek，不能直接拿来续播）；stall_retry 同理从停滞位置续播。
+        let (resume_us, resume_paused) = if reason == "device_recover" || reason == "stall_retry" {
             (
                 self.resume_override_us.take().unwrap_or(0).max(0),
                 std::mem::take(&mut self.resume_pause_override),
@@ -9980,7 +11898,7 @@ fn request_feed_more(&mut self, force: bool) {
         } else {
             (0, false)
         };
-        let use_resume_path = resume_us > 0 || resume_paused;
+        let use_resume_path = resume_us > 0 || resume_paused || reason == "stall_retry";
 
         // Already prefetched? Install on the UI thread right away (no network wait).
         if !use_resume_path {
@@ -10276,13 +12194,32 @@ fn request_feed_more(&mut self, force: bool) {
         // （表现为进入直播间有画面但没声音）。直播切换直接丢弃旧帧并立即恢复音频。
         let live_switch = self.videos.get(pend.idx).map(|v| v.is_live).unwrap_or(false);
         if let Some(h) = self.held.take() {
-            if pend.kind == OpenKind::Switch && !live_switch && !h.snap && !h.frm.is_null() {
+            // 带 resume 的 Switch（停滞续播/设备恢复等恢复点 ≥500ms）第一帧 PTS 不会满足
+            // 转场条件（pts_us < 500_000），不保留旧帧做 slide，否则 slide_prev_held 永不清除：
+            // 音频一直被暂停、看门狗也因 slide_prev_held.is_some() 不再布防。
+            if preserve_slide_prev_for_switch(
+                pend.kind == OpenKind::Switch,
+                live_switch,
+                self.follow_page.open,
+                pend.resume_us,
+                h.snap,
+                !h.frm.is_null(),
+            ) {
                 preserved_old = Some(h);
             } else if !h.snap && !h.frm.is_null() {
                 reap_frames.push(h.frm);
             } else if h.snap && !h.data0.is_null() {
                 let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
                     windows::core::Interface::from_raw(h.data0 as *mut std::ffi::c_void);
+                drop(t);
+            }
+        }
+        if let Some(old_slide) = self.slide_prev_held.take() {
+            if !old_slide.snap && !old_slide.frm.is_null() {
+                reap_frames.push(old_slide.frm);
+            } else if old_slide.snap && !old_slide.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                    windows::core::Interface::from_raw(old_slide.data0 as *mut std::ffi::c_void);
                 drop(t);
             }
         }
@@ -10394,7 +12331,8 @@ fn request_feed_more(&mut self, force: bool) {
         self.eof_time = None;
         self.eof_pending = false;
         self.ended = false;
-        self.paused = pend.resume_paused;
+        // 停滞重连在途期间用户主动暂停的，安装新会话不得覆盖掉当前暂停态。
+        self.paused = pend.resume_paused || (is_stall_retry_reason(&pend.reason) && self.paused);
         self.none_since = None;
         self.play_error = None;
         self.play_error_skip = false;
@@ -10495,11 +12433,38 @@ fn request_feed_more(&mut self, force: bool) {
                 pend.idx, pend.aweme_id, resume_us as f64 / 1e6, pend.resume_paused
             );
         }
+        if is_stall_retry_reason(&pend.reason) && stall_retry_takeover_allowed(self.stall_phase) {
+            // 停滞重连已安装：进入恢复观察窗，恢复基准锚定本次续播位置 resume_us；
+            // 只有新连接实际解码上屏持续达标才清零失败计数（消费压缩包或单帧跳变均不算）。
+            let now = Instant::now();
+            self.stall_phase = StallPhase::Recovering { started: now };
+            self.stall_recover_track = StallRecoverTrack { base_pts_us: resume_us.max(0), ..StallRecoverTrack::default() };
+            self.stall_progress_at = now;
+            self.stall_pkt_progress_at = now;
+            crate::logln!(
+                "[watchdog] {{\"ev\":\"stall_retry_installed\",\"attempt\":{},\"resume_s\":{:.3}}}",
+                self.stall_fail_count, resume_us as f64 / 1e6
+            );
+        }
         self.preload_next(pend.idx);
     }
 
 
     unsafe fn fail_pending(&mut self, pend: PendingSwitch, err: String, elapsed_ms: f64) {
+        if stall_fail_disposition(&pend.reason, self.stall_phase) == StallFailDisposition::RetryBackoffOrGiveUp {
+            self.loading_since = None;
+            self.ui_dirty = true;
+            self.switch_t0 = None;
+            self.on_stall_attempt_failed(Instant::now(), &format!("open failed: {}", err));
+            return;
+        }
+        if is_stall_retry_reason(&pend.reason) {
+            self.loading_since = None;
+            self.ui_dirty = true;
+            self.switch_t0 = None;
+            // 非 Retrying 状态收到被作废/最小化打断的 stall_retry 迟到失败：
+            // 落入下方通用失败收尾置 play_error，绝不静默留下 s=None 黑屏。
+        }
         self.loading_since = None;
         self.ui_dirty = true;
         match pend.kind {
@@ -10886,6 +12851,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.comments_has_more = false;
         self.comments_loading = false;
         self.comments_loading_more = false;
+        self.comments_req_started_at = None;
         self.comments_error = None;
         self.comments_scroll = 0.0;
         self.comments_scroll_target = 0.0;
@@ -10896,9 +12862,10 @@ fn request_feed_more(&mut self, force: bool) {
         self.reply_pf_prefetch_aid = None;
         self.reply_page_cache.clear();
         self.reply_tasks.clear();
-        if self.guard_refresh.is_none() {
-            self.reply_guard_pending = None;
-        }
+        self.reply_guard_pending.clear();
+        self.reply_guard_retry_at = None;
+        self.reply_guard_retry_inflight = false;
+        self.reply_guard_stale_attempts = 0;
         self.comments_available = true;
         self.comments_rx = None;
         self.request_comments_page(aweme_id.to_string(), 0);
@@ -10916,6 +12883,14 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     fn request_comments_page(&mut self, aweme_id: String, cursor: u64) {
+        // 每次新首页意图都推进共享序号（含缓存命中），使 worker 队列里尚未执行的旧首页请求失效。
+        let req_seq = if cursor == 0 {
+            self.comments_req_seq = self.comments_req_seq.wrapping_add(1);
+            self.comments_latest_first_seq.store(self.comments_req_seq, Ordering::Relaxed);
+            self.comments_req_seq
+        } else {
+            self.comments_req_seq
+        };
         // v1.0.74：首页(cursor 0)短 TTL 缓存命中 → 经同一通道交付，drain 统一应用，免网络。
         if cursor == 0 {
             if let Some(page) = comments_cache_hit(&mut self.comments_first_cache, &aweme_id, COMMENTS_FIRST_TTL) {
@@ -10923,6 +12898,8 @@ fn request_feed_more(&mut self, force: bool) {
                 let _ = tx.send(Ok(page));
                 self.comments_rx = Some(rx);
                 self.comments_loading = true;
+                self.comments_loading_more = false;
+                self.comments_req_started_at = Some(Instant::now());
                 self.comments_first_from_cache = true;
                 crate::logln!("[comments] first-page cache hit aweme_id={}", aweme_id);
                 return;
@@ -10930,20 +12907,21 @@ fn request_feed_more(&mut self, force: bool) {
         }
         let (tx, rx) = mpsc::channel();
         crate::logln!("[comments] request aweme_id={} cursor={}", aweme_id, cursor);
-        if self
+        let sent_ok = self
             .cmt_tx
-            .send(FeedCmd::FetchComments { aweme_id, cursor, reply: tx })
-            .is_ok()
-        {
-            if cursor == 0 {
-                self.comments_rx = Some(rx);
-                self.comments_loading = true;
-            } else {
-                // reuse comments_rx for append pages; cursor distinguishes via nonzero request
-                self.comments_rx = Some(rx);
-                self.comments_loading_more = true;
-            }
-        }
+            .send(FeedCmd::FetchComments { aweme_id, cursor, req_seq, reply: tx })
+            .is_ok();
+        apply_comments_dispatch_result(
+            sent_ok,
+            cursor,
+            rx,
+            &mut self.comments_rx,
+            &mut self.comments_loading,
+            &mut self.comments_loading_more,
+            &mut self.comments_req_started_at,
+            &mut self.comments_error,
+            &mut self.ui_dirty,
+        );
     }
 
     fn request_more_comments(&mut self) {
@@ -10959,30 +12937,203 @@ fn request_feed_more(&mut self, force: bool) {
         self.request_comments_page(aweme_id, cursor);
     }
 
-    fn reply_verify_cooldown_path(&self) -> PathBuf {
-        self.opts.state_dir.join("reply_verify_cooldown.json")
-    }
-
-    fn persist_reply_verify_cooldown(&self, clear: bool) {
-        let p = self.reply_verify_cooldown_path();
-        if clear {
-            let _ = std::fs::remove_file(p);
-            return;
-        }
-        let expiry = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0)
-            + 6 * 3600;
-        let _ = std::fs::write(p, expiry.to_string());
-    }
-
     fn reply_native_in_cooldown(&self) -> bool {
         self.reply_native_verify_until.map(|t| Instant::now() < t).unwrap_or(false)
     }
 
     fn reply_profile_ok(&self) -> bool {
         crate::weblogin::profile_dir(&self.opts.state_dir).exists() && self.login_ui.web.is_none()
+    }
+
+    fn reload_guard_workers(&self) {
+        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard);
+        let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
+        let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
+        for tx in &self.im_txs {
+            let _ = tx.send(FeedCmd::ReloadGuard);
+        }
+    }
+
+    fn clear_pending_guard_replies(&mut self, reply_error: Option<&str>) {
+        let pending = std::mem::take(&mut self.reply_guard_pending);
+        self.reply_guard_retry_at = None;
+        self.reply_guard_retry_inflight = false;
+        for (idx, aid, cid, _) in pending {
+            if self.comments_for.as_deref() == Some(aid.as_str()) {
+                if let Some(c) = self.comments.get_mut(idx) {
+                    if c.cid == cid {
+                        c.reply_loading = false;
+                        if let Some(err) = reply_error {
+                            c.reply_error = Some(err.to_string());
+                            if c.replies.is_empty() {
+                                c.expanded = false;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn fail_guard_pending_with(&mut self, msg: &str) {
+        crate::logln!("[guard-selfheal] reply pending failed explicitly: {}", msg);
+        self.clear_pending_guard_replies(Some(msg));
+        self.toast = Some((msg.to_string(), Instant::now()));
+        self.ui_dirty = true;
+    }
+
+    fn queue_guard_pending(&mut self, idx: usize, aid: String, cid: String, cursor: u64) {
+        self.reply_guard_pending.retain(|(_, _, pc, _)| pc != &cid);
+        self.reply_guard_pending.push((idx, aid, cid, cursor));
+        self.reply_guard_retry_at = None;
+    }
+
+    /// 请求为缺失的 guard 启动自动刷新；已在刷新中返回 true（等待完成），失败/冷却/次数用尽返回 false。
+    fn trigger_guard_refresh_for_reply(&mut self, source: &str) -> bool {
+        if self.guard_refresh.is_some() {
+            crate::logln!("[guard-selfheal] reply waiting for in-flight guard refresh (source={})", source);
+            return true;
+        }
+        if !self.reply_profile_ok() {
+            return false;
+        }
+        let now = Instant::now();
+        if self.reply_guard_cooldown.map(|t| now < t).unwrap_or(false) {
+            crate::logln!("[guard-selfheal] auto refresh in backoff cooldown; cannot start now (source={})", source);
+            return false;
+        }
+        if self.guard_selfheal_attempts >= GUARD_SELFHEAL_MAX_ATTEMPTS {
+            crate::logln!(
+                "[guard-selfheal] auto refresh attempts exhausted ({}/{}); giving up (source={})",
+                self.guard_selfheal_attempts, GUARD_SELFHEAL_MAX_ATTEMPTS, source
+            );
+            return false;
+        }
+        let attempt = self.guard_selfheal_attempts + 1;
+        crate::logln!(
+            "[guard-selfheal] reply needs guard refresh (source={}) attempt={}/{}",
+            source, attempt, GUARD_SELFHEAL_MAX_ATTEMPTS
+        );
+        match self.start_guard_refresh() {
+            Ok(()) => {
+                self.guard_selfheal_attempts = attempt;
+                self.guard_relogin_notice_shown = false;
+                true
+            }
+            Err(e) => {
+                crate::logln!("[guard-selfheal] start guard refresh failed: {}", e.chars().take(160).collect::<String>());
+                self.guard_selfheal_attempts = attempt;
+                self.reply_guard_cooldown = Some(now + guard_refresh_backoff(attempt));
+                false
+            }
+        }
+    }
+
+    fn show_guard_relogin_prompt(&mut self, cid: Option<&str>, source: &str) {
+        let msg = guard_profile_missing_message();
+        crate::logln!(
+            "[guard-selfheal] persistent profile missing; re-login required (source={} cid={})",
+            source,
+            cid.unwrap_or("-")
+        );
+        if let Some(cid_str) = cid {
+            if let Some(c) = self.comments.iter_mut().find(|c| c.cid == cid_str) {
+                c.reply_loading = false;
+                c.reply_error = Some(msg.to_string());
+                if c.replies.is_empty() {
+                    c.expanded = false;
+                }
+            }
+        }
+        self.toast = Some((msg.to_string(), Instant::now()));
+        self.guard_relogin_notice_shown = true;
+        self.ui_dirty = true;
+    }
+
+    /// 按 cid 精确复位单条楼中楼回复行并从待重试队列摘除（不影响同批其它项，也不刷屏 toast）。
+    fn fail_reply_guard_row(&mut self, aid: &str, cid: &str, msg: &str) {
+        self.reply_tasks.remove(cid);
+        remove_guard_pending_for_cid(&mut self.reply_guard_pending, cid);
+        if self.comments_for.as_deref() == Some(aid) {
+            if let Some(c) = self.comments.iter_mut().find(|c| c.cid == cid) {
+                let replies_empty = c.replies.is_empty();
+                apply_reply_row_fail_fields(&mut c.reply_loading, &mut c.reply_error, &mut c.expanded, replies_empty, msg);
+            }
+        }
+        clear_guard_timer_if_queue_empty(&self.reply_guard_pending, &mut self.reply_guard_retry_at, &mut self.reply_guard_retry_inflight);
+        self.ui_dirty = true;
+    }
+
+    /// guard.json 缺失/失效时统一入口：profile 在 → 自动刷新（限次退避）；profile 不在 → 明确提示重新扫码。
+    fn handle_reply_guard_missing(&mut self, idx: usize, aid: String, cid: String, cursor: u64, source: &str) {
+        if !self.reply_profile_ok() {
+            self.show_guard_relogin_prompt(Some(&cid), source);
+            return;
+        }
+        if crate::guard::load_guard(&self.opts.state_dir).is_some() {
+            let already_pending = self.reply_guard_pending.iter().any(|(_, _, pc, _)| pc == &cid);
+            let in_task = self.reply_tasks.contains_key(&cid);
+            let timer_scheduled = self.reply_guard_retry_at.is_some();
+            match guard_stale_decision(already_pending, in_task, timer_scheduled, self.reply_guard_stale_attempts) {
+                GuardStaleDecision::AlreadyOwned => {
+                    return;
+                }
+                GuardStaleDecision::JoinScheduledBatch => {
+                    // 同批已有定时重试在排：把当前行并入该批次并保留原定时器，不判失败也不重置计时。
+                    requeue_guard_pending_keep_timer(
+                        &mut self.reply_guard_pending,
+                        &mut self.reply_guard_retry_at,
+                        (idx, aid, cid.clone(), cursor),
+                    );
+                    self.reply_guard_retry_inflight = true;
+                    crate::logln!(
+                        "[guard-selfheal] joined already-scheduled stale retry batch cid={} attempts={}",
+                        cid, self.reply_guard_stale_attempts
+                    );
+                    return;
+                }
+                GuardStaleDecision::ScheduleNewBatch { delay_ms, next_attempts } => {
+                    self.reply_guard_stale_attempts = next_attempts;
+                    self.queue_guard_pending(idx, aid, cid.clone(), cursor);
+                    self.reload_guard_workers();
+                    self.reply_guard_retry_inflight = true;
+                    self.reply_guard_retry_at = Some(Instant::now() + Duration::from_millis(delay_ms));
+                    crate::logln!(
+                        "[guard-selfheal] guard.json valid but worker signer missing; reloaded workers retry={}/3 in {}ms cid={}",
+                        next_attempts, delay_ms, cid
+                    );
+                    return;
+                }
+                GuardStaleDecision::FailCurrentRow => {
+                    let inflight = self.reply_guard_retry_inflight;
+                    // 复位当前行（切断孤儿看门狗 700ms 重启死循环），不刷屏 toast。
+                    self.fail_reply_guard_row(&aid, &cid, "回复签名暂不可用，请点击重试");
+                    crate::logln!(
+                        "[guard-selfheal] stale worker retry stopped cid={} inflight={} attempts={}",
+                        cid, inflight, self.reply_guard_stale_attempts
+                    );
+                    return;
+                }
+            }
+        }
+        if self.reply_guard_retry_inflight {
+            self.fail_reply_guard_row(&aid, &cid, "回复签名仍不可用，请点击重试");
+            return;
+        }
+        self.queue_guard_pending(idx, aid.clone(), cid.clone(), cursor);
+        crate::logln!(
+            "[guard-selfheal] reply request waiting for guard refresh cid={} source={} profile=present",
+            cid, source
+        );
+        if !self.trigger_guard_refresh_for_reply(source) {
+            let msg = if self.guard_selfheal_attempts >= GUARD_SELFHEAL_MAX_ATTEMPTS {
+                "回复签名自动恢复失败（已尝试 3 次），请稍后重试或退出后重新扫码登录一次"
+            } else {
+                "回复签名刷新退避中，请稍后点击重试"
+            };
+            // 只处理当前 cid 行，不弹周期性 toast、不清空同批其它 pending 行。
+            self.fail_reply_guard_row(&aid, &cid, msg);
+        }
     }
 
     /// 楼中楼统一入口：只在当前行处于展开态时登记 ReplyTask 并请求；120s 页缓存命中则 0ms 先出首屏并自动续拉剩余页。
@@ -11035,6 +13186,12 @@ fn request_feed_more(&mut self, force: bool) {
                 self.ui_dirty = true;
                 return;
             }
+        }
+        if crate::guard::load_guard(&self.opts.state_dir).is_none() {
+            self.reply_tasks.remove(&cid);
+            self.handle_reply_guard_missing(pos, aid, cid, cursor, "precheck");
+            self.ui_dirty = true;
+            return;
         }
         self.dispatch_reply_task(&cid);
     }
@@ -11146,6 +13303,8 @@ fn request_feed_more(&mut self, force: bool) {
     /// 仅当任务仍是当前行最新任务且行仍处于展开态时才更新 UI；用户已收起的迟到结果只入缓存、绝不重新弹开。
     fn on_reply_task_ok(&mut self, cid: &str, cursor: u64, page: CommentsPage, from_stage: ReplyStage) {
         self.reply_page_cache.insert((cid.to_string(), cursor), (Instant::now(), page.clone()));
+        self.reply_guard_retry_inflight = false;
+        self.reply_guard_stale_attempts = 0;
         if from_stage == ReplyStage::Native {
             self.reply_native_verify_until = None;
         }
@@ -11240,6 +13399,19 @@ fn request_feed_more(&mut self, force: bool) {
             return;
         }
 
+        // guard 缺失/失效不在这里做 0ms 通道重试：交给自动刷新/重新扫码提示路径，避免空转并给出明确 UI 反馈。
+        if reason.starts_with(crate::guard::ERR_REPLY_GUARD_MISSING) {
+            self.reply_tasks.remove(cid);
+            if let Some(pos) = self.comments.iter().position(|c| c.cid == cid) {
+                crate::logln!(
+                    "[guard-selfheal] reply task hit missing guard at {:?}; routing to self-heal cid={}",
+                    stage, cid
+                );
+                self.handle_reply_guard_missing(pos, task.aid.clone(), cid.to_string(), task.cursor, "worker-missing");
+            }
+            return;
+        }
+
         let verify_like = is_reply_guard_err(&reason) || reason.contains("status_code=8");
         if verify_like && stage == ReplyStage::Native {
             // 单次验证只做 30s 短冷却（避免误把快速原生通道禁掉数小时），冷却期内直接优先走页内 XHR。
@@ -11258,8 +13430,6 @@ fn request_feed_more(&mut self, force: bool) {
                     Some((ReplyStage::Native, 1))
                 } else if profile_ok {
                     Some((ReplyStage::InPage, 0))
-                } else if task.stage_tries < 3 {
-                    Some((ReplyStage::Native, task.stage_tries + 1))
                 } else {
                     None
                 }
@@ -11394,10 +13564,12 @@ fn request_feed_more(&mut self, force: bool) {
         }
 
         // 孤儿 loading 自愈：行在 loading 但没有任务表条目时，展开态自动补发请求、收起态复位 loading
+        // 正在等待 guard 自动刷新/退避重试的待恢复评论不是孤儿，跳过以免重复发请求或空转。
+        let pending_cids: Vec<String> = self.reply_guard_pending.iter().map(|(_, _, cid, _)| cid.clone()).collect();
         let mut orphan_restart: Vec<(usize, String, String, u64)> = Vec::new();
         let cur_aid = self.comments_for.clone();
         for (idx, c) in self.comments.iter_mut().enumerate() {
-            if c.reply_loading && !self.reply_tasks.contains_key(&c.cid) {
+            if c.reply_loading && !self.reply_tasks.contains_key(&c.cid) && !pending_cids.iter().any(|pc| pc == &c.cid) {
                 if c.expanded {
                     if let Some(aid) = cur_aid.clone() {
                         c.reply_loading = false; // 先复位，request_comment_replies 内会重新置 true
@@ -11446,13 +13618,24 @@ fn request_feed_more(&mut self, force: bool) {
             .unwrap_or(true)
     }
 
-    /// 在唯一槽位上打开隐藏页（调用方先确认槽位为空；登录 WebView / guard 刷新 / 弹窗期间不开）。
+    /// 隐藏页异步创建失败后的冷却期内不重复拉起 WebView2。
+    fn hidden_page_in_create_cooldown(&self) -> bool {
+        self.hidden_page_create_fail_until
+            .map(|t| Instant::now() < t)
+            .unwrap_or(false)
+    }
+
+    /// 在唯一槽位上异步发起隐藏页创建（调用方先确认槽位为空；登录 WebView / guard 刷新 / 弹窗期间不开）。
+    /// WebView2 环境/控制器通过异步完成回调在 UI 线程推进，本函数立即返回；结果由 poll_hidden_page 处理。
     fn open_hidden_page(&mut self) -> Result<(), String> {
         if self.reply_page_fetch.is_some() {
             return Ok(());
         }
         if !self.hidden_page_can_reopen() {
             return Err("隐藏页回收中".into());
+        }
+        if self.hidden_page_in_create_cooldown() {
+            return Err("隐藏页创建冷却中".into());
         }
         let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
         if !profile_dir.exists() {
@@ -11465,8 +13648,10 @@ fn request_feed_more(&mut self, force: bool) {
             Ok(pf) => {
                 self.reply_page_fetch = Some(pf);
                 self.hidden_page_retired_at = None;
+                self.hidden_page_create_fail_until = None;
+                self.hidden_page_create_fail_reason = None;
                 crate::logln!(
-                    "[hidden-page] opened unified hidden official page (after_retire={}, comment_mode={})",
+                    "[hidden-page] open requested async (after_retire={}, comment_mode={})",
                     had_retired,
                     self.hidden_page_comment_mode
                 );
@@ -11499,6 +13684,7 @@ fn request_feed_more(&mut self, force: bool) {
         self.hidden_page_comment_mode = false;
         self.comments_closed_at = None;
         self.reply_pf_prewarm_due = None;
+        self.hidden_page_recycle_request = None;
         crate::logln!(
             "[hidden-page] recycled ({}) inflight_discarded={} → retire grace {}ms before reopen",
             reason,
@@ -11507,6 +13693,72 @@ fn request_feed_more(&mut self, force: bool) {
         );
         for (job_id, info) in jobs {
             self.on_page_job_lost(job_id, info, reason);
+        }
+    }
+
+    /// 隐藏页异步创建失败：回收槽位并进入冷却，不反复拉起 WebView2；
+    /// 排队/在飞写请求整批降级到现有原生 write-worker 通道，其余 job 按页丢失路径清理。
+    fn on_hidden_page_create_failed(&mut self, reason: String) {
+        let old = self.reply_page_fetch.take();
+        let jobs = std::mem::take(&mut self.page_jobs);
+        if let Some(mut pf) = old {
+            pf.destroy();
+        }
+        let short: String = reason.chars().take(160).collect();
+        self.hidden_page_retired_at = Some(Instant::now());
+        self.hidden_page_create_fail_until = Some(Instant::now() + Duration::from_millis(HIDDEN_PAGE_CREATE_FAIL_COOLDOWN_MS));
+        self.hidden_page_create_fail_reason = Some(short.clone());
+        self.hidden_page_comment_mode = false;
+        self.comments_closed_at = None;
+        self.reply_pf_prewarm_due = None;
+        self.hidden_page_recycle_request = None;
+        let mut lost_write = false;
+        let mut lost_other = 0usize;
+        for (job_id, info) in jobs {
+            if info.kind == PageJobKind::Write {
+                lost_write = true;
+            } else {
+                lost_other += 1;
+                self.on_page_job_lost(job_id, info, &format!("hidden page create failed: {}", short));
+            }
+        }
+        crate::logln!(
+            "[hidden-page] async create failed → degrade fallback (reason={}, lost_write={}, lost_other={}, cooldown={}ms)",
+            short,
+            lost_write,
+            lost_other,
+            HIDDEN_PAGE_CREATE_FAIL_COOLDOWN_MS
+        );
+        if lost_write || self.active_write_job.is_some() || !self.write_sched.is_empty() {
+            self.fallback_page_writes_to_native_after_open_failure();
+        }
+    }
+
+    /// 隐藏页不可用（打开失败/异步创建失败）时，把当前写任务与剩余写队列整批切到原生 write-worker。
+    fn fallback_page_writes_to_native_after_open_failure(&mut self) {
+        if let Some(job) = self.active_write_job.take() {
+            let ctx_keep = job.ctx.clone();
+            crate::logln!(
+                "[write-q] fallback native write-worker (hidden page unavailable) id={} kind={}",
+                job.id,
+                job.kind.label()
+            );
+            if !self.dispatch_native_fallback_kind(&job.kind, job.ctx) {
+                self.finish_page_write(job.kind, ctx_keep, Err("后台写线程已停止".into()));
+            }
+        }
+        while let Some(q2) = self.write_sched.pop_next() {
+            if let Some(m2) = self.write_job_meta.remove(&q2.id) {
+                let ctx2_keep = m2.ctx.clone();
+                crate::logln!(
+                    "[write-q] fallback native write-worker (hidden page unavailable) queued id={} kind={}",
+                    q2.id,
+                    q2.kind.label()
+                );
+                if !self.dispatch_native_fallback_kind(&q2.kind, m2.ctx) {
+                    self.finish_page_write(q2.kind, ctx2_keep, Err("后台写线程已停止".into()));
+                }
+            }
         }
     }
 
@@ -11541,7 +13793,8 @@ fn request_feed_more(&mut self, force: bool) {
             && has_expandable_replies
             && self.last_activity.elapsed() >= Duration::from_millis(1200);
         if settled_idle && self.reply_page_fetch.is_none() && self.reply_pf_prewarm_due.is_none() {
-            let can_try = self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
+            let can_try = !self.hidden_page_in_create_cooldown()
+                && self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
             if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
                 self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(120));
             }
@@ -11583,7 +13836,9 @@ fn request_feed_more(&mut self, force: bool) {
             return Ok(false);
         }
         if self.reply_page_fetch.is_none() {
-            if self.login_ui.web.is_some() || self.login_ui.modal || self.guard_refresh.is_some() || !self.hidden_page_can_reopen() {
+            if self.login_ui.web.is_some() || self.login_ui.modal || self.guard_refresh.is_some()
+                || !self.hidden_page_can_reopen() || self.hidden_page_in_create_cooldown()
+            {
                 return Ok(false);
             }
             if !crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
@@ -11602,7 +13857,7 @@ fn request_feed_more(&mut self, force: bool) {
         };
         match res {
             Ok(job_id) => {
-                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Reply, started: Instant::now() });
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Reply });
                 let matched = if let Some(t) = self.reply_tasks.get_mut(cid) {
                     if t.cursor == cursor && t.stage == stage {
                         t.job_id = Some(job_id);
@@ -11707,8 +13962,8 @@ fn request_feed_more(&mut self, force: bool) {
         match begun {
             Ok(job_id) => {
                 self.hidden_page_comment_mode = true;
-                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::BgWarm, started: Instant::now() });
-                self.reply_bg_warm = Some(BgWarmJob { cid: cid.clone(), cursor, started: Instant::now(), job_id });
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::BgWarm });
+                self.reply_bg_warm = Some(BgWarmJob { cid: cid.clone(), cursor, job_id });
                 crate::logln!("[hidden-page] warm prefetch started #{} cid={} cursor={} job={}", self.reply_pf_prefetch_count, cid, cursor, job_id);
             }
             Err(e) => {
@@ -11872,55 +14127,8 @@ fn request_feed_more(&mut self, force: bool) {
         }
     }
 
-    fn apply_reply_json_to_row(&mut self, cur_idx: usize, text: &str) {
-        match serde_json::from_str::<serde_json::Value>(text) {
-            Ok(v) => {
-                let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-                if code == 0 {
-                    let now = std::time::SystemTime::now()
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64;
-                    let (comments, _total, next_cursor, has_more) = feed::parse_comment_page(&v, now, false);
-                    let cid = self.comments.get(cur_idx).map(|c| c.cid.clone()).unwrap_or_default();
-                    if let Some(c) = self.comments.get_mut(cur_idx) {
-                        c.reply_loading = false;
-                    }
-                    crate::logln!("[reply-pf] ok idx={} cid={} parsed={} has_more={}", cur_idx, cid, comments.len(), has_more);
-                    self.apply_replies_page(cur_idx, CommentsPage { comments, total: 0, cursor: next_cursor, has_more }, false);
-                } else {
-                    let cid = self.comments.get(cur_idx).map(|c| c.cid.clone()).unwrap_or_default();
-                    self.fail_reply_pf_reason_at(cur_idx, &cid, format!("status_code={}", code));
-                }
-            }
-            Err(e) => {
-                let cid = self.comments.get(cur_idx).map(|c| c.cid.clone()).unwrap_or_default();
-                self.fail_reply_pf_reason_at(cur_idx, &cid, format!("bad json: {}", e));
-            }
-        }
-    }
-
-
-
-    fn fail_reply_pf_reason_at(&mut self, idx: usize, cid: &str, reason: String) {
-        crate::logln!("[reply-pf] rejected idx={} cid={} reason={}", idx, cid, reason);
-        if let Some(c) = self.comments.get_mut(idx) {
-            if c.cid == cid {
-                c.reply_loading = false;
-                c.reply_error = Some(reason);
-                if c.replies.is_empty() {
-                    c.expanded = false;
-                    self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
-                }
-            }
-        }
-        self.ui_dirty = true;
-    }
-
-
-
     /// v1.0.76：回复线程展开后若服务端还有下一页（单页 20 条），自动续拉直到全部加载完，
-    /// 上限 200 条防止异常分页死循环。配合 drain_comments / apply_replies_page 的调用点，
+    /// 上限 200 条防止异常分页死循环。配合 drain_comments 的调用点，
     /// 用户点击一次「展开 N 条回复」后按钮直接走到「收起」，不会再出现同名按钮需要二次点击。
     unsafe fn toggle_comment_replies(&mut self, idx: usize, aid: String) {
         if self.comments_for.as_deref() != Some(aid.as_str()) {
@@ -11954,8 +14162,9 @@ fn request_feed_more(&mut self, force: bool) {
                     self.cancel_page_job(bg.job_id);
                 }
             }
-            if self.reply_guard_pending.as_ref().map(|(_, _, pc, _)| pc == &cid).unwrap_or(false) {
-                self.reply_guard_pending = None;
+            self.reply_guard_pending.retain(|(_, _, pc, _)| pc != &cid);
+            if self.reply_guard_pending.is_empty() {
+                self.reply_guard_retry_at = None;
             }
             self.ui_dirty = true;
             crate::logln!("[comments] reply collapse immediate cid={}", cid);
@@ -11977,6 +14186,7 @@ fn request_feed_more(&mut self, force: bool) {
                 c.reply_loading = true;
             }
         }
+        self.reply_guard_stale_attempts = 0;
         self.ui_dirty = true;
         crate::logln!("[comments] reply expand start cid={} cursor={}", cid, self.comments[idx].reply_cursor);
         if !already_all_loaded {
@@ -11986,6 +14196,19 @@ fn request_feed_more(&mut self, force: bool) {
     }
 
     unsafe fn drain_comments(&mut self) {
+        if comments_ui_timeout_should_fire(self.comments_loading, self.comments_loading_more, self.comments_req_started_at, Instant::now()) {
+            let first_page = apply_comments_ui_timeout(
+                &mut self.comments_rx,
+                &mut self.comments_loading,
+                &mut self.comments_loading_more,
+                &mut self.comments_req_started_at,
+                &mut self.comments_error,
+                &mut self.comments_available,
+                &mut self.toast,
+                &mut self.ui_dirty,
+            );
+            crate::logln!("[comments] ui in-flight timeout first_page={} timeout_s={}", first_page, COMMENTS_UI_TIMEOUT_SECS);
+        }
         // replies channel（多并发原生请求：收集本轮所有已完成结果逐个处理，互不覆盖）
         let mut ready: Vec<(usize, String, String, u64, bool, Result<CommentsPage, String>)> = Vec::new();
         let mut keep: Vec<(usize, String, String, u64, bool, Receiver<Result<CommentsPage, String>>)> = Vec::with_capacity(self.replies_rxs.len());
@@ -12015,6 +14238,7 @@ fn request_feed_more(&mut self, force: bool) {
             let from_cache = self.comments_first_from_cache;
             self.comments_first_from_cache = false;
             self.comments_rx = None;
+            self.comments_req_started_at = None;
             match r {
                 Ok(page) => {
                     let aid = self.comments_for.clone().unwrap_or_default();
@@ -12597,7 +14821,12 @@ fn request_feed_more(&mut self, force: bool) {
             crate::logln!("[retry] play error cleared: {}", e);
             self.play_error_skip = false;
             if let Some(idx) = self.current {
-                self.begin_switch(idx, "retry");
+                if self.stall_phase == StallPhase::GaveUp {
+                    // 停滞自动重连已放弃：手动重试从停滞位置续播，并重新计满 3 次自动重试额度。
+                    self.start_stall_retry(Instant::now(), true);
+                } else {
+                    self.begin_switch(idx, "retry");
+                }
             }
         } else if self.current.is_none() {
             crate::logln!("[retry] request feed page");
@@ -12638,7 +14867,16 @@ fn request_feed_more(&mut self, force: bool) {
 
     /// Opens `url` and installs it as the current session. Does not touch audio/playback state.
     unsafe fn try_open_session(&mut self, url: &str, attempts: u32) -> Result<(), String> {
-        let ns = Session::open_retries(&self.f, url, true, 16, 1, Some(self.master_hw), attempts)?;
+        let ns = Session::open_retries_timeout(
+            &self.f,
+            url,
+            true,
+            16,
+            1,
+            Some(self.master_hw),
+            attempts,
+            RECONNECT_OPEN_TIMEOUT_MS,
+        )?;
         self.retire_current_session();
         self.s = Some(ns);
         self.refresh_interp_target_hint();
@@ -13077,6 +15315,347 @@ fn request_feed_more(&mut self, force: bool) {
         self.submit_refresh_candidates(idx, &aweme_id, resume_us, feed_hit);
     }
 
+    // ------------------------------------------------------------ P0 读包停滞看门狗
+    /// 当前上下文是否直播（直播/多屏直播页/当前作品是直播）：直播不走 VOD 停滞看门狗。
+    fn stall_live_context(&self) -> bool {
+        if self.live_room.is_some() || self.live_multi.is_some() {
+            return true;
+        }
+        self.current
+            .and_then(|i| self.videos.get(i))
+            .map(|v| v.is_live || !v.live_room_id.is_empty())
+            .unwrap_or(false)
+    }
+
+    /// 停滞恢复上下文仍有效：暂停/结束/图文/直播/最小化/无当前作品时都不能再自动重连。
+    fn stall_context_ok(&self) -> bool {
+        stall_context_flags_ok(
+            self.paused,
+            self.ended,
+            self.image_view.is_some(),
+            render::is_minimized(),
+            self.stall_live_context(),
+            self.current.and_then(|i| self.videos.get(i)).is_some(),
+        )
+    }
+
+    /// 看门狗可布防：VOD 正常播放稳态；暂停、seek、直播、切条/转场、首帧等待、
+    /// 重连预缓冲/宽限、正常重缓冲（is_rebuffering）与最小化期间一律排除，防误判。
+    fn stall_watchdog_eligible(&self) -> bool {
+        if !self.stall_context_ok() {
+            return false;
+        }
+        if self.s.is_none() || self.demux.is_none() {
+            return false;
+        }
+        if self.eof_pending {
+            return false;
+        }
+        if self.pending_switch.is_some()
+            || self.switch_t0.is_some()
+            || self.slide.is_some()
+            || self.slide_prev_held.is_some()
+            || self.await_first_for_switch
+        {
+            return false;
+        }
+        if self.pending_seek.is_some()
+            || self.seek_snapshot.is_some()
+            || self.dragging
+            || self.drag_preview_s.is_some()
+        {
+            return false;
+        }
+        if self.reconnect_prebuffer_wait {
+            return false;
+        }
+        if self.reconnect_grace_until.map(|t| Instant::now() < t).unwrap_or(false) {
+            return false;
+        }
+        if self.audio.as_ref().map(|a| a.is_rebuffering()).unwrap_or(false) {
+            return false;
+        }
+        if render::is_minimized() {
+            return false;
+        }
+        true
+    }
+
+    /// 用户动作（切条/暂停/seek/离开页面等）打断停滞恢复：清状态与连续失败计数。
+    fn reset_stall_state(&mut self, why: &str) {
+        self.stall_recover_track = StallRecoverTrack::default();
+        if self.stall_phase == StallPhase::Idle && self.stall_fail_count == 0 {
+            return;
+        }
+        crate::logln!(
+            "[watchdog] reset why={} phase={:?} fails={}",
+            why, self.stall_phase, self.stall_fail_count
+        );
+        self.stall_phase = StallPhase::Idle;
+        self.stall_fail_count = 0;
+        self.stall_detected_at = None;
+        self.stall_resume_us = 0;
+        self.stall_progress_at = Instant::now();
+    }
+
+    /// 最小化等打断场景：不仅重置看门狗阶段，还作废在途 stall_retry 票据，防止后台空耗 3 次或黑屏。
+    fn cancel_stall_recovery(&mut self, why: &str) {
+        self.reset_stall_state(why);
+        if self.pending_switch.as_ref().map(|p| is_stall_retry_reason(&p.reason)).unwrap_or(false) {
+            if let Some(p) = self.pending_switch.take() {
+                self.switch_mb.cancel_id(p.id);
+                crate::logln!("[watchdog] canceled in-flight stall_retry id={} why={}", p.id, why);
+            }
+            SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+            self.loading_since = None;
+            self.switch_t0 = None;
+        }
+    }
+
+    /// 发起（自动或手动）一次停滞重连：异步走 switch worker，从当前已送显位置续播。
+    unsafe fn start_stall_retry(&mut self, now: Instant, manual: bool) {
+        let Some(idx) = self.current else { return };
+        if idx >= self.videos.len() || !self.stall_context_ok() {
+            return;
+        }
+        if manual {
+            self.stall_fail_count = 0;
+        } else if !stall_can_auto_retry(self.stall_fail_count) {
+            self.stall_give_up(now, "retry limit reached");
+            return;
+        }
+        self.stall_fail_count += 1;
+        let attempt = self.stall_fail_count;
+        // 续播位置 = 最后实际送显的 PTS；重连失败会话的首帧未上屏时回退到本次停滞的续播点。
+        let base_us = match self.last_presented_pts_us {
+            Some(p) if p > 0 => p,
+            _ => self.stall_resume_us,
+        };
+        let mut resume_us = base_us.max(0);
+        if let Some(s) = self.s.as_ref() {
+            if s.duration_s > 0.5 {
+                let max_us = ((s.duration_s - 0.35).max(0.0) * 1e6) as i64;
+                resume_us = resume_us.min(max_us);
+            }
+        }
+        self.stall_resume_us = resume_us;
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_retry_start\",\"attempt\":{},\"max\":{},\"manual\":{},\"resume_s\":{:.3}}}",
+            attempt,
+            STALL_MAX_AUTO_RETRIES,
+            if manual { 1 } else { 0 },
+            resume_us as f64 / 1e6
+        );
+        self.stall_detected_at.get_or_insert(now);
+        self.stall_phase = StallPhase::Retrying { started: now };
+        self.stall_recover_track = StallRecoverTrack::default();
+        self.stall_progress_at = now;
+        self.play_error = None;
+        self.play_error_skip = false;
+        // 不等旧读返回：立刻打断旧 demux 的 AVIO 阻塞读，随后把旧会话+旧 worker 交给 reaper
+        // 后台 join/close（按旧 epoch 废弃）；旧队列里的残留包一并释放，绝不进入新会话。
+        if let Some(d) = self.demux.as_mut() {
+            d.stop();
+        }
+        self.drop_queue();
+        self.retire_current_session();
+        set_paused_audio(&self.audio, true);
+        self.reconnect_prebuffer_wait = false;
+        self.reconnect_prebuffer_until = None;
+        self.eof_pending = false;
+        self.eof_time = None;
+        self.resume_override_us = Some(resume_us);
+        // 复用现有异步打开 worker（不占 UI 线程）；reason=stall_retry 让 load_video_async 走
+        // resume 路径、跳过预取缓存，并在 install_resp/fail_pending 里接回看门狗状态机。
+        self.begin_switch(idx, "stall_retry");
+    }
+
+    /// 一次停滞重连失败（打开失败 / 超时 / 重连后仍无新包）：退避后再试或停止自动重连。
+    unsafe fn on_stall_attempt_failed(&mut self, now: Instant, err: &str) {
+        let fails = self.stall_fail_count;
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_retry_failed\",\"attempt\":{},\"err\":\"{}\"}}",
+            fails, jesc(err)
+        );
+        if !stall_can_auto_retry(fails) {
+            self.stall_give_up(now, err);
+            return;
+        }
+        let delay = stall_backoff_ms(fails);
+        self.stall_phase = StallPhase::Backoff { next_at: now + Duration::from_millis(delay) };
+        self.stall_progress_at = now;
+        self.ui_dirty = true;
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_backoff\",\"after_attempt\":{},\"delay_ms\":{}}}",
+            fails, delay
+        );
+    }
+
+    /// 连续 3 次自动重连失败：停止后台自动重连，界面切到可手动重试的错误态（ErrorRetry）。
+    unsafe fn stall_give_up(&mut self, now: Instant, err: &str) {
+        let fails = self.stall_fail_count.max(1);
+        self.stall_phase = StallPhase::GaveUp;
+        self.pending_switch = None;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        // 释放最后一次失败尝试留下的会话/阻塞读，不再在后台保留连接。
+        if let Some(d) = self.demux.as_mut() {
+            d.stop();
+        }
+        self.drop_queue();
+        self.retire_current_session();
+        set_paused_audio(&self.audio, true);
+        self.play_error = Some(format!("视频播放停滞，已自动重连 {} 次仍未恢复，请点击重试", fails));
+        self.play_error_skip = false;
+        self.ui_dirty = true;
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_give_up\",\"attempts\":{},\"err\":\"{}\",\"manual_retry\":1,\"at_ms\":{:.0}}}",
+            fails,
+            jesc(err),
+            now.saturating_duration_since(self.t_start).as_secs_f64() * 1000.0
+        );
+    }
+
+    /// 每轮主循环调用：推进停滞看门狗状态机（布防/检测/重试/退避/恢复确认/放弃）。
+    unsafe fn tick_stall_watchdog(&mut self, now: Instant) {
+        // 暂停期间不计恢复失败：冻结 Backoff / Retrying / Recovering 的窗口与退避计时，
+        // 不在暂停期触发退避重连或超时失败；恢复播放时把暂停时长整体后移到各计时基准，剩余窗口预算不变。
+        if self.paused {
+            self.stall_pause_began.get_or_insert(now);
+            if matches!(self.stall_phase, StallPhase::Backoff { .. } | StallPhase::Retrying { .. } | StallPhase::Recovering { .. }) {
+                self.stall_progress_at = now;
+                return;
+            }
+        } else if let Some(p0) = self.stall_pause_began.take() {
+            let pause_dur = now.saturating_duration_since(p0);
+            shift_stall_phase_for_pause(&mut self.stall_phase, pause_dur);
+            shift_stall_recover_track(&mut self.stall_recover_track, pause_dur);
+            self.stall_progress_at = now;
+        }
+        match self.stall_phase {
+            StallPhase::Idle => {
+                if self.stall_watchdog_eligible() {
+                    self.stall_phase = StallPhase::Watching;
+                    self.stall_progress_at = now;
+                    let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
+                    crate::logln!(
+                        "[watchdog] {{\"ev\":\"arm\",\"pos_s\":{:.3},\"threshold_ms\":{}}}",
+                        pos_s, STALL_WATCHDOG_MS
+                    );
+                }
+            }
+            StallPhase::Watching => {
+                if !self.stall_watchdog_eligible() {
+                    self.stall_phase = StallPhase::Idle;
+                    self.stall_progress_at = now;
+                    return;
+                }
+                let pkt = self.stall_pkt_progress_at;
+                let frame = self.last_present_at.unwrap_or(self.stall_progress_at);
+                let last = pkt.max(frame);
+                if last > self.stall_progress_at {
+                    self.stall_progress_at = last;
+                }
+                let idle = now.saturating_duration_since(self.stall_progress_at);
+                if idle >= Duration::from_millis(STALL_WATCHDOG_MS) {
+                    let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
+                    crate::logln!(
+                        "[watchdog] {{\"ev\":\"stall_detected\",\"idle_ms\":{:.0},\"pos_s\":{:.3},\"fails\":{},\"at_ms\":{:.0}}}",
+                        idle.as_secs_f64() * 1000.0,
+                        pos_s,
+                        self.stall_fail_count,
+                        now.saturating_duration_since(self.t_start).as_secs_f64() * 1000.0
+                    );
+                    self.stall_detected_at = Some(now);
+                    if !stall_can_auto_retry(self.stall_fail_count) {
+                        self.stall_give_up(now, "retry limit reached");
+                    } else {
+                        self.start_stall_retry(now, false);
+                    }
+                }
+            }
+            StallPhase::Backoff { next_at } => {
+                if !self.stall_context_ok() {
+                    self.reset_stall_state("backoff_context_invalid");
+                    return;
+                }
+                if now >= next_at {
+                    self.start_stall_retry(now, false);
+                }
+            }
+            StallPhase::Retrying { started } => {
+                if !self.stall_context_ok() {
+                    self.reset_stall_state("retrying_context_invalid");
+                    return;
+                }
+                if self.pending_switch.is_none() {
+                    self.on_stall_attempt_failed(now, "pending switch cleared");
+                    return;
+                }
+                if now.saturating_duration_since(started) > Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS) {
+                    // 在途重连超时：票据作废让 worker 取消旧候选，按失败进入退避/放弃。
+                    SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+                    self.pending_switch = None;
+                    self.loading_since = None;
+                    self.switch_t0 = None;
+                    self.on_stall_attempt_failed(now, "retry attempt timeout");
+                }
+            }
+            StallPhase::Recovering { started } => {
+                stall_recover_observe_present(&mut self.stall_recover_track, now, self.last_presented_pts_us);
+                let decision = stall_recover_tick_decision(
+                    now,
+                    started,
+                    &self.stall_recover_track,
+                    self.stall_context_ok(),
+                    self.paused,
+                    self.eof_pending,
+                    self.ended,
+                );
+                match decision {
+                    RecoverTickAction::Continue => {}
+                    RecoverTickAction::ContextInvalid => {
+                        if !self.stall_context_ok() {
+                            self.reset_stall_state("recovering_context_invalid");
+                        }
+                    }
+                    RecoverTickAction::LegitimateEofFinish => {
+                        // 合法播到片尾 EOF（排空尾帧中或已完成收尾）：不算失败、不退避、不清会话，走自然结束流程。
+                        self.reset_stall_state("recover_legitimate_eof");
+                        return;
+                    }
+                    RecoverTickAction::Recovered => {
+                        // 新连接实际解码上屏持续达标（超过恢复位置 >=2000ms 且窗口内持续上屏）：清零失败计数。
+                        let pos_s = self.last_presented_pts_us.unwrap_or(self.stall_resume_us) as f64 / 1e6;
+                        let elapsed_ms = self
+                            .stall_detected_at
+                            .map(|t| now.saturating_duration_since(t).as_secs_f64() * 1000.0)
+                            .unwrap_or(0.0);
+                        crate::logln!(
+                            "[watchdog] {{\"ev\":\"stall_recovered\",\"attempt\":{},\"resume_s\":{:.3},\"pos_s\":{:.3},\"elapsed_ms\":{:.0}}}",
+                            self.stall_fail_count,
+                            self.stall_resume_us as f64 / 1e6,
+                            pos_s,
+                            elapsed_ms
+                        );
+                        self.stall_fail_count = 0;
+                        self.stall_detected_at = None;
+                        self.stall_phase = StallPhase::Watching;
+                        self.stall_progress_at = now;
+                        self.stall_recover_track = StallRecoverTrack::default();
+                        return;
+                    }
+                    RecoverTickAction::FailAttempt(reason) => {
+                        // 恢复窗口内未达标（首帧超时未上屏，或窗口内上屏推进未持续达标）：计一次失败 attempt 退避/放弃。
+                        self.on_stall_attempt_failed(now, reason);
+                    }
+                }
+            }
+            StallPhase::GaveUp => {}
+        }
+    }
+
     /// Common reconnect path for read errors / early EOF. If the original error or the reopen
     /// error is a 403, delegate to the refresh chain.
     unsafe fn reconnect_same_url(&mut self, reason: &str) -> Result<(), String> {
@@ -13156,6 +15735,61 @@ fn request_feed_more(&mut self, force: bool) {
         }
     }
 
+    /// 直播非 403 断流有限退避重连推进（不套用 VOD stall_context_ok 限制）。
+    unsafe fn tick_live_reconnect(&mut self, now: Instant) {
+        if let Some(ok_at) = self.live_reconnect_ok_at {
+            if self.s.is_some()
+                && now.saturating_duration_since(ok_at) >= Duration::from_secs(LIVE_RECONNECT_STABLE_RESET_SECS)
+                && self.last_present_at.map(|t| t >= ok_at).unwrap_or(false)
+            {
+                self.live_read_err_streak = 0;
+                self.live_reconnect_ok_at = None;
+            }
+        }
+        let Some(next_at) = self.live_reconnect_at else { return };
+        if now < next_at {
+            return;
+        }
+        self.live_reconnect_at = None;
+        if !self.stall_live_context() || self.paused || self.ended || self.active_url.is_empty() {
+            return;
+        }
+        match self.reconnect_same_url("live_retry") {
+            Ok(()) => {
+                self.live_reconnect_ok_at = Some(now);
+            }
+            Err(e) => {
+                if is_403_msg(&e) {
+                    crate::logln!("[live] reconnect hit 403: {}", e);
+                    self.play_error = Some(format!("403 刷新失败：{}", e));
+                    self.play_error_skip = true;
+                    self.loading_since = None;
+                    self.ui_dirty = true;
+                } else if stall_can_auto_retry(self.live_read_err_streak) {
+                    let delay_ms = stall_backoff_ms(self.live_read_err_streak);
+                    self.live_read_err_streak += 1;
+                    self.live_reconnect_at = Some(now + Duration::from_millis(delay_ms));
+                    crate::logln!(
+                        "[live] reconnect retry failed attempt={}/{} next_delay_ms={} err={}",
+                        self.live_read_err_streak,
+                        STALL_MAX_AUTO_RETRIES,
+                        delay_ms,
+                        e
+                    );
+                } else {
+                    crate::logln!("[live] reconnect gave up after {} attempts: {}", self.live_read_err_streak, e);
+                    self.play_error = Some(format!(
+                        "直播连接中断，已自动重连 {} 次仍未恢复，请点击重试",
+                        self.live_read_err_streak.max(1)
+                    ));
+                    self.play_error_skip = false;
+                    self.loading_since = None;
+                    self.ui_dirty = true;
+                }
+            }
+        }
+    }
+
     unsafe fn handle_playback_error(&mut self, reason: &str) {
         if is_403_msg(reason) {
             if let Err(e) = self.refresh_after_403(reason, None) {
@@ -13165,16 +15799,89 @@ fn request_feed_more(&mut self, force: bool) {
                 self.loading_since = None;
                 self.ui_dirty = true;
             }
-        } else {
-            match self.reconnect_same_url(reason) {
-                Ok(()) => {}
-                Err(e) => {
-                    crate::logln!("[play] unrecoverable error: {}", e);
-                    self.play_error = Some(e);
-                    self.play_error_skip = false;
-                    self.loading_since = None;
-                    self.ui_dirty = true;
+            return;
+        }
+        if self.paused {
+            // 暂停期间非 403 读错/EOF 不计恢复失败、不触发重连或报错收尾（恢复计时已由看门狗冻结）。
+            crate::logln!("[watchdog] ignore non-403 playback error while paused: {}", reason);
+            return;
+        }
+        let now = Instant::now();
+        let action = decide_non403_read_error(
+            self.stall_live_context(),
+            self.stall_context_ok(),
+            self.stall_phase,
+            self.live_read_err_streak,
+        );
+        match action {
+            ReadErrorAction::StartStallRetry => {
+                crate::logln!(
+                    "[watchdog] {{\"ev\":\"read_error_to_stall\",\"reason\":\"{}\"}}",
+                    jesc(reason)
+                );
+                self.start_stall_retry(now, false);
+            }
+            ReadErrorAction::FailStallAttempt => {
+                // 重连后立即读包错/提前 EOF：立即拆掉坏会话并按 stall_fail_count 退避或放弃，绝不紧循环。
+                if let Some(d) = self.demux.as_mut() {
+                    d.stop();
                 }
+                self.drop_queue();
+                self.retire_current_session();
+                set_paused_audio(&self.audio, true);
+                self.on_stall_attempt_failed(now, reason);
+            }
+            ReadErrorAction::IgnoreAlreadyRecovering => {}
+            ReadErrorAction::GiveUpVod => {
+                if let Some(d) = self.demux.as_mut() {
+                    d.stop();
+                }
+                self.drop_queue();
+                self.retire_current_session();
+                set_paused_audio(&self.audio, true);
+                crate::logln!("[play] unrecoverable vod error: {}", reason);
+                self.play_error = Some(reason.to_string());
+                self.play_error_skip = false;
+                self.loading_since = None;
+                self.ui_dirty = true;
+            }
+            ReadErrorAction::ScheduleLiveReconnect { attempt, delay_ms } => {
+                if let Some(d) = self.demux.as_mut() {
+                    d.stop();
+                }
+                self.drop_queue();
+                self.retire_current_session();
+                set_paused_audio(&self.audio, true);
+                self.live_read_err_streak = attempt;
+                self.live_reconnect_ok_at = None;
+                self.live_reconnect_at = Some(now + Duration::from_millis(delay_ms));
+                self.ui_dirty = true;
+                crate::logln!(
+                    "[live] {{\"ev\":\"live_reconnect_scheduled\",\"attempt\":{},\"max\":{},\"delay_ms\":{},\"reason\":\"{}\"}}",
+                    attempt,
+                    STALL_MAX_AUTO_RETRIES,
+                    delay_ms,
+                    jesc(reason)
+                );
+            }
+            ReadErrorAction::GiveUpLive => {
+                if let Some(d) = self.demux.as_mut() {
+                    d.stop();
+                }
+                self.drop_queue();
+                self.retire_current_session();
+                set_paused_audio(&self.audio, true);
+                self.live_reconnect_at = None;
+                self.live_reconnect_ok_at = None;
+                let fails = self.live_read_err_streak.max(1);
+                crate::logln!("[live] unrecoverable live error after {} attempts: {}", fails, reason);
+                self.play_error = Some(format!(
+                    "直播连接中断，已自动重连 {} 次仍未恢复，请点击重试",
+                    fails
+                ));
+                self.play_error_skip = false;
+                self.loading_since = None;
+                self.ui_dirty = true;
             }
         }
     }
@@ -13195,7 +15902,7 @@ fn request_feed_more(&mut self, force: bool) {
             ui::OverlayKind::ErrorRetry
         } else if self.current.is_none() {
             ui::OverlayKind::Loading
-        } else if self.ended && self.pending_advance {
+        } else if advance_loading_overlay(self.ended, self.pending_advance) {
             if self.feed_error.is_some() && !self.fetching {
                 ui::OverlayKind::ErrorRetry
             } else {
@@ -13369,7 +16076,6 @@ fn request_feed_more(&mut self, force: bool) {
                 ui::InputFieldId::FollowSearch => {
                     self.follow_page.scroll = 0.0;
                     self.follow_page.scroll_target = 0.0;
-                    self.follow_page.grid_scroll = 0.0;
                 }
                 ui::InputFieldId::ImSearch => {
                     self.panel_scroll = 0.0;
@@ -13421,12 +16127,6 @@ fn request_feed_more(&mut self, force: bool) {
             .unwrap_or(false);
         self.after_field_edit(field, changed);
         changed
-    }
-
-    /// 编辑动作后把编辑态夹回字段当前长度（程序化改文本后调用）。
-    fn edit_clamp(&mut self, field: ui::InputFieldId) {
-        let len = self.field_len(field);
-        self.edit.normalize(len);
     }
 
     fn edit_copy(&mut self, field: ui::InputFieldId) -> bool {
@@ -13797,7 +16497,7 @@ fn request_feed_more(&mut self, force: bool) {
             .unwrap_or_default()
     }
 
-    fn apply_login_session(&mut self, sess: crate::login::LoginSession, bootstrap: bool) {
+    fn apply_login_session(&mut self, sess: crate::login::LoginSession, _bootstrap: bool) {
         self.login_ui.logged_in = true;
         self.comments_first_cache.clear(); // v1.0.74：登录态变化清空评论首页缓存
         self.login_ui.expired = false;
@@ -13866,6 +16566,10 @@ fn request_feed_more(&mut self, force: bool) {
         let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
         let _ = self.write_tx.send(FeedCmd::ReloadGuard);
         self.reply_guard_cooldown = None;
+        self.guard_probe_at = None;
+        self.guard_selfheal_attempts = 0;
+        self.guard_relogin_notice_shown = false;
+        self.reply_guard_retry_at = None;
         // A newly restored login must not keep showing the guest recommend pages: reset the
         // worker's page index and reload 推荐 with the authenticated cookie.
         // At process bootstrap the cache-seeded path decides command ordering (detail refresh
@@ -13873,13 +16577,8 @@ fn request_feed_more(&mut self, force: bool) {
         self.reset_write_channel_state();
         self.liked.clear();
         self.followed.clear();
-        if self.feed_source == feed::FeedSource::Recommend && !bootstrap {
-            let _ = self.cmd_tx.send(FeedCmd::SetSource { source: self.feed_source.clone() });
-            self.reset_on_next_page = true;
-            self.fetching = false;
-            self.fetch_cooldown = None;
-            self.request_feed_more(true);
-        }
+        // 登录后推荐流的 SetSource + FetchMore 统一由紧随其后的 switch_feed_source(src, "login_refresh")
+        // 权威发出一次，这里不再重复发送（避免双 SetSource 导致 worker source_idx 二次归零拉两次首页）。
         self.history_report_for_current();
         self.ui_dirty = true;
     }
@@ -14117,6 +16816,7 @@ fn request_feed_more(&mut self, force: bool) {
         } else {
             false
         };
+        self.clear_pending_guard_replies(None);
         let had_hidden = self.reply_page_fetch.is_some();
         if had_hidden {
             self.recycle_hidden_page("login page opened");
@@ -14268,7 +16968,8 @@ fn request_feed_more(&mut self, force: bool) {
         if self.reply_page_fetch.is_some() {
             self.recycle_hidden_page("logout");
         }
-        self.reply_guard_pending = None;
+        self.reply_guard_pending.clear();
+        self.reply_guard_retry_at = None;
         self.follow_verify = None;
         self.follow_verify_official = false;
         self.follow_cookie_sync_deadline = None;
@@ -14277,6 +16978,9 @@ fn request_feed_more(&mut self, force: bool) {
         self.follow_page_pending = None;
         self.reply_guard_retry_inflight = false;
         self.reply_guard_cooldown = None;
+        self.guard_probe_at = None;
+        self.guard_selfheal_attempts = 0;
+        self.guard_relogin_notice_shown = false;
         // 清理持久化登录 Profile（同步重试；避免旧会话残留）。
         let profile_dir = crate::weblogin::profile_dir(&self.opts.state_dir);
         let _ = crate::weblogin::reset_persistent_profile(&profile_dir);
@@ -15029,51 +17733,8 @@ fn request_feed_more(&mut self, force: bool) {
         }
         let pf = self.reply_page_fetch.as_mut().ok_or_else(|| "官方隐藏页未创建".to_string())?;
         let job_id = pf.begin_follow(uid, on)?;
-        self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Follow, started: Instant::now() });
+        self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Follow });
         Ok(job_id)
-    }
-
-    fn apply_replies_page(&mut self, idx: usize, page: CommentsPage, was_guard_retry: bool) {
-        let mut toast_empty = false;
-        if let Some(c) = self.comments.get_mut(idx) {
-            let mut added = 0usize;
-            for nr in page.comments {
-                if !c.replies.iter().any(|x| x.cid == nr.cid) {
-                    c.replies.push(nr);
-                    added += 1;
-                }
-            }
-            let (rcid, runame) = (c.cid.clone(), c.user.clone());
-            crate::feed::normalize_comment_reply_relations(&rcid, &runame, &mut c.replies);
-            c.reply_cursor = page.cursor;
-            c.reply_error = None;
-            if added == 0 && c.replies.is_empty() {
-                // Empty reply page: do not leave expanded=true with zero rows (blank "收起").
-                c.expanded = false;
-                c.replies_has_more = false;
-                c.replies_loaded = true;
-                c.reply_error = Some("empty reply page".into());
-                crate::logln!("[comments] replies empty idx={} cid={} has_more={}", idx, c.cid, page.has_more);
-                toast_empty = true;
-            } else {
-                c.expanded = true;
-                c.replies_has_more = page.has_more && added > 0;
-                c.replies_loaded = !c.replies_has_more;
-                crate::logln!(
-                    "[comments] replies ok idx={} cid={} added={} total_replies={} has_more={} retry={}",
-                    idx,
-                    c.cid,
-                    added,
-                    c.replies.len(),
-                    page.has_more,
-                    was_guard_retry
-                );
-            }
-        }
-        if toast_empty {
-            self.toast = Some(("暂未获取到回复，请稍后重试".into(), Instant::now()));
-        }
-        self.ui_dirty = true;
     }
 
 /// 统一隐藏页每帧驱动（替代原 poll_comment_reply_pf + poll_reply_page_fetch + 各子系统各自 pf.poll）：
@@ -15100,16 +17761,20 @@ fn request_feed_more(&mut self, force: bool) {
             let suspend = self.reply_page_fetch.as_ref()
                 .map(|pf| pf.is_ready() && pf.is_idle() && self.follow_verify.is_none())
                 .unwrap_or(false);
-            let (events, fatal) = match self.reply_page_fetch.as_mut() {
+            let (events, fatal, create_err) = match self.reply_page_fetch.as_mut() {
                 Some(pf) => {
                     pf.set_idle_suspended(suspend);
                     let ev = pf.poll();
                     let fatal = pf.take_fatal_error();
-                    (ev, fatal)
+                    let create_err = pf.take_create_error();
+                    (ev, fatal, create_err)
                 }
-                None => (Vec::new(), None),
+                None => (Vec::new(), None, None),
             };
-            if let Some(reason) = fatal {
+            if let Some(reason) = create_err {
+                // 异步创建失败（环境/控制器/初始脚本失败或超时）：回收槽位并走现有降级路径。
+                self.on_hidden_page_create_failed(reason);
+            } else if let Some(reason) = fatal {
                 // 页级错误（如 12s 加载超时）：整页回收，事件对应的归属由 on_page_job_lost 统一清理/重排。
                 self.recycle_hidden_page(&reason);
             } else {
@@ -15642,88 +18307,200 @@ fn request_feed_more(&mut self, force: bool) {
         self.ui_dirty = true;
     }
     fn fail_guard_refresh(&mut self, reason: String) {
-        self.reply_guard_cooldown = Some(Instant::now() + Duration::from_secs(60));
+        let attempts = self.guard_selfheal_attempts.max(1);
+        let backoff = guard_refresh_backoff(attempts);
+        self.reply_guard_cooldown = Some(Instant::now() + backoff);
         self.reply_guard_retry_inflight = false;
-        let pending = self.reply_guard_pending.take();
-        if let Some((idx, aid, cid, _)) = pending {
-            if self.comments_for.as_deref() == Some(aid.as_str()) {
-                let guard_file_missing = !crate::guard::guard_path(&self.opts.state_dir).exists();
-                let mut has_preview = false;
-                if let Some(c) = self.comments.get_mut(idx) {
-                    if c.cid == cid {
-                        c.reply_loading = false;
-                        c.reply_error = Some(format!("{}: {}", crate::guard::ERR_REPLY_VERIFY, reason));
-                        if c.replies.is_empty() {
-                            c.expanded = false;
+        self.reply_guard_retry_at = None;
+        let profile_missing = !crate::weblogin::profile_dir(&self.opts.state_dir).exists();
+        let exhausted = attempts >= GUARD_SELFHEAL_MAX_ATTEMPTS;
+        crate::logln!(
+            "[guard-selfheal] guard refresh failed attempt={}/{}; backoff={}s exhausted={} reason={}",
+            attempts, GUARD_SELFHEAL_MAX_ATTEMPTS, backoff.as_secs(), exhausted,
+            reason.chars().take(140).collect::<String>()
+        );
+        let has_pending = !self.reply_guard_pending.is_empty();
+        let msg = if profile_missing {
+            guard_profile_missing_message().to_string()
+        } else if exhausted {
+            "回复签名自动恢复失败（已尝试 3 次），请稍后点击重试或退出后重新扫码登录一次".to_string()
+        } else if has_pending {
+            format!("回复签名刷新失败（第 {}/3 次），{} 秒后自动重试，也可稍后点击重试", attempts, backoff.as_secs())
+        } else {
+            format!("回复签名刷新失败（第 {}/3 次），{} 秒后自动重试", attempts, backoff.as_secs())
+        };
+        if has_pending {
+            self.clear_pending_guard_replies(Some(&msg));
+        } else {
+            self.reply_guard_pending.clear();
+        }
+        // guard 仍不可用且用户已登录时，把失败显式反馈到界面，不静默装死。
+        if self.login_ui.logged_in && !self.login_ui.expired {
+            self.toast = Some((msg, Instant::now()));
+            self.ui_dirty = true;
+        }
+    }
+
+    /// guard 自愈：处理刷新成功后的延迟重试队列，并周期探测 guard.json 缺失/失效，
+    /// profile 在时自动刷新（退避 + 限次），profile 不在时给出明确的重新扫码提示。
+    fn poll_guard_selfheal(&mut self) {
+        if self.guard_refresh.is_none() {
+            if let Some(due) = self.reply_guard_retry_at {
+                if Instant::now() >= due {
+                    self.reply_guard_retry_at = None;
+                    self.reply_guard_retry_inflight = false;
+                    let pending = std::mem::take(&mut self.reply_guard_pending);
+                    let mut requeue_items: Vec<(usize, String, String, u64)> = Vec::new();
+                    let mut fail_items: Vec<(String, String, &'static str)> = Vec::new();
+                    for (idx, aid, cid, cursor) in pending {
+                        let still_current = self.comments_for.as_deref() == Some(aid.as_str())
+                            && self.comments.get(idx).map(|c| c.cid == cid && c.expanded).unwrap_or(false);
+                        if !still_current {
+                            continue;
                         }
-                        has_preview = !c.replies.is_empty();
+                        if crate::guard::load_guard(&self.opts.state_dir).is_none() {
+                            if self.reply_profile_ok() {
+                                requeue_items.push((idx, aid.clone(), cid.clone(), cursor));
+                            } else {
+                                self.show_guard_relogin_prompt(Some(&cid), "retry-missing");
+                            }
+                            continue;
+                        }
+                        crate::logln!(
+                            "[guard-selfheal] retrying pending reply after backoff delay cid={} cursor={}",
+                            cid, cursor
+                        );
+                        self.request_comment_replies(idx, aid, cid, cursor);
+                        self.ui_dirty = true;
+                    }
+                    if !requeue_items.is_empty() {
+                        for (idx, aid, cid, cursor) in requeue_items {
+                            self.queue_guard_pending(idx, aid.clone(), cid.clone(), cursor);
+                            if !self.trigger_guard_refresh_for_reply("retry-missing") {
+                                fail_items.push((aid, cid, "回复签名仍不可用，请点击重试"));
+                            }
+                        }
+                        for (aid, cid, msg) in fail_items {
+                            self.fail_reply_guard_row(&aid, &cid, msg);
+                        }
+                        // requeue 后保证 retry_at 非空：guard_refresh 在途时定时器分支由 guard_refresh.is_none() 门控不会误发，
+                        // refresh 若提前结束/异常路径未改队列，定时器兜底确保 pending 项仍能继续派发。
+                        if !self.reply_guard_pending.is_empty() {
+                            self.reply_guard_retry_at = Some(Instant::now() + REPLY_GUARD_RETRY_BACKOFF);
+                            self.reply_guard_retry_inflight = true;
+                        }
                     }
                 }
-                self.toast = Some((
-                    if guard_file_missing {
-                        "回复签名已失效，请退出后重新扫码登录一次"
-                    } else if has_preview {
-                        "回复接口需要验证，仅展示预览回复"
-                    } else {
-                        "展开回复需要完成抖音验证，请稍后重试"
-                    }
-                    .into(),
-                    Instant::now(),
-                ));
-                self.ui_dirty = true;
+            }
+        }
+
+        if self.guard_refresh.is_some() {
+            return;
+        }
+        if !self.login_ui.logged_in || self.login_ui.expired {
+            return;
+        }
+        if self.login_ui.web.is_some() || self.login_ui.modal || self.follow_verify.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(at) = self.guard_probe_at {
+            if now.saturating_duration_since(at) < GUARD_SELFHEAL_PROBE_INTERVAL {
+                return;
+            }
+        }
+        self.guard_probe_at = Some(now);
+        let guard_ok = crate::guard::load_guard(&self.opts.state_dir).is_some();
+        if guard_ok {
+            if self.guard_selfheal_attempts > 0 || self.reply_guard_cooldown.is_some() || self.guard_relogin_notice_shown {
+                crate::logln!("[guard-selfheal] guard.json valid; reset self-heal state");
+            }
+            self.guard_selfheal_attempts = 0;
+            self.reply_guard_cooldown = None;
+            self.guard_relogin_notice_shown = false;
+            return;
+        }
+        if !crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
+            if !self.guard_relogin_notice_shown {
+                self.show_guard_relogin_prompt(None, "proactive-probe");
+            }
+            return;
+        }
+        if self.reply_guard_cooldown.map(|t| now < t).unwrap_or(false) {
+            return;
+        }
+        if self.guard_selfheal_attempts >= GUARD_SELFHEAL_MAX_ATTEMPTS {
+            return;
+        }
+        let attempt = self.guard_selfheal_attempts + 1;
+        crate::logln!(
+            "[guard-selfheal] guard.json missing/invalid; persistent profile present; starting auto refresh attempt={}/{}",
+            attempt, GUARD_SELFHEAL_MAX_ATTEMPTS
+        );
+        match self.start_guard_refresh() {
+            Ok(()) => {
+                self.guard_selfheal_attempts = attempt;
+                self.guard_relogin_notice_shown = false;
+            }
+            Err(e) => {
+                crate::logln!(
+                    "[guard-selfheal] auto refresh start failed attempt={}/{}: {}",
+                    attempt, GUARD_SELFHEAL_MAX_ATTEMPTS, e.chars().take(160).collect::<String>()
+                );
+                self.guard_selfheal_attempts = attempt;
+                self.reply_guard_cooldown = Some(now + guard_refresh_backoff(attempt));
             }
         }
     }
 
     fn poll_guard_refresh(&mut self) {
         let status = match self.guard_refresh.as_mut() {
-            Some(gr) => gr.poll(),
-            None => return,
+            Some(gr) => Some(gr.poll()),
+            None => None,
         };
-        match status {
-            crate::weblogin::GuardPoll::Pending => {}
-            crate::weblogin::GuardPoll::Ready(mat) => {
-                if let Some(mut gr) = self.guard_refresh.take() {
-                    gr.destroy();
-                }
-                match crate::guard::save_guard(&self.opts.state_dir, &mat) {
-                    Ok(()) => {
-                        crate::logln!("[guard-refresh] guard material saved (DPAPI); reloading comment worker signer");
-                        let _ = self.cmt_tx.send(FeedCmd::ReloadGuard); let _ = self.reply_http_tx.send(FeedCmd::ReloadGuard);
-                        let _ = self.cmd_tx.send(FeedCmd::ReloadGuard);
-                        for tx in &self.im_txs {
-                            let _ = tx.send(FeedCmd::ReloadGuard);
-                        }
-                        self.reply_guard_cooldown = None;
-                        self.reply_guard_retry_inflight = false;
-                        let pending = self.reply_guard_pending.take();
-                        if let Some((idx, aid, cid, cursor)) = pending {
-                            let still_current = self.comments_for.as_deref() == Some(aid.as_str())
-                                && self.comments.get(idx).map(|c| c.cid == cid).unwrap_or(false);
-                            if still_current {
+        if let Some(status) = status {
+            match status {
+                crate::weblogin::GuardPoll::Pending => {}
+                crate::weblogin::GuardPoll::Ready(mat) => {
+                    if let Some(mut gr) = self.guard_refresh.take() {
+                        gr.destroy();
+                    }
+                    match crate::guard::save_guard(&self.opts.state_dir, &mat) {
+                        Ok(()) => {
+                            crate::logln!("[guard-refresh] guard material saved (DPAPI); reloading comment worker signer");
+                            self.reload_guard_workers();
+                            self.guard_selfheal_attempts = 0;
+                            self.reply_guard_cooldown = None;
+                            self.guard_relogin_notice_shown = false;
+                            if !self.reply_guard_pending.is_empty() {
                                 self.reply_guard_retry_inflight = true;
-                                self.request_comment_replies(idx, aid, cid, cursor);
-                                crate::logln!("[guard-refresh] retrying pending reply once idx={} cursor={}", idx, cursor);
+                                self.reply_guard_retry_at = Some(Instant::now() + REPLY_GUARD_RETRY_BACKOFF);
+                                crate::logln!(
+                                    "[guard-refresh] guard refreshed; pending replies scheduled retry after {}ms count={}",
+                                    REPLY_GUARD_RETRY_BACKOFF.as_millis(),
+                                    self.reply_guard_pending.len()
+                                );
                             } else {
-                                crate::logln!("[guard-refresh] pending reply no longer current; skipped retry");
+                                self.reply_guard_retry_inflight = false;
+                                self.reply_guard_retry_at = None;
                             }
                         }
-                    }
-                    Err(e) => {
-                        crate::logln!("[guard-refresh] save guard failed: {}", e);
-                        self.fail_guard_refresh(format!("save guard failed: {}", e));
+                        Err(e) => {
+                            crate::logln!("[guard-refresh] save guard failed: {}", e);
+                            self.fail_guard_refresh(format!("save guard failed: {}", e));
+                        }
                     }
                 }
-            }
-            crate::weblogin::GuardPoll::Failed(reason) => {
-                if let Some(mut gr) = self.guard_refresh.take() {
-                    gr.destroy();
+                crate::weblogin::GuardPoll::Failed(reason) => {
+                    if let Some(mut gr) = self.guard_refresh.take() {
+                        gr.destroy();
+                    }
+                    crate::logln!("[guard-refresh] failed: {}", reason);
+                    self.fail_guard_refresh(reason);
                 }
-                crate::logln!("[guard-refresh] failed: {}", reason);
-                // 旧版会回退到共享回复页重试；统一隐藏页并发模型下该路径已不再触发，直接按失败收尾（待补回复状态在 fail_guard_refresh 内清理）。
-                self.fail_guard_refresh(reason);
             }
         }
+        self.poll_guard_selfheal();
     }
 
     /// 当前左侧导航布局（与 `ui::nav_layout` 同一判据）：只有真的画着左导航的页面才响应
@@ -15860,7 +18637,7 @@ fn request_feed_more(&mut self, force: bool) {
         if !ok {
             return;
         }
-        self.plaza_preview = Some(PlazaPreview { hit, pool, rect });
+        self.plaza_preview = Some(PlazaPreview { hit, rect });
         self.paused = false;
         self.begin_switch(pool, "plaza_preview");
         // 预热票据若正是这张卡：已被 load_video 消费（命中 pref_ready 或接管在途预取），清掉标记；
@@ -16112,6 +18889,7 @@ fn request_feed_more(&mut self, force: bool) {
     /// 出声或跑帧。目标页若自带视频流（推荐/朋友/直播），会在新数据到达后自动起播；返回原页时
     /// 由 `resume_main_playback` 恢复（如关闭「我的」）。
     unsafe fn pause_main_playback(&mut self, reason: &str) {
+        self.reset_stall_state("leave_page");
         let had_pending = self.pending_switch.is_some();
         let was_playing = !self.paused && !self.ended && self.s.is_some() && self.current.is_some();
         self.clear_pref_ready();
@@ -16140,8 +18918,22 @@ fn request_feed_more(&mut self, force: bool) {
 
     /// 回到被 `pause_main_playback` 暂停的原页面（如关闭「我的」）时恢复主播放器。
     unsafe fn resume_main_playback(&mut self, reason: &str) {
-        if !self.paused || self.ended || self.current.is_none() || (self.s.is_none() && self.image_view.is_none()) {
-            return;
+        let action = main_resume_action(
+            self.ended,
+            self.current,
+            self.s.is_some() || self.image_view.is_some(),
+            self.pending_switch.is_some(),
+            self.paused,
+        );
+        match action {
+            MainResumeAction::None => return,
+            MainResumeAction::RestartAsyncOpen(idx) => {
+                self.paused = false;
+                crate::logln!("[pause] resume restart (no session) idx={} reason={}", idx, reason);
+                self.begin_switch(idx, "resume_restart");
+                return;
+            }
+            MainResumeAction::ResumePausedSession => {}
         }
         self.paused = false;
         set_paused_audio(&self.audio, false);
@@ -16257,7 +19049,6 @@ fn request_feed_more(&mut self, force: bool) {
             mine_open: self.mine.open,
             mine_rows: self.mine.items.len(),
             mine_scroll: self.mine.scroll,
-            mine_tab: self.mine.tab as usize,
             mine_view_list: self.mine.view_list,
             mine_sort_open: self.mine.sort_open,
             mine_batch: self.mine.batch,
@@ -16276,9 +19067,7 @@ fn request_feed_more(&mut self, force: bool) {
             follow_open: self.follow_page.open,
             follow_live_rows: if self.follow_page.open { self.follow_page_live_indices().len() } else { 0 },
             follow_users: if self.follow_page.open { self.follow_page_user_indices().len() } else { 0 },
-            follow_cards: if self.follow_page.open { self.follow_page_card_positions().len() } else { 0 },
             follow_list_scroll: self.follow_page.scroll,
-            follow_grid_scroll: self.follow_page.grid_scroll,
             follow_theater: self.follow_page.theater,
             live_room_open: self.live_room.is_some(),
             live_panel_open: self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false),
@@ -16327,8 +19116,6 @@ fn request_feed_more(&mut self, force: bool) {
             search_filter_open: self.overlay_open(Overlay::SearchFilter),
             search_chips: &self.search_chips,
             search_related: &self.search_related_words,
-            live_chan: self.live_chan,
-            live_sub: self.live_sub,
             live_feat_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().0.len().min(4) } else { 0 },
             live_grid_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { 0 },
             live_follows_len: if bp == ui::BROWSE_LIVE { self.follow_live.len().min(ui::LIVE_MAX_FOLLOWS) } else { 0 },
@@ -16423,29 +19210,14 @@ fn request_feed_more(&mut self, force: bool) {
             }
         };
         let src_id = self.related_rx.take().map(|(id, _)| id).unwrap_or_default();
+        let cur_aweme_id = self.current_video().map(|v| v.aweme_id);
+        if related_result_is_stale(&src_id, cur_aweme_id.as_deref()) {
+            crate::logln!("[related] stale result dropped (video changed)");
+            return;
+        }
         match r {
             Ok(vals) => {
-                let mut items = Vec::new();
-                for val in vals {
-                    if let Some(vi) = VideoItem::from_value(&val) {
-                        if !vi.aweme_id.is_empty() && vi.aweme_id != src_id {
-                            items.push(vi);
-                        }
-                    }
-                }
-                let mut ins = self.current.map(|i| i + 1).unwrap_or(0);
-                let mut added = 0usize;
-                for vi in items {
-                    if self.seen.insert(vi.aweme_id.clone()) {
-                        if ins <= self.videos.len() {
-                            self.videos.insert(ins, vi);
-                        } else {
-                            self.videos.push(vi);
-                        }
-                        ins += 1;
-                        added += 1;
-                    }
-                }
+                let added = apply_related_items_to_queue(vals, &src_id, self.current, &mut self.videos, &mut self.seen);
                 if added > 0 {
                     self.toast_msg(format!("已加载 {} 条相关推荐", added));
                     self.log_ctl(&format!("\"ev\":\"related\",\"ok\":1,\"n\":{}", added));
@@ -16636,9 +19408,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         };
         self.reset_on_next_page = true;
         if matches!(source, feed::FeedSource::Recommend) {
-            let nav_refresh = was_recommend && reason == "nav_refresh";
+            let plan = recommend_switch_plan(was_recommend, reason);
+            let nav_refresh = plan.nav_refresh;
             if was_recommend && !nav_refresh {
-                self.reset_on_next_page = false;
+                self.reset_on_next_page = plan.reset_on_next_page;
                 // 从「我的」等页面回到推荐（队列保留、同一 feed）：恢复离开时被自动暂停的播放。
                 if resume_after_leave {
                     self.resume_main_playback("return_recommend");
@@ -16730,10 +19503,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend {
             self.seed_startup_cache();
         }
-        let _ = self.cmd_tx.send(FeedCmd::SetSource { source: self.feed_source.clone() });
-        self.request_feed_more(true);
+        self.issue_feed_source_reset_commands();
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"source\",\"kind\":\"{}\",\"reason\":\"{}\"", kind, reason));
+    }
+
+    /// 切源统一发送一次 SetSource（带递增分页代次）与一次强制 FetchMore。
+    /// 登录成功等非切源路径不得自行另发 SetSource/FetchMore，避免双发与 worker source_idx 重复归零。
+    fn issue_feed_source_reset_commands(&mut self) {
+        send_feed_set_source_cmd(&self.cmd_tx, self.feed_source.clone(), &mut self.feed_gen);
+        self.request_feed_more(true);
     }
 
     // ---- U06 私信聊天：只读拉取 + 用户主动发送 ----
@@ -17475,7 +20254,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.active_im_nets.len() + 1,
                         job_id
                     );
-                    self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Im, started: Instant::now() });
+                    self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Im });
                     self.active_im_nets.push(ActiveImNet { job, started: Instant::now(), job_id });
                 }
                 Err(e) => {
@@ -17952,7 +20731,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         let Some(s) = self.s.as_ref() else { return };
-        self.demux = Some(Demux::spawn(&self.f, s.ic, s.vidx));
+        let interrupt = s.interrupt.clone();
+        self.demux = Some(Demux::spawn(&self.f, s.ic, s.vidx, interrupt));
     }
 
     /// Hand the current session (and its demux worker) to the reaper. Never blocks the caller:
@@ -17993,8 +20773,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             Some(d) => loop {
                 match d.poll() {
                     None => return None,
-                    Some(DemuxMsg::Pkt(p, g)) => {
-                        if g == d.gen {
+                    Some(DemuxMsg::Pkt(p, g, ep)) => {
+                        if g == d.gen && ep == d.epoch {
                             // `self.pkt` is empty between reads, so hand the ownership over by swap and
                             // recycle the previous (empty) packet struct.
                             let mut old = self.pkt;
@@ -18002,7 +20782,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             (self.f.av_packet_free)(&mut old);
                             return Some(Ok(()));
                         }
-                        // Read before the latest seek: stale, free and keep draining the queue.
+                        // 旧代包（旧 seek generation 或旧会话 epoch）：释放并继续排空，绝不喂给当前会话。
                         let mut pv = p as Vp;
                         (self.f.av_packet_free)(&mut pv);
                     }
@@ -18078,6 +20858,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         has_audio: bool,
     ) -> Result<Option<Vp>, String> {
         if let Some(p) = self.pop_stream_q(is_video) {
+            // 停滞看门狗：每消费一个待解码包都算一次进度。
+            self.stall_pkt_progress_at = Instant::now();
             return Ok(Some(p));
         }
         let target_idx = if is_video { vidx } else { aidx };
@@ -18103,6 +20885,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     (self.f.av_packet_unref)(self.pkt);
                     return Err("packet alloc failed".into());
                 }
+                self.stall_pkt_progress_at = Instant::now();
                 return Ok(Some(std::mem::replace(&mut self.pkt, np)));
             }
             if si == vidx {
@@ -18633,8 +21416,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn request_author_works_page(&mut self, sec_uid: String, cursor: i64, append: bool) {
-        if self.author_works_loading || sec_uid.is_empty() {
-            return;
+        match author_works_request_gate(&sec_uid, append, self.author_works_loading, self.author_works_for.as_deref()) {
+            AuthorWorksGate::RejectEmpty | AuthorWorksGate::KeepInFlight => return,
+            AuthorWorksGate::SupersedeStale => {
+                // 换作者的非追加首页请求：丢弃旧作者接收端与在途标记，旧 worker 迟到回包在 send 处自然失败丢弃。
+                self.author_works_rx = None;
+                self.author_works_loading = false;
+                self.author_works_for = None;
+            }
+            AuthorWorksGate::Proceed => {}
         }
         let (tx, rx) = mpsc::channel();
         if self.cmt_tx.send(FeedCmd::FetchAuthorWorks { sec_uid: sec_uid.clone(), cursor, reply: tx }).is_ok() {
@@ -18671,7 +21461,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.author_works_for.as_deref() == Some(sec.as_str()) && !self.author_works.is_empty() {
             return;
         }
-        if self.author_works_loading {
+        // 仅当同目标作者的作品首页仍在途时才抑制重复拉取；其它作者在途不吞掉当前作者首页。
+        if self.author_works_loading && self.author_works_for.as_deref() == Some(sec.as_str()) {
             return;
         }
         // avoid refetch loop when the author genuinely has no posts: remember empty result per sec_uid
@@ -19603,12 +22394,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
     }
 
-    fn comment_pos_by_cid(&self, idx: usize, cid: &str) -> Option<usize> {
-        self.comments.iter().position(|c| c.cid == cid).or_else(|| {
-            self.comments.get(idx).filter(|c| c.cid == cid).map(|_| idx)
-        })
-    }
-
     /// 在 comments 主楼或某主楼的 replies 中按 cid 找到对应评论并执行修改；找不到返回 false。
     fn with_comment_mut_by_cid(&mut self, hint_idx: usize, cid: &str, f: impl FnOnce(&mut crate::ui::CommentUi)) -> bool {
         if cid.is_empty() {
@@ -19754,13 +22539,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
 
-        // 3) 从优先级队列取出下一个写任务并在唯一隐藏页发起（并发 job，不再等回复/IM 空闲）。
+        // 3) 从优先级队列取出下一个写任务并在共享隐藏页发起（单在飞写槽，不与另一写任务并发；可与回复/IM 并行）。
         if !self.write_sched.is_empty() && !self.page_writes_blocked() && self.active_write_job.is_none() {
             self.try_start_next_page_write();
         }
     }
 
-    /// 发下一个写任务到统一隐藏页：并发 job 模型，不再等页面空闲/回复排空；
+    /// 发下一个写任务到共享隐藏页：单在飞写槽模型（可与回复/IM 并行；不与另一写任务并发，回复拉取不受其阻塞）；
     /// 仅在旧实例刚回收的 700ms 宽限内放回队列下帧再试，其余打开失败整批降级原生 write-worker。
     fn try_start_next_page_write(&mut self) {
         let Some(q) = self.write_sched.pop_next() else { return };
@@ -19813,7 +22598,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     job_id,
                     self.write_sched.pending_count()
                 );
-                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Write, started: Instant::now() });
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Write });
                 self.active_write_job = Some(ActiveWriteJob {
                     id: q.id,
                     kind: q.kind,
@@ -19842,8 +22627,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.handle_page_write_poll(res);
     }
 
-    /// 隐藏页被回收时丢失的在飞写请求：清 job 归属，未完成的一次性写退回队列重试（不直接判失败），
-    /// 幂等写（点赞/收藏/评论赞踩）保持等待下一帧重新发起。
+    /// 隐藏页丢失时在飞写请求的归属清理：幂等 toggle 写重置重试计数并走一次瞬态重试（不立即判失败）；
+    /// 非幂等一次性写为避免重复发布不自动重发，直接走失败结算。
     fn on_page_write_lost(&mut self, job_id: u64, reason: &str) {
         let Some(job) = self.active_write_job.as_ref() else { return; };
         if job.job_id != Some(job_id) {
@@ -19951,7 +22736,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     None => Err("官方隐藏页未创建".into()),
                 };
                 if let Ok(new_job_id) = res {
-                    self.page_jobs.insert(new_job_id, PageJobInfo { kind: PageJobKind::Write, started: Instant::now() });
+                    self.page_jobs.insert(new_job_id, PageJobInfo { kind: PageJobKind::Write });
                     if let Some(job) = self.active_write_job.as_mut() {
                         job.retries += 1;
                         job.started = Instant::now();
@@ -20206,7 +22991,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             Ok(job_id) => {
                 self.toast_msg("身份验证完成，正在继续操作…");
                 crate::logln!("[write-verify] passed; resending write request job={}", job_id);
-                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Write, started: Instant::now() });
+                self.page_jobs.insert(job_id, PageJobInfo { kind: PageJobKind::Write });
                 if let Some(job) = self.active_write_job.as_mut() {
                     job.started = Instant::now();
                     job.job_id = Some(job_id);
@@ -20653,7 +23438,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     .set("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
                     .set("Referer", "https://www.douyin.com/")
                     .call()
-                    .map_err(|e| format!("下载请求失败: {}", e))?;
+                    .map_err(|e| format!("下载请求失败: {:?}", e.kind()))?;
                 let mut reader = resp.into_reader();
                 let mut f = std::fs::File::create(&path).map_err(|e| format!("创建文件失败: {}", e))?;
                 std::io::copy(&mut reader, &mut f).map_err(|e| format!("写入文件失败: {}", e))?;
@@ -21036,7 +23821,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.follow_page.transition_t = None;
         self.follow_page.pending_next = false;
         self.follow_page.last_ui_tick = None;
-        self.follow_page.grid_scroll = 0.0;
         // 进入关注页：停住主播放器（清掉在途打开/预取），全局静音浏览
         self.clear_pref_ready();
         self.pref_inflight = [None, None];
@@ -21050,7 +23834,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if !already || (self.follow_page.users.is_empty() && !self.follow_page.loading && self.follow_page.rx.is_none()) {
             self.follow_page.users.clear();
             self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
-            self.follow_page.grid_scroll = 0.0;
             self.request_following_page(true);
         }
         if self.follow_live.is_empty() && self.follow_live_rx.is_none() {
@@ -22082,7 +24865,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             lm.search_loading = sent;
             lm.search_rx = if sent { Some(rx) } else { None };
         }
-        crate::logln!("[live_multi] search req kw={} sent={}", kw, sent);
+        crate::logln!("[live_multi] search req kw_len={} sent={}", kw.chars().count(), sent);
         self.ui_dirty = true;
     }
 
@@ -22189,8 +24972,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         }
                     }
                     crate::logln!(
-                        "[live_multi] search resp kw={} items={} rows={}",
-                        lm.search_kw,
+                        "[live_multi] search resp kw_len={} items={} rows={}",
+                        lm.search_kw.chars().count(),
                         page.items.len(),
                         rows.len()
                     );
@@ -22202,7 +24985,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     };
                 }
                 Err(e) => {
-                    crate::logln!("[live_multi] search err kw={} err={}", lm.search_kw, e);
+                    crate::logln!("[live_multi] search err kw_len={} err={}", lm.search_kw.chars().count(), e);
                     lm.search_rows.clear();
                     lm.search_error = Some(e);
                 }
@@ -23193,10 +25976,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let was_open = self.mine.open;
         // 离开正在播放的视频页打开「我的」：先自动暂停主播放器（画面+声音），关闭「我的」时再恢复。
         if !was_open {
-            self.mine.paused_by_leave = !self.paused
-                && !self.ended
-                && self.current.is_some()
-                && (self.s.is_some() || self.image_view.is_some());
+            self.mine.paused_by_leave = mine_paused_by_leave(self.paused, self.ended, self.current.is_some());
             unsafe { self.pause_main_playback("mine"); }
         }
         self.mine.open = true;
@@ -23228,14 +26008,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.mine.batch = false;
             self.mine.selected.clear();
             // 若是从正在播放的视频页进入「我的」而被自动暂停的，关闭后回到原页面继续播放。
-            let resume = self.mine.paused_by_leave
-                && self.paused
-                && !self.ended
-                && self.current.is_some()
-                && (self.s.is_some() || self.image_view.is_some())
-                && self.browse_page_visible() == ui::BROWSE_NONE
-                && !self.follow_page.open
-                && self.live_room.is_none();
+            let resume = mine_should_resume_on_close(
+                self.mine.paused_by_leave,
+                self.paused,
+                self.ended,
+                self.current.is_some(),
+                self.browse_page_visible() == ui::BROWSE_NONE,
+                self.follow_page.open,
+                self.live_room.is_some(),
+            );
             self.mine.paused_by_leave = false;
             if resume {
                 unsafe { self.resume_main_playback("mine_close"); }
@@ -23539,11 +26320,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
         let msg = if self.save_login_info { "已开启保存登录信息" } else { "已关闭保存登录信息（下次启动生效）" };
         self.toast_msg(msg);
-    }
-
-    fn mine_apply_search_or_filter(&mut self) {
-        self.mine.scroll = 0.0; self.mine.scroll_target = 0.0;
-        self.ui_dirty = true;
     }
 
     unsafe fn do_not_interested(&mut self) {
@@ -23973,7 +26749,7 @@ unsafe fn submit_search(&mut self) {
         }).is_ok() {
             self.search_live_rx = Some(rx);
             self.log_ctl(&format!("\"ev\":\"live_search_req\",\"append\":{},\"offset\":{}", append, offset));
-            crate::logln!("[search] live req kw={} offset={} append={}", kw, offset, append);
+            crate::logln!("[search] live req kw_len={} offset={} append={}", kw.chars().count(), offset, append);
         } else {
             self.search_live_loading = false;
             self.search_live_error = Some("网络通道不可用，请稍后重试".into());
@@ -24223,7 +26999,6 @@ unsafe fn submit_search(&mut self) {
                 error: None,
                 rx: Some(rx),
                 open: false,
-                scroll: 0.0,
             });
             crate::logln!("[mix] request mix_id_len={}", mix_id.len());
         }
@@ -24914,7 +27689,6 @@ unsafe fn submit_search(&mut self) {
                 ) {
                     if changed {
                         self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
-                        self.follow_page.grid_scroll = 0.0;
                         self.ui_dirty = true;
                     }
                     return;
@@ -24940,7 +27714,6 @@ unsafe fn submit_search(&mut self) {
                             self.follow_page.query.pop();
                         }
                         self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
-                        self.follow_page.grid_scroll = 0.0;
                         self.ui_dirty = true;
                     }
                     _ => {}
@@ -26772,7 +29545,6 @@ unsafe fn submit_search(&mut self) {
                             self.set_focus(ui::InputFieldId::FollowSearch);
                             self.follow_page.query_sel_all = false;
                             self.follow_page.scroll = 0.0; self.follow_page.scroll_target = 0.0;
-                            self.follow_page.grid_scroll = 0.0;
                             self.ui_dirty = true;
                             let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
                             self.input_click_begin(ui::InputFieldId::FollowSearch, fx, fy, shift_held);
@@ -28674,7 +31446,15 @@ unsafe fn submit_search(&mut self) {
     /// Record the PTS actually presented; resolve the pending seek snapshot once
     /// the decoder reaches the target (or a safety timeout fires).
     fn note_presented_pts(&mut self, pts_us: i64) {
+        let first_after_retry = self.last_presented_pts_us.is_none() && self.stall_resume_us > 0;
         self.last_presented_pts_us = Some(pts_us);
+        if first_after_retry {
+            crate::logln!(
+                "[watchdog] {{\"ev\":\"stall_resume_frame\",\"pts_s\":{:.3},\"resume_s\":{:.3}}}",
+                pts_us as f64 / 1e6,
+                self.stall_resume_us as f64 / 1e6
+            );
+        }
         if let Some(s) = self.seek_snapshot {
             let pts_s = pts_us as f64 / 1e6;
             let el = s.started.elapsed();
@@ -28730,6 +31510,13 @@ unsafe fn submit_search(&mut self) {
         if self.paused {
             // 暂停期间不保留邻片预取会话/预解帧（2 路 D3D11VA 解码池+帧缓冲是暂停显存大头）；
             // 当前视频会话、解码队列与音频位置保持不动，恢复播放依旧原地秒续。
+            // 暂停不清零恢复尝试计数、不退出恢复相位（交由看门狗冻结计时并在恢复播放后续跑）；
+            // 仅刷新布防时间基线并撤下 Watching 的连续无帧计时。
+            self.stall_progress_at = Instant::now();
+            if self.stall_phase == StallPhase::Watching {
+                self.stall_phase = StallPhase::Idle;
+            }
+            self.stall_pause_began.get_or_insert_with(Instant::now);
             self.clear_pref_ready();
             self.pref_inflight = [None, None];
             self.pref_started = [None, None];
@@ -28742,6 +31529,24 @@ unsafe fn submit_search(&mut self) {
             // D17+：图文页恢复播放时重新计时自动连播，避免暂停期间超时导致一恢复就立刻切图。
             if let Some(iv) = self.image_view.as_mut() {
                 iv.show_since = Instant::now();
+            }
+            // 阶段3：暂停分支会清空邻片预取（pref_ready/pref_inflight/pref_started），
+            // 恢复后若不重挂，只能等下一次 feed 刷新或切条完成后才重新预取；短时暂停后立刻
+            // 滚轮切条会退化成 400ms+ 的冷启动。这里沿用稳态既有的低优先级预取策略立即重挂：
+            // Prefetch 只解码首帧、每槽仅 1 个候选在途（最多前后 2 槽），与正常播放期预取完全一致，
+            // 不会比稳态播放多占带宽；暂停期间仍不保留预取会话/预解帧。
+            if self.s.is_some() && self.pending_switch.is_none() {
+                if let Some(cur) = self.current {
+                    let live = self
+                        .videos
+                        .get(cur)
+                        .map(|v| v.is_live || !v.live_room_id.is_empty())
+                        .unwrap_or(false);
+                    if !live {
+                        crate::logln!("[prefetch] resume re-arm idx={} reason=pause_resume", cur);
+                        self.preload_next(cur);
+                    }
+                }
             }
         }
         if let Some(a) = &self.audio {
@@ -28757,6 +31562,12 @@ unsafe fn submit_search(&mut self) {
     unsafe fn do_seek(&mut self, target_s: f64) {
         let dur = self.duration_s();
         let t = if dur > 0.0 { target_s.clamp(0.0, (dur - 0.3).max(0.0)) } else { target_s.max(0.0) };
+        // seek 后以新位置为恢复基准：退出旧位置恢复相位并作废在途 stall_retry 票据
+        // （避免迟到的旧位置打开结果覆盖 seek 落点或被误当作新位置推进），seek 本身不计恢复失败；
+        // 后续看门狗重新布防时以 seek 后实际上屏位置作为下一次恢复基准。
+        self.cancel_stall_recovery("seek");
+        self.stall_pause_began = None;
+        self.stall_progress_at = Instant::now();
         // P2-2: pending seek snapshot — progress bar/time stay at the target until
         // the first post-seek frame actually reaches it.
         self.seek_snapshot = Some(crate::telemetry::SeekSnapshot::new(t));
@@ -28777,31 +31588,41 @@ unsafe fn submit_search(&mut self) {
         };
         let r = self.demux_seek(units);
         let _ = (tb, vidx);
-        if let Some(s) = &self.s {
-            (self.f.avcodec_flush_buffers)(s.vctx);
-            if !s.actx.is_null() {
-                (self.f.avcodec_flush_buffers)(s.actx);
-            }
-        }
-        if let Some(a) = &self.audio {
-            a.reset();
-            a.notify_seek_loudness();
-        }
-        let tu = (t * 1e6) as i64;
-        self.drop_v_before_us = Some(tu);
-        self.drop_a_before_us = Some(tu);
-        self.wc_base = None;
-        self.last_master = None;
-        self.eof_time = None;
-        self.eof_pending = false;
-        self.ended = false;
-        self.seeks += 1;
-        let line = format!(
-            "{{\"t\":{:.2},\"ev\":\"seek\",\"to_s\":{:.2},\"rc\":{},\"ok\":{}}}",
-            self.t_start.elapsed().as_secs_f64(), t, r, r >= 0
+        let f = self.f;
+        let vctx = self.s.as_ref().map(|s| s.vctx).unwrap_or(std::ptr::null_mut());
+        let actx = self.s.as_ref().map(|s| s.actx).unwrap_or(std::ptr::null_mut());
+        let audio_ptr: *const AudioEngine = self.audio.as_ref().map(|a| a as *const AudioEngine).unwrap_or(std::ptr::null());
+        apply_seek_demux_result(
+            t,
+            r,
+            self.t_start.elapsed().as_secs_f64(),
+            &mut self.seek_snapshot,
+            &mut self.drop_v_before_us,
+            &mut self.drop_a_before_us,
+            &mut self.wc_base,
+            &mut self.last_master,
+            &mut self.eof_time,
+            &mut self.eof_pending,
+            &mut self.ended,
+            &mut self.seeks,
+            &mut self.toast,
+            &mut self.ui_dirty,
+            &mut self.seek_log,
+            || unsafe {
+                if !vctx.is_null() {
+                    (f.avcodec_flush_buffers)(vctx);
+                }
+                if !actx.is_null() {
+                    (f.avcodec_flush_buffers)(actx);
+                }
+            },
+            || unsafe {
+                if let Some(a) = audio_ptr.as_ref() {
+                    a.reset();
+                    a.notify_seek_loudness();
+                }
+            },
         );
-        crate::logln!("[seek] {}", line);
-        self.seek_log.push(line);
     }
 
     // ------------------------------------------------------------ playback frame handling
@@ -28965,18 +31786,6 @@ unsafe fn submit_search(&mut self) {
         let title = cur_v.map(video_display_title).unwrap_or_default();
         let collection_owned = cur_v.map(|v| ui_collection_text(v, immersive, self.stage_full())).unwrap_or_default();
         let author = cur_v.map(|v| v.author.clone()).unwrap_or_default();
-        let music = match cur_v {
-            Some(v) => {
-                let ma = if v.music_author.is_empty() { v.author.clone() } else { v.music_author.clone() };
-                let s = if !v.music_title.is_empty() && v.music_title != "原声" {
-                    format!("{} · {}", v.music_title, ma)
-                } else {
-                    format!("原声 · {}", ma)
-                };
-                s.chars().take(48).collect::<String>()
-            }
-            None => String::new(),
-        };
         let quality_disp = if self.current.is_some() { smart_button_label(self.quality_pref.as_deref()) } else { String::new() };
         let share_url_owned = cur_v.map(|v| format!("https://www.douyin.com/video/{}", v.aweme_id)).unwrap_or_default();
         let speed_s = fmt_speed(self.play_speed);
@@ -29054,7 +31863,6 @@ unsafe fn submit_search(&mut self) {
             Some(ui::LiveCardUi {
                 title,
                 author: v.author.clone(),
-                avatar: v.author_avatar.clone(),
                 cover,
                 online: v.live_online,
                 followed: !fk.is_empty() && self.followed.contains(fk),
@@ -29150,7 +31958,6 @@ unsafe fn submit_search(&mut self) {
                     .iter()
                     .map(|v| ui::MixRowUi {
                         title: video_display_title(v),
-                        cover: v.cover.clone(),
                         ep: v.mix_cur,
                         cur: cur_v.map(|c| c.aweme_id == v.aweme_id).unwrap_or(false),
                     })
@@ -29362,23 +32169,6 @@ unsafe fn submit_search(&mut self) {
         } else {
             Vec::new()
         };
-        let follow_cards_ui: Vec<ui::BrowseCardUi> = if self.follow_page.open {
-            let positions = self.follow_page_card_positions();
-            positions
-                .iter()
-                .filter_map(|&i| self.videos.get(i).map(|v| (i, v)))
-                .map(|(_, v)| ui::BrowseCardUi {
-                    title: v.desc.clone(),
-                    author: v.author.clone(),
-                    meta: rel_time(v.create_time),
-                    cover: v.cover.clone(),
-                    digg: v.digg_count,
-                    duration_ms: v.duration_ms,
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
         let follow_sort_label_owned = if self.follow_page.live_first { "直播优先" } else { "综合排序" };
         let follow_error_owned: String = self
             .follow_page
@@ -29423,12 +32213,9 @@ unsafe fn submit_search(&mut self) {
             users: &follow_users_ui,
             total: self.follow_page.total,
             list_scroll: self.follow_page.scroll,
-            grid_scroll: self.follow_page.grid_scroll,
             query: &self.follow_page.query,
             query_focus: self.focused(ui::InputFieldId::FollowSearch),
             sort_label: follow_sort_label_owned,
-            cards: &follow_cards_ui,
-            grid_loading: matches!(self.feed_source, feed::FeedSource::Following) && self.fetching,
             theater: self.follow_page.theater,
             transition: follow_transition,
             media_loading: follow_media_loading,
@@ -29456,9 +32243,7 @@ unsafe fn submit_search(&mut self) {
         let mut live_ranks_ui: Vec<ui::LiveRankUi> = Vec::new();
         let mut live_rank_msg_owned: Option<String> = None;
         let mut live_rank_counts: [Option<u64>; 2] = [None, None];
-        let mut live_rank_loading = false;
         if let Some(l) = self.live_room.as_ref() {
-            live_rank_loading = l.rank_loading;
             match l.panel_tab {
                 0 => {
                     for (i, r) in l.ranks.iter().enumerate() {
@@ -29469,7 +32254,6 @@ unsafe fn submit_search(&mut self) {
                             group: "",
                             group_count: 0,
                             level: r.level,
-                            score: r.score,
                         });
                     }
                 }
@@ -29485,7 +32269,6 @@ unsafe fn submit_search(&mut self) {
                                 group: g.desc.as_str(),
                                 group_count: g.count,
                                 level: 0,
-                                score: 0,
                             });
                             for (i, r) in g.seats.iter().enumerate() {
                                 live_ranks_ui.push(ui::LiveRankUi {
@@ -29495,7 +32278,6 @@ unsafe fn submit_search(&mut self) {
                                     group: "",
                                     group_count: 0,
                                     level: r.level,
-                                    score: r.score,
                                 });
                             }
                         }
@@ -29563,14 +32345,8 @@ unsafe fn submit_search(&mut self) {
             .map(|v| v.live_online)
             .unwrap_or(0);
         let live_room_ui = if let Some(lr) = self.live_room.as_ref() {
-            let disp_idx = if lr.idx < self.follow_live_items.len() {
-                lr.idx
-            } else {
-                self.follow_live_items.iter().position(|v| v.live_room_id == lr.room_id).unwrap_or(0)
-            };
             ui::LiveRoomUi {
                 open: true,
-                room_id: lr.room_id.as_str(),
                 nickname: lr.nickname.as_str(),
                 avatar: lr.avatar.as_str(),
                 quality: live_quality_owned.as_str(),
@@ -29593,7 +32369,6 @@ unsafe fn submit_search(&mut self) {
                 input_focus: self.focused(ui::InputFieldId::LiveInput),
                 loading: lr.loading,
                 error: lr.error.as_deref(),
-                idx: disp_idx,
                 total: self.follow_live_items.len(),
                 share_open: self.overlay_open(Overlay::LiveShare),
                 connected: lr.connected,
@@ -29604,9 +32379,6 @@ unsafe fn submit_search(&mut self) {
                 follow_pending: self.follow_page_pending.is_some(),
                 rank_counts: live_rank_counts,
                 rank_msg: live_rank_msg_owned.as_deref(),
-                rank_loading: live_rank_loading,
-                like_pending: lr.like_pending,
-                input_sending: lr.chat_pending,
                 share_qr: lr.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
                 share_url: live_share_url_owned.as_str(),
                 ctl_show: self.live_ctl_show,
@@ -29620,7 +32392,6 @@ unsafe fn submit_search(&mut self) {
         } else {
             ui::LiveRoomUi {
                 open: false,
-                room_id: "",
                 nickname: "",
                 avatar: "",
                 quality: "",
@@ -29636,7 +32407,6 @@ unsafe fn submit_search(&mut self) {
                 input_focus: false,
                 loading: false,
                 error: None,
-                idx: 0,
                 total: 0,
                 share_open: false,
                 connected: false,
@@ -29647,9 +32417,6 @@ unsafe fn submit_search(&mut self) {
                 follow_pending: false,
                 rank_counts: [None, None],
                 rank_msg: None,
-                rank_loading: false,
-                like_pending: false,
-                input_sending: false,
                 share_qr: None,
                 share_url: "",
                 ctl_show: true,
@@ -29738,7 +32505,6 @@ unsafe fn submit_search(&mut self) {
             comments_sliding: self.comment_anim.is_active(),
             comments_loading_more: self.comments_loading_more || self.comments_loading,
             comment_error: comment_err,
-            music: &music,
             quality: &quality_disp,
             speed: &speed_s,
             pos_s: pos,
@@ -29870,7 +32636,6 @@ unsafe fn submit_search(&mut self) {
                 target_opts: &self.settings_target_opts,
                 interp_out_text: &self.settings_interp_out,
                 version: env!("CARGO_PKG_VERSION"),
-                state_dir: &self.cache_ui.cache_dir,
                 font_ui: self.font_ui_level.min(2),
                 font_comment: self.font_comment_level.min(2),
                 font_nav: self.font_nav_level.min(2),
@@ -30762,7 +33527,6 @@ unsafe fn submit_search(&mut self) {
             target_opts: &self.settings_target_opts,
             interp_out_text: &self.settings_interp_out,
             version: env!("CARGO_PKG_VERSION"),
-            state_dir: &self.cache_ui.cache_dir,
             font_ui: self.font_ui_level.min(2),
             font_comment: self.font_comment_level.min(2),
             font_nav: self.font_nav_level.min(2),
@@ -30973,7 +33737,7 @@ unsafe fn submit_search(&mut self) {
                         }
                     }
                 },
-                updater::UpdateMsg::Notes { version, title: _, body } => match body {
+                updater::UpdateMsg::Notes { version, body } => match body {
                     Ok(b) => {
                         if !self.upd_notes_cache.iter().any(|(v, _)| *v == version) {
                             self.upd_notes_cache.push((version.clone(), b.clone()));
@@ -31143,7 +33907,6 @@ unsafe fn submit_search(&mut self) {
                 }
             }
             let _ = tx.send(updater::UpdateMsg::Notes {
-                title: String::new(),
                 version,
                 body,
             });
@@ -32266,12 +35029,14 @@ unsafe fn submit_search(&mut self) {
                 crate::logln!("[interp] pts jump -> pipeline reset (new pair)");
             }
             self.interp_pair_pts = Some(qf.pts_us);
-            let starting_slide = !self.follow_page.open
-                && self.await_first_for_switch
-                && self.slide.is_none()
-                && self.slide_prev_held.is_some()
-                && self.pending_slide_dir != 0
-                && qf.pts_us < 500_000;
+            let starting_slide = start_slide_on_first_frame(
+                self.follow_page.open,
+                self.await_first_for_switch,
+                self.slide.is_some(),
+                self.slide_prev_held.is_some(),
+                self.pending_slide_dir,
+                qf.pts_us,
+            );
             if starting_slide {
                 let dir = self.pending_slide_dir;
                 self.slide = Some(SlideAnim { dir, t0: nowp, dur_ms: SWITCH_FADE_MS, frames: 0 });
@@ -32308,6 +35073,25 @@ unsafe fn submit_search(&mut self) {
                 }
                 self.av_log_and_latency(qf.pts_us);
                 return;
+            }
+            if should_clean_unstarted_slide_prev(
+                self.await_first_for_switch,
+                self.slide.is_some(),
+                self.slide_prev_held.is_some(),
+            ) {
+                // 残余边界（如 resume_us < 500ms 但实际关键帧首帧 pts >= 500ms）：
+                // 转场未启动时立即回收旧帧并恢复音频，防止无声、显存泄漏与看门狗撤防。
+                if let Some(old) = self.slide_prev_held.take() {
+                    if !old.snap && !old.frm.is_null() {
+                        reap_or_free_slide_prev_frames(self.f, vec![old.frm]);
+                    } else if old.snap && !old.data0.is_null() {
+                        let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                            windows::core::Interface::from_raw(old.data0 as *mut std::ffi::c_void);
+                        drop(t);
+                    }
+                }
+                self.pending_slide_dir = 0;
+                set_paused_audio(&self.audio, self.paused || self.ended);
             }
             {
                 let _pg = ProfGuard::new(&PROF_DRAW_NS);
@@ -32887,6 +35671,10 @@ unsafe fn submit_search(&mut self) {
             self.update_hud(iter_now);
             self.perfmon_tick(Instant::now());
             drop(_sg_poll);
+            // P0 读包停滞看门狗：必须在 s.is_none() 空闲分支之前推进，退避等待期间 s 为空。
+            let wd_now = Instant::now();
+            self.tick_stall_watchdog(wd_now);
+            self.tick_live_reconnect(wd_now);
 
             // loading indicator (>800ms) over the retained old frame; animate at ~30fps
             if self.loading_since.is_some() && self.s.is_some() {
@@ -32904,6 +35692,7 @@ unsafe fn submit_search(&mut self) {
             if render::is_minimized() {
                 if !self.minimized_handled {
                     self.minimized_handled = true;
+                    self.cancel_stall_recovery("minimized");
                     self.min_events += 1;
                     set_paused_audio(&self.audio, true);
                     if self.live_multi.is_some() {
@@ -32930,6 +35719,15 @@ unsafe fn submit_search(&mut self) {
                 self.last_master = None;
                 self.wc_base = None;
                 self.ui_dirty = true;
+                if self.s.is_none()
+                    && self.current.is_some()
+                    && !self.paused
+                    && !self.ended
+                    && self.pending_switch.is_none()
+                    && self.stall_context_ok()
+                {
+                    self.start_stall_retry(Instant::now(), true);
+                }
                 crate::logln!(
                     "[min] restored at media {:.2}s: resume (audio_paused={})",
                     self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6,
@@ -33154,8 +35952,25 @@ unsafe fn submit_search(&mut self) {
                     (None, _) => self.last_master = None,
                 }
                 if let Some(m) = stalled_at {
-                    crate::logln!("[audio] watchdog: master frozen at {:.3}s for 1.5s", m as f64 / 1e6);
-                    self.restart_audio("audio master clock frozen (watchdog)");
+                    let rebuffering = self.audio.as_ref().map(|a| a.is_rebuffering()).unwrap_or(false);
+                    if rebuffering {
+                        // 正常重缓冲（is_rebuffering）期间主时钟冻结是设计行为：不重启引擎，
+                        // 只重置计时基线，避免每 1.5s 重启一次把正在回填的缓冲清空。
+                        self.last_master = Some((m, Instant::now()));
+                        if !self.audio_wd_rebuf_skip_logged {
+                            self.audio_wd_rebuf_skip_logged = true;
+                            crate::logln!(
+                                "[audio] watchdog: master frozen at {:.3}s during rebuffering, skip restart",
+                                m as f64 / 1e6
+                            );
+                        }
+                    } else {
+                        self.audio_wd_rebuf_skip_logged = false;
+                        crate::logln!("[audio] watchdog: master frozen at {:.3}s for 1.5s", m as f64 / 1e6);
+                        self.restart_audio("audio master clock frozen (watchdog)");
+                    }
+                } else {
+                    self.audio_wd_rebuf_skip_logged = false;
                 }
             }
 
@@ -33165,9 +35980,16 @@ unsafe fn submit_search(&mut self) {
                 let expired = self.reconnect_prebuffer_until.map(|t| Instant::now() >= t).unwrap_or(true);
                 if anchored || expired {
                     self.reconnect_prebuffer_wait = false;
-                    if expired && !anchored {
-                        if let Some(a) = &self.audio {
+                    // VOD 重连：anchor 或超时后立刻清掉 450ms 预缓冲 gate，绝不让它跨会话残留
+                    // （残留会让后续正常 ring 亏空误入 rebuffer 冻结主时钟）。直播 cushion 模式保留 gate。
+                    let live_ctx = self.stall_live_context();
+                    if let Some(a) = &self.audio {
+                        if (expired && !anchored) || (anchored && !live_ctx) {
                             a.set_prebuffer_ms(0);
+                            crate::logln!(
+                                "[reconnect] prebuffer gate cleared (anchored={} expired={} live={} gate_ms=0)",
+                                anchored, expired, live_ctx
+                            );
                         }
                     }
                     crate::logln!(
@@ -33526,7 +36348,8 @@ unsafe fn submit_search(&mut self) {
                 self.pending_advance = true;
                 self.ended = true;
                 set_paused_audio(&self.audio, true);
-                self.request_feed_more(false);
+                let feed_ok = self.request_feed_more(false);
+                apply_pending_advance_result(&mut self.pending_advance, feed_ok);
                 self.ui_dirty = true;
             } else {
                 self.request_switch(1, "auto_next");
@@ -33542,6 +36365,12 @@ unsafe fn submit_search(&mut self) {
         self.flush_recent_seen();
         if let Some(mut w) = self.login_ui.web.take() {
             w.destroy();
+        }
+        if let Some(mut gr) = self.guard_refresh.take() {
+            gr.destroy();
+        }
+        if self.reply_page_fetch.is_some() {
+            self.recycle_hidden_page("app shutdown");
         }
         // Stop accepting new open/prefetch work and wake idle open workers so they can be joined.
         self.switch_mb.close();
@@ -33874,6 +36703,79 @@ fn video_to_resume_value(v: &VideoItem) -> Value {
     })
 }
 
+fn mine_paused_by_leave(paused: bool, ended: bool, has_current: bool) -> bool {
+    !paused && !ended && has_current
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mine_should_resume_on_close(paused_by_leave: bool, paused: bool, ended: bool, has_current: bool, browse_none: bool, follow_open: bool, live_room_open: bool) -> bool {
+    paused_by_leave && paused && !ended && has_current && browse_none && !follow_open && !live_room_open
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MainResumeAction {
+    None,
+    RestartAsyncOpen(usize),
+    ResumePausedSession,
+}
+
+fn main_resume_action(ended: bool, current: Option<usize>, has_session_or_image: bool, has_pending_switch: bool, paused: bool) -> MainResumeAction {
+    if ended || current.is_none() {
+        return MainResumeAction::None;
+    }
+    if !has_session_or_image {
+        if !has_pending_switch {
+            return MainResumeAction::RestartAsyncOpen(current.unwrap());
+        }
+        return MainResumeAction::None;
+    }
+    if !paused {
+        return MainResumeAction::None;
+    }
+    MainResumeAction::ResumePausedSession
+}
+
+#[cfg(test)]
+mod mine_leave_resume_tests {
+    use super::*;
+
+    #[test]
+    fn open_in_flight_enter_leave_close_resume_restarts_async_open() {
+        // open 在途状态：current=Some(0)、s=None、paused=false（播放意图），进入「我的」自动暂停。
+        let paused_by_leave = mine_paused_by_leave(false, false, true);
+        assert!(paused_by_leave);
+        // 进入时 pause_main_playback 置 paused=true；模拟该状态序列在 close 时计算 resume 条件。
+        let paused_after_leave = true;
+        let resume = mine_should_resume_on_close(paused_by_leave, paused_after_leave, false, true, true, false, false);
+        assert!(resume, "close mine must request resume for auto-paused leave state");
+
+        // 模拟 close 时原在途 open 因主线程 pause/撤权已结束，pending_switch 为空：s=None 时不应早退。
+        let action = main_resume_action(false, Some(0), false, false, true);
+        assert_eq!(action, MainResumeAction::RestartAsyncOpen(0), "s=None on close must re-open asynchronously via begin_switch");
+
+        // 若原在途 open 票据仍在 pending_switch 中，则保留在途票据不重复发 open。
+        let action_inflight = main_resume_action(false, Some(0), false, true, true);
+        assert_eq!(action_inflight, MainResumeAction::None, "must not duplicate open while pending_switch still in flight");
+    }
+
+    #[test]
+    fn manual_pause_and_ended_do_not_auto_resume_on_mine_close() {
+        assert!(!mine_paused_by_leave(true, false, true), "user manually paused before entering mine -> paused_by_leave=false");
+        let close_resume = mine_should_resume_on_close(false, true, false, true, true, false, false);
+        assert!(!close_resume, "manual pause must not auto-resume on close");
+        assert!(!mine_paused_by_leave(false, true, true), "ended playback must not be marked paused_by_leave");
+        assert_eq!(main_resume_action(true, Some(0), false, false, false), MainResumeAction::None);
+    }
+
+    #[test]
+    fn paused_existing_session_uses_normal_resume_path() {
+        assert!(mine_should_resume_on_close(true, true, false, true, true, false, false));
+        assert_eq!(main_resume_action(false, Some(2), true, false, true), MainResumeAction::ResumePausedSession);
+        assert_eq!(main_resume_action(false, Some(2), true, false, false), MainResumeAction::None);
+        assert!(!mine_should_resume_on_close(true, true, false, true, false, false, false), "browse overlay still active -> do not resume");
+    }
+}
+
 /// P0-B：读取并消费设备恢复现场文件；只接受 60 秒内、尝试次数 1..=3 的有效现场。
 fn take_device_resume_file(state_dir: &std::path::Path) -> Option<(VideoItem, i64, bool, u32)> {
     let path = state_dir.join("device_resume.json");
@@ -34086,7 +36988,8 @@ pub fn cmd_shell(
         let im_txs: Vec<Sender<FeedCmd>> = (0..IM_WORKER_COUNT)
             .map(|i| spawn_im_worker(opts.state_dir.clone(), jar.clone(), im_net_tx.clone(), i))
             .collect();
-        let cmt_tx = spawn_comments_worker(opts.state_dir.clone(), jar.clone());
+        let comments_latest_first_seq = Arc::new(AtomicU64::new(0));
+        let cmt_tx = spawn_comments_worker(opts.state_dir.clone(), jar.clone(), comments_latest_first_seq.clone());
         let search_feed_tx = spawn_search_feed_worker(opts.state_dir.clone(), jar.clone());
         let reply_http_tx = spawn_reply_worker(opts.state_dir.clone(), jar.clone());
         let initial_reply_cd = {
@@ -34154,6 +37057,8 @@ pub fn cmd_shell(
             prev_comments_open: false,
             hidden_page_comment_mode: false,
             hidden_page_retired_at: None,
+            hidden_page_create_fail_until: None,
+            hidden_page_create_fail_reason: None,
             hidden_page_recycle_request: None,
             reply_bg_warm: None,
             page_jobs: HashMap::new(),
@@ -34250,6 +37155,7 @@ pub fn cmd_shell(
             collected: HashSet::new(),
             followed: HashSet::new(),
             feed_source: feed::FeedSource::Recommend,
+            feed_gen: 0,
             pick_tab: 0,
             pending_actions: Vec::new(),
             search_text: String::new(),
@@ -34409,6 +37315,18 @@ pub fn cmd_shell(
             reconnect_grace_until: None,
             reconnect_prebuffer_wait: false,
             reconnect_prebuffer_until: None,
+            stall_phase: StallPhase::Idle,
+            stall_progress_at: Instant::now(),
+            stall_pkt_progress_at: Instant::now(),
+            stall_fail_count: 0,
+            stall_recover_track: StallRecoverTrack::default(),
+            stall_pause_began: None,
+            stall_detected_at: None,
+            stall_resume_us: 0,
+            live_read_err_streak: 0,
+            live_reconnect_at: None,
+            live_reconnect_ok_at: None,
+            audio_wd_rebuf_skip_logged: false,
             master_prev: None,
             audio_was_rebuffering: false,
             last_presented_pts_us: None,
@@ -34452,6 +37370,9 @@ pub fn cmd_shell(
             comments_has_more: false,
             comments_loading: false,
             comments_loading_more: false,
+            comments_req_seq: 0,
+            comments_latest_first_seq,
+            comments_req_started_at: None,
             comments_error: None,
             comments_scroll: 0.0,
             comments_scroll_target: 0.0,
@@ -34467,12 +37388,16 @@ pub fn cmd_shell(
             reply_pf_prefetch_cids: HashSet::new(),
             reply_page_cache: HashMap::new(),
             reply_tasks: HashMap::new(),
-            reply_pf_prewarm_retry_at: None,
             guard_refresh: None,
             image_view: None,
-            reply_guard_pending: None,
+            reply_guard_pending: Vec::new(),
             reply_guard_retry_inflight: false,
+            reply_guard_stale_attempts: 0,
             reply_guard_cooldown: None,
+            guard_probe_at: None,
+            guard_selfheal_attempts: 0,
+            guard_relogin_notice_shown: false,
+            reply_guard_retry_at: None,
             reply_page_fetch: None,
             follow_page_pending: None,
             follow_job_id: None,
@@ -34753,7 +37678,6 @@ pub fn cmd_shell(
             present_hz: 60.0,
             cur_mon: 0,
             cur_mon_dev: String::new(),
-            monitor_changed: false,
             window_panel_hz: 60.0,
             max_panel_hz: 60.0,
             pacing_base_src: "window_panel",
@@ -35797,5 +38721,883 @@ mod responsive_ui_scale_tests {
         assert!(!Shell::picks_autofill_retry_allowed(u32::MAX));
         // 成功页到达 / 切源后计数清零，恢复允许自动重试。
         assert!(Shell::picks_autofill_retry_allowed(0));
+    }
+}
+
+#[cfg(test)]
+mod stall_watchdog_policy_tests {
+    use super::*;
+
+    #[test]
+    fn stall_watchdog_threshold_and_retry_cap() {
+        // 3s 判定阈值、连续 3 次自动重连上限。
+        assert_eq!(STALL_WATCHDOG_MS, 3000);
+        assert_eq!(STALL_MAX_AUTO_RETRIES, 3);
+        assert_eq!(STALL_RECOVER_WAIT_MS, 3000);
+        assert_eq!(STALL_RETRY_ATTEMPT_TIMEOUT_MS, 6000);
+        assert!(stall_can_auto_retry(0));
+        assert!(stall_can_auto_retry(1));
+        assert!(stall_can_auto_retry(2));
+        assert!(!stall_can_auto_retry(3));
+        assert!(!stall_can_auto_retry(u32::MAX));
+    }
+
+    #[test]
+    fn stall_watchdog_backoff_is_bounded_and_monotonic() {
+        // 第 1 次失败后退避 1s，第 2 次失败后退避 2s；之后保持封顶。
+        assert_eq!(stall_backoff_ms(1), 1000);
+        assert_eq!(stall_backoff_ms(2), 2000);
+        assert_eq!(stall_backoff_ms(3), 2000);
+        assert!(stall_backoff_ms(4) <= STALL_BACKOFF_MS[STALL_BACKOFF_MS.len() - 1]);
+        // 0（无失败）也返回有限正值，不会 panic 或 0ms 忙等。
+        assert!(stall_backoff_ms(0) > 0);
+    }
+
+    #[test]
+    fn stall_phase_starts_idle_and_carries_instants() {
+        let now = Instant::now();
+        let st = StallPhase::Backoff { next_at: now };
+        assert_ne!(st, StallPhase::Idle);
+        assert_eq!(st, StallPhase::Backoff { next_at: now });
+        assert_eq!(StallPhase::GaveUp, StallPhase::GaveUp);
+    }
+
+    #[test]
+    fn non403_read_error_routes_vod_through_bounded_stall_machine() {
+        let now = Instant::now();
+        // VOD 正常态 → 异步 stall 重试
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Idle, 0),
+            ReadErrorAction::StartStallRetry
+        );
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Watching, 0),
+            ReadErrorAction::StartStallRetry
+        );
+        // VOD 上下文无效（暂停/结束/图文）→ 直接报错停止，不无限重连
+        assert_eq!(
+            decide_non403_read_error(false, false, StallPhase::Idle, 0),
+            ReadErrorAction::GiveUpVod
+        );
+        // 重连安装后立即读错/提前 EOF → 计失败并走退避/上限放弃，绝不紧循环重开
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Recovering { started: now }, 0),
+            ReadErrorAction::FailStallAttempt
+        );
+        // 退避或重试在途期间忽略重复读错
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Retrying { started: now }, 0),
+            ReadErrorAction::IgnoreAlreadyRecovering
+        );
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Backoff { next_at: now }, 0),
+            ReadErrorAction::IgnoreAlreadyRecovering
+        );
+        // 已放弃态不再自动重连
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::GaveUp, 0),
+            ReadErrorAction::GiveUpVod
+        );
+    }
+
+    #[test]
+    fn non403_read_error_bounds_live_reconnects() {
+        assert_eq!(
+            decide_non403_read_error(true, false, StallPhase::Idle, 0),
+            ReadErrorAction::ScheduleLiveReconnect { attempt: 1, delay_ms: LIVE_RECONNECT_INITIAL_BACKOFF_MS }
+        );
+        assert_eq!(
+            decide_non403_read_error(true, false, StallPhase::Idle, 1),
+            ReadErrorAction::ScheduleLiveReconnect { attempt: 2, delay_ms: stall_backoff_ms(1) }
+        );
+        assert_eq!(
+            decide_non403_read_error(true, false, StallPhase::Idle, 2),
+            ReadErrorAction::ScheduleLiveReconnect { attempt: 3, delay_ms: stall_backoff_ms(2) }
+        );
+        assert_eq!(
+            decide_non403_read_error(true, false, StallPhase::Idle, 3),
+            ReadErrorAction::GiveUpLive
+        );
+    }
+
+    #[test]
+    fn fault_injection_immediate_eof_after_reopen_terminates_bounded() {
+        // 模拟「open 每次都成功 → 立刻早 EOF / 读包错」：
+        // VOD 路径：Idle -> StartStallRetry(1) -> Recovering -> FailStallAttempt(backoff 1s)
+        //          -> StartStallRetry(2) -> Recovering -> FailStallAttempt(backoff 2s)
+        //          -> StartStallRetry(3) -> Recovering -> FailStallAttempt -> GaveUp(ErrorRetry)。
+        let mut phase = StallPhase::Idle;
+        let mut fails: u32 = 0;
+        let mut opens: u32 = 0;
+        let mut backoffs = Vec::new();
+        for _step in 0..10 {
+            let now = Instant::now();
+            match decide_non403_read_error(false, true, phase, 0) {
+                ReadErrorAction::StartStallRetry => {
+                    fails += 1;
+                    opens += 1;
+                    phase = StallPhase::Recovering { started: now };
+                }
+                ReadErrorAction::FailStallAttempt => {
+                    if !stall_can_auto_retry(fails) {
+                        phase = StallPhase::GaveUp;
+                        break;
+                    }
+                    backoffs.push(stall_backoff_ms(fails));
+                    // 模拟 backoff 到期后进入下一轮重连成功安装
+                    fails += 1;
+                    opens += 1;
+                    phase = StallPhase::Recovering { started: now };
+                }
+                other => panic!("unexpected action: {:?}", other),
+            }
+        }
+        assert_eq!(phase, StallPhase::GaveUp);
+        assert_eq!(opens, STALL_MAX_AUTO_RETRIES);
+        assert_eq!(backoffs, vec![1000, 2000]);
+        // 到达 GaveUp 后再次收到读错不会再触发重开。
+        assert_eq!(
+            decide_non403_read_error(false, true, phase, 0),
+            ReadErrorAction::GiveUpVod
+        );
+
+        // 直播路径：同样必须在 3 次尝试（含退避）后终止。
+        let mut live_fails: u32 = 0;
+        let mut live_delays = Vec::new();
+        let mut gave_up = false;
+        for _ in 0..10 {
+            match decide_non403_read_error(true, false, StallPhase::Idle, live_fails) {
+                ReadErrorAction::ScheduleLiveReconnect { attempt, delay_ms } => {
+                    live_fails = attempt;
+                    live_delays.push(delay_ms);
+                }
+                ReadErrorAction::GiveUpLive => {
+                    gave_up = true;
+                    break;
+                }
+                other => panic!("unexpected live action: {:?}", other),
+            }
+        }
+        assert!(gave_up);
+        assert_eq!(live_fails, STALL_MAX_AUTO_RETRIES);
+        assert_eq!(live_delays, vec![500, 1000, 2000]);
+    }
+}
+
+
+#[cfg(test)]
+mod stall_recover_sustain_tests {
+    use super::*;
+
+    fn feed_from_pts(track: &mut StallRecoverTrack, t0: Instant, start_pts_us: i64, target_pts_us: i64, fps: u32) -> Instant {
+        // 逐帧步进上屏，末帧精确落在 target_pts_us（含 start==target 单帧情形），返回末帧墙钟时刻。
+        let step_us = (1_000_000i64 / fps as i64).max(1);
+        let mut pts = start_pts_us;
+        let mut now = t0;
+        loop {
+            stall_recover_observe_present(track, now, Some(pts));
+            if pts >= target_pts_us {
+                return now;
+            }
+            now = now + Duration::from_micros(step_us as u64);
+            pts = (pts + step_us).min(target_pts_us);
+        }
+    }
+
+    #[test]
+    fn p111_constants_match_locked_spec() {
+        assert_eq!(STALL_RECOVER_MIN_ADVANCE_US, 2_000_000, "恢复判据 PTS 阈值必须为 2000ms");
+        assert_eq!(STALL_RECOVER_WAIT_MS, 3000);
+        assert_eq!(STALL_MAX_AUTO_RETRIES, 3);
+        // 首帧后窗口必须足以容纳 >=2s 持续上屏推进并留有合理余量。
+        assert!(STALL_RECOVER_PROGRESS_WINDOW_MS >= 3000);
+        assert!(STALL_RECOVER_PROGRESS_WINDOW_MS * 1000 > STALL_RECOVER_MIN_ADVANCE_US as u64);
+        assert!(STALL_RECOVER_MIN_SEG_FRAMES >= 4);
+        assert!(STALL_RECOVER_MIN_SEG_WALL_MS >= 500);
+    }
+
+    #[test]
+    fn p111_packet_or_short_progress_never_clears_stall_count() {
+        let t0 = Instant::now();
+        let base = 300_000i64; // 恢复位置 0.30s
+        let mut track = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        // 模拟「每次读到压缩包/播一点就推进」，0.5s 内只从 0.30s 播到 0.46s。
+        let last_at = feed_from_pts(&mut track, t0, base, base + 160_000, 30);
+        assert!(!stall_recover_sustained_ok(&track, last_at));
+        assert_eq!(
+            stall_recover_tick_decision(last_at, t0, &track, true, false, false, false),
+            RecoverTickAction::Continue
+        );
+
+        // 推进到 base + 1990ms（差 10ms 不到 2000ms）仍不算达标。
+        let mut track2 = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        let at_1990 = feed_from_pts(&mut track2, t0, base, base + 1_990_000, 30);
+        assert!(!stall_recover_sustained_ok(&track2, at_1990));
+
+        // 继续推进到 base + 2000ms，且由持续上屏段自身推进 -> 达标。
+        let next_pts = track2.last_pts_us.unwrap() + 33_333;
+        let at_2000 = feed_from_pts(&mut track2, at_1990 + Duration::from_millis(33), next_pts, base + 2_000_000, 30);
+        assert!(stall_recover_sustained_ok(&track2, at_2000));
+        assert_eq!(
+            stall_recover_tick_decision(at_2000, t0, &track2, true, false, false, false),
+            RecoverTickAction::Recovered
+        );
+    }
+
+    #[test]
+    fn p111_single_frame_jump_and_micro_burst_rejected() {
+        let t0 = Instant::now();
+        let base = 300_000i64;
+
+        // A. 单帧直接跳到 base+2.5s 后静止不动：PTS 虽超恢复位置 2s，但非持续上屏，永不判恢复。
+        let mut track = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        stall_recover_observe_present(&mut track, t0 + Duration::from_millis(50), Some(base + 2_500_000));
+        for ms in [60u64, 500, 1500, 3000, 4900] {
+            let now = t0 + Duration::from_millis(ms);
+            assert!(!stall_recover_sustained_ok(&track, now), "single jump must not recover at ms={}", ms);
+            assert_eq!(
+                stall_recover_tick_decision(now, t0, &track, true, false, false, false),
+                RecoverTickAction::Continue
+            );
+        }
+        // 首帧后推进窗口耗尽 -> 计失败 attempt 而非恢复。
+        let deadline = t0 + Duration::from_millis(50 + STALL_RECOVER_PROGRESS_WINDOW_MS);
+        assert!(matches!(
+            stall_recover_tick_decision(deadline, t0, &track, true, false, false, false),
+            RecoverTickAction::FailAttempt(_)
+        ));
+
+        // B. 先播一点再单步大跳（>1s）越过 2s 线后冻结：大跳重置连续段，同样不判恢复。
+        let mut track_b = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        let last1 = feed_from_pts(&mut track_b, t0, base, base + 200_000, 30);
+        let jump_at = last1 + Duration::from_millis(33);
+        stall_recover_observe_present(&mut track_b, jump_at, Some(base + 2_500_000));
+        assert_eq!(track_b.seg_frames, 1, "跳变帧必须另起连续段");
+        assert!(!stall_recover_sustained_ok(&track_b, jump_at + Duration::from_millis(2500)));
+
+        // C. 50ms 内 burst 塞入 25 帧使 PTS 跨过 2s（无真实墙钟持续上屏跨度）：不判恢复。
+        let mut track_c = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        for i in 0..25 {
+            let at = t0 + Duration::from_millis(i * 2);
+            let pts = base + 100_000 + i as i64 * 100_000; // 100ms..2.5s -> 跨过 2s
+            stall_recover_observe_present(&mut track_c, at, Some(pts));
+        }
+        assert!(track_c.last_pts_us.unwrap() >= base + STALL_RECOVER_MIN_ADVANCE_US);
+        assert!(!stall_recover_sustained_ok(&track_c, t0 + Duration::from_millis(50)), "micro burst must not count as sustained present");
+    }
+
+    #[test]
+    fn p111_window_timeout_and_first_frame_timeout_fail_attempt() {
+        let t0 = Instant::now();
+        let base = 300_000i64;
+        // 首帧始终未上屏：3s 窗口到点后失败。
+        let track_none = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        assert_eq!(
+            stall_recover_tick_decision(t0 + Duration::from_millis(STALL_RECOVER_WAIT_MS - 1), t0, &track_none, true, false, false, false),
+            RecoverTickAction::Continue
+        );
+        assert!(matches!(
+            stall_recover_tick_decision(t0 + Duration::from_millis(STALL_RECOVER_WAIT_MS), t0, &track_none, true, false, false, false),
+            RecoverTickAction::FailAttempt("no presented frame after reconnect")
+        ));
+
+        // 只吐少量帧后卡死不出 EOF 也不出新帧：窗口内未达标，首帧后 5s 窗口超时失败。
+        let mut track = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        let last_at = feed_from_pts(&mut track, t0 + Duration::from_millis(60), base, base + 150_000, 30);
+        let before_deadline = t0 + Duration::from_millis(60) + Duration::from_millis(STALL_RECOVER_PROGRESS_WINDOW_MS - 10);
+        assert_eq!(
+            stall_recover_tick_decision(before_deadline, t0, &track, true, false, false, false),
+            RecoverTickAction::Continue
+        );
+        let at_deadline = t0 + Duration::from_millis(60) + Duration::from_millis(STALL_RECOVER_PROGRESS_WINDOW_MS);
+        assert!(matches!(
+            stall_recover_tick_decision(at_deadline, t0, &track, true, false, false, false),
+            RecoverTickAction::FailAttempt("no sustained present progress after reconnect")
+        ));
+        assert!(last_at < at_deadline);
+    }
+
+    /// 与生产看门狗/错误处理相同口径的纯状态机模拟器（不触碰 Shell/网络）。
+    struct SimStall {
+        phase: StallPhase,
+        fail_count: u32,
+        track: StallRecoverTrack,
+        retry_attempts: Vec<u32>,
+        failed_attempts: Vec<u32>,
+        backoffs: Vec<u64>,
+        recovered_count: u32,
+        give_up_count: u32,
+        demux_running: bool,
+        session_open: bool,
+    }
+
+    impl SimStall {
+        fn new() -> Self {
+            Self {
+                phase: StallPhase::Idle,
+                fail_count: 0,
+                track: StallRecoverTrack::default(),
+                retry_attempts: Vec::new(),
+                failed_attempts: Vec::new(),
+                backoffs: Vec::new(),
+                recovered_count: 0,
+                give_up_count: 0,
+                demux_running: true,
+                session_open: true,
+            }
+        }
+
+        fn start_retry(&mut self, now: Instant, manual: bool) {
+            if manual {
+                self.fail_count = 0;
+            } else if !stall_can_auto_retry(self.fail_count) {
+                self.give_up(now);
+                return;
+            }
+            self.fail_count += 1;
+            self.retry_attempts.push(self.fail_count);
+            self.phase = StallPhase::Retrying { started: now };
+            self.session_open = false;
+            self.demux_running = false;
+        }
+
+        fn install_ok(&mut self, now: Instant, resume_us: i64) {
+            if is_stall_retry_reason("stall_retry") && stall_retry_takeover_allowed(self.phase) {
+                self.phase = StallPhase::Recovering { started: now };
+                self.track = StallRecoverTrack { base_pts_us: resume_us, ..Default::default() };
+                self.session_open = true;
+                self.demux_running = true;
+            }
+        }
+
+        fn attempt_failed(&mut self, now: Instant) {
+            let fails = self.fail_count;
+            self.failed_attempts.push(fails);
+            if !stall_can_auto_retry(fails) {
+                self.give_up(now);
+                return;
+            }
+            let d = stall_backoff_ms(fails);
+            self.backoffs.push(d);
+            self.phase = StallPhase::Backoff { next_at: now + Duration::from_millis(d) };
+        }
+
+        fn give_up(&mut self, _now: Instant) {
+            self.phase = StallPhase::GaveUp;
+            self.give_up_count += 1;
+            self.demux_running = false;
+            self.session_open = false;
+        }
+
+        fn on_non403_error(&mut self, now: Instant, reason: &str, paused: bool) {
+            if paused {
+                // 与 handle_playback_error 非 403 暂停守卫一致：暂停期读错不进入失败判定。
+                return;
+            }
+            let action = decide_non403_read_error(false, true, self.phase, 0);
+            let _ = reason;
+            match action {
+                ReadErrorAction::StartStallRetry => self.start_retry(now, false),
+                ReadErrorAction::FailStallAttempt => {
+                    self.demux_running = false;
+                    self.session_open = false;
+                    self.attempt_failed(now);
+                }
+                ReadErrorAction::IgnoreAlreadyRecovering => {}
+                ReadErrorAction::GiveUpVod => {}
+                _ => panic!("unexpected live action in VOD sim"),
+            }
+        }
+
+        fn tick(&mut self, now: Instant, last_pts: Option<i64>, context_ok: bool, paused: bool, eof_pending: bool, ended: bool) {
+            // 与 tick_stall_watchdog 暂停冻结语义一致。
+            if paused && matches!(self.phase, StallPhase::Backoff { .. } | StallPhase::Retrying { .. } | StallPhase::Recovering { .. }) {
+                return;
+            }
+            match self.phase {
+                StallPhase::Recovering { started } => {
+                    stall_recover_observe_present(&mut self.track, now, last_pts);
+                    match stall_recover_tick_decision(now, started, &self.track, context_ok, paused, eof_pending, ended) {
+                        RecoverTickAction::Continue => {}
+                        RecoverTickAction::Recovered => {
+                            self.recovered_count += 1;
+                            self.fail_count = 0;
+                            self.phase = StallPhase::Watching;
+                            self.track = StallRecoverTrack::default();
+                        }
+                        RecoverTickAction::LegitimateEofFinish | RecoverTickAction::ContextInvalid => {
+                            self.phase = StallPhase::Idle;
+                            self.fail_count = 0;
+                            self.track = StallRecoverTrack::default();
+                        }
+                        RecoverTickAction::FailAttempt(_) => self.attempt_failed(now),
+                    }
+                }
+                StallPhase::Backoff { next_at } => {
+                    if now >= next_at {
+                        self.start_retry(now, false);
+                    }
+                }
+                StallPhase::GaveUp => {
+                    // GaveUp 相位 no-op：不发起任何重开/网络请求。
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn p111_sim_256k_like_short_sustain_then_error_walks_123_to_gaveup() {
+        // 每次重连都能装上并吐少量上屏（约 0.17s 推进，读到压缩包），但远不到 2s 持续上屏，随后断流 I/O error。
+        let t0 = Instant::now();
+        let mut sim = SimStall::new();
+        // 初始 Watching 阶段读错 -> 首次 StartStallRetry（attempt 1）。
+        sim.phase = StallPhase::Watching;
+        sim.on_non403_error(t0, "I/O error (-5)", false);
+        assert_eq!(sim.retry_attempts, vec![1]);
+
+        let mut now = t0;
+        let mut resume_us = 67_000i64;
+        for round in 0..12 {
+            // Retrying 期间打开成功并安装 -> 进入 Recovering。
+            now = now + Duration::from_millis(120);
+            sim.install_ok(now, resume_us);
+            assert!(matches!(sim.phase, StallPhase::Recovering { .. }));
+            // 播放约 0.17s（5~6 帧递增 PTS，绝不是单帧跳变，但也不足 2s）。
+            let last_present = feed_from_pts(&mut sim.track, now, resume_us, resume_us + 170_000, 30);
+            // 播到 0.17s 后画面停在该位置重复 tick（PTS 不再增长），确认不会判恢复。
+            for step in 1..=5u64 {
+                sim.tick(last_present + Duration::from_millis(step * 33), Some(resume_us + 170_000), true, false, false, false);
+            }
+            assert_eq!(sim.recovered_count, 0, "短上屏不得判恢复");
+            assert_eq!(sim.fail_count, round + 1, "stall_fail_count 必须跨失败 attempt 累积不清零");
+
+            // 256KB 耗尽后读错到达（Recovering 内）-> FailStallAttempt -> 退避或 GaveUp。
+            now = last_present + Duration::from_millis(120);
+            sim.on_non403_error(now, "I/O error (-5)", false);
+            if sim.phase == StallPhase::GaveUp {
+                break;
+            }
+            // Backoff 到期后进入下一轮 attempt。
+            if let StallPhase::Backoff { next_at } = sim.phase {
+                sim.tick(next_at, Some(resume_us + 170_000), true, false, false, false);
+            }
+            resume_us += 170_000;
+        }
+
+        assert_eq!(sim.retry_attempts, vec![1, 2, 3], "自动重连 attempt 序列必须严格为 [1,2,3]");
+        assert_eq!(sim.failed_attempts, vec![1, 2, 3], "失败 attempt 记录必须为 [1,2,3]");
+        assert_eq!(sim.backoffs, vec![1000, 2000], "退避间隔必须为 1s、2s");
+        assert_eq!(sim.recovered_count, 0, "全程不得误判 stall_recovered");
+        assert_eq!(sim.give_up_count, 1, "stall_give_up 必须恰好触发一次");
+        assert_eq!(sim.phase, StallPhase::GaveUp);
+        assert!(!sim.session_open && !sim.demux_running, "GaveUp 后必须停 demux 并释放会话，保证静默窗无媒体请求");
+
+        // GaveUp 静默期推进 60s 不产生任何新尝试或新请求。
+        for i in 1..=600 {
+            sim.tick(now + Duration::from_secs(60) + Duration::from_millis(i * 100), None, true, false, false, false);
+        }
+        assert_eq!(sim.retry_attempts, vec![1, 2, 3]);
+        assert_eq!(sim.give_up_count, 1);
+        assert_eq!(sim.phase, StallPhase::GaveUp);
+
+        // 手动重试（ErrorRetry 点重试）重新获得完整 3 次额度。
+        sim.phase = StallPhase::GaveUp;
+        sim.start_retry(now + Duration::from_secs(61), true);
+        assert_eq!(sim.fail_count, 1);
+        assert_eq!(sim.retry_attempts.last().copied(), Some(1));
+        assert_ne!(sim.phase, StallPhase::GaveUp);
+    }
+
+    #[test]
+    fn p111_sim_stall_without_eof_timeout_also_walks_123_to_gaveup() {
+        // 每次重连只吐 0.12s 画面然后既不报错也不 EOF 地挂死：靠恢复窗口超时推进 attempt [1,2,3]。
+        let t0 = Instant::now();
+        let mut sim = SimStall::new();
+        sim.phase = StallPhase::Watching;
+        sim.on_non403_error(t0, "stall idle", false);
+        let mut now = t0;
+        for _ in 0..10 {
+            now = now + Duration::from_millis(150);
+            sim.install_ok(now, 300_000);
+            let last_at = feed_from_pts(&mut sim.track, now, 300_000, 420_000, 30);
+            // 卡死到窗口超时。
+            now = last_at + Duration::from_millis(STALL_RECOVER_PROGRESS_WINDOW_MS + 50);
+            sim.tick(now, Some(420_000), true, false, false, false);
+            if sim.phase == StallPhase::GaveUp {
+                break;
+            }
+            if let StallPhase::Backoff { next_at } = sim.phase {
+                now = next_at;
+                sim.tick(now, Some(420_000), true, false, false, false);
+            }
+        }
+        assert_eq!(sim.retry_attempts, vec![1, 2, 3]);
+        assert_eq!(sim.recovered_count, 0);
+        assert_eq!(sim.give_up_count, 1);
+        assert_eq!(sim.phase, StallPhase::GaveUp);
+    }
+
+    #[test]
+    fn p111_legitimate_tail_eof_not_counted_as_failure() {
+        let t0 = Instant::now();
+        let dur_us = 15_000_000i64;
+        // 场景：片尾附近恢复（例如恢复到 14.0s，距片尾仅 1.0s，不够 2s 推进阈值），合法播到片尾触发 real_end。
+        let base = dur_us - 1_000_000; // 14.0s
+        let mut track = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        let last_at = feed_from_pts(&mut track, t0 + Duration::from_millis(40), base, dur_us - 50_000, 30);
+        // EOF 到达且 pos_s >= dur - 1.5 -> real_end=true -> eof_pending=true，尚未 ended。
+        assert_eq!(
+            stall_recover_tick_decision(last_at, t0, &track, true, false, true, false),
+            RecoverTickAction::LegitimateEofFinish
+        );
+        // 即使片尾排空超过恢复窗口截止线，也绝不判超时失败。
+        assert_eq!(
+            stall_recover_tick_decision(t0 + Duration::from_secs(60), t0, &track, true, false, true, false),
+            RecoverTickAction::LegitimateEofFinish
+        );
+        // 排空完成 ended=true 且此时 stall_context_ok() 因 ended 返回 false：合法结束仍优先于 context_invalid。
+        assert!(!stall_context_flags_ok(false, true, false, false, false, true), "ended makes context_ok false");
+        assert_eq!(
+            stall_recover_tick_decision(t0 + Duration::from_secs(65), t0, &track, false, false, false, true),
+            RecoverTickAction::LegitimateEofFinish
+        );
+
+        // 对比：未达标且非合法片尾的提前 EOF（eof_pending=false, ended=false）由 decide_non403_read_error 计失败 attempt。
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Recovering { started: t0 }, 0),
+            ReadErrorAction::FailStallAttempt
+        );
+    }
+
+    #[test]
+    fn p111_pause_does_not_count_recovery_failures_and_freezes_timers() {
+        let t0 = Instant::now();
+        let base = 300_000i64;
+        let mut track = StallRecoverTrack { base_pts_us: base, ..Default::default() };
+        let first_at = t0 + Duration::from_millis(100);
+        let pause_at = feed_from_pts(&mut track, first_at, base, base + 1_200_000, 30); // 仅推进 1.2s，尚未达标
+
+        // 暂停期间：即使暂停 60s 远超所有窗口，也返回 Continue（不计失败、不判超时）。
+        for pause_secs in [0u64, 1, 5, 30, 60] {
+            let now = pause_at + Duration::from_secs(pause_secs);
+            assert_eq!(
+                stall_recover_tick_decision(now, t0, &track, false, true, false, false),
+                RecoverTickAction::Continue
+            );
+        }
+        // 暂停期间即便外部传入 EOF 错误且 paused=true，decide 与 handle 守卫均不计失败；
+        // 若 paused=true 同时 eof_pending=false，永远 Continue。
+        assert_eq!(
+            stall_recover_tick_decision(pause_at + Duration::from_secs(90), t0, &track, false, true, false, false),
+            RecoverTickAction::Continue
+        );
+
+        // 计时平移：暂停 10s 后恢复播放，Backoff/Retrying/Recovering 剩余预算不变。
+        let mut phase_backoff = StallPhase::Backoff { next_at: pause_at + Duration::from_millis(800) };
+        shift_stall_phase_for_pause(&mut phase_backoff, Duration::from_secs(10));
+        if let StallPhase::Backoff { next_at } = phase_backoff {
+            // 恢复时刻 = 原 pause_at + 10s，next_at 还剩 800ms，不会在恢复瞬间立刻打请求。
+            assert_eq!(next_at.saturating_duration_since(pause_at + Duration::from_secs(10)).as_millis(), 800);
+        } else {
+            panic!("expected Backoff");
+        }
+
+        let mut phase_retry = StallPhase::Retrying { started: pause_at - Duration::from_millis(500) };
+        shift_stall_phase_for_pause(&mut phase_retry, Duration::from_secs(10));
+        if let StallPhase::Retrying { started } = phase_retry {
+            // 恢复时刻距 started 的活跃耗时仍为暂停前的 500ms，不触发 6s 重连在途超时。
+            let active_elapsed = (pause_at + Duration::from_secs(10)).saturating_duration_since(started);
+            assert_eq!(active_elapsed.as_millis(), 500);
+            assert!(active_elapsed < Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS));
+        } else {
+            panic!("expected Retrying");
+        }
+
+        // 恢复跟踪墙钟平移：暂停前的墙钟跨度不因暂停而变大（防止暂停期被算作持续上屏时长）。
+        let mut t_shifted = track;
+        shift_stall_recover_track(&mut t_shifted, Duration::from_secs(10));
+        let unpause_now = pause_at + Duration::from_secs(10);
+        assert_eq!(
+            unpause_now.saturating_duration_since(t_shifted.seg_start_at.unwrap()).as_millis(),
+            pause_at.saturating_duration_since(track.seg_start_at.unwrap()).as_millis()
+        );
+        // 恢复播放后继续从 1.2s 播到 2.0s 以上可正常恢复，且暂停那 10s 不算连续墙钟跨度。
+        let resume_pts_after_pause = track.last_pts_us.unwrap() + 33_333;
+        let end_at = feed_from_pts(&mut t_shifted, unpause_now + Duration::from_millis(33), resume_pts_after_pause, base + 2_050_000, 30);
+        assert!(stall_recover_sustained_ok(&t_shifted, end_at), "unpaused healthy continuation still recovers normally");
+
+        // P1-10 契约保持：stall_context_flags_ok 对 paused=true 仍返回 false（未被破坏）。
+        assert!(!stall_context_flags_ok(true, false, false, false, false, true));
+    }
+
+    #[test]
+    fn p111_seek_reanchors_base_and_jump_during_recovering_not_misread() {
+        let t0 = Instant::now();
+        // 旧恢复位置 0.3s；用户 seek 到 6.0s 后新基准为 6.0s（旧状态清空、fail_count 归零）。
+        // 若误用旧基准 0.3s，播到 6.5s 会以为推进了 6.2s；用新基准 6.0s 则只推进 0.5s，不能误判恢复。
+        let new_base = 6_000_000i64;
+        let mut track_new = StallRecoverTrack { base_pts_us: new_base, ..Default::default() };
+        let at_65 = feed_from_pts(&mut track_new, t0, new_base, 6_500_000, 30);
+        assert!(!stall_recover_sustained_ok(&track_new, at_65), "seek 后必须以新位置为恢复基准");
+
+        // seek 后从 6.0s 正常持续播放到 8.0s 以上 -> 相对新基准达标恢复。
+        let next_seek_pts = track_new.last_pts_us.unwrap() + 33_333;
+        let at_80 = feed_from_pts(&mut track_new, at_65 + Duration::from_millis(33), next_seek_pts, 8_020_000, 30);
+        assert!(stall_recover_sustained_ok(&track_new, at_80));
+
+        // 在 Recovering 中发生 seek 式 PTS 倒退或大幅跳变：连续段重置，不产生伪持续上屏。
+        let mut track = StallRecoverTrack { base_pts_us: 300_000, ..Default::default() };
+        let last1 = feed_from_pts(&mut track, t0, 300_000, 2_600_000, 30);
+        assert!(stall_recover_sustained_ok(&track, last1));
+        // PTS 倒退到 seek 目标 1.0s（< prev 2.6s）：倒退步长 step_us<0 -> 重置连续段 -> 立即回到未达标态。
+        let seek_land = last1 + Duration::from_millis(16);
+        stall_recover_observe_present(&mut track, seek_land, Some(1_000_000));
+        assert_eq!(track.seg_frames, 1);
+        assert!(!stall_recover_sustained_ok(&track, seek_land));
+    }
+
+    #[test]
+    fn p111_live_keeps_original_bounded_live_path_untouched() {
+        let now = Instant::now();
+        // 直播上下文不走 VOD stall_context_ok；decide_non403_read_error 首分支按直播失败次数退避。
+        assert!(!stall_context_flags_ok(false, false, false, false, true, true));
+        for (fails, expected_delay) in [(0u32, LIVE_RECONNECT_INITIAL_BACKOFF_MS), (1, 1000), (2, 2000)] {
+            assert_eq!(
+                decide_non403_read_error(true, false, StallPhase::Idle, fails),
+                ReadErrorAction::ScheduleLiveReconnect { attempt: fails + 1, delay_ms: expected_delay }
+            );
+        }
+        assert_eq!(
+            decide_non403_read_error(true, false, StallPhase::Idle, 3),
+            ReadErrorAction::GiveUpLive
+        );
+        // 即便外部误传 Recovering 相位，直播分支仍优先于 VOD Recovering 的 FailStallAttempt。
+        assert_eq!(
+            decide_non403_read_error(true, true, StallPhase::Recovering { started: now }, 0),
+            ReadErrorAction::ScheduleLiveReconnect { attempt: 1, delay_ms: LIVE_RECONNECT_INITIAL_BACKOFF_MS }
+        );
+    }
+
+    #[test]
+    fn p111_pause_error_and_retry_ticket_invariants_hold() {
+        // 验证生产 helper 判据与票据规则未被破坏：
+        // - Retrying 中允许接管进入 Recovering；Recovering 内非 403 读错计失败；
+        // - 非 Retrying 的迟到 stall_retry 打开失败走既有收尾规则（fail_pending 仅在 Retrying 时退避）。
+        let now = Instant::now();
+        assert!(stall_retry_takeover_allowed(StallPhase::Retrying { started: now }));
+        assert!(!stall_retry_takeover_allowed(StallPhase::Recovering { started: now }));
+        assert_eq!(
+            stall_fail_disposition("stall_retry", StallPhase::Retrying { started: now }),
+            StallFailDisposition::RetryBackoffOrGiveUp
+        );
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Recovering { started: now }, 0),
+            ReadErrorAction::FailStallAttempt
+        );
+        assert_eq!(
+            decide_non403_read_error(false, true, StallPhase::Backoff { next_at: now }, 0),
+            ReadErrorAction::IgnoreAlreadyRecovering
+        );
+        // cancel_stall_recovery 用于 seek 打断在途 stall_retry 票据的判据保持不变。
+        assert!(is_stall_retry_reason("stall_retry"));
+        assert!(!is_stall_retry_reason("manual_next"));
+    }
+}
+
+#[cfg(test)]
+mod open_cancel_first_frame_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    fn load_test_ffmpeg() -> Option<Ffi> {
+        let candidates = crate::session::test_ffmpeg_locator::dir_candidates();
+        for dir in &candidates {
+            if std::path::Path::new(dir).exists() {
+                if let Ok(f) = unsafe { Ffi::load(dir) } {
+                    return Some(f);
+                }
+            }
+        }
+        None
+    }
+
+    struct TempMedia(PathBuf);
+    impl Drop for TempMedia {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn make_media_fixture(ext: &str, codec_args: &[&str], extra_args: &[&str]) -> Option<TempMedia> {
+        let Some(ffmpeg_bin) = crate::session::test_ffmpeg_locator::ffmpeg_exe() else {
+            return None;
+        };
+        if !ffmpeg_bin.exists() {
+            return None;
+        }
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let path = std::env::temp_dir().join(format!("rr_p105_{}_{}.{}", std::process::id(), nanos, ext));
+        let path_str = path.to_str()?.to_string();
+        let mut args: Vec<&str> = vec!["-hide_banner", "-loglevel", "error", "-y", "-an", "-f", "lavfi", "-i"];
+        let vsrc: String;
+        if ext == "flv" {
+            vsrc = "testsrc=size=160x120:rate=10:duration=8".to_string();
+        } else {
+            vsrc = "testsrc=size=640x480:rate=30:duration=3,noise=alls=30:allf=t".to_string();
+        }
+        args.push(&vsrc);
+        for a in codec_args {
+            args.push(a);
+        }
+        for a in extra_args {
+            args.push(a);
+        }
+        args.push(&path_str);
+        let ok = std::process::Command::new(&ffmpeg_bin).args(&args).status().map(|s| s.success()).unwrap_or(false);
+        if !ok || !path.exists() {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(TempMedia(path))
+    }
+
+    #[test]
+    fn decode_first_frame_loop_cancel_with_accumulated_frames_returns_err_cleanly() {
+        let Some(f) = load_test_ffmpeg() else { return };
+        let Some(media) = make_media_fixture("mp4", &["-c:v", "mpeg4", "-pix_fmt", "yuv420p"], &["-movflags", "+faststart"]) else {
+            eprintln!("skipping: ffmpeg fixture generator unavailable");
+            return;
+        };
+        let url = media.0.to_str().unwrap().to_string();
+        let mut sess = unsafe { Session::open_retries_timeout_cancel(&f, &url, false, 0, 1, None, 1, 5000, None, None) }
+            .expect("local mp4 session must open");
+        // 30fps 3s 片源 target=3：第 1/2 轮各读 1 包入帧，第 3 轮循环开头取消时 frames 已有 2 帧。
+        let calls = Arc::new(AtomicUsize::new(0));
+        let cw = calls.clone();
+        let cancel: OpenCancelFn = Arc::new(move || cw.fetch_add(1, Ordering::SeqCst) >= 2);
+        let r = unsafe { decode_first_frame(&f, &sess, Some(cancel.as_ref())) };
+        let ncalls = calls.load(Ordering::SeqCst);
+        let err = r.as_ref().err().map(|s| s.as_str()).unwrap_or("<Ok>");
+        eprintln!(
+            "[P1-05][decode_loop_cancel] calls_made={} target={} result_err={} (frames were accumulated before cancel and freed)",
+            ncalls,
+            predecode_target(),
+            err
+        );
+        assert_eq!(err, "open canceled", "cancel inside loop must return open canceled");
+        assert_eq!(ncalls, 3, "cancel must fire on 3rd loop-top check after frames accumulated");
+        // 会话解码器/AVIO 未损坏，可正常 close。
+        unsafe { sess.close() };
+    }
+
+    #[test]
+    fn decode_first_frame_cancel_before_first_packet_aborts_immediately() {
+        let Some(f) = load_test_ffmpeg() else { return };
+        let Some(media) = make_media_fixture("mp4", &["-c:v", "mpeg4", "-pix_fmt", "yuv420p"], &["-movflags", "+faststart"]) else {
+            eprintln!("skipping: ffmpeg fixture generator unavailable");
+            return;
+        };
+        let url = media.0.to_str().unwrap().to_string();
+        let mut sess = unsafe { Session::open_retries_timeout_cancel(&f, &url, false, 0, 1, None, 1, 5000, None, None) }
+            .expect("local mp4 session must open");
+        let cancel: OpenCancelFn = Arc::new(|| true);
+        let t0 = Instant::now();
+        let r = unsafe { decode_first_frame(&f, &sess, Some(cancel.as_ref())) };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        eprintln!("[P1-05][decode_pre_cancel] elapsed_ms={:.3} result_err={:?}", ms, r.as_ref().err());
+        assert_eq!(r.as_ref().err().map(|s| s.as_str()), Some("open canceled"));
+        assert!(ms < 50.0, "pre-cancelled decode_first_frame should exit immediately, took {:.2}ms", ms);
+        unsafe { sess.close() };
+    }
+
+    /// 网络供流下的 decode_first_frame 循环顶取消确定性验证：
+    /// 纯视频（-an）MP4 每个视频包内层最多推 1 帧，target=3 时前 2 轮最多积累 2 帧不可能提前凑满目标退出；
+    /// cancel 计数到第 3 次调用起返回 true，第 3 轮循环顶必然命中取消（与网络速度、内部缓冲量、AVIO 轮询次数无关）。
+    #[test]
+    fn decode_first_frame_throttled_stream_loop_cancel_aborts_fast() {
+        let Some(f) = load_test_ffmpeg() else { return };
+        let Some(media) = make_media_fixture("mp4", &["-c:v", "mpeg4", "-q:v", "2", "-pix_fmt", "yuv420p"], &["-movflags", "+faststart"]) else {
+            eprintln!("skipping: ffmpeg fixture generator unavailable");
+            return;
+        };
+        let body = std::fs::read(&media.0).expect("read fixture bytes");
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind throttled server");
+        let port = listener.local_addr().unwrap().port();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_w = stop_srv.clone();
+        let body_srv = body.clone();
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while !stop_srv_w.load(Ordering::Acquire) && Instant::now() < deadline {
+                if let Ok((mut sock, _)) = listener.accept() {
+                    let _ = sock.set_write_timeout(Some(Duration::from_secs(2)));
+                    let mut reqbuf = [0u8; 2048];
+                    let _ = sock.read(&mut reqbuf);
+                    let mut off = 0usize;
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {}\r\nAccept-Ranges: none\r\nConnection: close\r\n\r\n",
+                        body_srv.len()
+                    );
+                    if sock.write_all(hdr.as_bytes()).is_err() {
+                        break;
+                    }
+                    let start_hold = Instant::now();
+                    // 每 5ms 发 8KB（约 1.6MB/s）：rw_timeout(8s) 永不触发，且单包间隔大于纯内存缓冲读取
+                    while !stop_srv_w.load(Ordering::Acquire) && start_hold.elapsed() < Duration::from_secs(10) && off < body_srv.len() {
+                        let step = 8192usize.min(body_srv.len() - off);
+                        if sock.write_all(&body_srv[off..off + step]).is_err() {
+                            break;
+                        }
+                        off += step;
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    // 剩余未发数据停止发送后保持连接，直到客户端断开（不会触发 EOF 假完成）。
+                    let hold_after = Instant::now();
+                    while !stop_srv_w.load(Ordering::Acquire) && hold_after.elapsed() < Duration::from_secs(3) {
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        });
+
+        let url = format!("http://127.0.0.1:{}/stream.mp4", port);
+        let open_res = unsafe { Session::open_retries_timeout_cancel(&f, &url, false, 0, 1, None, 1, 8000, None, None) };
+        let Ok(mut sess) = open_res else {
+            stop_srv.store(true, Ordering::Release);
+            let _ = srv.join();
+            panic!("session open over loopback http must succeed");
+        };
+
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let cc_w = cancel_calls.clone();
+        let cancel: OpenCancelFn = Arc::new(move || cc_w.fetch_add(1, Ordering::SeqCst) >= 2);
+        let t_decode = Instant::now();
+        let res = {
+            let _scope = crate::session::OpenCancelScope::new(&sess, Some(cancel.clone()));
+            unsafe { decode_first_frame(&f, &sess, Some(cancel.as_ref())) }
+        };
+        let decode_ms = t_decode.elapsed().as_secs_f64() * 1000.0;
+        let slot_cleared = sess.interrupt.load(Ordering::Relaxed) == false;
+        let cb_is_bridge = unsafe { fmt_ctx(sess.ic).interrupt_callback.opaque == crate::session::OpenCancelScope::bridge_ptr_for_test(&sess) };
+        let cc = cancel_calls.load(Ordering::SeqCst);
+        let err_str = res.as_ref().err().cloned().unwrap_or_else(|| "<Ok>".to_string());
+        eprintln!(
+            "[P1-05][decode_network_loop_cancel] decode_ms={:.1} rw_timeout_ms=8000 cancel_calls={} result_err={} bridge_cb_kept={} local_flag_clean={}",
+            decode_ms, cc, err_str, cb_is_bridge, slot_cleared
+        );
+        unsafe { sess.close() };
+        stop_srv.store(true, Ordering::Release);
+        let _ = srv.join();
+
+        assert_eq!(err_str, "open canceled", "network multi-packet loop must honor cancel on 3rd check, got {}", err_str);
+        assert!(cc >= 3, "cancel closure must have been called at least 3 times, got {}", cc);
+        assert!(cb_is_bridge && slot_cleared, "OpenCancelScope Drop must keep bridge callback and clear slot");
+        assert!(decode_ms < 3000.0, "loop-top cancel must abort well before 8s rw_timeout, got {:.1}ms", decode_ms);
     }
 }

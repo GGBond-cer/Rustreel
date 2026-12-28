@@ -1,6 +1,6 @@
 //! Background image cache (avatars / emoji / default images).
 //! - Downloads only from ByteDance/Douyin image CDN hosts (https, 443).
-//! - Decodes via the `image` crate in the worker, stores premultiplied BGRA + 8-byte dims header.
+//! - Decodes via Windows WIC in the worker, stores premultiplied BGRA + 8-byte dims header.
 //! - Cache dir: %LOCALAPPDATA%\Rustreel\image_cache (or DOUYIN_IMG_CACHE); cap 256 MB, prune to 220 MB (throttled).
 use std::collections::{HashMap, HashSet};
 use std::os::windows::ffi::OsStrExt;
@@ -178,19 +178,33 @@ pub fn is_allowed_host(url: &str) -> bool {
     if !url.starts_with("https://") {
         return false;
     }
-    match host_of(url) {
-        Some(h) => {
-            h == "douyinpic.com"
-                || h.ends_with(".douyinpic.com")
-                || h == "douyin.com"
-                || h.ends_with(".douyin.com")
-                || h == "byteimg.com"
-                || h.ends_with(".byteimg.com")
-                || h == "bytedance.com"
-                || h.ends_with(".bytedance.com")
-        }
-        None => false,
+    let rest = &url["https://".len()..];
+    if rest.chars().any(|c| c == '\\' || c <= '\x1f' || c == '\x7f' || c.is_whitespace()) {
+        return false;
     }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') || authority.contains('[') || authority.contains(']') {
+        return false;
+    }
+    let host_part = match authority.matches(':').count() {
+        0 => authority,
+        1 => {
+            let (h, p) = authority.split_once(':').unwrap_or(("", ""));
+            if p != "443" {
+                return false;
+            }
+            h
+        }
+        _ => return false,
+    };
+    host_part == "douyinpic.com"
+        || host_part.ends_with(".douyinpic.com")
+        || host_part == "douyin.com"
+        || host_part.ends_with(".douyin.com")
+        || host_part == "byteimg.com"
+        || host_part.ends_with(".byteimg.com")
+        || host_part == "bytedance.com"
+        || host_part.ends_with(".bytedance.com")
 }
 
 fn cache_dir() -> PathBuf {
@@ -585,6 +599,7 @@ fn fetch_decode(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u64) -
 }
 
 fn fetch_decode_one(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u64) -> Result<(u32, u32, Vec<u8>), String> {
+    if !is_allowed_host(url) { return Err("image host not allowed".into()); }
     let resp = agent
         .get(url)
         .set("Referer", "https://www.douyin.com/")
@@ -894,5 +909,104 @@ mod qr_magic_ext_tests {
         assert_eq!(super::qr_bytes_ext(b"GIF89a...."), "gif");
         assert_eq!(super::qr_bytes_ext(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "webp");
         assert_eq!(super::qr_bytes_ext(b"unknown"), "png");
+    }
+}
+
+#[cfg(test)]
+mod p207_authority_tests {
+    use super::*;
+
+    #[test]
+    fn p207_rejects_parser_differential_and_port_bypasses() {
+        let bad = [
+            "https://evil.example?@p3.douyinpic.com/a.jpg",
+            "https://evil.example#@p3.douyinpic.com/a.jpg",
+            r"https://127.0.0.1\@p3.douyinpic.com/a.jpg",
+            "https://p3.douyinpic.com:8443/x.jpg",
+            "https://evil-douyinpic.com/a.jpg",
+            "https://douyinpic.com.evil.com/a.jpg",
+            "https://user@p3.douyinpic.com/a.jpg",
+            "https://user:pass@p3.douyinpic.com:443/a.jpg",
+            "https://p3.douyinpic.com:/a.jpg",
+            "https://p3.douyinpic.com:4430/a.jpg",
+            "https://p3.douyinpic.com:443:80/a.jpg",
+            "https://p3.douyinpic.com:/443/a.jpg",
+            "https://:443/a.jpg",
+            "https:///a.jpg",
+            "https://?x=1",
+            "https://[::1]@p3.douyinpic.com/a.jpg",
+            "https://[::1]/a.jpg",
+            r"https://p3.douyinpic.com\evil.com/a.jpg",
+            "http://p3.douyinpic.com/a.jpg",
+            "HTTPS://p3.douyinpic.com/a.jpg",
+            "https://p3.douyinpic.com/a.jpg\n",
+            "https://p3.douyinpic.com:44 3/a.jpg",
+        ];
+        let accepted: Vec<&str> = bad.iter().copied().filter(|u| is_allowed_host(u)).collect();
+        assert!(accepted.is_empty(), "wrongly accepted non-whitelisted URLs: {:?}", accepted);
+
+        let controls = [
+            format!("https://p3.douyinpic.com/\u{0000}a.jpg"),
+            format!("https://p3.douyinpic.com/\u{001f}a.jpg"),
+            format!("https://p3.douyinpic.com/\u{007f}a.jpg"),
+            format!("https://p3.douyinpic.com/\u{3000}a.jpg"),
+        ];
+        for u in &controls {
+            assert!(!is_allowed_host(u), "control/space char URL must be rejected");
+        }
+    }
+
+    #[test]
+    fn p207_accepts_normal_whitelist_https_urls() {
+        let good = [
+            "https://p3-pc-sign.douyinpic.com/a.jpg",
+            "https://p3.douyinpic.com:443/a.jpg",
+            "https://p3-sign.byteimg.com/b.jpg",
+            "https://douyinpic.com/a.jpg",
+            "https://p3.douyin.com/c.jpg",
+            "https://lf3.bytedance.com/d.png",
+            "https://p3-pc.douyinpic.com/tos-cn/abc.webp?lk3s=123&x-signature=abc#frag",
+            "https://p3.douyinpic.com?a=1",
+            "https://p3.douyinpic.com:443/a.jpg?x=1",
+        ];
+        for u in good {
+            assert!(is_allowed_host(u), "normal CDN URL must stay allowed");
+        }
+        assert_eq!(host_of("https://p3.douyinpic.com:8443/a.jpg"), Some("p3.douyinpic.com"));
+    }
+
+    #[test]
+    fn p207_candidate_urls_all_pass_strict_host_check() {
+        let inputs = [
+            "https://p3-pc-sign.douyinpic.com/aweme/100x100/aweme-avatar/abc123?x-expires=1700000000&x-signature=deadbeef",
+            "http://p11.douyinpic.com/aweme/100x100/aweme-avatar/def456?lk3s=1",
+            "https://p3-pc.douyinpic.com/tos-cn-i-0813/cover.webp?lk3s=1",
+            "https://p3-pc-sign.douyinpic.com/tos-cn-i-0813c000-ce/oQCover~tplv.webp?lk3s=1&x-signature=sig",
+            "https://p3-sign.byteimg.com/tos-cn-i/avatar.jpg?x=1",
+        ];
+        for u in inputs {
+            let cands = candidate_urls(u);
+            assert!(!cands.is_empty());
+            for c in &cands {
+                assert!(is_allowed_host(c), "candidate URL must pass strict check");
+            }
+        }
+    }
+
+    #[test]
+    fn p207_fetch_decode_rechecks_before_any_request() {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_millis(500))
+            .timeout(std::time::Duration::from_millis(800))
+            .build();
+        let bad_direct = "http://127.0.0.1:9/x.jpg";
+        let e1 = fetch_decode_one(&agent, bad_direct, 128, 1024 * 1024).unwrap_err();
+        assert_eq!(e1, "image host not allowed", "fetch_decode_one must reject before network call");
+        let bad_port = "https://127.0.0.1:9/x.jpg";
+        let e2 = fetch_decode_one(&agent, bad_port, 128, 1024 * 1024).unwrap_err();
+        assert_eq!(e2, "image host not allowed", "non-443 port rejected before request");
+
+        let e3 = fetch_decode(&agent, bad_direct, 128, 1024 * 1024).unwrap_err();
+        assert!(e3.ends_with("image host not allowed"), "fetch_decode candidates must each be rechecked: {e3}");
     }
 }

@@ -197,7 +197,7 @@ impl DisVrTex {
     }
 }
 
-/// 插帧管线。`new` 之后按 `feed_a` / `feed_b` / `generate` 顺序驱动。
+/// 插帧管线。`new` 之后按 `upload` / `solve_flow` / `synthesize` 顺序驱动。
 pub struct Interp {
     cs_nv12: ID3D11ComputeShader,
     cs_down: ID3D11ComputeShader,
@@ -661,7 +661,8 @@ impl Interp {
         if slot > 1 {
             return Err("interp slot must be 0 or 1".into());
         }
-        let tex: ID3D11Texture2D = Interface::from_raw(tex_raw);
+        // 借用解码池纹理：ManuallyDrop 防止任意 `?` 早退多 Release 一次导致引用计数击穿/UAF。
+        let tex: std::mem::ManuallyDrop<ID3D11Texture2D> = std::mem::ManuallyDrop::new(Interface::from_raw(tex_raw));
         let res: ID3D11Resource = tex.cast().map_err(|e| format!("interp nv12 cast: {}", e))?;
 
         let mk = |fmt: DXGI_FORMAT| -> Result<ID3D11ShaderResourceView, String> {
@@ -687,7 +688,6 @@ impl Interp {
         };
         let srv_y = mk(DXGI_FORMAT_R8_UNORM)?;
         let srv_uv = mk(DXGI_FORMAT_R8G8_UNORM)?;
-        std::mem::forget(tex);
         // 解码器 D3D11VA 纹理带对齐填充（tex_w/tex_h 可能大于可见 fw/fh），
         // NV12→RGBA 必须按真实纹理尺寸取样（与真实帧上屏 nv12_ps 的 uvscale 一致），
         // 否则合成帧相对真实帧纵向/横向缩放错位，播放时上下跳动。
@@ -807,11 +807,6 @@ impl Interp {
             self.diff_seq = self.diff_seq.wrapping_add(1);
         }
         Ok(())
-    }
-
-    /// 最近读回的一对缩略平均帧差（供诊断/自检兼容读取）。
-    pub fn last_diff(&self) -> Option<f32> {
-        self.last_diff
     }
 
     /// v1.1.3：非阻塞读取「本次 upload(slot=1) 刚提交计算的当前对 (A,B) 帧差」，无 1 对滞后。
@@ -961,40 +956,6 @@ impl Interp {
 
     pub fn set_occlusion_enabled(&mut self, on: bool) {
         self.occlusion_enabled = on;
-    }
-
-
-    unsafe fn dispatch_occlusion_mask(&self, ctx: &ID3D11DeviceContext) -> Result<(), String> {
-        let mut cb = [0.0f32; 20];
-        cb[0] = self.full_w as f32 / self.flow_w.max(1) as f32; // flowToFull px
-        cb[1] = 1.0 / self.flow_w.max(1) as f32;
-        cb[2] = 1.0 / self.flow_h.max(1) as f32;
-        self.update_cb(ctx, cb)?;
-        ctx.CSSetShader(&self.cs_occl_mask, None);
-        ctx.CSSetConstantBuffers(0, Some(&[Some(self.cb.clone())]));
-        ctx.CSSetSamplers(0, Some(&[Some(self.samp.clone())]));
-        // t2 = 前向流 dense[0]，t3 = 后向流 dense[1]
-        ctx.CSSetShaderResources(
-            2,
-            Some(&[Some(self.dense[0].srv.clone()), Some(self.dense[1].srv.clone())]),
-        );
-        let uavs = [Some(self.occl.uav.clone())];
-        ctx.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
-        let (gx, gy) = Self::groups(self.flow_w, self.flow_h, 8, 8);
-        ctx.Dispatch(gx, gy, 1);
-        ctx.CSSetShaderResources(2, Some(&[None, None]));
-        ctx.CSSetUnorderedAccessViews(0, 1, Some([None].as_ptr()), None);
-
-        // v1.0.66：mask 预 Blur（5-tap 十字加权，光流分辨率每对帧一次）。
-        // blend 端从 5 次全分辨率采样降为 1 次；权重在 shader 内与旧版一致。
-        ctx.CSSetShader(&self.cs_occl_blur, None);
-        ctx.CSSetShaderResources(4, Some(&[Some(self.occl.srv.clone())]));
-        let uavs = [Some(self.occl_blur.uav.clone())];
-        ctx.CSSetUnorderedAccessViews(0, 1, Some(uavs.as_ptr()), None);
-        ctx.Dispatch(gx, gy, 1);
-        ctx.CSSetShaderResources(4, Some(&[None]));
-        ctx.CSSetUnorderedAccessViews(0, 1, Some([None].as_ptr()), None);
-        Ok(())
     }
 
     /// 画面诊断：切镜统计 + 光流可靠性分子/分母（一次 GPU 扫描同时产出）。

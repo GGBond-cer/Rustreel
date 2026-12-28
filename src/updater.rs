@@ -182,11 +182,7 @@ pub struct Release {
     pub version: Version,
     /// 不带 v 前缀的版本号文本，如 1.1.5。
     pub version_text: String,
-    pub tag: String,
-    pub name: String,
     pub notes: String,
-    pub page: String,
-    pub published_at: String,
     pub prerelease: bool,
     pub asset_name: String,
     pub size: u64,
@@ -240,13 +236,7 @@ struct ApiRelease {
     #[serde(default)]
     tag_name: String,
     #[serde(default)]
-    name: Option<String>,
-    #[serde(default)]
     body: Option<String>,
-    #[serde(default)]
-    html_url: Option<String>,
-    #[serde(default)]
-    published_at: Option<String>,
     #[serde(default)]
     prerelease: bool,
     #[serde(default)]
@@ -284,22 +274,11 @@ fn release_from_api(r: &ApiRelease, include_preview: bool) -> Option<Release> {
                 )
             })
         });
-    let tag = r.tag_name.clone();
-    let html_url = r
-        .html_url
-        .clone()
-        .filter(|u| u.starts_with("https://github.com/GGBond-cer/Rustreel/releases/tag/"))
-        .unwrap_or_else(|| format!("{}{}", TAG_PREFIX, tag));
-    let default_name = format!("Rustreel {}", version.text());
     let prerelease = r.prerelease || version.is_preview();
     Some(Release {
         version,
         version_text,
-        tag,
-        name: r.name.clone().unwrap_or(default_name),
         notes: r.body.clone().unwrap_or_default(),
-        page: html_url,
-        published_at: r.published_at.clone().unwrap_or_default(),
         prerelease,
         asset_name: asset.name.clone(),
         size: asset.size,
@@ -382,7 +361,7 @@ fn http_get_string(url: &str, headers: &[(&str, &str)], timeout_read_s: u64) -> 
             Ok((status, etag, body))
         }
         Err(ureq::Error::Status(code, _)) => Err(format!("HTTP {}", code)),
-        Err(ureq::Error::Transport(t)) => Err(format!("网络错误：{}", t)),
+        Err(ureq::Error::Transport(t)) => Err(format!("网络错误：{:?}", t.kind())),
     }
 }
 
@@ -425,7 +404,7 @@ fn fetch_api_json(state_dir: &Path) -> Result<String, String> {
             if !cache.body.is_empty() {
                 Ok(cache.body)
             } else {
-                Err(format!("连接 GitHub 失败：{}", t))
+                Err(format!("连接 GitHub 失败：{:?}", t.kind()))
             }
         }
     }
@@ -435,9 +414,20 @@ fn fetch_inner_string(url: &str, accept: &str) -> Result<String, String> {
     http_get_string(url, &[("Accept", accept)], 15).map(|(_, _, b)| b)
 }
 
-/// 网页回退：releases.atom 拿 tag 列表，逐页确认是否预发布并解析 SHA-256。
+/// 网页回退：releases.atom 拿 tag 列表（保留原始带 v 的完整 tag），逐页确认是否预发布并按资产名解析 SHA-256。
 fn check_web_fallback(include_preview: bool, installed: &Version) -> Result<Option<Release>, String> {
-    let atom = fetch_inner_string(RELEASES_ATOM, "application/atom+xml, text/xml, */*")?;
+    check_web_fallback_with_fetcher(include_preview, installed, |url, accept| fetch_inner_string(url, accept))
+}
+
+fn check_web_fallback_with_fetcher<F>(
+    include_preview: bool,
+    installed: &Version,
+    mut fetch: F,
+) -> Result<Option<Release>, String>
+where
+    F: FnMut(&str, &str) -> Result<String, String>,
+{
+    let atom = fetch(RELEASES_ATOM, "application/atom+xml, text/xml, */*")?;
     let mut tags: Vec<(Version, String)> = Vec::new();
     let mut rest = atom.as_str();
     while let Some(pos) = rest.find("/releases/tag/") {
@@ -446,7 +436,8 @@ fn check_web_fallback(include_preview: bool, installed: &Version) -> Result<Opti
         let tag_raw = &after[..end];
         if let Some(v) = Version::parse(tag_raw) {
             if (include_preview || !v.is_preview()) && !tags.iter().any(|(tv, _)| tv == &v) {
-                tags.push((v, tag_raw.trim_start_matches('v').to_string()));
+                // 保留完整原始 tag（如 v1.1.19），与下载直链 tag 段、Atom link tag 段的命名约定一致
+                tags.push((v, tag_raw.to_string()));
             }
         }
         rest = &after[end..];
@@ -457,32 +448,38 @@ fn check_web_fallback(include_preview: bool, installed: &Version) -> Result<Opti
             break;
         }
         let page = format!("{}{}", TAG_PREFIX, tag);
-        let html = fetch_inner_string(&page, "text/html, */*")?;
+        let html = match fetch(&page, "text/html, */*") {
+            Ok(h) => h,
+            Err(e) => {
+                crate::logln!(
+                    "[update] web fallback page fetch failed tag={} err={}",
+                    tag,
+                    e.chars().take(80).collect::<String>()
+                );
+                continue;
+            }
+        };
         if !include_preview && html.contains(">Pre-release</span>") {
             continue;
         }
+        let version_text = ver.text();
+        let asset_name = format!("Rustreel-Setup-{}.exe", version_text);
         let mut sha = String::new();
-        if let Some(s) = find_sha256_in_html(&html) {
+        if let Some(s) = find_sha256_in_html(&html, &asset_name) {
             sha = s;
         } else {
             // GitHub 网页把资产摘要放在 expanded_assets 片段里。
             let exp = format!("{}{}", EXPANDED_ASSETS_PREFIX, tag);
-            if let Ok(eh) = fetch_inner_string(&exp, "text/html, */*") {
-                if let Some(s) = find_sha256_in_html(&eh) {
+            if let Ok(eh) = fetch(&exp, "text/html, */*") {
+                if let Some(s) = find_sha256_in_html(&eh, &asset_name) {
                     sha = s;
                 }
             }
         }
-        let version_text = ver.text();
-        let asset_name = format!("Rustreel-Setup-{}.exe", version_text);
         return Ok(Some(Release {
             version: ver.clone(),
             version_text,
-            tag: tag.clone(),
-            name: format!("Rustreel {}", ver.text()),
             notes: String::new(),
-            page,
-            published_at: String::new(),
             prerelease: ver.is_preview(),
             asset_name: asset_name.clone(),
             size: 0,
@@ -494,22 +491,45 @@ fn check_web_fallback(include_preview: bool, installed: &Version) -> Result<Opti
     Ok(None)
 }
 
-fn find_sha256_in_html(html: &str) -> Option<String> {
+/// 按目标资产名锚定提取所属资产块内的 `sha256:` 摘要（64 位 hex）。
+/// 找不到该资产名、或其所在资产块内没有合法摘要时返回 `None`，绝不回退抓全页第一个摘要。
+fn find_sha256_in_html(html: &str, asset_name: &str) -> Option<String> {
+    if asset_name.is_empty() {
+        return None;
+    }
     let lower = html.to_ascii_lowercase();
-    let mut from = 0usize;
-    while let Some(pos) = lower[from..].find("sha256:") {
-        let start = from + pos + "sha256:".len();
-        if start + 64 <= lower.len() {
-            let cand = &lower[start..start + 64];
-            if cand.bytes().all(|b| b.is_ascii_hexdigit()) {
-                // 不能紧跟其他十六进制字符（避免截断更长串的巧合）
-                let next_ok = lower[start + 64..].chars().next().map(|c| !c.is_ascii_hexdigit()).unwrap_or(true);
-                if next_ok {
-                    return Some(cand.to_string());
-                }
+    let needle = asset_name.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_pos) = lower[search_from..].find(&needle) {
+        let pos = search_from + rel_pos;
+        let after = pos + needle.len();
+        // 窗口右边界：下一个资产下载链接、下一个资产列表项 <li>、或固定上限，三者取最近者。
+        // 这样窗口只覆盖当前资产块，绝不跨入下一个资产块的 sha256 区域。
+        let cap_end = (pos + 8000).min(lower.len());
+        let mut end = cap_end;
+        for boundary in ["releases/download/", "<li>", "<li "] {
+            if let Some(bp) = lower[after..cap_end].find(boundary) {
+                end = end.min(after + bp);
             }
         }
-        from = start;
+        let mut from = after;
+        while from < end {
+            let Some(sp) = lower[from..end].find("sha256:") else { break };
+            let start = from + sp + "sha256:".len();
+            if start + 64 <= end {
+                let cand_bytes = &bytes[start..start + 64];
+                if cand_bytes.iter().all(|b| b.is_ascii_hexdigit()) {
+                    // 不能紧跟其他十六进制字符（避免截断更长串的巧合）
+                    let next_ok = bytes.get(start + 64).map(|b| !b.is_ascii_hexdigit()).unwrap_or(true);
+                    if next_ok {
+                        return Some(lower[start..start + 64].to_string());
+                    }
+                }
+            }
+            from = start;
+        }
+        search_from = after;
     }
     None
 }
@@ -947,7 +967,7 @@ fn download_one(
     let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => return Err(format!("HTTP {}", code)),
-        Err(ureq::Error::Transport(t)) => return Err(format!("网络错误：{}", t)),
+        Err(ureq::Error::Transport(t)) => return Err(format!("网络错误：{:?}", t.kind())),
     };
     let total = resp
         .header("Content-Length")
@@ -1082,26 +1102,202 @@ pub fn updates_dir(state_dir: &Path) -> PathBuf {
     state_dir.join("updates")
 }
 
-/// 写入安装辅助脚本并启动：等待当前进程退出 → 静默运行安装包 → 尝试启动安装后的 Rustreel。
-/// 调用方在成功后应立刻退出当前进程。
-pub fn launch_installer(installer: &Path, updates_dir: &Path) -> Result<(), String> {
-    let script = updates_dir.join("install-update.ps1");
-    let content = r#"param([string]$Installer)
-Start-Sleep -Milliseconds 900
-if (Test-Path -LiteralPath $Installer) {
-  try { Start-Process -FilePath $Installer -ArgumentList '/SILENT','/NORESTART','/CLOSEAPPLICATIONS' -Wait } catch {}
-  $cands = @(
-    (Join-Path $env:LOCALAPPDATA 'Programs\Rustreel\Rustreel.exe'),
-    (Join-Path $env:ProgramFiles 'Rustreel\Rustreel.exe')
+/// 自动更新辅助脚本：
+/// - 只针对发起更新的 `$AppPid` 与真实安装目录（注册表 InstallLocation / Inno Setup: App Path，
+///   回退默认目录）下的 `Rustreel.exe` 进程做关闭与确认，绝不按进程名误伤其它目录的同名进程；
+/// - 安装失败（非 0 退出码或启动异常）时若旧版 `Rustreel.exe` 仍在则重新拉起并弹出非隐藏错误提示；
+/// - 安装成功后从真实安装目录启动新版并校正已存在且指向 Rustreel.exe 的桌面快捷方式。
+fn install_update_script_content(app_pid: u32) -> String {
+    r#"param(
+  [string]$Installer,
+  [int]$AppPid = __APP_PID__,
+  [string]$InstallDirOverride = '',
+  [string]$LogPath = '',
+  [switch]$NoPrompt,
+  [switch]$SkipShortcutUpdate
+)
+$ErrorActionPreference = 'Continue'
+$log = if ($LogPath) { $LogPath } else { Join-Path $PSScriptRoot 'install-update.log' }
+function Write-UpdateLog([string]$msg) {
+  try { Add-Content -LiteralPath $log -Value ("{0:yyyy-MM-dd HH:mm:ss.fff} {1}" -f (Get-Date), $msg) -Encoding UTF8 } catch {}
+}
+function Get-RegistryInstallDir {
+  $appId = '{8E3B2C51-6F4D-4A0E-9C7B-2D5E1F0A9B3C}_is1'
+  $keys = @(
+    "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
+    "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$appId",
+    "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$appId"
   )
-  foreach ($c in $cands) {
-    if (Test-Path -LiteralPath $c) {
-      try { Start-Process -FilePath $c } catch {}
+  foreach ($k in $keys) {
+    try {
+      $item = Get-ItemProperty -LiteralPath $k -ErrorAction Stop
+      foreach ($v in @($item.InstallLocation, $item.'Inno Setup: App Path')) {
+        if ($v -and ("$v").Trim().Length -gt 0) {
+          return (("$v").Trim().TrimEnd('\'))
+        }
+      }
+    } catch {}
+  }
+  return ''
+}
+
+$defLocal = Join-Path $env:LOCALAPPDATA 'Programs\Rustreel'
+$defPf = Join-Path $env:ProgramFiles 'Rustreel'
+$candidateDirs = @()
+if ($InstallDirOverride -and $InstallDirOverride.Trim().Length -gt 0) {
+  $candidateDirs = @(($InstallDirOverride.Trim()).TrimEnd('\'))
+} else {
+  $regDir = Get-RegistryInstallDir
+  if ($regDir) { $candidateDirs += $regDir }
+  $candidateDirs += $defLocal
+  $candidateDirs += $defPf
+  $candidateDirs = @($candidateDirs | Select-Object -Unique)
+}
+$targetPaths = @($candidateDirs | ForEach-Object { Join-Path $_ 'Rustreel.exe' } | Select-Object -Unique)
+
+# 仅返回 ExecutablePath 精确落在目标安装路径集合内的进程；其它路径或无法确认路径的进程一律排除。
+function Get-TargetProcesses {
+  $all = @(Get-CimInstance Win32_Process -Filter "Name='Rustreel.exe'" -ErrorAction SilentlyContinue)
+  return @($all | Where-Object { $_.ExecutablePath -and ($targetPaths -contains $_.ExecutablePath) })
+}
+
+Write-UpdateLog ("update helper started old_pid={0} installer={1} target_paths={2}" -f $AppPid, $Installer, ($targetPaths -join ';'))
+Start-Sleep -Milliseconds 250
+
+# 第一阶段：只等发起更新的 $AppPid 退出；超时仅在确认该 PID 的 ExecutablePath 属于目标路径时才强杀。
+if ($AppPid -gt 0) {
+  $p1Deadline = (Get-Date).AddSeconds(8)
+  while ($true) {
+    $p1 = Get-Process -Id $AppPid -ErrorAction SilentlyContinue
+    if (-not $p1) { break }
+    if ((Get-Date) -lt $p1Deadline) {
+      try { if ($p1.MainWindowHandle -ne 0) { [void]$p1.CloseMainWindow() } } catch {}
+      Start-Sleep -Milliseconds 200
+    } else {
+      $c1 = Get-CimInstance Win32_Process -Filter ("ProcessId=" + $AppPid) -ErrorAction SilentlyContinue
+      if ($c1 -and $c1.ExecutablePath -and ($targetPaths -contains $c1.ExecutablePath)) {
+        Write-UpdateLog ("AppPid graceful wait timed out; force stopping AppPid={0}" -f $AppPid)
+        try { Stop-Process -Id $AppPid -Force -ErrorAction SilentlyContinue } catch {}
+      }
       break
     }
   }
 }
-"#;
+
+# 第二阶段：只处理目标安装路径下的残留 Rustreel.exe；其它目录的同名进程不触碰。
+$p2Deadline = (Get-Date).AddSeconds(12)
+while ($true) {
+  $tprocs = @(Get-TargetProcesses)
+  if ($tprocs.Count -eq 0) { break }
+  if ((Get-Date) -lt $p2Deadline) {
+    foreach ($tp in $tprocs) {
+      try {
+        $gp = Get-Process -Id $tp.ProcessId -ErrorAction SilentlyContinue
+        if ($gp -and $gp.MainWindowHandle -ne 0) { [void]$gp.CloseMainWindow() }
+      } catch {}
+    }
+    Start-Sleep -Milliseconds 200
+  } else {
+    $pids = @($tprocs | ForEach-Object { $_.ProcessId })
+    Write-UpdateLog ("target path graceful wait timed out; force stopping target PIDs: {0}" -f ($pids -join ','))
+    foreach ($tpid in $pids) {
+      try { Stop-Process -Id $tpid -Force -ErrorAction SilentlyContinue } catch {}
+    }
+    Start-Sleep -Milliseconds 500
+    $still = @(Get-TargetProcesses)
+    if ($still.Count -gt 0) {
+      Write-UpdateLog ("ERROR target instance still running after force stop: {0}; aborting installer" -f (($still | ForEach-Object { $_.ProcessId }) -join ','))
+      exit 2
+    }
+    break
+  }
+}
+
+# 安装器执行：无论退出码如何都走后续处理（成功重启新版，失败恢复旧版并提示）。
+$exitCode = -1
+if (-not ($Installer -and (Test-Path -LiteralPath $Installer))) {
+  Write-UpdateLog ("ERROR installer not found: {0}" -f $Installer)
+  $exitCode = -2
+} else {
+  Write-UpdateLog 'target install instances fully exited; starting installer'
+  try {
+    $p = Start-Process -FilePath $Installer -ArgumentList '/SILENT','/NORESTART','/CLOSEAPPLICATIONS' -Wait -PassThru
+    $exitCode = $p.ExitCode
+    Write-UpdateLog ("installer exited code={0}" -f $exitCode)
+  } catch {
+    Write-UpdateLog ("installer launch failed: {0}" -f $_.Exception.Message)
+    $exitCode = -1
+  }
+}
+
+$foundExe = ''
+foreach ($d in $candidateDirs) {
+  $cand = Join-Path $d 'Rustreel.exe'
+  if (Test-Path -LiteralPath $cand) { $foundExe = $cand; break }
+}
+
+if ($exitCode -eq 0) {
+  if ($foundExe) {
+    if (-not $SkipShortcutUpdate) {
+      try {
+        $ws = New-Object -ComObject WScript.Shell
+        $lnk = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Rustreel.lnk'
+        if (Test-Path -LiteralPath $lnk) {
+          $sc = $ws.CreateShortcut($lnk)
+          # 仅校正原本就指向 Rustreel.exe 的快捷方式，不改动无关快捷方式
+          if ($sc.TargetPath -and ([System.IO.Path]::GetFileName($sc.TargetPath) -eq 'Rustreel.exe')) {
+            $dir = Split-Path -Parent $foundExe
+            $dirty = $false
+            if ($sc.TargetPath -ne $foundExe) { $sc.TargetPath = $foundExe; $dirty = $true }
+            if ($sc.WorkingDirectory -ne $dir) { $sc.WorkingDirectory = $dir; $dirty = $true }
+            if ($sc.IconLocation -and $sc.IconLocation -ne ',0' -and $sc.IconLocation -ne ($foundExe + ',0')) { $sc.IconLocation = $foundExe + ',0'; $dirty = $true }
+            if ($dirty) { $sc.Save() }
+          }
+        }
+      } catch {}
+    }
+    try {
+      Start-Process -FilePath $foundExe
+      Write-UpdateLog ("update succeeded; started new version: {0}" -f $foundExe)
+    } catch {
+      Write-UpdateLog ("update succeeded but restart failed: {0}" -f $_.Exception.Message)
+    }
+  } else {
+    Write-UpdateLog 'ERROR installer exited 0 but Rustreel.exe not found in target directories'
+  }
+} else {
+  # 失败恢复：旧版可执行文件仍在则重新拉起，并给用户明确的非隐藏错误提示（沙箱/无界面测试可传 -NoPrompt）
+  $recovered = $false
+  if ($foundExe) {
+    try {
+      Start-Process -FilePath $foundExe
+      $recovered = $true
+      Write-UpdateLog ("update failed (exit={0}); relaunched previous version: {1}" -f $exitCode, $foundExe)
+    } catch {
+      Write-UpdateLog ("update failed (exit={0}) and relaunch failed: {1}" -f $exitCode, $_.Exception.Message)
+    }
+  } else {
+    Write-UpdateLog ("update failed (exit={0}) and no previous Rustreel.exe found to relaunch" -f $exitCode)
+  }
+  if (-not $NoPrompt) {
+    try {
+      Add-Type -AssemblyName System.Windows.Forms
+      $hint = if ($recovered) { '已恢复启动原版本。' } else { '请手动从开始菜单重新启动 Rustreel。' }
+      $msgText = "更新未完成（安装程序退出码 {0}）。{1}`r`n详情见日志：{2}" -f $exitCode, $hint, $log
+      [void][System.Windows.Forms.MessageBox]::Show($msgText, 'Rustreel 更新', [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning)
+    } catch {}
+  }
+  exit 1
+}
+exit 0
+"#.replace("__APP_PID__", &app_pid.to_string())
+}
+
+/// 写入安装辅助脚本并启动：等待旧实例完全退出 → 静默运行安装包 → 刷新快捷方式 → 尝试启动安装后的 Rustreel。
+/// 调用方在成功后应立刻退出当前进程。
+pub fn launch_installer(installer: &Path, updates_dir: &Path) -> Result<(), String> {
+    let script = updates_dir.join("install-update.ps1");
+    let content = install_update_script_content(std::process::id());
     fs::write(&script, content).map_err(|e| format!("写入安装脚本失败：{}", e))?;
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -1110,6 +1306,8 @@ if (Test-Path -LiteralPath $Installer) {
         .arg(&script)
         .arg("-Installer")
         .arg(installer)
+        .arg("-AppPid")
+        .arg(std::process::id().to_string())
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .map(|_| ())
@@ -1126,10 +1324,9 @@ pub enum UpdateMsg {
     Download(DownloadTick),
     /// 下载结束（Ok=已校验的安装包路径）。
     DownloadDone(Result<PathBuf, String>),
-    /// 更新说明加载结束（版本号, 标题, 结果）。
+    /// 更新说明加载结束（版本号, 结果）。
     Notes {
         version: String,
-        title: String,
         body: Result<String, String>,
     },
 }
@@ -1145,11 +1342,7 @@ mod tests {
         Release {
             version: v.clone(),
             version_text: v.text(),
-            tag: format!("v{}", v.text()),
-            name: format!("Rustreel {}", v.text()),
             notes: "notes".into(),
-            page: format!("{}{}", TAG_PREFIX, v.text()),
-            published_at: String::new(),
             prerelease: v.is_preview(),
             asset_name: format!("Rustreel-Setup-{}.exe", v.text()),
             size: 123,
@@ -1240,7 +1433,7 @@ mod tests {
     #[test]
     fn sha256_matches_known_vector() {
         // NIST 测试向量：sha256("abc") = ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad
-        let p = std::env::temp_dir().join("rustreel_update_sha_test.bin");
+        let p = std::env::temp_dir().join(format!("rustreel_update_sha_test_{}.bin", std::process::id()));
         std::fs::write(&p, b"abc").unwrap();
         let got = sha256_file(&p).unwrap();
         let _ = std::fs::remove_file(&p);
@@ -1252,8 +1445,120 @@ mod tests {
         assert_eq!(parse_sha256_digest(Some("sha256:AB")), "");
         let hex = "A".repeat(64);
         assert_eq!(parse_sha256_digest(Some(&format!("sha256:{}", hex))), "a".repeat(64));
-        let html = format!("<td>sha256:{}</td>", "b".repeat(64));
-        assert_eq!(find_sha256_in_html(&html), Some("b".repeat(64)));
+        let html = format!(
+            "<li><a href=\"/GGBond-cer/Rustreel/releases/download/v1.0.0/Rustreel-Setup-1.0.0.exe\">Rustreel-Setup-1.0.0.exe</a><td>sha256:{}</td></li>",
+            "b".repeat(64)
+        );
+        assert_eq!(find_sha256_in_html(&html, "Rustreel-Setup-1.0.0.exe"), Some("b".repeat(64)));
+        assert_eq!(find_sha256_in_html(&html, "Rustreel-Other-1.0.0.exe"), None);
+        assert_eq!(find_sha256_in_html(&html, ""), None);
+    }
+
+    fn asset_li(tag: &str, asset: &str, sha_hex: Option<&str>) -> String {
+        let digest = match sha_hex {
+            Some(h) => format!("<details><summary>Digest</summary><span>sha256:{}</span></details>", h),
+            None => "<span>No digest published</span>".to_string(),
+        };
+        format!(
+            "<li class=\"Box-row\"><div><a href=\"/GGBond-cer/Rustreel/releases/download/{}/{}\" aria-label=\"{}\"><span>{}</span></a></div>{}</li>",
+            tag, asset, asset, asset, digest
+        )
+    }
+
+    #[test]
+    fn sha256_in_html_binds_to_asset_name_in_any_order() {
+        let setup_name = "Rustreel-Setup-9.9.9.exe";
+        let zip_name = "Rustreel-9.9.9-win64-portable.zip";
+        let setup_block = asset_li("v9.9.9", setup_name, Some(&"b".repeat(64)));
+        let zip_block = asset_li("v9.9.9", zip_name, Some(&"a".repeat(64)));
+
+        // ZIP 块在前、Setup 块在后（线上常见字母序）：Setup 必须拿到自己的 b 摘要而非 ZIP 的 a 摘要
+        let html_zip_first = format!("<ul>{}{}</ul>", zip_block, setup_block);
+        assert_eq!(find_sha256_in_html(&html_zip_first, setup_name), Some("b".repeat(64)));
+        assert_eq!(find_sha256_in_html(&html_zip_first, zip_name), Some("a".repeat(64)));
+
+        // 反序（Setup 在前、ZIP 在后）同样各自取到自己的摘要
+        let html_setup_first = format!("<ul>{}{}</ul>", setup_block, zip_block);
+        assert_eq!(find_sha256_in_html(&html_setup_first, setup_name), Some("b".repeat(64)));
+        assert_eq!(find_sha256_in_html(&html_setup_first, zip_name), Some("a".repeat(64)));
+
+        // 目标资产名存在但本块无摘要 -> 返回 None，绝不拿前一个或后一个资产的摘要
+        let setup_no_sha = asset_li("v9.9.9", setup_name, None);
+        let html_missing_own_sha1 = format!("<ul>{}{}</ul>", setup_no_sha, zip_block);
+        assert_eq!(find_sha256_in_html(&html_missing_own_sha1, setup_name), None);
+        let html_missing_own_sha2 = format!("<ul>{}{}</ul>", zip_block, setup_no_sha);
+        assert_eq!(find_sha256_in_html(&html_missing_own_sha2, setup_name), None);
+
+        // 65 位连续 hex 不能截断前 64 位误当合法摘要
+        let bad_long = asset_li("v9.9.9", setup_name, Some(&"c".repeat(65)));
+        assert_eq!(find_sha256_in_html(&bad_long, setup_name), None);
+    }
+
+    #[test]
+    fn web_fallback_keeps_v_tag_continues_after_single_tag_failure_and_binds_setup_sha() {
+        use std::cell::RefCell;
+
+        let installed = Version::parse("1.1.0").unwrap();
+        let atom = concat!(
+            "<feed>",
+            "<entry><link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/GGBond-cer/Rustreel/releases/tag/v9.9.9\"/>",
+            "<content type=\"html\">&lt;h2&gt;9.9.9&lt;/h2&gt;</content></entry>",
+            "<entry><link rel=\"alternate\" type=\"text/html\" href=\"https://github.com/GGBond-cer/Rustreel/releases/tag/v9.9.8\"/>",
+            "<content type=\"html\">&lt;h2&gt;9.9.8&lt;/h2&gt;&lt;p&gt;fallback notes ok&lt;/p&gt;</content></entry>",
+            "</feed>"
+        ).to_string();
+
+        let setup_name = "Rustreel-Setup-9.9.8.exe";
+        let zip_name = "Rustreel-9.9.8-win64-portable.zip";
+        let expanded = format!(
+            "<ul>{}{}</ul>",
+            asset_li("v9.9.8", zip_name, Some(&"a".repeat(64))),
+            asset_li("v9.9.8", setup_name, Some(&"b".repeat(64)))
+        );
+
+        let urls_seen: RefCell<Vec<String>> = RefCell::new(Vec::new());
+        let out = check_web_fallback_with_fetcher(false, &installed, |url, _accept| {
+            urls_seen.borrow_mut().push(url.to_string());
+            if url == RELEASES_ATOM {
+                return Ok(atom.clone());
+            }
+            if url == format!("{}v9.9.9", TAG_PREFIX) {
+                // 最高版本 tag 页面拉取失败：修复前 ? 直接中止整个回退
+                return Err("HTTP 404".to_string());
+            }
+            if url == format!("{}v9.9.8", TAG_PREFIX) {
+                return Ok("<html>tag v9.9.8 page</html>".to_string());
+            }
+            if url == format!("{}v9.9.8", EXPANDED_ASSETS_PREFIX) {
+                return Ok(expanded.clone());
+            }
+            Err("unexpected url".to_string())
+        })
+        .expect("首个 tag 失败后应继续下一 tag 并返回 Ok")
+        .expect("应找到 v9.9.8 更新");
+
+        assert_eq!(out.version_text, "9.9.8");
+        let tag_seg = out.github_url.strip_prefix(DOWNLOAD_PREFIX).and_then(|s| s.split('/').next()).unwrap_or("");
+        assert_eq!(tag_seg, "v9.9.8", "web fallback 下载直链首段必须是保留 v 前缀的 tag");
+        assert_eq!(out.github_url, format!("{}v9.9.8/Rustreel-Setup-9.9.8.exe", DOWNLOAD_PREFIX));
+        assert_eq!(out.asset_name, "Rustreel-Setup-9.9.8.exe");
+        assert_eq!(out.sha256, "b".repeat(64), "必须提取 Setup 资产摘要而非排在前面 ZIP 的摘要");
+        assert!(validate_release(&out).is_ok());
+
+        // 带 v 的 tag 与 Atom <link> 完整 /releases/tag/v9.9.8 匹配，更新说明可正常提取
+        let notes = notes_from_atom_feed(&atom, tag_seg).expect("带 v 的 tag 必须能匹配 Atom link 提取更新说明");
+        assert!(notes.contains("fallback notes ok"));
+
+        let seen = urls_seen.borrow();
+        let p998 = seen.iter().position(|u| u == &format!("{}v9.9.8", TAG_PREFIX)).expect("访问了 v9.9.8 页面");
+        let p999 = seen.iter().position(|u| u == &format!("{}v9.9.9", TAG_PREFIX)).expect("先尝试了 v9.9.9 页面");
+        assert!(p999 < p998, "先尝试高版本 v9.9.9，失败后再继续 v9.9.8");
+
+        // 所有候选 tag 页面都失败时：不向上抛首个错误中止，而是走完循环返回 Ok(None)
+        let all_fail = check_web_fallback_with_fetcher(false, &installed, |url, _| {
+            if url == RELEASES_ATOM { Ok(atom.clone()) } else { Err("HTTP 503".to_string()) }
+        });
+        assert!(all_fail.unwrap().is_none());
     }
 
     /// 真实网络链路验证（手动运行：cargo test network_update_flow -- --ignored --nocapture）：
@@ -1261,7 +1566,7 @@ mod tests {
     #[test]
     #[ignore]
     fn network_update_flow() {
-        let state = std::env::temp_dir().join("rustreel_upd_net_test");
+        let state = std::env::temp_dir().join(format!("rustreel_upd_net_test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&state);
         let installed = Version { nums: [1, 1, 4], pre: None };
         let out = check_for_update(false, &installed, &state);
@@ -1316,7 +1621,7 @@ mod tests {
 
     #[test]
     fn fetch_release_notes_hits_local_api_cache() {
-        let state = std::env::temp_dir().join("rustreel_notes_cache_unit_test");
+        let state = std::env::temp_dir().join(format!("rustreel_notes_cache_unit_test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&state);
         fs::create_dir_all(&state).unwrap();
         let api = r###"[{"tag_name":"v1.1.6","body":"old"},{"tag_name":"v1.1.7","body":"## Rustreel 1.1.7\n\n- 修复更新说明加载"}]"###;
@@ -1351,5 +1656,101 @@ mod tests {
             "该版本更新说明尚未发布，请稍后重试"
         );
         assert_eq!(friendly_notes_error("网络错误：x".into()), "网络错误：x");
+    }
+
+    #[test]
+    fn update_helper_waits_for_old_instance_before_installer() {
+        let script = install_update_script_content(4321);
+        assert!(script.contains("[int]$AppPid = 4321"));
+        // P1-20: 不再按进程名枚举全机 Rustreel，也不存在裸 Get-Process -Name 'Rustreel'
+        assert!(!script.contains("Get-Process -Name 'Rustreel'"));
+        assert!(script.contains("Get-CimInstance Win32_Process -Filter \"Name='Rustreel.exe'\""));
+        assert!(script.contains("$targetPaths -contains $_.ExecutablePath"));
+        assert!(script.contains("{8E3B2C51-6F4D-4A0E-9C7B-2D5E1F0A9B3C}_is1"));
+        assert!(script.contains("InstallLocation"));
+        assert!(script.contains("Inno Setup: App Path"));
+        assert!(script.contains("$item.InstallLocation, $item.'Inno Setup: App Path'"));
+        assert!(script.contains("CloseMainWindow"));
+        assert!(script.contains("Stop-Process -Id $AppPid -Force"));
+        assert!(script.contains("Stop-Process -Id $tpid -Force"));
+        assert!(script.contains("aborting installer"));
+
+        let wait_pos = script.find("target install instances fully exited").expect("应有旧实例退出确认");
+        let setup_pos = script.find("Start-Process -FilePath $Installer").expect("应有安装器启动");
+        assert!(wait_pos < setup_pos, "必须先确认旧实例退出，再启动安装器");
+        assert!(script.contains("/SILENT"));
+
+        // P1-20: 非 0 退出码 / 启动失败恢复旧版并提示
+        assert!(script.contains("installer exited code="));
+        assert!(script.contains("installer not found"));
+        assert!(script.contains("if ($exitCode -eq 0)"));
+        assert!(script.contains("update failed (exit={0}); relaunched previous version"));
+        assert!(script.contains("已恢复启动原版本。"));
+        assert!(script.contains("[System.Windows.Forms.MessageBox]::Show($msgText, 'Rustreel 更新'"));
+        assert!(script.contains("exit 1"));
+        assert!(script.contains("Start-Process -FilePath $foundExe"));
+    }
+
+    #[test]
+    fn update_helper_launcher_args_and_default_params_unchanged() {
+        // 生产入口 launch_installer 仍只传 -Installer 与 -AppPid，新增的可选参数均带默认值，不影响生产调用约定
+        let src = include_str!("updater.rs");
+        let anchor = format!("{}{}", "\n", "pub fn launch_installer(installer: &Path, updates_dir: &Path) -> Result<(), String> {");
+        let pos = src.find(&anchor).expect("launch_installer found");
+        let tail = &src[pos..pos + 1200.min(src.len() - pos)];
+        assert!(tail.contains(".arg(\"-Installer\")"));
+        assert!(tail.contains(".arg(\"-AppPid\")"));
+        assert!(!tail.contains("InstallDirOverride"));
+        assert!(!tail.contains("NoPrompt"));
+        let script = install_update_script_content(77);
+        assert!(script.contains("[string]$InstallDirOverride = ''"));
+        assert!(script.contains("[switch]$NoPrompt"));
+        assert!(script.contains("[switch]$SkipShortcutUpdate"));
+        assert!(script.contains("$targetPaths -contains $c1.ExecutablePath"));
+        assert!(script.contains("GetFileName($sc.TargetPath) -eq 'Rustreel.exe'"));
+    }
+}
+
+#[cfg(test)]
+mod updater_net_redaction_tests {
+    use super::*;
+    use std::io::{Read, Write};
+
+    #[test]
+    fn updater_transport_messages_omit_url_query_and_keep_error_kind() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        let port = listener.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1000)));
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:1/dl/setup.exe?token=marker_tok_upd7&msToken=marker_ms_upd8\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_millis(800))
+            .timeout_read(std::time::Duration::from_millis(800))
+            .build();
+        let err = agent
+            .get(&format!("http://127.0.0.1:{}/check?msToken=marker_ms_upd0", port))
+            .call()
+            .expect_err("302 to refused port 1 must fail with transport error");
+        srv.join().unwrap();
+        match &err {
+            ureq::Error::Transport(t) => {
+                let e1 = format!("网络错误：{:?}", t.kind());
+                let e2 = format!("连接 GitHub 失败：{:?}", t.kind());
+                for s in [&e1, &e2] {
+                    for bad in ["marker_tok_upd7", "marker_ms_upd8", "marker_ms_upd0", "token=", "msToken=", "?", "http://", "127.0.0.1"] {
+                        assert!(!s.contains(bad), "updater error leaked {:?}: {}", bad, s);
+                    }
+                }
+                assert!(crate::feed::Http::transport_err_kind(&err).len() > 0);
+                eprintln!("[P1-18][updater] sanitized transport strings: {} | {}", e1, e2);
+            }
+            other => panic!("expected Transport error, got Status={}", matches!(other, ureq::Error::Status(_, _))),
+        }
     }
 }

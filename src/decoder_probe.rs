@@ -151,7 +151,7 @@ unsafe fn open_and_decode(
         luma_std: 0.0,
         err: None,
     };
-    let sess = match Session::open_with_sw_format(f, url, true, 8, 1, Some(hwdev), 1, 6000, sw_format) {
+    let mut sess = match Session::open_with_sw_format(f, url, true, 8, 1, Some(hwdev), 1, 6000, sw_format) {
         Ok(s) => s,
         Err(e) => {
             r.err = Some(e);
@@ -168,6 +168,7 @@ unsafe fn open_and_decode(
     let pkt = (f.av_packet_alloc)();
     if pkt.is_null() {
         r.err = Some("av_packet_alloc null".into());
+        sess.close();
         return r;
     }
     let mut last_err: Option<String> = None;
@@ -878,3 +879,107 @@ mod tests {
         assert_eq!(crate::shell::hdr_meta_for(9, 1, 2, 9), (0.0, 1.0, 0.0));
     }
 }
+
+#[cfg(test)]
+mod p202_probe_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    static HOOK_LOCK: Mutex<()> = Mutex::new(());
+    static REAL_CLOSE_INPUT: AtomicUsize = AtomicUsize::new(0);
+    static REAL_FREE: AtomicUsize = AtomicUsize::new(0);
+    static PKT_ALLOC_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static CLOSE_INPUT_CALLS: AtomicUsize = AtomicUsize::new(0);
+    static FREED_CTX: AtomicUsize = AtomicUsize::new(0);
+
+    struct TempProbeAv(PathBuf);
+    impl Drop for TempProbeAv {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    unsafe extern "C" fn hook_pkt_alloc_null() -> Vp {
+        PKT_ALLOC_CALLS.fetch_add(1, Ordering::SeqCst);
+        std::ptr::null_mut()
+    }
+
+    unsafe extern "C" fn hook_close_input(pp: *mut Vp) {
+        CLOSE_INPUT_CALLS.fetch_add(1, Ordering::SeqCst);
+        let real: unsafe extern "C" fn(*mut Vp) = std::mem::transmute(REAL_CLOSE_INPUT.load(Ordering::SeqCst));
+        real(pp);
+    }
+
+    unsafe extern "C" fn hook_free_ctx(pp: *mut Vp) {
+        if !pp.is_null() && !(*pp).is_null() {
+            FREED_CTX.fetch_add(1, Ordering::SeqCst);
+        }
+        let real: unsafe extern "C" fn(*mut Vp) = std::mem::transmute(REAL_FREE.load(Ordering::SeqCst));
+        real(pp);
+    }
+
+    #[test]
+    fn p202_probe_pkt_alloc_null_closes_session() {
+        let _lk = HOOK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let candidates = crate::session::test_ffmpeg_locator::dir_candidates();
+        let mut loaded: Option<Ffi> = None;
+        for dir in &candidates {
+            if PathBuf::from(dir).exists() {
+                if let Ok(f) = unsafe { Ffi::load(dir) } {
+                    loaded = Some(f);
+                    break;
+                }
+            }
+        }
+        let f = loaded.expect("ffmpeg runtime required");
+        let ffmpeg_bin = crate::session::test_ffmpeg_locator::ffmpeg_exe().expect("ffmpeg binary required");
+        assert!(ffmpeg_bin.exists(), "ffmpeg binary required");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+        let fx_path = std::env::temp_dir().join(format!("rr_p202_probe_{}_{}.ts", std::process::id(), nanos));
+        let fx_str = fx_path.to_string_lossy().replace('\\', "/");
+        let ok = std::process::Command::new(&ffmpeg_bin)
+            .args(["-hide_banner", "-loglevel", "error", "-y",
+                   "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2",
+                   "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=44100:duration=2",
+                   "-c:v", "libopenh264", "-b:v", "800k", "-pix_fmt", "yuv420p",
+                   "-c:a", "aac", "-b:a", "96k", "-f", "mpegts", &fx_str])
+            .status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok && fx_path.exists(), "fixture generation failed");
+        let _fx = TempProbeAv(fx_path);
+
+        unsafe {
+            let mut hwdev: Vp = std::ptr::null_mut();
+            let rc = (f.av_hwdevice_ctx_create)(&mut hwdev, crate::ffi::hwdev_d3d11va(), std::ptr::null(), std::ptr::null_mut(), 0);
+            assert!(rc >= 0 && !hwdev.is_null(), "D3D11VA hwdev create failed rc={}", rc);
+
+            REAL_CLOSE_INPUT.store(f.avformat_close_input as usize, Ordering::SeqCst);
+            REAL_FREE.store(f.avcodec_free_context as usize, Ordering::SeqCst);
+            PKT_ALLOC_CALLS.store(0, Ordering::SeqCst);
+            CLOSE_INPUT_CALLS.store(0, Ordering::SeqCst);
+            FREED_CTX.store(0, Ordering::SeqCst);
+
+            let mut f_local: Ffi = std::ptr::read(&f as *const Ffi);
+            f_local.av_packet_alloc = hook_pkt_alloc_null;
+            f_local.avformat_close_input = hook_close_input;
+            f_local.avcodec_free_context = hook_free_ctx;
+
+            let r = open_and_decode(&f_local, hwdev, &fx_str, 0, 1, 0, 0);
+            assert_eq!(PKT_ALLOC_CALLS.load(Ordering::SeqCst), 1, "session open succeeded and reached packet alloc");
+            assert_eq!(r.err.as_deref(), Some("av_packet_alloc null"));
+            assert!(r.sess.is_none() && r.frames.is_empty());
+            assert_eq!(CLOSE_INPUT_CALLS.load(Ordering::SeqCst), 1, "early return on null packet must close ic once");
+            assert!(FREED_CTX.load(Ordering::SeqCst) >= 2, "early return must free opened video/audio decoder contexts, got {}", FREED_CTX.load(Ordering::SeqCst));
+
+            let freed_before_dispose = FREED_CTX.load(Ordering::SeqCst);
+            dispose_result(&f_local, r);
+            assert_eq!(CLOSE_INPUT_CALLS.load(Ordering::SeqCst), 1, "caller dispose must not double-close session");
+            assert_eq!(FREED_CTX.load(Ordering::SeqCst), freed_before_dispose, "no extra context frees after early return cleanup");
+
+            (f.av_buffer_unref)(&mut hwdev);
+            assert!(hwdev.is_null());
+        }
+    }
+}
+

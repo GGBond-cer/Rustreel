@@ -562,7 +562,7 @@ pub fn x_bogus(stub_hex: &str, r1: u8, r2: u8) -> String {
     out
 }
 
-/// 弹幕 `signature`：把固定 13 个键拼成 stub → md5 hex → x_bogus。与 `stub_md5` 对拍用。
+/// 弹幕签名原始 stub：拼接固定 13 个键（按固定顺序填入 room_id 与 visitor_id），不做哈希计算。
 pub fn danmaku_stub(room_id: &str, visitor_id: &str) -> String {
     format!(
         "live_id=1,aid=6383,version_code=180800,webcast_sdk_version=1.0.15,room_id={},sub_room_id=,sub_channel_id=,did_rule=3,user_unique_id={},device_platform=web,device_type=,ac=,identity=audience",
@@ -570,6 +570,7 @@ pub fn danmaku_stub(room_id: &str, visitor_id: &str) -> String {
     )
 }
 
+/// 弹幕签名 signature：对 danmaku_stub 结果求小写 md5 hex，再代入 x_bogus 计算最终签名。
 pub fn danmaku_signature(room_id: &str, visitor_id: &str, r1: u8, r2: u8) -> String {
     let stub_hex = crate::websign::md5_hex(danmaku_stub(room_id, visitor_id).as_bytes());
     x_bogus(&stub_hex, r1, r2)
@@ -818,6 +819,7 @@ pub fn rank_groups_total(groups: &[LiveRankGroup]) -> u64 {
 }
 
 /// 解析 `/webcast/ranklist/audience/`（rank_type=30 贡献榜）：`data.ranks[].user`。
+#[cfg(test)]
 pub fn parse_audience_rank_json(v: &Value) -> Vec<AudienceRank> {
     let mut out: Vec<AudienceRank> = Vec::new();
     if let Some(arr) = v.pointer("/data/ranks").and_then(|x| x.as_array()) {

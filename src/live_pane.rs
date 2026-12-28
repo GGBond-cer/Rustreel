@@ -37,8 +37,6 @@ pub struct PaneFrame {
     pub tex_h: u32,
     pub cs: i32,
     pub cr: i32,
-    pub trc: i32,
-    pub prim: i32,
 }
 
 // AVFrame 容器只由当前持有者访问；D3D11 设备已 SetMultithreadProtected。
@@ -104,8 +102,6 @@ impl PaneShared {
 pub struct LivePane {
     pub shared: Arc<PaneShared>,
     th: Option<JoinHandle<()>>,
-    pub url: String,
-    pub backups: Vec<String>,
 }
 
 impl LivePane {
@@ -128,8 +124,6 @@ impl LivePane {
         shared.audio_on.store(audio_on, Ordering::Release);
         shared.volume_bits.store(volume.clamp(0.0, 1.0).to_bits(), Ordering::Release);
         let sh = shared.clone();
-        let first_url = urls[0].clone();
-        let backups = urls[1..].to_vec();
         // 裸指针不能跨线程传递：按地址转 usize 传入 worker 再转回（D3D11 设备上下文线程安全；Ffi 为只读函数表）。
         let hw_addr = master_hw as usize;
         let f_addr = f as *const Ffi as usize;
@@ -140,7 +134,7 @@ impl LivePane {
                 pane_worker(f, sh, hw_addr as Vp, urls);
             })
             .map_err(|e| format!("spawn live-pane: {}", e))?;
-        Ok(LivePane { shared, th: Some(th), url: first_url, backups })
+        Ok(LivePane { shared, th: Some(th), })
     }
 
     pub fn take_frame(&self) -> Option<PaneFrame> {
@@ -194,8 +188,8 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
         while !shared.stop.load(Ordering::Relaxed) {
             let url = urls[url_idx % urls.len()].clone();
             shared.state.store(if ever_played { STATE_RECONNECTING } else { STATE_OPENING }, Ordering::Release);
-            let sh_ref = &shared;
-            let cancel = move || sh_ref.stop.load(Ordering::Relaxed);
+            let sh_ref = shared.clone();
+            let cancel: crate::session::OpenCancelArc = std::sync::Arc::new(move || sh_ref.stop.load(Ordering::Relaxed));
             let opened = Session::open_retries_timeout_cancel(
                 f,
                 &url,
@@ -206,7 +200,7 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
                 1,
                 6000,
                 Some(OpenPrio::High),
-                Some(&cancel),
+                Some(cancel),
             );
             let mut sess = match opened {
                 Ok(s) => s,
@@ -222,6 +216,9 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
                     continue;
                 }
             };
+            // 建池已完成，立刻归还 High 并发闸门名额；绝不能用 `let _p = ...` 握到 read_loop 结束，
+            // 否则 3 路播放就会把第 4 路、Low 预取与主 Switch 全部挡死。
+            drop(sess.gate_permit.take());
             if sess.vidx < 0 || sess.vctx.is_null() {
                 shared.set_err("无视频流");
                 sess.close();
@@ -316,8 +313,6 @@ unsafe fn drain_video(
             tex_h,
             cs: fr.colorspace,
             cr: fr.color_range,
-            trc: fr.color_trc,
-            prim: fr.color_primaries,
         };
         {
             let mut lg = shared.latest.lock().unwrap_or_else(|e| e.into_inner());

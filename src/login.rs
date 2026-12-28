@@ -9,8 +9,10 @@
 //! 会话 cookie 值永不写入日志或报告。
 
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -144,7 +146,6 @@ struct JarInner {
     rev: u64,
 }
 
-#[cfg(test)]
 fn now_ms() -> i64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as i64
 }
@@ -489,51 +490,113 @@ pub(crate) fn dpapi_unprotect(cipher: &[u8]) -> Result<Vec<u8>, String> {
     }
 }
 
+/// 损坏/无法解密的 login.json 先原子改名备份（不直接删除），再降级为未登录态。
+fn backup_corrupt_login(path: &Path, reason: &str) {
+    let bak = path.with_file_name(format!(
+        "login.json.corrupt.{}.{}",
+        std::process::id(),
+        now_ms()
+    ));
+    match fs::rename(path, &bak) {
+        Ok(()) => {
+            crate::logln!(
+                "[login] login.json {} ; backed up to {:?} (not deleted), login required",
+                reason,
+                bak.file_name().unwrap_or_default()
+            );
+        }
+        Err(e) => {
+            // rename 失败（如文件短暂占用）时尝试复制备份；备份失败绝不直接删除原文件。
+            match fs::copy(path, &bak) {
+                Ok(_) => {
+                    crate::logln!(
+                        "[login] login.json {} ; rename failed ({}), copied backup to {:?}, login required",
+                        reason,
+                        e,
+                        bak.file_name().unwrap_or_default()
+                    );
+                }
+                Err(e2) => {
+                    crate::logln!(
+                        "[login] login.json {} ; backup failed ({} / {}), keeping original file untouched, login required",
+                        reason,
+                        e,
+                        e2
+                    );
+                }
+            }
+        }
+    }
+}
+
 pub fn load_session(state_dir: &Path) -> Option<LoginSession> {
+    let _guard = LOGIN_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let path = login_path(state_dir);
     let raw = fs::read(&path).ok()?;
     if !raw.starts_with(LOGIN_DPAPI_MAGIC) {
-        // Legacy plaintext login.json (or unknown/corrupt format): delete it, require re-login.
+        // Legacy plaintext login.json (or truncated/corrupt header): back up then fail closed.
         // Never migrate or parse plaintext credentials.
-        let _ = fs::remove_file(&path);
-        crate::logln!("[login] removed legacy/plaintext login.json; login required");
+        backup_corrupt_login(&path, "legacy/plaintext or invalid header");
         return None;
     }
     let cipher = &raw[LOGIN_DPAPI_MAGIC.len()..];
     let plain = match dpapi_unprotect(cipher) {
         Ok(p) => p,
         Err(e) => {
-            let _ = fs::remove_file(&path);
-            crate::logln!("[login] login.json decrypt failed ({}); removed, login required", e);
+            backup_corrupt_login(&path, &format!("decrypt failed ({})", e));
             return None;
         }
     };
     let text = match String::from_utf8(plain) {
         Ok(s) => s,
         Err(_) => {
-            let _ = fs::remove_file(&path);
-            crate::logln!("[login] login.json invalid utf8; removed, login required");
+            backup_corrupt_login(&path, "invalid utf8");
             return None;
         }
     };
     let sess = match LoginSession::from_json(&text) {
         Some(s) => s,
         None => {
-            let _ = fs::remove_file(&path);
-            crate::logln!("[login] login.json malformed session; removed, login required");
+            backup_corrupt_login(&path, "malformed session");
             return None;
         }
     };
     // A session without sessionid/sid_tt is not a valid logged-in state.
     if !sess.has_session_cookie() {
-        let _ = fs::remove_file(&path);
-        crate::logln!("[login] login.json missing session cookie; removed, login required");
+        backup_corrupt_login(&path, "missing session cookie");
         return None;
     }
     Some(sess)
 }
 
+/// 串行化并发保存，并以同目录唯一临时文件 + flush/sync_all + 原子 rename 覆盖 login.json。
+static LOGIN_SAVE_LOCK: Mutex<()> = Mutex::new(());
+static LOGIN_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn atomic_write_login_blob(path: &Path, blob: &[u8]) -> Result<(), String> {
+    let parent = path.parent().ok_or_else(|| "login.json missing parent dir".to_string())?;
+    let seq = LOGIN_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!("login.json.{}.{}.tmp", std::process::id(), seq));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = File::create(&tmp)?;
+        f.write_all(blob)?;
+        f.flush()?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    if let Err(e) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 pub fn save_session(state_dir: &Path, sess: &LoginSession) -> Result<(), String> {
+    let _guard = LOGIN_SAVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     fs::create_dir_all(state_dir).map_err(|e| e.to_string())?;
     let mut j: Value = serde_json::from_str(&sess.to_json()).map_err(|e| e.to_string())?;
     if let Some(obj) = j.as_object_mut() {
@@ -544,7 +607,7 @@ pub fn save_session(state_dir: &Path, sess: &LoginSession) -> Result<(), String>
     let mut blob = Vec::with_capacity(LOGIN_DPAPI_MAGIC.len() + cipher.len());
     blob.extend_from_slice(LOGIN_DPAPI_MAGIC);
     blob.extend_from_slice(&cipher);
-    fs::write(login_path(state_dir), &blob).map_err(|e| e.to_string())
+    atomic_write_login_blob(&login_path(state_dir), &blob)
 }
 
 pub fn clear_saved_session(state_dir: &Path) {
@@ -598,7 +661,7 @@ pub fn fetch_profile(cookies: &[(String, String)]) -> Result<ProfileInfo, String
     let resp = match req.call() {
         Ok(r) => r,
         Err(ureq::Error::Status(code, _)) => return Err(format!("profile HTTP {}", code)),
-        Err(e) => return Err(format!("profile transport: {}", e)),
+        Err(e) => return Err(format!("profile transport: {:?}", e.kind())),
     };
     let body = resp.into_string().map_err(|e| format!("profile read: {}", e))?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("profile bad JSON: {}", e))?;
@@ -717,17 +780,25 @@ mod tests {
     }
 
     #[test]
-    fn legacy_plaintext_file_is_deleted_without_migration() {
+    fn legacy_plaintext_file_is_backed_up_without_migration() {
         let dir = test_dir("legacy");
         let sess = fake_session();
-        fs::write(login_path(&dir), sess.to_json()).unwrap();
+        let original = sess.to_json();
+        fs::write(login_path(&dir), &original).unwrap();
         assert!(load_session(&dir).is_none(), "legacy plaintext must not be accepted");
-        assert!(!login_path(&dir).exists(), "legacy plaintext login.json must be deleted");
+        assert!(!login_path(&dir).exists(), "active login.json slot must be cleared");
+        let baks: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("login.json.corrupt."))
+            .collect();
+        assert_eq!(baks.len(), 1, "expected exactly 1 backup file");
+        assert_eq!(fs::read_to_string(baks[0].path()).unwrap(), original);
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn tampered_ciphertext_fails_closed() {
+    fn tampered_ciphertext_fails_closed_and_backs_up() {
         let dir = test_dir("tamper");
         let sess = fake_session();
         save_session(&dir, &sess).unwrap();
@@ -736,7 +807,97 @@ mod tests {
         raw[n - 1] ^= 0xFF;
         fs::write(login_path(&dir), &raw).unwrap();
         assert!(load_session(&dir).is_none(), "tampered DPAPI blob must not decrypt");
-        assert!(!login_path(&dir).exists(), "corrupt encrypted login.json must be removed");
+        assert!(!login_path(&dir).exists(), "active corrupt login.json slot must be cleared");
+        let baks: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("login.json.corrupt."))
+            .collect();
+        assert_eq!(baks.len(), 1, "expected exactly 1 corrupt backup file");
+        assert_eq!(fs::read(baks[0].path()).unwrap(), raw);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_session_concurrent_writes_never_corrupt_or_lose_login() {
+        let dir = test_dir("concurrent");
+        save_session(&dir, &fake_session()).unwrap();
+        let dir_arc = Arc::new(dir.clone());
+        let mut handles = Vec::new();
+        for tid in 0..6u32 {
+            let d = dir_arc.clone();
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25u32 {
+                    let mut s = fake_session();
+                    s.nickname = format!("u_{}_{}", tid, i);
+                    save_session(&d, &s).expect("concurrent save_session must succeed");
+                    let loaded = load_session(&d).expect("login.json must never be missing/corrupt during concurrent writes");
+                    assert!(loaded.has_session_cookie());
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                name.ends_with(".tmp") || name.contains(".corrupt.")
+            })
+            .collect();
+        assert!(leftovers.is_empty(), "unexpected tmp/corrupt files: {:?}", leftovers);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn atomic_write_failure_preserves_existing_login_json() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = test_dir("writefail");
+        let sess = fake_session();
+        save_session(&dir, &sess).unwrap();
+        let before = fs::read(login_path(&dir)).unwrap();
+        // 写父目录不存在路径：写 tmp 失败返回 Err 且不留下 .tmp。
+        let bad_target = dir.join("missing_subdir").join("login.json");
+        assert!(atomic_write_login_blob(&bad_target, b"BAD").is_err());
+        // 以独占无共享方式打开目标文件，强制模拟 Windows 下 rename 失败。
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(login_path(&dir))
+            .unwrap();
+        let res = atomic_write_login_blob(&login_path(&dir), b"CORRUPT_OVERWRITE");
+        assert!(res.is_err(), "rename must fail while target is exclusively locked");
+        drop(lock);
+        // 确认没有残留 .tmp，且原 login.json 字节完全未变并仍可正常解密恢复。
+        let tmps: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(tmps.is_empty(), "failed rename must clean up its tmp file");
+        let after = fs::read(login_path(&dir)).unwrap();
+        assert_eq!(before, after);
+        let loaded = load_session(&dir).expect("existing login.json must remain valid");
+        assert_eq!(loaded.uid, sess.uid);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn truncated_magic_header_is_backed_up_not_deleted() {
+        let dir = test_dir("trunc");
+        let truncated = &LOGIN_DPAPI_MAGIC[..6];
+        fs::write(login_path(&dir), truncated).unwrap();
+        assert!(load_session(&dir).is_none());
+        assert!(!login_path(&dir).exists());
+        let baks: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().starts_with("login.json.corrupt."))
+            .collect();
+        assert_eq!(baks.len(), 1);
+        assert_eq!(fs::read(baks[0].path()).unwrap(), truncated);
         let _ = fs::remove_dir_all(&dir);
     }
 

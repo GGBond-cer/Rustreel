@@ -428,7 +428,6 @@ pub struct LiveCardUi {
     /// 直播标题（已去掉「直播中 · 」前缀；无标题时为空串，UI 兜底显示「正在直播」）。
     pub title: String,
     pub author: String,
-    pub avatar: String,
     pub cover: String,
     pub online: u64,
     /// 已关注主播（网格卡左上角「你的关注」角标）。
@@ -500,12 +499,9 @@ pub struct FollowPageUi<'a> {
     pub users: &'a [FollowUserUi<'a>],
     pub total: u64,
     pub list_scroll: f32,
-    pub grid_scroll: f32,
     pub query: &'a str,
     pub query_focus: bool,
     pub sort_label: &'a str,
-    pub cards: &'a [BrowseCardUi],
-    pub grid_loading: bool,
     /// P0：站内关注播放流——全屏沉浸态、切条过渡进度(0..1,1=完成)、首帧加载中、已有激活视频
     pub theater: bool,
     pub transition: f32,
@@ -533,13 +529,11 @@ pub struct LiveRankUi<'a> {
     pub group: &'a str,
     pub group_count: u64,
     pub level: u32,
-    pub score: u64,
 }
 
 /// D19 直播间全宽沉浸页数据（视频画面由渲染层直绘，这里只画 chrome / 面板 / 弹幕）。
 pub struct LiveRoomUi<'a> {
     pub open: bool,
-    pub room_id: &'a str,
     pub nickname: &'a str,
     pub avatar: &'a str,
     pub quality: &'a str,
@@ -557,7 +551,6 @@ pub struct LiveRoomUi<'a> {
     pub input_focus: bool,
     pub loading: bool,
     pub error: Option<&'a str>,
-    pub idx: usize,
     pub total: usize,
     pub share_open: bool,
     pub connected: bool,
@@ -571,11 +564,6 @@ pub struct LiveRoomUi<'a> {
     /// v1.0.85 U07f：分榜 Tab 人数 [1000贡献用户, 高等级用户]（未加载为 None）+ 状态文案（加载中/失败/空）
     pub rank_counts: [Option<u64>; 2],
     pub rank_msg: Option<&'a str>,
-    pub rank_loading: bool,
-    /// v1.0.85 U07a：直播间点赞请求在途
-    pub like_pending: bool,
-    /// v1.0.85 U07c：直播间发言请求在途
-    pub input_sending: bool,
     /// v1.0.85 U07e：直播间分享二维码（本地 QR 矩阵）与链接
     pub share_qr: Option<(usize, &'a [bool])>,
     pub share_url: &'a str,
@@ -666,8 +654,6 @@ pub struct LiveMultiUi<'a> {
     pub open: bool,
     /// 2 / 3 / 4
     pub layout: u8,
-    /// 聚焦（有声）格下标
-    pub focus: usize,
     pub panes: Vec<LiveMultiPaneUi<'a>>,
     pub picker_open: bool,
     pub picker_target: usize,
@@ -695,7 +681,6 @@ impl<'a> Default for LiveMultiUi<'a> {
         LiveMultiUi {
             open: false,
             layout: 2,
-            focus: 0,
             panes: Vec::new(),
             picker_open: false,
             picker_target: 0,
@@ -720,7 +705,6 @@ pub struct UiModel<'a> {
     pub author_avatar: &'a str,
     pub author_meta: &'a str,
     pub declaration: &'a str,
-    pub music: &'a str,
     pub share_count: u64,
     pub title_expanded: bool,
     pub slide_dy: f32,
@@ -2180,7 +2164,6 @@ pub struct SettingsUi<'a> {
     pub target_opts: &'a [String],
     pub interp_out_text: &'a str,
     pub version: &'a str,
-    pub state_dir: &'a str,
     /// v1.0.89：字体大小档位（0=小 1=标准 2=更大）
     pub font_ui: u8,
     pub font_comment: u8,
@@ -4858,12 +4841,6 @@ pub fn image_arrows_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: boo
     ((lx - hs * 0.5, ly - hs * 0.5, hs, hs), (rx - hs * 0.5, ry - hs * 0.5, hs, hs))
 }
 
-/// D17+：翻页圆钮圆心（绘制与命中同源）。
-pub fn image_arrows_centers(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> ((f32, f32), (f32, f32)) {
-    let (l, r, _) = image_arrows_geom(cw, ch, fullscreen, comments_open);
-    (l, r)
-}
-
 /// Right gutter previous/next capsule hit rects: (up, down). Mirrors the drawing geometry.
 pub fn rail_nav_rects(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> Option<((f32, f32, f32, f32), (f32, f32, f32, f32))> {
     if fullscreen || comments_open {
@@ -4958,18 +4935,10 @@ pub fn ctx_menu_rect_n(cw: f32, ch: f32, pos: (f32, f32), count: usize) -> (f32,
     let y = pos.1.min(ch - h - 8.0).max(8.0);
     (x, y, CTX_MENU_W, h)
 }
-pub fn ctx_menu_rect(cw: f32, ch: f32, pos: (f32, f32)) -> (f32, f32, f32, f32) {
-    ctx_menu_rect_n(cw, ch, pos, CTX_MENU_ITEMS.len())
-}
-
 pub fn ctx_menu_item_rect_n(cw: f32, ch: f32, pos: (f32, f32), count: usize, i: usize) -> (f32, f32, f32, f32) {
     let (x, y, w, _) = ctx_menu_rect_n(cw, ch, pos, count);
     (x + 6.0, y + CTX_MENU_PAD + i as f32 * CTX_MENU_ROW_H, w - 12.0, CTX_MENU_ROW_H)
 }
-pub fn ctx_menu_item_rect(cw: f32, ch: f32, pos: (f32, f32), i: usize) -> (f32, f32, f32, f32) {
-    ctx_menu_item_rect_n(cw, ch, pos, CTX_MENU_ITEMS.len(), i)
-}
-
 pub const SHARE_PANEL_W: f32 = 360.0;
 pub const SHARE_PANEL_H: f32 = 380.0;
 
@@ -4988,8 +4957,6 @@ pub fn share_copy_token_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let (x, y, w, _) = share_panel_rect(cw, ch);
     (x + w - 24.0 - 150.0, y + 306.0, 150.0, 38.0)
 }
-
-pub const MINE_ROW_H: f32 = 84.0;
 
 // ---------------------------------------------------------------- P0：官方个人主页几何
 pub const MINE_TAB_COUNT: usize = 7;
@@ -6810,38 +6777,6 @@ pub fn follow_list_max_scroll(ch: f32, n_live: usize, n_users: usize) -> f32 {
     (total_h - (ch - TOP_H)).max(0.0)
 }
 
-pub fn follow_grid_area(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
-    let x = NAV_W + FOLLOW_COL_W + 16.0;
-    (x, TOP_H + 14.0, (cw - x - 16.0).max(120.0), (ch - TOP_H - 14.0).max(1.0))
-}
-pub fn follow_grid_cols(cw: f32) -> usize {
-    let (_, _, w, _) = follow_grid_area(cw, 100.0);
-    (((w + 14.0) / (168.0 + 14.0)).floor() as usize).clamp(2, 6)
-}
-/// 返回 (x, y, 卡宽, 封面高, 行高)
-pub fn follow_grid_card(cw: f32, ch: f32, i: usize, scroll: f32) -> (f32, f32, f32, f32, f32) {
-    let (gx, gy, gw, _) = follow_grid_area(cw, ch);
-    let cols = follow_grid_cols(cw);
-    let gap = 14.0f32;
-    let w = (gw - gap * (cols as f32 - 1.0)) / cols as f32;
-    let cover_h = w * 1.22;
-    let row_h = cover_h + 50.0;
-    let col = i % cols;
-    let row = i / cols;
-    (gx + col as f32 * (w + gap), gy + row as f32 * (row_h + gap) - scroll, w, cover_h, row_h)
-}
-pub fn follow_grid_max_scroll(cw: f32, ch: f32, n: usize) -> f32 {
-    if n == 0 {
-        return 0.0;
-    }
-    let (_, gy, _, gh) = follow_grid_area(cw, ch);
-    let cols = follow_grid_cols(cw);
-    let rows = (n + cols - 1) / cols;
-    let (_, _, _, _, row_h) = follow_grid_card(cw, ch, 0, 0.0);
-    let total = (gy - TOP_H) + rows as f32 * (row_h + 14.0) - 14.0;
-    (total - gh).max(0.0)
-}
-
 /// 直播间评论流逐字换行用的保守字宽（与评论区一致，宁可比实际字形略宽，避免绘制时右缘被裁切）。
 fn live_chat_char_w(c: char, size: f32) -> f32 {
     let u = c as u32;
@@ -7014,7 +6949,6 @@ struct LiveChatLayout {
     blocks: Vec<LiveChatBlockGeom>,
     fsize: f32,
     line_h: f32,
-    msg_gap: f32,
 }
 
 fn live_chat_layout(
@@ -7041,7 +6975,7 @@ fn live_chat_layout(
         total_h += h;
     }
     let geom = live_chat_scroll_geom_from(cw, ch, total_h, chat_font, scroll, follow);
-    LiveChatLayout { geom, blocks, fsize, line_h, msg_gap }
+    LiveChatLayout { geom, blocks, fsize, line_h }
 }
 
 fn live_chat_prefix_w(chars: &[char], ls: usize, pos: usize, size: f32) -> f32 {
@@ -7160,7 +7094,6 @@ pub const LIVE_PANEL_BASE_W: f32 = 538.0;
 /// 用户拖拽侧栏的宽度限位（乘 live_k；随窗口缩放保持与 UI 比例协调）。
 pub const LIVE_PANEL_MIN_W: f32 = 440.0;
 pub const LIVE_PANEL_MAX_W: f32 = 760.0;
-pub const LIVE_PANEL_W_RATIO: f32 = 0.211;
 pub fn live_panel_w(cw: f32) -> f32 {
     live_panel_width_for(cw)
 }
@@ -7171,13 +7104,6 @@ pub fn live_video_right_ex(cw: f32, panel_open: bool) -> f32 {
     } else {
         cw
     }
-}
-/// 视频区右边界（侧栏展开）。
-pub fn live_video_right(cw: f32) -> f32 {
-    live_video_right_ex(cw, true)
-}
-pub fn live_right_limit(cw: f32, panel_open: bool) -> f32 {
-    live_video_right_ex(cw, panel_open)
 }
 /// 左上返回键（2560 宽设计稿）：24..76。
 pub fn live_back_rect(cw: f32) -> (f32, f32, f32, f32) {
@@ -7204,9 +7130,6 @@ pub fn live_more_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     let x = if followed { LIVE_ANCHOR_X + 376.0 } else { LIVE_ANCHOR_X + 272.0 } * k;
     (x, 25.0 * k, 36.0 * k, 36.0 * k)
-}
-pub fn live_more_rect(cw: f32) -> (f32, f32, f32, f32) {
-    live_more_rect_ex(cw, true)
 }
 /// 测试版：直播间「多屏」入口胶囊（紧邻「…」更多按钮右侧，跟随关注态定位）。
 pub fn live_multi_btn_rect(cw: f32, followed: bool) -> (f32, f32, f32, f32) {
@@ -7398,10 +7321,6 @@ pub fn live_follow_pill_rect_ex(cw: f32, followed: bool) -> (f32, f32, f32, f32)
         ((LIVE_ANCHOR_X + 162.0) * k, 25.0 * k, 98.0 * k, 36.0 * k)
     }
 }
-/// 兼容旧签名（默认已关注态胶囊）。
-pub fn live_follow_pill_rect(cw: f32, _nickname: &str) -> (f32, f32, f32, f32) {
-    live_follow_pill_rect_ex(cw, true)
-}
 /// 侧栏展开态：标题行最左的「折叠侧栏」按钮命中区（36×36，图标≡+→，标题从 px+56 起）。
 pub fn live_panel_toggle_rect(cw: f32) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
@@ -7578,9 +7497,6 @@ pub fn live_ctl_row(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> LiveCtlRo
 }
 pub fn live_quality_rect_ex(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> (f32, f32, f32, f32) {
     live_ctl_row(cw, ch, qtxt, panel_open).qual
-}
-pub fn live_quality_rect(cw: f32, ch: f32, qtxt: &str) -> (f32, f32, f32, f32) {
-    live_quality_rect_ex(cw, ch, qtxt, true)
 }
 pub fn live_nav_rects(cw: f32, ch: f32, panel_open: bool) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
     let k = live_k(cw);
@@ -8120,7 +8036,6 @@ pub struct HitCtx<'a> {
     pub mine_open: bool,
     pub mine_rows: usize,
     pub mine_scroll: f32,
-    pub mine_tab: usize,
     pub mine_view_list: bool,
     pub mine_sort_open: bool,
     pub mine_batch: bool,
@@ -8143,9 +8058,6 @@ pub struct HitCtx<'a> {
     pub search_filter_open: bool,
     pub search_chips: &'a [String],
     pub search_related: &'a [String],
-    // 直播广场（BROWSE_LIVE）：频道 / 子标签 / 精选区卡片数（≤4）/ 网格卡片数 / 我的关注头像数
-    pub live_chan: usize,
-    pub live_sub: usize,
     pub live_feat_len: usize,
     pub live_grid_len: usize,
     pub live_follows_len: usize,
@@ -8153,9 +8065,7 @@ pub struct HitCtx<'a> {
     pub follow_open: bool,
     pub follow_live_rows: usize,
     pub follow_users: usize,
-    pub follow_cards: usize,
     pub follow_list_scroll: f32,
-    pub follow_grid_scroll: f32,
     pub follow_theater: bool,
     /// P1-2：当前为关注流直播预览
     pub follow_live_preview: bool,
@@ -8251,9 +8161,6 @@ pub fn browse_detail_back_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
 }
 
 pub const SEARCH_TABS: [&str; 4] = ["综合", "视频", "用户", "直播"];
-pub const SEARCH_WIDE_TAB_W: f32 = 64.0;
-pub const SEARCH_WIDE_TAB_GAP: f32 = 22.0;
-
 /// 综合筛选下拉 7 个选项（前 3 为排序，后 4 为发布时间；文案自解释无需分组表头）。
 pub const SEARCH_FILTER_MENU_ITEMS: [&str; 7] = ["综合排序", "最新发布", "最多点赞", "不限时间", "一天内", "一周内", "半年内"];
 /// 官方 sort_type 值：0=综合排序 2=最新发布 1=最多点赞（与 SEARCH_FILTER_MENU_ITEMS[0..3] 一一对应）。
@@ -8399,7 +8306,6 @@ fn search_chips_bottom(cw: f32, ch: f32, chips: &[String]) -> f32 {
 #[derive(Clone)]
 pub struct MixRowUi {
     pub title: String,
-    pub cover: String,
     pub ep: u64,
     pub cur: bool,
 }
@@ -10293,7 +10199,6 @@ struct Icons {
     image: d2d::ID2D1PathGeometry,
     bell: d2d::ID2D1PathGeometry,
     person: d2d::ID2D1PathGeometry,
-    people: d2d::ID2D1PathGeometry,
     chat: d2d::ID2D1PathGeometry,
     share: d2d::ID2D1PathGeometry,
     share_fill: d2d::ID2D1PathGeometry,
@@ -10466,24 +10371,6 @@ const S_CHAT: &[Seg] = &[
     Seg::L(6.6, 16.7),
     Seg::C(5.3, 16.7, 4.2, 15.6, 4.2, 14.3),
     Seg::Z,
-];
-const S_PEOPLE: &[Seg] = &[
-    // front person: head + shoulders
-    Seg::M(9.0, 4.6),
-    Seg::C(10.8, 4.6, 12.3, 6.1, 12.3, 7.9),
-    Seg::C(12.3, 9.7, 10.8, 11.2, 9.0, 11.2),
-    Seg::C(7.2, 11.2, 5.7, 9.7, 5.7, 7.9),
-    Seg::C(5.7, 6.1, 7.2, 4.6, 9.0, 4.6),
-    Seg::Z,
-    Seg::M(2.8, 20.0),
-    Seg::C(2.8, 16.1, 5.5, 14.1, 9.0, 14.1),
-    Seg::C(12.5, 14.1, 15.2, 16.1, 15.2, 20.0),
-    // back person (partial)
-    Seg::M(16.4, 5.4),
-    Seg::C(17.9, 5.4, 19.1, 6.6, 19.1, 8.2),
-    Seg::C(19.1, 9.8, 17.9, 11.0, 16.4, 11.0),
-    Seg::M(16.8, 14.4),
-    Seg::C(19.6, 14.8, 21.4, 16.7, 21.4, 20.0),
 ];
 const S_CORNERS_IN: &[Seg] = &[
     Seg::M(3.5, 9.0),
@@ -10907,7 +10794,6 @@ impl Icons {
             image: build_geom(&factory, S_IMAGE, false),
             bell: build_geom(&factory, S_BELL, false),
             person: build_geom(&factory, S_PERSON, false),
-            people: build_geom(&factory, S_PEOPLE, false),
             chat: build_geom(&factory, S_CHAT, false),
             share: build_geom(&factory, S_SHARE, false),
             share_fill: build_geom(&factory, S_SHARE_FILL, true),
@@ -15658,7 +15544,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             mine_open: model.mine_open,
             mine_rows: model.mine_items.len(),
             mine_scroll: model.mine_scroll,
-            mine_tab: model.mine_tab,
             mine_view_list: model.mine_view_list,
             mine_sort_open: model.mine_sort_open,
             mine_batch: model.mine_batch,
@@ -15693,9 +15578,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             follow_open: model.follow_page.open,
             follow_live_rows: model.follow_page.live_rows.len(),
             follow_users: model.follow_page.users.len(),
-            follow_cards: model.follow_page.cards.len(),
             follow_list_scroll: model.follow_page.list_scroll,
-            follow_grid_scroll: model.follow_page.grid_scroll,
             follow_theater: model.follow_page.theater,
             follow_live_preview: model.follow_page.live_preview,
             live_room_open: model.live_room.open,
@@ -15726,8 +15609,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             search_home_scroll: model.search_home.map(|h| h.scroll).unwrap_or(0.0),
             search_home_works_len: model.search_home.map(|h| h.works.len()).unwrap_or(0),
             search_home_retry: model.search_home.map(|h| h.works.is_empty() && !h.works_loading && h.works_error.is_some()).unwrap_or(false),
-            live_chan: model.live_chan,
-            live_sub: model.live_sub,
             live_feat_len: model.live_cards.len().min(4),
             live_grid_len: model.live_grid.len(),
             live_follows_len: model.follow_live.len().min(LIVE_MAX_FOLLOWS),
@@ -15837,7 +15718,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         )
     }
 
-    /// Soft white hover wash (fades in/out via `hov_t`) for clickable controls that previously had
+    /// Soft white hover wash (fades in/out via `AnimKey::Hover`) for clickable controls that previously had
     /// no hover feedback at all: control bar, right rail, top bar buttons, nav items, pick chips.
     unsafe fn draw_hover_overlay(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
         if model.browse_page != 0 || model.browse_detail {
@@ -25200,10 +25081,6 @@ mod comment_layout_tests {
         }
     }
 
-    fn gm_lh_bottom(lines: usize) -> f32 {
-        comment_reply_metrics(lines, 0.0).0 + lines as f32 * comment_reply_lh() + 3.0 * font_scale() + 17.0 * font_scale() + 3.0 * font_scale()
-    }
-
     #[test]
     fn comment_actions_and_reply_buttons_never_overlap() {
         let _g = COMMENT_TEST_LOCK.lock().unwrap();
@@ -25596,7 +25473,7 @@ mod comment_layout_tests {
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 2,
             interp_runtime_quality: 2, interp_occlusion: false, perf_hud: false, target_choice: 3,
             cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0, target_opts: &opts, interp_out_text: "",
-            version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
+            version: "test", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
             update: SettingsUpdateUi::default(),
         };
@@ -25644,7 +25521,7 @@ mod comment_layout_tests {
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
             cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0, target_opts: &[], interp_out_text: "",
-            version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
+            version: "test", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
             comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
         };
@@ -25684,7 +25561,7 @@ mod comment_layout_tests {
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 1,
             interp_runtime_quality: 1, interp_occlusion: true, perf_hud: false,
             target_choice: 0, cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0,
-            target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
+            target_opts: &[], interp_out_text: "", version: "test",
             font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
             font_group_collapsed: true, comment_avatar: 1, rail_item: 1,
             update: SettingsUpdateUi::default(),
@@ -25777,7 +25654,7 @@ mod comment_layout_tests {
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
             cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0, target_opts: &[], interp_out_text: "",
-            version: "test", state_dir: "", font_ui: 1, font_comment: 1, font_nav: 1,
+            version: "test", font_ui: 1, font_comment: 1, font_nav: 1,
             font_danmaku: 1, font_detail: 1, font_group_collapsed: false,
             comment_avatar: 1, rail_item: 1, update: SettingsUpdateUi::default(),
         };
@@ -25840,7 +25717,7 @@ mod comment_layout_tests {
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
             cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0,
-            target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
+            target_opts: &[], interp_out_text: "", version: "test",
             font_ui, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
             font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
             update: SettingsUpdateUi::default(),
@@ -25884,7 +25761,7 @@ mod comment_layout_tests {
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
             interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false, target_choice: 0,
             cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0,
-            target_opts: &[], interp_out_text: "", version: "test", state_dir: "",
+            target_opts: &[], interp_out_text: "", version: "test",
             font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
             font_group_collapsed: false, comment_avatar: 1, rail_item: 1,
             update: SettingsUpdateUi::default(),

@@ -309,14 +309,6 @@ impl LoudnessStore {
         self.map.lock().map(|m| m.len()).unwrap_or(0)
     }
 
-    #[cfg(test)]
-    pub(crate) fn entries_snapshot(&self) -> Vec<CacheEntry> {
-        self.map
-            .lock()
-            .map(|m| m.values().cloned().collect())
-            .unwrap_or_default()
-    }
-
     /// O(1) 内存查询固定增益；直播、空键、覆盖率 <80% 或版本不符一律不命中。零磁盘 I/O。
     pub fn lookup_gain(&self, key: &str) -> Option<f32> {
         if key.is_empty() {
@@ -508,11 +500,6 @@ impl LoudnessAtomics {
         let max_gr = f32::from_bits(self.max_gr_session_db.load(Ordering::Relaxed));
         let area_s = self.gr_area_scaled.load(Ordering::Relaxed) as f32 / 100_000.0;
         (n, max_gr, area_s)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn lim_events(&self) -> u64 {
-        self.lim_events.load(Ordering::Relaxed)
     }
 
     pub fn applied_gain_db(&self) -> f32 {

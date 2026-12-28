@@ -969,8 +969,61 @@ fn mask_ipv4(text: &str) -> String {
     out
 }
 
+// P2-05: 屏蔽历史日志或外部日志行中 `kw=` / `keyword=` 的关键词原文（含空格后半段），保留后继已知字段。
+fn mask_search_kw_fields(text: &str) -> String {
+    const DELIMS: [&str; 4] = [" sent=", " items=", " offset=", " err="];
+    fn match_key(rest: &[u8]) -> Option<usize> {
+        if rest.get(..7).is_some_and(|p| p.eq_ignore_ascii_case(b"keyword")) && rest.get(7) == Some(&b'=') {
+            return Some(8);
+        }
+        if rest.get(..2).is_some_and(|p| p.eq_ignore_ascii_case(b"kw")) && rest.get(2) == Some(&b'=') {
+            return Some(3);
+        }
+        None
+    }
+    let mut out = String::with_capacity(text.len());
+    for raw_line in text.split_inclusive('\n') {
+        let (body, eol) = if let Some(s) = raw_line.strip_suffix("\r\n") {
+            (s, "\r\n")
+        } else if let Some(s) = raw_line.strip_suffix('\n') {
+            (s, "\n")
+        } else {
+            (raw_line, "")
+        };
+        let bytes = body.as_bytes();
+        let mut i = 0usize;
+        let mut last = 0usize;
+        while i < body.len() {
+            let boundary = i == 0 || bytes[i - 1].is_ascii_whitespace() || bytes[i - 1] == b'[';
+            let klen = if boundary { match_key(&bytes[i..]) } else { None };
+            if let Some(kl) = klen {
+                let val_start = i + kl;
+                let tail = &body[val_start..];
+                let mut val_end = body.len();
+                for d in DELIMS {
+                    if let Some(p) = tail.find(d) {
+                        let pos = val_start + p;
+                        if pos < val_end {
+                            val_end = pos;
+                        }
+                    }
+                }
+                out.push_str(&body[last..val_start]);
+                out.push_str("<redacted>");
+                last = val_end;
+                i = val_end;
+            } else {
+                i += 1;
+            }
+        }
+        out.push_str(&body[last..]);
+        out.push_str(eol);
+    }
+    out
+}
+
 fn redact_once(text: &str) -> String {
-    let mut s = text.to_string();
+    let mut s = mask_search_kw_fields(text);
     // 1) 当前机器上的用户目录 / 用户名 / 主机名等字面值（按词边界替换，避免误伤占位符与普通单词）
     if let Ok(up) = std::env::var("USERPROFILE") {
         let up = up.trim();
@@ -1539,5 +1592,74 @@ mod tests {
         assert!(!rep.contains("123456"));
         assert!(!rep.contains("secret"));
         assert!(rep.contains("当前播放：无"));
+    }
+}
+
+#[cfg(test)]
+mod p205_kw_tests {
+    use super::*;
+
+    #[test]
+    fn p205_sanitize_masks_kw_with_spaces_before_sent() {
+        let s = "[live_multi] search req kw=秘密词 后半段 sent=1";
+        let out = sanitize(s);
+        assert!(!out.contains("秘密词"), "{out}");
+        assert!(!out.contains("后半段"), "{out}");
+        assert!(out.contains("kw=<redacted> sent=1"), "{out}");
+        assert_eq!(sanitize(&out), out);
+    }
+
+    #[test]
+    fn p205_sanitize_masks_kw_before_err_keeps_error_detail() {
+        let s = "[live_multi] search err kw=abc 中文尾 err=some error detail";
+        let out = sanitize(s);
+        assert!(!out.contains("abc"), "{out}");
+        assert!(!out.contains("中文尾"), "{out}");
+        assert!(out.contains("kw=<redacted> err=some error detail"), "{out}");
+    }
+
+    #[test]
+    fn p205_sanitize_masks_keyword_and_all_four_log_shapes() {
+        let s = "[live_multi] search resp kw=abc items=12 rows=3\n\
+                 keyword=私密 词 items=3 rows=2\n\
+                 [search] live req kw=offset关键词 offset=20 append=true\n\
+                 KW=大写秘密 sent=1\n\
+                 Keyword=首大写词 items=1 rows=1";
+        let out = sanitize(s);
+        for secret in ["abc", "私密", "offset关键词", "大写秘密", "首大写词"] {
+            assert!(!out.contains(secret), "secret {secret} leaked in {out}");
+        }
+        assert!(out.contains("kw=<redacted> items=12 rows=3"), "{out}");
+        assert!(out.contains("keyword=<redacted> items=3 rows=2"), "{out}");
+        assert!(out.contains("kw=<redacted> offset=20 append=true"), "{out}");
+        assert!(out.contains("KW=<redacted> sent=1"), "{out}");
+        assert!(out.contains("Keyword=<redacted> items=1 rows=1"), "{out}");
+        assert_eq!(sanitize(&out), out);
+    }
+
+    #[test]
+    fn p205_sanitize_kw_to_eol_keeps_next_line_and_crlf() {
+        let s = "kw=行尾秘密词\n[boot] next line\nkw=CRLF秘密\r\n[next] after\r\nkw=尾无后继键";
+        let out = sanitize(s);
+        for secret in ["行尾秘密词", "CRLF秘密", "尾无后继键"] {
+            assert!(!out.contains(secret), "secret {secret} leaked in {out}");
+        }
+        assert!(out.contains("kw=<redacted>\n[boot] next line\n"), "{out}");
+        assert!(out.contains("kw=<redacted>\r\n[next] after\r\n"), "{out}");
+        assert!(out.ends_with("kw=<redacted>"), "{out}");
+        assert_eq!(sanitize(&out), out);
+        assert_eq!(redact_once(&out), out);
+    }
+
+    #[test]
+    fn p205_sanitize_kw_empty_value_and_bracket_and_boundary() {
+        let s = "[kw=括号内秘密 sent=1]\nkw= sent=2\nxkw=不应误伤 sent=1\nu=1&kw=querypart";
+        let out = sanitize(s);
+        assert!(!out.contains("括号内秘密"), "{out}");
+        assert!(out.contains("[kw=<redacted> sent=1]"), "{out}");
+        assert!(out.contains("\nkw=<redacted> sent=2\n"), "{out}");
+        assert!(out.contains("xkw=不应误伤 sent=1"), "{out}");
+        assert!(out.contains("u=1&kw=querypart"), "{out}");
+        assert_eq!(sanitize(&out), out);
     }
 }

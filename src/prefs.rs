@@ -81,7 +81,7 @@ pub struct Prefs {
     pub auto_clean: bool,
     /// 1.0.61 可清理缓存总上限（MB）：200 / 500 / 1024，默认 500
     pub cache_cap_mb: u32,
-    /// 1.0.61 设置中心上次停留的 Tab（0 基本 1 播放 2 存储 3 快捷键 4 关于）
+    /// 1.0.61 设置中心上次停留的 Tab（0 基本 1 播放 2 存储 3 快捷键 4 关于 5 更新）
     pub settings_last_tab: u8,
     /// 1.0.61 上次手动清理缓存的时间（Unix 秒，0=从未）
     pub cache_last_clean: u64,
@@ -128,7 +128,7 @@ pub struct Prefs {
     /// 字体档位语义版本：旧配置无此字段时按 0 处理并一次性换算到新档位
     #[serde(default = "legacy_font_level_ver")]
     pub font_level_ver: u8,
-    /// 设置面板「字体大小」分组折叠状态（默认展开）
+    /// 设置面板「字体大小」分组折叠状态（默认折叠）
     pub font_group_collapsed: bool,
     /// 评论区头像大小档位：0=小(80%) 1=标准(100%，默认) 2=大(125%)
     pub comment_avatar_level: u8,
@@ -446,7 +446,8 @@ mod tests {
             r#"{"font_ui":9,"font_comment":0,"font_nav":255,"font_danmaku":2,"font_detail":7,"font_level_ver":2,"reply_hint_seen":true,"comment_avatar_level":5,"rail_item_level":9}"#,
         )
         .unwrap();
-        let dir = std::env::temp_dir().join("rust-dy-prefs-font-test");
+        let dir = std::env::temp_dir().join(format!("rust-dy-prefs-font-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
         let _ = fs::create_dir_all(&dir);
         save_to(&dir, &p);
         let back = load_from(&dir);

@@ -162,7 +162,7 @@ unsafe fn decode_y_frames(
     if sess.device.is_null() {
         return Err("hw device null".into());
     }
-    let dev: ID3D11Device = Interface::from_raw(sess.device);
+    let dev: std::mem::ManuallyDrop<ID3D11Device> = std::mem::ManuallyDrop::new(Interface::from_raw(sess.device));
     let dev_ctx = dev
         .GetImmediateContext()
         .map_err(|e| format!("immediate ctx: {}", e))?;
@@ -210,7 +210,7 @@ unsafe fn decode_y_frames(
                             last_err = "null d3d11 texture".into();
                         } else {
                             println!("[dbg] data0={:?} slice={}", data0, slice);
-                            let src_tex: ID3D11Texture2D = Interface::from_raw(data0);
+                            let src_tex: std::mem::ManuallyDrop<ID3D11Texture2D> = std::mem::ManuallyDrop::new(Interface::from_raw(data0));
                             println!("[dbg] before GetDesc");
                             let mut sd = D3D11_TEXTURE2D_DESC::default();
                             src_tex.GetDesc(&mut sd);
@@ -233,7 +233,6 @@ unsafe fn decode_y_frames(
                             let st = st.ok_or("staging null")?;
                             println!("[dbg] before copy");
                             let src_res: ID3D11Resource = src_tex.cast().map_err(|e| e.to_string())?;
-                            std::mem::forget(src_tex);
                             let dst_res: ID3D11Resource = st.cast().map_err(|e| e.to_string())?;
                             dev_ctx.CopySubresourceRegion(&dst_res, 0, 0, 0, 0, &src_res, slice, None);
                             let mut m = D3D11_MAPPED_SUBRESOURCE::default();

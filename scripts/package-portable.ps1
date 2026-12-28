@@ -4,11 +4,11 @@
   生成 Rustreel 便携版 ZIP（exe + 4 个 FFmpeg DLL + THIRD_PARTY + LICENSE + README）。
 .EXAMPLE
   pwsh -File scripts\package-portable.ps1
-  pwsh -File scripts\package-portable.ps1 -ExeDir target\release -Version 1.1.19
+  pwsh -File scripts\package-portable.ps1 -ExeDir target\release -Version 1.1.20
 #>
 param(
     [string]$ExeDir = (Join-Path $PSScriptRoot '..\target\release'),
-    [string]$Version = '1.1.19',
+    [string]$Version = '1.1.20',
     [string]$OutDir = (Join-Path $PSScriptRoot '..\dist')
 )
 

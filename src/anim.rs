@@ -209,19 +209,6 @@ impl Spring {
         self.pos.clamp(0.0, 1.0)
     }
 
-    #[inline]
-    pub fn target(&self) -> f32 {
-        self.target
-    }
-
-    /// 立即落到指定值并停在原地（重置场景用）。
-    pub fn snap(&mut self, v: f32) {
-        self.pos = v;
-        self.vel = 0.0;
-        self.target = v;
-        self.last = None;
-    }
-
     /// 是否仍在运动中。收口阈值按逻辑像素取：0.3% 行程 + 极小速度，肉眼不可辨。
     #[inline]
     pub fn is_active(&self) -> bool {

@@ -13,10 +13,12 @@
 
 use raw_window_handle::{HandleError, HasWindowHandle, RawWindowHandle, Win32WindowHandle, WindowHandle};
 use serde::Deserialize;
+use std::cell::RefCell;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs;
 use std::num::NonZeroIsize;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
@@ -25,10 +27,21 @@ use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{PageLoadEvent, Rect as WryRect, WebContext, WebView, WebViewBuilder};
 use wry::WebViewExtWindows;
 use wry::WebViewBuilderExtWindows;
-use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_2, ICoreWebView2_3, ICoreWebView2CookieList};
-use webview2_com::{take_pwstr, GetCookiesCompletedHandler, TrySuspendCompletedHandler};
-use windows_core::Interface as _;
-use windows::core::{w, PCWSTR};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_COLOR, COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC,
+    CreateCoreWebView2EnvironmentWithOptions, ICoreWebView2, ICoreWebView2_2, ICoreWebView2_3,
+    ICoreWebView2Controller, ICoreWebView2Controller2, ICoreWebView2CookieList, ICoreWebView2Environment,
+    ICoreWebView2EnvironmentOptions,
+};
+use webview2_com::{
+    take_pwstr, AddScriptToExecuteOnDocumentCreatedCompletedHandler, ContentLoadingEventHandler,
+    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
+    CreateCoreWebView2EnvironmentCompletedHandler, ExecuteScriptCompletedHandler,
+    GetCookiesCompletedHandler, NavigationCompletedEventHandler, NavigationStartingEventHandler,
+    NewWindowRequestedEventHandler, TrySuspendCompletedHandler,
+};
+use windows_core::{Interface as _, HSTRING, PCWSTR, PWSTR};
+use windows::core::w;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -964,7 +977,7 @@ impl WebLogin {
     }
 
     /// 销毁 WebView2 控制器和宿主子窗口，保留持久化 Profile（供后续静默刷新 guard，也避免重复扫码）。
-    /// 退出登录时由 shell 显式调用 `cleanup_persistent_profile` 删除 Profile。幂等。
+    /// 退出登录时由 shell 显式调用 `reset_persistent_profile` 删除 Profile。幂等。
     pub fn destroy(&mut self) {
         let had = self.webview.is_some() || !self.host.0.is_null();
         if let Some(wv) = self.webview.take() {
@@ -1238,7 +1251,20 @@ fn start_webview_cookie_poll(
     wv: &WebView,
     tx: &Sender<Result<Vec<(String, String)>, String>>,
 ) -> Result<(), String> {
-    let controller = wv.controller();
+    start_cookie_poll_with_controller(wv.controller(), tx)
+}
+
+fn start_hidden_webview_cookie_poll(
+    wv: &HiddenWebView,
+    tx: &Sender<Result<Vec<(String, String)>, String>>,
+) -> Result<(), String> {
+    start_cookie_poll_with_controller(wv.controller(), tx)
+}
+
+fn start_cookie_poll_with_controller(
+    controller: ICoreWebView2Controller,
+    tx: &Sender<Result<Vec<(String, String)>, String>>,
+) -> Result<(), String> {
     let core = unsafe { controller.CoreWebView2() }
         .map_err(|e| format!("读取 WebView2 核心对象失败：{}", e))?;
     let core2 = core
@@ -1956,6 +1982,79 @@ pub enum PassportPoll {
     Failed(String),
 }
 
+/// 隐藏页异步创建超时：环境/控制器/初始脚本任一阶段超过该值即按创建失败降级，避免任务永久排队。
+const HIDDEN_PAGE_CREATE_TIMEOUT_MS: u64 = 12_000;
+
+/// 隐藏页 WebView2 控制器与核心对象封装（所有调用必须留在 UI 线程 STA 上）。
+struct HiddenWebView {
+    controller: ICoreWebView2Controller,
+    core: ICoreWebView2,
+}
+
+impl HiddenWebView {
+    fn set_visible(&self, visible: bool) -> windows_core::Result<()> {
+        unsafe { self.controller.SetIsVisible(visible) }
+    }
+
+    fn evaluate_script(&self, js: &str) -> windows_core::Result<()> {
+        let h = HSTRING::from(js);
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(())));
+        unsafe { self.core.ExecuteScript(&h, &handler) }
+    }
+
+    fn evaluate_script_with_callback<F: FnOnce(String) + 'static>(&self, js: &str, cb: F) -> windows_core::Result<()> {
+        let h = HSTRING::from(js);
+        let handler = ExecuteScriptCompletedHandler::create(Box::new(move |_, res| {
+            cb(res);
+            Ok(())
+        }));
+        unsafe { self.core.ExecuteScript(&h, &handler) }
+    }
+
+    fn focus(&self) -> windows_core::Result<()> {
+        unsafe { self.controller.MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC) }
+    }
+
+    fn controller(&self) -> ICoreWebView2Controller {
+        self.controller.clone()
+    }
+
+    fn close(&mut self) {
+        unsafe {
+            let _ = self.controller.Close();
+        }
+    }
+}
+
+/// 异步创建过程中 WebView2 完成回调（均在 UI 线程消息泵内触发）写入、由 poll 在 UI 线程消费的结果。
+enum HiddenCreateEvent {
+    EnvReady(Result<ICoreWebView2Environment, String>),
+    ControllerReady(Result<ICoreWebView2Controller, String>),
+    ScriptReady(Result<(), String>),
+}
+
+struct ActiveProfileGuard;
+
+impl ActiveProfileGuard {
+    fn new() -> Self {
+        ACTIVE_PROFILES.fetch_add(1, Ordering::SeqCst);
+        ActiveProfileGuard
+    }
+}
+
+impl Drop for ActiveProfileGuard {
+    fn drop(&mut self) {
+        ACTIVE_PROFILES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 创建过程与 GuardPageFetch 共享的状态：cancelled 置位后，晚到的完成回调只释放刚拿到的 COM 对象，不建页、不泄漏。
+struct HiddenCreateShared {
+    cancelled: bool,
+    events: VecDeque<HiddenCreateEvent>,
+    _profile_guard: Arc<ActiveProfileGuard>,
+}
+
 /// 同源持久化 Profile 的隐藏页：加载官方首页预热后，在页面内并发 fetch 多个官方接口。
 /// 全应用同一时刻最多只保留 1 个实例（由 shell 单槽位持有）；`poll()` 返回 (job_id, 结果) 列表。
 pub struct GuardPageFetch {
@@ -1963,7 +2062,15 @@ pub struct GuardPageFetch {
     dom_probe_rx: std::sync::mpsc::Receiver<String>,
     dom_probe_inflight: bool,
     dom_probe_last: Instant,
-    webview: Option<WebView>,
+    webview: Option<HiddenWebView>,
+    /// 异步创建：环境/控制器/初始脚本回调只把结果放进 create_shared，UI 线程 poll 推进状态机。
+    creating: bool,
+    create_shared: Rc<RefCell<HiddenCreateShared>>,
+    create_started_at: Instant,
+    create_failure: Option<String>,
+    /// 控制器已就绪、等待 AddScriptToExecuteOnDocumentCreated 完成后再导航。
+    pending_webview: Option<HiddenWebView>,
+    events_tx: Sender<WebLoginEvent>,
     host: HWND,
     events_rx: Receiver<WebLoginEvent>,
     opened_at: Instant,
@@ -2005,6 +2112,7 @@ pub struct GuardPageFetch {
     cookie_rx: Receiver<Result<Vec<(String, String)>, String>>,
     cookie_inflight_since: Option<Instant>,
     last_cookie_poll: Instant,
+    _profile_guard: Arc<ActiveProfileGuard>,
 }
 
 impl GuardPageFetch {
@@ -2058,62 +2166,47 @@ impl GuardPageFetch {
         let (fetch_tx, fetch_rx) = channel::<String>();
         let (passport_tx, passport_rx) = channel::<String>();
         let (cookie_tx, cookie_rx) = channel::<Result<Vec<(String, String)>, String>>();
-        let nav_tx = tx.clone();
-        let popup_tx = tx.clone();
-        let load_tx = tx.clone();
-        let mut ctx = WebContext::new(Some(profile_dir));
-        let bounds = WryRect {
-            position: PhysicalPosition::new(0, 0).into(),
-            size: PhysicalSize::new(pw.max(1) as u32, ph.max(1) as u32).into(),
-        };
-        let build = WebViewBuilder::with_web_context(&mut ctx)
-            .with_url(HOME_URL)
-            .with_bounds(bounds)
-            .with_visible(true)
-            .with_focused(false)
-            .with_background_color((0, 0, 0, 255))
-            .with_autoplay(false)
-            .with_additional_browser_args(PF_BROWSER_ARGS)
-            .with_initialization_script(WV_MUTE_JS)
-            .with_navigation_handler(move |u: String| {
-                if is_official_url(&u) {
-                    true
-                } else {
-                    let host = host_of(&u);
-                    crate::logln!("[reply-page] blocked non-official navigation host={}", host);
-                    let _ = nav_tx.send(WebLoginEvent::Blocked(host));
-                    false
-                }
-            })
-            .with_new_window_req_handler(move |u: String| {
-                let host = host_of(&u);
-                crate::logln!("[reply-page] blocked popup host={}", host);
-                let _ = popup_tx.send(WebLoginEvent::Blocked(format!("弹窗 {}", host)));
-                false
-            })
-            .with_on_page_load_handler(move |ev: PageLoadEvent, u: String| {
-                let host = host_of(&u);
-                match ev {
-                    PageLoadEvent::Started => {
-                        let _ = load_tx.send(WebLoginEvent::PageStarted(host));
-                    }
-                    PageLoadEvent::Finished => {
-                        let _ = load_tx.send(WebLoginEvent::PageLoaded(host));
-                    }
-                }
-            });
-        let host_handle = HostHwnd(host);
-        let webview = match build.build_as_child(&host_handle) {
-            Ok(w) => w,
-            Err(e) => {
-                unsafe {
-                    let _ = DestroyWindow(host);
-                }
-                return Err(format!("回复页面 WebView2 初始化失败：{}", e));
+        let profile_guard = Arc::new(ActiveProfileGuard::new());
+        let create_shared: Rc<RefCell<HiddenCreateShared>> = Rc::new(RefCell::new(HiddenCreateShared {
+            cancelled: false,
+            events: VecDeque::new(),
+            _profile_guard: profile_guard.clone(),
+        }));
+        let options = CoreWebView2EnvironmentOptions::default();
+        unsafe {
+            options.set_additional_browser_arguments(PF_BROWSER_ARGS.to_string());
+        }
+        let handler_shared = create_shared.clone();
+        let env_handler = CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(move |hr, env| {
+            let mut st = handler_shared.borrow_mut();
+            if st.cancelled {
+                drop(env);
+                return Ok(());
             }
-        };
-        crate::logln!("[reply-page] opened hidden official home with persistent profile ({}x{} physical)", pw, ph);
-        ACTIVE_PROFILES.fetch_add(1, Ordering::SeqCst);
+            let ev = match (hr, env) {
+                (Ok(()), Some(env)) => HiddenCreateEvent::EnvReady(Ok(env)),
+                (Err(e), _) => HiddenCreateEvent::EnvReady(Err(format!("CreateCoreWebView2Environment: {}", e))),
+                (Ok(()), None) => HiddenCreateEvent::EnvReady(Err("CreateCoreWebView2Environment: null environment".into())),
+            };
+            st.events.push_back(ev);
+            Ok(())
+        }));
+        let profile_w = HSTRING::from(profile_dir.to_string_lossy().as_ref());
+        let started_at = Instant::now();
+        if let Err(e) = unsafe {
+            CreateCoreWebView2EnvironmentWithOptions(
+                PCWSTR::null(),
+                &profile_w,
+                &ICoreWebView2EnvironmentOptions::from(options),
+                &env_handler,
+            )
+        } {
+            unsafe {
+                let _ = DestroyWindow(host);
+            }
+            return Err(format!("回复页面 WebView2 初始化失败：{}", e));
+        }
+        crate::logln!("[reply-page] async create requested ({}x{} physical)", pw, ph);
         let try_suspend_enabled = std::env::var("RUSTDY_PAGE_TRY_SUSPEND")
             .map(|v| v.trim() != "0")
             .unwrap_or(true);
@@ -2128,11 +2221,17 @@ impl GuardPageFetch {
             dom_probe_rx: dom_rx,
             dom_probe_inflight: false,
             dom_probe_last: Instant::now(),
-            webview: Some(webview),
+            webview: None,
+            creating: true,
+            create_shared,
+            create_started_at: started_at,
+            create_failure: None,
+            pending_webview: None,
+            events_tx: tx.clone(),
             host,
             events_rx: rx,
-            opened_at: Instant::now(),
-            load_started_at: Instant::now(),
+            opened_at: started_at,
+            load_started_at: started_at,
             page_loaded: false,
             pointer_warmed_at: None,
             jobs: Vec::new(),
@@ -2162,7 +2261,18 @@ impl GuardPageFetch {
             cookie_rx,
             cookie_inflight_since: None,
             last_cookie_poll: Instant::now() - Duration::from_secs(1),
+            _profile_guard: profile_guard,
         })
+    }
+
+    /// 隐藏页是否仍在异步创建中（尚未拿到控制器/脚本/导航）。
+    pub fn is_creating(&self) -> bool {
+        self.creating
+    }
+
+    /// 异步创建失败原因（shell 取到后按现有打开失败降级路径清理并降级）。
+    pub fn take_create_error(&mut self) -> Option<String> {
+        self.create_failure.take()
     }
 
     /// 页面空闲（无在飞/排队请求、无 passport 验证挂起）。
@@ -2320,31 +2430,274 @@ impl GuardPageFetch {
         self.last_used.elapsed()
     }
 
-    /// 当前排队 + 在飞请求数（供诊断/日志）。
-    pub fn active_jobs(&self) -> usize {
-        self.jobs.len()
-    }
-
     /// 页级致命错误（加载超时等）：shell 取到后应回收整页重建。
     pub fn take_fatal_error(&mut self) -> Option<String> {
         self.fatal_error.take()
     }
 
-    /// 提交一条普通页面内 GET fetch，返回页内任务号（与 `poll()` 事件的 job id 一致）。
-    pub fn begin_fetch(&mut self, url: String) -> Result<u64, String> {
-        self.submit_request(url, "GET", "", "", PageReqKind::Fetch, 1, false, None, PAGE_JOB_PRIO_NORMAL)
+    /// 在 UI 线程推进异步创建状态机：消费 WebView2 完成回调写入的事件，依次创建控制器、配置并等待初始脚本，再导航。
+    fn poll_creation(&mut self) {
+        if self.creating && self.create_started_at.elapsed() >= Duration::from_millis(HIDDEN_PAGE_CREATE_TIMEOUT_MS) {
+            self.fail_hidden_create(format!("create timeout ({}ms)", HIDDEN_PAGE_CREATE_TIMEOUT_MS));
+            return;
+        }
+        let events: Vec<HiddenCreateEvent> = {
+            let mut st = self.create_shared.borrow_mut();
+            st.events.drain(..).collect()
+        };
+        for ev in events {
+            if !self.creating || self.create_failure.is_some() {
+                if let HiddenCreateEvent::ControllerReady(Ok(c)) = ev {
+                    unsafe {
+                        let _ = c.Close();
+                    }
+                }
+                continue;
+            }
+            match ev {
+                HiddenCreateEvent::EnvReady(Ok(env)) => {
+                    let shared = self.create_shared.clone();
+                    let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |hr, controller| {
+                        let mut st = shared.borrow_mut();
+                        if st.cancelled {
+                            if let Some(c) = controller {
+                                unsafe {
+                                    let _ = c.Close();
+                                }
+                            }
+                            return Ok(());
+                        }
+                        let ev = match (hr, controller) {
+                            (Ok(()), Some(c)) => HiddenCreateEvent::ControllerReady(Ok(c)),
+                            (Err(e), _) => HiddenCreateEvent::ControllerReady(Err(format!("CreateCoreWebView2Controller: {}", e))),
+                            (Ok(()), None) => HiddenCreateEvent::ControllerReady(Err("CreateCoreWebView2Controller: null controller".into())),
+                        };
+                        st.events.push_back(ev);
+                        Ok(())
+                    }));
+                    let hwnd60 = windows060::Win32::Foundation::HWND(self.host.0);
+                    if let Err(e) = unsafe { env.CreateCoreWebView2Controller(hwnd60, &handler) } {
+                        self.fail_hidden_create(format!("CreateCoreWebView2Controller: {}", e));
+                        return;
+                    }
+                }
+                HiddenCreateEvent::EnvReady(Err(e)) => {
+                    self.fail_hidden_create(e);
+                    return;
+                }
+                HiddenCreateEvent::ControllerReady(Ok(controller)) => {
+                    self.setup_controller(controller);
+                    if self.create_failure.is_some() {
+                        return;
+                    }
+                }
+                HiddenCreateEvent::ControllerReady(Err(e)) => {
+                    self.fail_hidden_create(e);
+                    return;
+                }
+                HiddenCreateEvent::ScriptReady(Ok(())) => {
+                    let Some(mut wv) = self.pending_webview.take() else {
+                        self.fail_hidden_create("script ready without controller".into());
+                        return;
+                    };
+                    let url = HSTRING::from(HOME_URL);
+                    if let Err(e) = unsafe { wv.core.Navigate(&url) } {
+                        wv.close();
+                        self.fail_hidden_create(format!("Navigate: {}", e));
+                        return;
+                    }
+                    self.webview = Some(wv);
+                    self.creating = false;
+                    self.opened_at = Instant::now();
+                    self.load_started_at = Instant::now();
+                    self.page_loaded = false;
+                    self.pointer_warmed_at = None;
+                    crate::logln!("[reply-page] opened hidden official home with persistent profile ({}x{} physical)", self.page_viewport.0, self.page_viewport.1);
+                    crate::logln!("[hidden-page] async create completed ms={:.0}", self.create_started_at.elapsed().as_secs_f64() * 1000.0);
+                }
+                HiddenCreateEvent::ScriptReady(Err(e)) => {
+                    self.fail_hidden_create(e);
+                    return;
+                }
+            }
+        }
+    }
+
+    /// 控制器就绪后配置 WebView2（设置/导航拦截/页面加载事件/初始静音脚本），完成后挂起等待脚本回调。
+    fn setup_controller(&mut self, controller: ICoreWebView2Controller) {
+        let core = match unsafe { controller.CoreWebView2() } {
+            Ok(c) => c,
+            Err(e) => {
+                unsafe {
+                    let _ = controller.Close();
+                }
+                self.fail_hidden_create(format!("CoreWebView2: {}", e));
+                return;
+            }
+        };
+        let (pw, ph) = self.page_viewport;
+        let cfg: Result<(), String> = (|| {
+            unsafe {
+                controller
+                    .SetBounds(windows060::Win32::Foundation::RECT { left: 0, top: 0, right: pw.max(1), bottom: ph.max(1) })
+                    .map_err(|e| format!("SetBounds: {}", e))?;
+                controller.SetIsVisible(true).map_err(|e| format!("SetIsVisible: {}", e))?;
+                if let Ok(c2) = controller.cast::<ICoreWebView2Controller2>() {
+                    let _ = c2.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { R: 0, G: 0, B: 0, A: 255 });
+                }
+                let settings = core.Settings().map_err(|e| format!("Settings: {}", e))?;
+                settings.SetIsStatusBarEnabled(false).map_err(|e| format!("SetIsStatusBarEnabled: {}", e))?;
+                settings.SetAreDefaultContextMenusEnabled(false).map_err(|e| format!("SetAreDefaultContextMenusEnabled: {}", e))?;
+                settings.SetIsZoomControlEnabled(false).map_err(|e| format!("SetIsZoomControlEnabled: {}", e))?;
+                settings.SetAreDevToolsEnabled(false).map_err(|e| format!("SetAreDevToolsEnabled: {}", e))?;
+                settings.SetIsScriptEnabled(true).map_err(|e| format!("SetIsScriptEnabled: {}", e))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = cfg {
+            unsafe {
+                let _ = controller.Close();
+            }
+            self.fail_hidden_create(e);
+            return;
+        }
+        let reg: Result<(), String> = (|| {
+            let mut token = 0i64;
+            let start_tx = self.events_tx.clone();
+            unsafe {
+                core.add_ContentLoading(
+                    &ContentLoadingEventHandler::create(Box::new(move |webview, _| {
+                        let Some(webview) = webview else { return Ok(()) };
+                        let host = webview_source_host(&webview);
+                        let _ = start_tx.send(WebLoginEvent::PageStarted(host));
+                        let js = HSTRING::from(WV_MUTE_JS);
+                        let _ = webview.ExecuteScript(&js, &ExecuteScriptCompletedHandler::create(Box::new(|_, _| Ok(()))));
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| format!("add_ContentLoading: {}", e))?;
+                let load_tx = self.events_tx.clone();
+                core.add_NavigationCompleted(
+                    &NavigationCompletedEventHandler::create(Box::new(move |webview, _| {
+                        let Some(webview) = webview else { return Ok(()) };
+                        let host = webview_source_host(&webview);
+                        let _ = load_tx.send(WebLoginEvent::PageLoaded(host));
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| format!("add_NavigationCompleted: {}", e))?;
+                let nav_tx = self.events_tx.clone();
+                core.add_NavigationStarting(
+                    &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        let u = take_pwstr(uri);
+                        if !is_official_url(&u) {
+                            let host = host_of(&u);
+                            crate::logln!("[reply-page] blocked non-official navigation host={}", host);
+                            let _ = nav_tx.send(WebLoginEvent::Blocked(host));
+                            args.SetCancel(true)?;
+                        }
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| format!("add_NavigationStarting: {}", e))?;
+                let popup_tx = self.events_tx.clone();
+                core.add_NewWindowRequested(
+                    &NewWindowRequestedEventHandler::create(Box::new(move |_, args| {
+                        let Some(args) = args else { return Ok(()) };
+                        let mut uri = PWSTR::null();
+                        args.Uri(&mut uri)?;
+                        let u = take_pwstr(uri);
+                        let host = host_of(&u);
+                        crate::logln!("[reply-page] blocked popup host={}", host);
+                        let _ = popup_tx.send(WebLoginEvent::Blocked(format!("弹窗 {}", host)));
+                        args.SetHandled(true)?;
+                        Ok(())
+                    })),
+                    &mut token,
+                )
+                .map_err(|e| format!("add_NewWindowRequested: {}", e))?;
+            }
+            Ok(())
+        })();
+        if let Err(e) = reg {
+            unsafe {
+                let _ = controller.Close();
+            }
+            self.fail_hidden_create(e);
+            return;
+        }
+        let script_shared = self.create_shared.clone();
+        let script_handler = AddScriptToExecuteOnDocumentCreatedCompletedHandler::create(Box::new(move |hr, _id| {
+            let mut st = script_shared.borrow_mut();
+            if st.cancelled {
+                return Ok(());
+            }
+            let ev = match hr {
+                Ok(()) => HiddenCreateEvent::ScriptReady(Ok(())),
+                Err(e) => HiddenCreateEvent::ScriptReady(Err(format!("AddScriptToExecuteOnDocumentCreated: {}", e))),
+            };
+            st.events.push_back(ev);
+            Ok(())
+        }));
+        let js = HSTRING::from(WV_MUTE_JS);
+        if let Err(e) = unsafe { core.AddScriptToExecuteOnDocumentCreated(&js, &script_handler) } {
+            unsafe {
+                let _ = controller.Close();
+            }
+            self.fail_hidden_create(format!("AddScriptToExecuteOnDocumentCreated: {}", e));
+            return;
+        }
+        self.pending_webview = Some(HiddenWebView { controller, core });
+    }
+
+    fn fail_hidden_create(&mut self, reason: String) {
+        let reason = reason.chars().take(200).collect::<String>();
+        self.creating = false;
+        self.create_failure = Some(reason.clone());
+        self.cleanup_create_resources();
+        crate::logln!(
+            "[hidden-page] async create failed after {:.0}ms: {}",
+            self.create_started_at.elapsed().as_secs_f64() * 1000.0,
+            reason
+        );
+    }
+
+    fn cleanup_create_resources(&mut self) {
+        {
+            let mut st = self.create_shared.borrow_mut();
+            st.cancelled = true;
+            for ev in st.events.drain(..) {
+                if let HiddenCreateEvent::ControllerReady(Ok(c)) = ev {
+                    unsafe {
+                        let _ = c.Close();
+                    }
+                }
+            }
+        }
+        if let Some(mut wv) = self.pending_webview.take() {
+            wv.close();
+        }
+        if let Some(mut wv) = self.webview.take() {
+            wv.close();
+        }
+        if !self.host.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(self.host);
+            }
+            self.host = HWND(std::ptr::null_mut());
+        }
     }
 
     /// 楼中楼回复专用页内读取：最多 2 次尝试并开启非零 status_code 页内退避重试；
     /// 单次 XHR 超时收紧到 4.5s、退避间隔 220ms 起，总预算 11s，兼顾成功率与首包延迟。
     pub fn begin_reply_fetch(&mut self, url: String) -> Result<u64, String> {
         self.submit_request(url, "GET", "", "", PageReqKind::Fetch, 2, true, Some(11_000), PAGE_JOB_PRIO_NORMAL)
-    }
-
-    /// 1.0.63：复用同一隐藏官方页，在页面上下文直接 POST 写接口（回复拉取并发时也不排队等空闲）。
-    /// 页面安全 SDK 自动附带签名、ticket-guard 与 x-tt-session-dtrait（直连签名会被空 200 拒绝）。
-    pub fn begin_post(&mut self, url: String, content_type: &str, body: &str) -> Result<u64, String> {
-        self.submit_request(url, "POST", content_type, body, PageReqKind::Fetch, 3, true, None, PAGE_JOB_PRIO_NORMAL)
     }
 
     /// 复用隐藏官方页，经 Chrome 网络上下文发送 IM 二进制 protobuf POST。
@@ -2533,14 +2886,20 @@ impl GuardPageFetch {
         timeout_override_ms: Option<u64>,
         priority: u8,
     ) -> Result<u64, String> {
-        if self.webview.is_none() {
-            return Err("reply page closed".into());
-        }
-        if self.fatal_error.is_some() {
+        if self.create_failure.is_some() {
             return Err("reply page load failed".into());
+        }
+        if self.webview.is_none() && !self.creating {
+            return Err("reply page closed".into());
         }
         // 先排空上一轮事件/探测，防止残留 PageStarted 误判为「本次请求期间页面导航」。
         let mut drained = self.poll();
+        if self.create_failure.is_some() {
+            return Err("reply page load failed".into());
+        }
+        if self.webview.is_none() && !self.creating {
+            return Err("reply page closed".into());
+        }
         if !drained.is_empty() {
             // 正常不应出现（调用方每帧统一 poll 并消费事件）；暂存到 pending_results，下次 poll 一并交付，绝不丢事件。
             self.pending_results.append(&mut drained.drain(..).collect());
@@ -2682,6 +3041,13 @@ impl GuardPageFetch {
         let mut events: Vec<(u64, PageFetchPoll)> = Vec::new();
         while let Some(item) = self.pending_results.pop_front() {
             events.push(item);
+        }
+        if self.creating {
+            // 异步创建中：推进环境/控制器/初始脚本状态机；未就绪前作业只在队列里等，不判 closed。
+            self.poll_creation();
+            if self.creating || self.create_failure.is_some() {
+                return events;
+            }
         }
         if self.webview.is_none() {
             for job in self.jobs.drain(..) {
@@ -2975,7 +3341,7 @@ impl GuardPageFetch {
         }
         self.last_cookie_poll = Instant::now();
         let wv = self.webview.as_ref().ok_or_else(|| "page webview closed".to_string())?;
-        start_webview_cookie_poll(wv, &self.cookie_tx)?;
+        start_hidden_webview_cookie_poll(wv, &self.cookie_tx)?;
         self.cookie_inflight_since = Some(Instant::now());
         Ok(true)
     }
@@ -2995,22 +3361,24 @@ impl GuardPageFetch {
     }
 
     pub fn destroy(&mut self) {
-        if let Some(wv) = self.webview.take() {
-            drop(wv);
-        }
-        if !self.host.0.is_null() {
-            unsafe {
-                let _ = DestroyWindow(self.host);
-            }
-            self.host = HWND(std::ptr::null_mut());
-        }
+        self.creating = false;
+        self.cleanup_create_resources();
     }
 }
 
 impl Drop for GuardPageFetch {
     fn drop(&mut self) {
         self.destroy();
-        ACTIVE_PROFILES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// 从 ICoreWebView2 当前 Source 提取 host（页面加载事件用）。
+fn webview_source_host(core: &ICoreWebView2) -> String {
+    let mut pw = PWSTR::null();
+    if unsafe { core.Source(&mut pw) }.is_ok() {
+        host_of(&take_pwstr(pw))
+    } else {
+        String::new()
     }
 }
 
@@ -3034,7 +3402,7 @@ fn create_host(parent: HWND, x: i32, y: i32, w: i32, h: i32) -> Result<HWND, Str
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             cls,
-            PCWSTR::null(),
+            windows::core::PCWSTR::null(),
             WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN,
             x,
             y,

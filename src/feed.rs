@@ -449,7 +449,7 @@ fn shared_direct_agent() -> Result<ureq::Agent, String> {
     Ok(CELL.get().cloned().unwrap_or(a))
 }
 
-struct Http {
+pub(crate) struct Http {
     direct: ureq::Agent,
     proxy: Option<(String, ureq::Agent)>,
     /// 诊断标记：仅表示「最近一次请求是否走了代理」，不再粘滞锁死后续请求。
@@ -553,6 +553,17 @@ impl Http {
         }
     }
 
+    fn redact_url_query(url: &str) -> &str {
+        url.split(['?', '#']).next().unwrap_or(url)
+    }
+
+    pub(crate) fn transport_err_kind(e: &ureq::Error) -> String {
+        match e {
+            ureq::Error::Status(code, _) => format!("HTTP {}", code),
+            ureq::Error::Transport(t) => format!("{:?}", t.kind()),
+        }
+    }
+
     /// 统一请求执行：直连优先；单次直连失败不再永久锁死 `used_proxy`；
     /// 幂等方法（GET/HEAD）遇到连接重置/空闲池半开连接错误会原地换新连接自愈一次再考虑代理回退。
     fn request(
@@ -563,6 +574,7 @@ impl Http {
         body: HttpBody<'_>,
         idempotent: bool,
     ) -> Result<(u16, ureq::Response), String> {
+        let url_safe = Self::redact_url_query(url);
         match http_round_trip(&self.direct, method, url, headers, body, &self.jar) {
             Ok((code, r)) => {
                 self.used_proxy = false;
@@ -576,30 +588,33 @@ impl Http {
                         return Ok((code, r));
                     }
                     Err(e2) => {
+                        let k1 = Self::transport_err_kind(&e);
+                        let k2 = Self::transport_err_kind(&e2);
                         if let Some((_, pa)) = &self.proxy {
-                            crate::logln!("[net] {} direct error ({} / {}); fallback via proxy for this request", method, e, e2);
+                            crate::logln!("[net] {} {} direct error ({} / {}); fallback via proxy for this request", method, url_safe, k1, k2);
                             return http_round_trip(pa, method, url, headers, body, &self.jar)
                                 .map(|(c, r)| {
                                     self.used_proxy = true;
                                     (c, r)
                                 })
-                                .map_err(|e3| format!("{} {} failed: {} / {} / proxy: {}", method, url, e, e2, e3));
+                                .map_err(|e3| format!("{} {} failed: {} / {} / proxy: {}", method, url_safe, k1, k2, Self::transport_err_kind(&e3)));
                         }
-                        return Err(format!("{} {} failed: {} / {}", method, url, e, e2));
+                        return Err(format!("{} {} failed: {} / {}", method, url_safe, k1, k2));
                     }
                 }
             }
             Err(e) => {
+                let k1 = Self::transport_err_kind(&e);
                 if let Some((_, pa)) = &self.proxy {
-                    crate::logln!("[net] {} direct transport error ({}); fallback via proxy", method, e);
+                    crate::logln!("[net] {} {} direct transport error ({}); fallback via proxy", method, url_safe, k1);
                     return http_round_trip(pa, method, url, headers, body, &self.jar)
                         .map(|(c, r)| {
                             self.used_proxy = true;
                             (c, r)
                         })
-                        .map_err(|e2| format!("{} {} failed: {} / proxy: {}", method, url, e, e2));
+                        .map_err(|e2| format!("{} {} failed: {} / proxy: {}", method, url_safe, k1, Self::transport_err_kind(&e2)));
                 }
-                return Err(format!("{} {} failed: {}", method, url, e));
+                return Err(format!("{} {} failed: {}", method, url_safe, k1));
             }
         }
     }
@@ -760,9 +775,9 @@ fn register_ttwid(http: &mut Http) -> Result<String, String> {
         Err(e) => {
             if let Some((_, pa)) = &http.proxy {
                 http.used_proxy = true;
-                attempt(pa).map_err(|e2| format!("ttwid register failed: {} / proxy: {}", e, e2))?
+                attempt(pa).map_err(|e2| format!("ttwid register failed: {} / proxy: {}", Http::transport_err_kind(&e), Http::transport_err_kind(&e2)))?
             } else {
-                return Err(format!("ttwid register failed: {}", e));
+                return Err(format!("ttwid register failed: {}", Http::transport_err_kind(&e)));
             }
         }
     };
@@ -1137,6 +1152,13 @@ pub struct NoticeEntry {
     pub time: i64,
 }
 
+/// 服务端返回的本人已读游标（ConversationSettingInfo 的 read_index/read_seq）。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SelfReadCursor {
+    pub read_index: i64,
+    pub read_seq: i64,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct ChatEntry {
     pub id: String,
@@ -1163,6 +1185,13 @@ pub struct ChatEntry {
     /// 会话最新一条消息的会话内索引（MessageBody.index_in_conversation），
     /// 用于在用户点开会话时上报已读。
     pub last_msg_index: i64,
+    /// 会话最新一条消息的序号（MessageBody.seq，field 17）；
+    /// 与 ConversationSettingInfo 的本人已读游标一起计算真实未读。
+    pub last_msg_seq: i64,
+    /// 最新一条消息的发送者 uid；等于本人时该会话必为已读，无需再查已读游标。
+    pub last_msg_sender_uid: i64,
+    /// 会话设置里返回的本人已读游标（field 51 的字段 5/14）。
+    pub self_read: Option<SelfReadCursor>,
     /// 本地已读但尚未确认服务端清除的未读数（本地基线兜底）。
     pub local_cleared: u32,
 }
@@ -1187,6 +1216,8 @@ impl Default for ImMsgKind {
 pub struct ImMsg {
     pub id: i64,
     pub idx: i64,
+    /// 消息在会话内的递增序号（MessageBody.seq，field 17）。
+    pub seq: i64,
     pub sender_uid: i64,
     pub sender_sec: String,
     pub mtype: i32,
@@ -1205,6 +1236,8 @@ pub struct ImMsg {
     pub sender_name: String,
     pub sender_avatar: String,
     pub author_avatar: String,
+    /// 消息扩展里的 `s:do_not_increase_unread=true`：系统通知/同步消息不增加未读。
+    pub no_unread_increase: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -2809,6 +2842,81 @@ impl FeedState {
         out
     }
 
+    /// 查询本人对某会话的已读游标（只读接口 cmd=2000，原生 HTTP、不拉起隐藏页）。
+    /// 返回的 read_seq 与消息 MessageBody.seq(field 17) 同尺度，用于计算真实未读。
+    fn fetch_self_read_cursor_native(&mut self, conv_id: &str, conv_type: i32, short_id: i64, my_uid: i64) -> Result<Option<SelfReadCursor>, String> {
+        if !self.has_login() {
+            return Err("请先登录".into());
+        }
+        let mut body = Vec::new();
+        pb_uint(&mut body, 1, short_id.max(0) as u64);
+        pb_uint(&mut body, 2, conv_type.max(0) as u64);
+        pb_str(&mut body, 3, conv_id);
+        let req = Self::build_im_envelope(2000, &body);
+        let path = "/v3/conversation/get_read_index";
+        let (status, bytes) = self.im_post_native_raw(path, &req)?;
+        let resp = Self::im_unwrap_response(2000, status, &bytes, path)?;
+        Ok(parse_read_index_self_cursor(&resp, my_uid))
+    }
+
+    /// 用服务端本人已读游标重算会话未读：
+    /// 优先使用 init 响应里 ConversationSettingInfo 自带的 read_index/read_seq（零额外请求）；
+    /// 仅当设置里缺游标且最新消息不是本人发送时，才只读回退查 get_read_index。
+    /// 字段 10 不再当未读；全部成功返回 Ok，回退查询失败返回错误供上层退避重试。
+    fn hydrate_chat_unreads_native(&mut self, chats: &mut [ChatEntry], my_uid: i64) -> Result<(), String> {
+        self.sync_from_jar();
+        let mut first_err: Option<String> = None;
+        for ch in chats.iter_mut() {
+            // 设置信息已带本人已读游标：parse_chat_entry 已按最近消息逐条扣掉
+            // 系统通知/do_not_increase_unread，直接沿用即可（零额外网络请求）。
+            if let Some(cur) = ch.self_read {
+                if ch.unread > 0 {
+                    crate::logln!(
+                        "[im] unread(server read cursor) conv_type={} last_seq={} read_seq={} unread={}",
+                        ch.conv_type,
+                        ch.last_msg_seq,
+                        cur.read_seq,
+                        ch.unread
+                    );
+                }
+                continue;
+            }
+            ch.unread = 0;
+            if ch.last_msg_seq <= 0 && ch.last_msg_index <= 0 {
+                continue;
+            }
+            // 最新一条消息是本人发的，会话必然已读，不查服务端也不显示未读。
+            if my_uid != 0 && ch.last_msg_sender_uid == my_uid {
+                continue;
+            }
+            let cursor = match self.fetch_self_read_cursor_native(&ch.id, ch.conv_type, ch.short_id, my_uid) {
+                Ok(c) => c,
+                Err(e) => {
+                    let t: String = e.chars().take(120).collect();
+                    crate::logln!("[im] read_index failed conv_type={} err={}", ch.conv_type, t);
+                    if first_err.is_none() {
+                        first_err = Some(e);
+                    }
+                    continue;
+                }
+            };
+            ch.unread = unread_from_read_cursor(ch.last_msg_seq, ch.last_msg_index, cursor);
+            if ch.unread > 0 {
+                crate::logln!(
+                    "[im] unread(server read cursor) conv_type={} last_seq={} read_seq={} unread={}",
+                    ch.conv_type,
+                    ch.last_msg_seq,
+                    cursor.map(|c| c.read_seq).unwrap_or(-1),
+                    ch.unread
+                );
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
     /// 查询单聊里对方的已读游标（只读接口 cmd=2000，不改服务器状态）。
     /// 返回对方 read_index（与消息 idx 同为微秒刻度）；会话里没有对方游标（AI 会话/群聊等）返回 None。
     pub fn fetch_read_index(&mut self, conv_id: &str, conv_type: i32, short_id: i64, my_uid: i64) -> Result<Option<i64>, String> {
@@ -2968,33 +3076,6 @@ impl FeedState {
             return Err(format!("paygrade_seats status_code={} body={}", code, text.chars().take(140).collect::<String>()));
         }
         Ok(crate::live::parse_paygrade_seats(&v, seats_type))
-    }
-
-    /// v1.0.85 U07f：「全部」Tab 贡献榜（`/webcast/ranklist/audience/`，rank_type=30）。
-    pub fn fetch_live_audience_rank(&mut self, room_id: &str, anchor_uid: &str, sec_anchor_id: &str) -> Result<Vec<crate::live::AudienceRank>, String> {
-        let rid = room_id.trim().trim_start_matches("live_");
-        if rid.is_empty() {
-            return Err("缺少房间号".into());
-        }
-        let extra = format!(
-            "webcast_sdk_version=2450&room_id={}&anchor_id={}&sec_anchor_id={}&ignoreToast=true&rank_type=30",
-            query_escape(rid),
-            query_escape(anchor_uid),
-            query_escape(sec_anchor_id)
-        );
-        let (status, text) = self.live_signed_get("/webcast/ranklist/audience/", &extra, "https://live.douyin.com/", None, false)?;
-        if status != 200 {
-            return Err(format!("audience rank HTTP {} body={}", status, text.chars().take(140).collect::<String>()));
-        }
-        if text.is_empty() {
-            return Err("audience rank empty 200 (signature refused)".into());
-        }
-        let v: Value = serde_json::from_str(&text).map_err(|e| format!("audience rank bad JSON: {}", e))?;
-        let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
-        if code != 0 {
-            return Err(format!("audience rank status_code={} body={}", code, text.chars().take(140).collect::<String>()));
-        }
-        Ok(crate::live::parse_audience_rank_json(&v))
     }
 
     /// v1.0.85：直播域写请求（POST，body 空，a_bogus 覆盖 query；403/verify/空 200 按风控原样报错）。
@@ -3437,6 +3518,10 @@ impl FeedState {
         // 置顶优先，其次按最近消息时间倒序。
         raw_chats.sort_by(|a, b| b.pinned.cmp(&a.pinned).then(b.time.cmp(&a.time)));
         raw_chats.truncate(50);
+        if let Err(e) = self.hydrate_chat_unreads_native(&mut raw_chats, my_uid) {
+            let t: String = e.chars().take(120).collect();
+            crate::logln!("[im] chats unread read_index partially failed: {}", t);
+        }
         Ok(raw_chats)
     }
 
@@ -3455,7 +3540,16 @@ impl FeedState {
         let req = Self::build_im_envelope(2043, &init_body);
         let (status, body) = self.im_post_native_raw("/v1/message/get_message_by_init", &req)?;
         let b = Self::im_unwrap_response(2043, status, &body, "/v1/message/get_message_by_init")?;
-        im_unread_total_from_body(&b, my_uid)
+        let mut chats = parse_chat_entries_from_init(&b, my_uid)?;
+        let hydrate = self.hydrate_chat_unreads_native(&mut chats, my_uid);
+        let total = chats_unread_total(&chats);
+        if let Err(e) = hydrate {
+            let t: String = e.chars().take(120).collect();
+            crate::logln!("[im] unread total read_index failed: {}", t);
+            return Err(format!("私信已读索引查询失败：{}", t));
+        }
+        crate::logln!("[im] unread total(server read cursor)={} chats={}", total, chats.len());
+        Ok(total)
     }
 
     /// 群成员 / 参与者列表（只读，cmd=605）。
@@ -4314,16 +4408,6 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
         Ok(RawFeedPage { items, has_more, next_cursor: next })
     }
 
-    /// v1.0.72（U09）：合集详情 `/aweme/v1/web/mix/detail/` → (mix_name, updated_to_episode)。
-    pub fn fetch_mix_detail(&mut self, mix_id: &str) -> Result<(String, u64), String> {
-        let extra = format!("mix_id={}", query_escape(mix_id));
-        let referer = format!("https://www.douyin.com/collection/{}", mix_id);
-        let v = self.get_json_signed("/aweme/v1/web/mix/detail/", &extra, &referer)?;
-        let mi = v.get("mix_info").cloned().unwrap_or(Value::Null);
-        let name = mi.get("mix_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
-        let total = mi.pointer("/statis/updated_to_episode").and_then(|x| x.as_u64()).unwrap_or(0);
-        Ok((name, total))
-    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -4957,15 +5041,103 @@ fn parse_im_emojis(v: &Value) -> Vec<ImEmoji> {
     out
 }
 
-fn im_unread_total_from_body(body: &[u8], my_uid: i64) -> Result<u32, String> {
-    let fs = pb_fields(body)?;
-    let mut total: u64 = 0;
-    for f in fs.iter().filter(|f| f.n == 1) {
-        if let Some(ch) = parse_chat_entry(&f.raw, my_uid) {
-            total = total.saturating_add(ch.unread as u64);
+/// 解析 get_read_index 响应，取本人在该会话的已读游标。
+/// 响应结构：repeated field 1 { 1: uid, 3: read_index, 4: read_seq }。
+fn parse_read_index_self_cursor(resp: &[u8], my_uid: i64) -> Option<SelfReadCursor> {
+    if resp.is_empty() {
+        return None;
+    }
+    let fs = pb_fields(resp).ok()?;
+    let mut best: Option<SelfReadCursor> = None;
+    let mut fallback: Option<SelfReadCursor> = None;
+    for f in fs.iter().filter(|f| f.n == 1 && !f.raw.is_empty()) {
+        let Ok(inner) = pb_fields(&f.raw) else { continue };
+        let mut uid = 0i64;
+        let mut cur = SelfReadCursor::default();
+        for g in inner {
+            match g.n {
+                1 => uid = g.v as i64,
+                3 => cur.read_index = g.v as i64,
+                4 => cur.read_seq = g.v as i64,
+                _ => {}
+            }
+        }
+        if uid != 0 && fallback.is_none() {
+            fallback = Some(cur);
+        }
+        if my_uid != 0 && uid == my_uid {
+            if best.map(|b| cur.read_seq > b.read_seq).unwrap_or(true) {
+                best = Some(cur);
+            }
         }
     }
-    Ok(total.min(u32::MAX as u64) as u32)
+    best.or_else(|| if my_uid == 0 { fallback } else { None })
+}
+
+/// 真实未读 = 会话最新消息序号 - 本人已读序号（两者同为 seq 尺度）。
+/// 没有本人已读记录（空响应）按 0 处理；缺少 seq 时用会话内索引差 / 10000 兜底。
+fn unread_from_read_cursor(last_seq: i64, last_idx: i64, cursor: Option<SelfReadCursor>) -> u32 {
+    let Some(c) = cursor else { return 0 };
+    let unread: i64 = if last_seq > 0 {
+        (last_seq - c.read_seq).max(0)
+    } else if last_idx > 0 && c.read_index > 0 {
+        ((last_idx - c.read_index) / 10_000).max(0)
+    } else {
+        0
+    };
+    unread.min(u32::MAX as i64) as u32
+}
+
+/// 只有用户可见的普通消息才计入未读；系统提示和带 do_not_increase_unread 标记的不算。
+fn msg_counts_unread(m: &ImMsg) -> bool {
+    !m.no_unread_increase && !matches!(m.kind, ImMsgKind::Hidden | ImMsgKind::Notice)
+}
+
+/// 用 init 响应里自带的最近消息计算真实未读：
+/// 统计 seq 大于本人已读 seq 且会提升未读的可见消息；若最近消息窗口未覆盖到已读游标，
+/// 则用 seq 差减去窗口内已知的免未读消息做保守估计。
+fn unread_count_from_messages(msgs: &[ImMsg], cursor: SelfReadCursor, last_seq: i64, last_idx: i64) -> u32 {
+    let has_seq = msgs.iter().any(|m| m.seq > 0) && last_seq > 0;
+    if !has_seq {
+        return unread_from_read_cursor(last_seq, last_idx, Some(cursor));
+    }
+    let mut count: i64 = 0;
+    let mut suppressed: i64 = 0;
+    let mut oldest = i64::MAX;
+    for m in msgs {
+        if m.seq > 0 {
+            oldest = oldest.min(m.seq);
+        }
+        if m.seq > cursor.read_seq {
+            if msg_counts_unread(m) {
+                count += 1;
+            } else {
+                suppressed += 1;
+            }
+        }
+    }
+    if oldest == i64::MAX {
+        return 0;
+    }
+    let covered = oldest <= cursor.read_seq.saturating_add(1);
+    let unread = if covered {
+        count
+    } else {
+        let total_new = (last_seq - cursor.read_seq).max(0);
+        total_new.saturating_sub(suppressed).max(count)
+    };
+    unread.max(0).min(u32::MAX as i64) as u32
+}
+
+fn parse_chat_entries_from_init(body: &[u8], my_uid: i64) -> Result<Vec<ChatEntry>, String> {
+    let fs = pb_fields(body)?;
+    let mut out = Vec::new();
+    for f in fs.iter().filter(|f| f.n == 1) {
+        if let Some(ch) = parse_chat_entry(&f.raw, my_uid) {
+            out.push(ch);
+        }
+    }
+    Ok(out)
 }
 
 /// 会话列表未读汇总（主界面消息角标 / 启动缓存兜底共用）。
@@ -5022,7 +5194,9 @@ fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
                 }
             }
             7 => ch.participants = x.v as u32,
-            10 => ch.unread = x.v as u32,
+            // 字段 10 不是服务端未读数：群聊/单聊里它可能长期保留历史总量，
+            // 与 get_read_index 的已读游标严重矛盾；未读改由最新消息序号与本人已读序号计算。
+            10 => {}
             20 => {
                 // 当前用户在会话里的身份，可用作 my_uid 的兜底
                 if let Some((uid, _, _)) = parse_participant(&x.raw) {
@@ -5079,12 +5253,19 @@ fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
             }
             51 => {
                 if let Some(st) = pb_sub(x) {
+                    let mut cur = SelfReadCursor::default();
+                    let mut saw_read = false;
                     for y in st {
                         match y.n {
+                            5 => { cur.read_index = y.v as i64; saw_read = true; }
                             6 => ch.muted = y.v != 0,
                             7 => ch.pinned = y.v != 0,
+                            14 => { cur.read_seq = y.v as i64; saw_read = true; }
                             _ => {}
                         }
+                    }
+                    if saw_read {
+                        ch.self_read = Some(cur);
                     }
                 }
             }
@@ -5123,6 +5304,15 @@ fn parse_chat_entry(entry: &[u8], my_uid: i64) -> Option<ChatEntry> {
     let mut msgs: Vec<ImMsg> = msg_raws.iter().filter_map(|r| parse_msg_body(r, my_uid)).collect();
     // 会话条目里的最后一条消息索引；点开会话上报已读时作为 read_message_index。
     ch.last_msg_index = msgs.iter().map(|m| m.idx).max().unwrap_or(0);
+    ch.last_msg_seq = msgs.iter().map(|m| m.seq).max().unwrap_or(0);
+    if let Some(last) = msgs.iter().max_by_key(|m| (m.seq, m.time_ms, m.idx)) {
+        ch.last_msg_sender_uid = last.sender_uid;
+    }
+    if my_uid != 0 && ch.last_msg_sender_uid == my_uid {
+        ch.unread = 0;
+    } else if let Some(cur) = ch.self_read {
+        ch.unread = unread_count_from_messages(&msgs, cur, ch.last_msg_seq, ch.last_msg_index);
+    }
     msgs.sort_by(|a, b| a.time_ms.cmp(&b.time_ms));
     let mut latest: Option<ImMsg> = None;
     for m in msgs.into_iter() {
@@ -5162,8 +5352,26 @@ pub(crate) fn parse_msg_body(raw: &[u8], my_uid: i64) -> Option<ImMsg> {
             6 => m.mtype = f.v as i32,
             7 => m.sender_uid = f.v as i64,
             8 if !f.raw.is_empty() => content_raw = f.raw,
+            9 if !f.raw.is_empty() => {
+                if let Ok(kvs) = pb_fields(&f.raw) {
+                    let mut k = String::new();
+                    let mut val = String::new();
+                    for z in kvs {
+                        match z.n {
+                            1 if !z.raw.is_empty() => k = pb_text(&z),
+                            2 if !z.raw.is_empty() => val = pb_text(&z),
+                            2 => val = z.v.to_string(),
+                            _ => {}
+                        }
+                    }
+                    if k.contains("do_not_increase_unread") && (val == "true" || val == "1") {
+                        m.no_unread_increase = true;
+                    }
+                }
+            }
             10 => m.time_ms = f.v as i64,
             14 if !f.raw.is_empty() => m.sender_sec = pb_text(&f),
+            17 => m.seq = f.v as i64,
             _ => {}
         }
     }
@@ -5390,12 +5598,13 @@ fn im_kind_from_code(c: u64) -> ImMsgKind {
 
 fn im_msg_to_json(m: &ImMsg) -> Value {
     json!({
-        "id": m.id, "idx": m.idx, "sender_uid": m.sender_uid, "sender_sec": m.sender_sec,
+        "id": m.id, "idx": m.idx, "seq": m.seq, "sender_uid": m.sender_uid, "sender_sec": m.sender_sec,
         "mtype": m.mtype, "time_ms": m.time_ms, "kind": im_kind_code(m.kind),
         "text": m.text, "title": m.title, "author": m.author, "cover": m.cover,
         "item_id": m.item_id, "room_id": m.room_id, "image_url": m.image_url,
         "width": m.width, "height": m.height, "is_self": m.is_self,
-        "sender_name": m.sender_name, "sender_avatar": m.sender_avatar, "author_avatar": m.author_avatar
+        "sender_name": m.sender_name, "sender_avatar": m.sender_avatar, "author_avatar": m.author_avatar,
+        "no_unread_increase": m.no_unread_increase
     })
 }
 
@@ -5404,6 +5613,7 @@ fn im_msg_from_json(v: &Value) -> ImMsg {
     ImMsg {
         id: json_i64(v, &["id"]),
         idx: json_i64(v, &["idx"]),
+        seq: json_i64(v, &["seq"]),
         sender_uid: json_i64(v, &["sender_uid"]),
         sender_sec: s("sender_sec"),
         mtype: json_i64(v, &["mtype"]) as i32,
@@ -5422,6 +5632,7 @@ fn im_msg_from_json(v: &Value) -> ImMsg {
         sender_name: s("sender_name"),
         sender_avatar: s("sender_avatar"),
         author_avatar: s("author_avatar"),
+        no_unread_increase: v.get("no_unread_increase").and_then(|x| x.as_bool()).unwrap_or(false),
     }
 }
 
@@ -5434,7 +5645,8 @@ fn chat_entry_to_json(c: &ChatEntry) -> Value {
         "notice": c.notice, "desc": c.desc, "is_ai": c.is_ai,
         "peer_uid": c.peer_uid, "peer_sec": c.peer_sec,
         "owner_uid": c.owner_uid, "owner_sec": c.owner_sec,
-        "last_msg_index": c.last_msg_index, "local_cleared": c.local_cleared
+        "last_msg_index": c.last_msg_index, "last_msg_seq": c.last_msg_seq,
+        "local_cleared": c.local_cleared
     })
 }
 
@@ -5466,6 +5678,9 @@ fn chat_entry_from_json(v: &Value) -> Option<ChatEntry> {
         owner_uid: json_i64(v, &["owner_uid"]),
         owner_sec: s("owner_sec"),
         last_msg_index: json_i64(v, &["last_msg_index"]),
+        last_msg_seq: json_i64(v, &["last_msg_seq"]),
+        last_msg_sender_uid: 0,
+        self_read: None,
         local_cleared: json_i64(v, &["local_cleared"]).max(0) as u32,
     })
 }
@@ -5488,26 +5703,36 @@ pub fn load_im_chats_cache(dir: &Path, uid: &str) -> Option<Vec<ChatEntry>> {
     if out.is_empty() {
         return None;
     }
-    // 旧版本没有本地已读基线：升级后首次读缓存/列表时，不把升级前遗留的旧未读重新显示出来；
-    // 把旧未读一次性转成本地已读基线（只影响旧缓存，新消息仍按服务端增量正常显示）。
+    // 未读口径升级：旧缓存里的 unread/local_cleared 来自错误的字段 10/本地补丁，
+    // 不再可信。一次性置零，随后按服务端已读游标与最近消息重新计算填充；
+    // 新口径下用户点开会话产生的本地基线（local_cleared）仍照常保留。
     let cache_ver = v.get("read_ver").and_then(|x| x.as_i64()).unwrap_or(0);
     if cache_ver < IM_CHATS_CACHE_READ_VER {
-        let mut migrated = 0usize;
+        let mut cleared_unread = 0usize;
+        let mut cleared_local = 0usize;
         for c in out.iter_mut() {
-            if c.unread > 0 {
-                c.local_cleared = c.local_cleared.saturating_add(c.unread);
-                c.unread = 0;
-                migrated += 1;
-            }
+            if c.unread > 0 { cleared_unread += 1; }
+            if c.local_cleared > 0 { cleared_local += 1; }
+            c.unread = 0;
+            c.local_cleared = 0;
         }
-        if migrated > 0 {
-            crate::logln!("[im] legacy chats unread migrated to local baseline: {}", migrated);
+        if cleared_unread > 0 || cleared_local > 0 {
+            let old_ver = cache_ver.to_string();
+            let new_ver = IM_CHATS_CACHE_READ_VER.to_string();
+            crate::logln!(
+                "[im] legacy unread cache discarded: unread={} local_baseline={} from_ver={} to_ver={}",
+                cleared_unread, cleared_local, old_ver, new_ver
+            );
         }
     }
     Some(out)
 }
 
-const IM_CHATS_CACHE_READ_VER: i64 = 2;
+/// 缓存格式版本：
+/// 2 = 旧本地已读基线（local_cleared）；
+/// 3 = 把历史缓存未读并入本地已读基线（已废弃，未读来源仍是错误的字段 10）；
+/// 4 = 未读改由服务端已读游标与最近消息计算；旧 unread/local_cleared 一律丢弃重建。
+const IM_CHATS_CACHE_READ_VER: i64 = 4;
 
 pub fn save_im_chats_cache(dir: &Path, uid: &str, chats: &[ChatEntry]) {
     if uid.is_empty() || chats.is_empty() {
@@ -6646,17 +6871,13 @@ pub struct FollowLiveEntry {
 #[derive(Clone, Debug, Default)]
 pub struct SelfProfile {
     pub sec_uid: String,
-    pub uid: String,
     pub nickname: String,
     pub avatar: String,
     pub unique_id: String,
-    pub short_id: String,
     pub following_count: u64,
     pub follower_count: u64,
     pub total_favorited: u64,
     pub aweme_count: u64,
-    pub gender: u8,
-    pub signature: String,
 }
 
 fn json_u64(v: &Value, key: &str) -> u64 {
@@ -6679,20 +6900,13 @@ fn parse_self_profile(v: &Value) -> SelfProfile {
     };
     SelfProfile {
         sec_uid: s("sec_uid"),
-        uid: {
-            let x = s("uid");
-            if x.is_empty() { json_u64(u, "uid").to_string() } else { x }
-        },
         nickname: s("nickname"),
         avatar,
         unique_id: s("unique_id"),
-        short_id: s("short_id"),
         following_count: json_u64(u, "following_count"),
         follower_count: json_u64(u, "follower_count").max(json_u64(u, "max_follower_count")),
         total_favorited: json_u64(u, "total_favorited"),
         aweme_count: json_u64(u, "aweme_count"),
-        gender: json_u64(u, "gender") as u8,
-        signature: s("signature"),
     }
 }
 
@@ -7542,6 +7756,21 @@ pub fn cmd_improbe(_pos: &[String], kv: &std::collections::HashMap<String, Strin
     }
     let num = |k: &str, d: u64| kv.get(k).and_then(|v| v.parse::<u64>().ok()).unwrap_or(d);
     let op = kv.get("--op").cloned().unwrap_or_else(|| "init".into());
+    if op == "chatsunread" {
+        let chats = st.fetch_chats()?;
+        for (i, c) in chats.iter().enumerate() {
+            if c.last_msg_seq > 0 || c.last_msg_index > 0 || c.unread > 0 {
+                println!(
+                    "#{} type={} unread={} last_seq={} last_idx={}",
+                    i, c.conv_type, c.unread, c.last_msg_seq, c.last_msg_index
+                );
+            }
+        }
+        println!("chats_total={} chats_count={}", chats_unread_total(&chats), chats.len());
+        let native = st.fetch_im_unread_total_native()?;
+        println!("native_total={}", native);
+        return Ok(());
+    }
     let (cmd, path, body): (u64, &str, Vec<u8>) = match op.as_str() {
         "init" => (2043, "/v1/message/get_message_by_init", Vec::new()),
         "convlist" => {
@@ -8361,35 +8590,37 @@ mod im_cache_tests {
     }
 
     #[test]
-    fn im_chats_legacy_unread_migrates_once_to_local_baseline() {
+    fn im_chats_legacy_unread_and_local_baseline_discarded_on_readindex_upgrade() {
         let dir = std::env::temp_dir().join(format!("rustreel-imcache-legacy-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        // 旧版缓存：无 read_ver，未读直接来自服务端旧值。
+        // 旧缓存（含 2971dc3 的 v3 迁移结果）：unread/local_cleared 都来自错误的字段 10，
+        // 新口径升级时必须一次性丢弃，不能把 5097 这类假未读继续留在本地基线里。
         let legacy = json!({
-            "uid": "u1", "ts": 100,
+            "uid": "u1", "ts": 100, "read_ver": 3,
             "chats": [
-                {"id": "0:1:1:2", "conv_type": 1, "name": "甲", "unread": 99, "time": 100},
-                {"id": "0:2:3:4", "conv_type": 2, "name": "乙", "unread": 0, "time": 90}
+                {"id": "7088726074208551428", "conv_type": 2, "name": "群聊", "unread": 5097, "local_cleared": 0, "time": 100},
+                {"id": "0:1:1:2", "conv_type": 1, "name": "甲", "unread": 1, "local_cleared": 859, "time": 90}
             ]
         });
         write_cache_json(&im_chats_cache_path(&dir), &legacy);
         let once = load_im_chats_cache(&dir, "u1").expect("legacy cache hit");
         assert_eq!(once[0].unread, 0);
-        assert_eq!(once[0].local_cleared, 99);
+        assert_eq!(once[0].local_cleared, 0);
         assert_eq!(once[1].unread, 0);
         assert_eq!(once[1].local_cleared, 0);
 
-        // 新版写回后带 read_ver：新到的未读不能再被迁移清零。
+        // 新口径写回后带 read_ver=4：真实未读和之后用户点开产生的本地基线都必须保留。
         save_im_chats_cache(&dir, "u1", &once);
         let raw = read_cache_json(&im_chats_cache_path(&dir)).unwrap();
         assert_eq!(raw.get("read_ver").and_then(|v| v.as_i64()), Some(IM_CHATS_CACHE_READ_VER));
         let mut fresh = once.clone();
-        fresh[0].unread = 3;
+        fresh[0].unread = 2;
+        fresh[1].local_cleared = 1;
         save_im_chats_cache(&dir, "u1", &fresh);
-        let again = load_im_chats_cache(&dir, "u1").expect("v2 cache hit");
-        assert_eq!(again[0].unread, 3);
-        assert_eq!(again[0].local_cleared, 99);
+        let again = load_im_chats_cache(&dir, "u1").expect("v4 cache hit");
+        assert_eq!(again[0].unread, 2);
+        assert_eq!(again[1].local_cleared, 1);
         let _ = fs::remove_dir_all(&dir);
     }
 }
@@ -8399,19 +8630,89 @@ mod im_unread_tests {
     use super::*;
 
     #[test]
-    fn unread_total_sums_all_chats_and_saturates() {
-        let mut body = Vec::new();
-        for u in [2u64, 3, 0] {
-            let mut info = Vec::new();
-            pb_str(&mut info, 1, &format!("cid-{}", u));
-            pb_uint(&mut info, 10, u);
-            let mut entry = Vec::new();
-            pb_bytes(&mut entry, 1, &info);
-            pb_bytes(&mut body, 1, &entry);
-        }
-        assert_eq!(im_unread_total_from_body(&body, 1).unwrap(), 5);
-        assert_eq!(im_unread_total_from_body(&[], 1).unwrap(), 0);
+    fn field10_is_not_unread_and_read_cursor_computes_real_unread() {
+        // 服务端 ConversationInfoV2.field 10 不是未读数：即使它是 5097，
+        // 只要最新消息 seq 与本人已读 seq 相同，真实未读也必须是 0。
+        let read_resp = {
+            let mut e1 = Vec::new();
+            pb_uint(&mut e1, 1, 9);
+            pb_uint(&mut e1, 3, 100);
+            pb_uint(&mut e1, 4, 1);
+            let mut e2 = Vec::new();
+            pb_uint(&mut e2, 1, 50595027786);
+            pb_uint(&mut e2, 3, 1672502469810000);
+            pb_uint(&mut e2, 4, 6981);
+            let mut resp = Vec::new();
+            pb_bytes(&mut resp, 1, &e1);
+            pb_bytes(&mut resp, 1, &e2);
+            resp
+        };
+        let cursor = parse_read_index_self_cursor(&read_resp, 50595027786).expect("self cursor");
+        assert_eq!(cursor.read_seq, 6981);
+        assert_eq!(cursor.read_index, 1672502469810000);
+        assert_eq!(unread_from_read_cursor(6981, 1672502469810000, Some(cursor)), 0);
+        assert_eq!(unread_from_read_cursor(24060, 1672502640600000, Some(SelfReadCursor { read_index: 1672502640580000, read_seq: 24058 })), 2);
+        assert_eq!(unread_from_read_cursor(2, 1672502400020000, Some(SelfReadCursor { read_index: 1672502400020000, read_seq: 2 })), 0);
+        assert_eq!(unread_from_read_cursor(2, 1672502400020000, None), 0, "空 read_index 响应按 0 未读处理");
+        assert_eq!(unread_from_read_cursor(10, 0, Some(SelfReadCursor::default())), 10, "有本人记录但 seq=0 表示全部未读");
+        assert_eq!(
+            unread_from_read_cursor(0, 1672502640600000, Some(SelfReadCursor { read_index: 1672502640580000, read_seq: 0 })),
+            2,
+            "缺少 seq 时按索引差 / 10000 兜底"
+        );
 
+        // init 解析：field 10 不映射 unread；消息 seq(field 17) 取最大值。
+        let mut info = Vec::new();
+        pb_str(&mut info, 1, "7088726074208551428");
+        pb_uint(&mut info, 2, 7088726074208551428);
+        pb_uint(&mut info, 3, 2);
+        pb_uint(&mut info, 10, 5097);
+        let mut m = Vec::new();
+        pb_uint(&mut m, 4, 1672502469810000);
+        pb_uint(&mut m, 6, 7);
+        pb_uint(&mut m, 7, 9);
+        pb_str(&mut m, 8, "{\"text\":\"hi\"}");
+        pb_uint(&mut m, 10, 1000);
+        pb_uint(&mut m, 17, 6981);
+        let mut entry = Vec::new();
+        pb_bytes(&mut entry, 1, &info);
+        pb_bytes(&mut entry, 2, &m);
+        let mut body = Vec::new();
+        pb_bytes(&mut body, 1, &entry);
+        let chats = parse_chat_entries_from_init(&body, 1).unwrap();
+        assert_eq!(chats.len(), 1);
+        assert_eq!(chats[0].unread, 0, "field 10=5097 不能当未读");
+        assert_eq!(chats[0].last_msg_seq, 6981);
+        assert_eq!(chats[0].last_msg_index, 1672502469810000);
+
+        // 实际未读按已读游标后的可见消息计数，系统通知/免未读消息不计入。
+        let msgs = vec![
+            ImMsg { seq: 11, kind: ImMsgKind::Text, ..Default::default() },
+            ImMsg { seq: 12, kind: ImMsgKind::Notice, ..Default::default() },
+            ImMsg { seq: 13, kind: ImMsgKind::Text, no_unread_increase: true, ..Default::default() },
+            ImMsg { seq: 14, kind: ImMsgKind::Text, ..Default::default() },
+        ];
+        let cursor = SelfReadCursor { read_index: 1672502400110000, read_seq: 11 };
+        assert_eq!(unread_count_from_messages(&msgs, cursor, 14, 1672502400140000), 1);
+
+        let mut ext = Vec::new();
+        pb_str(&mut ext, 1, "s:do_not_increase_unread");
+        pb_str(&mut ext, 2, "true");
+        let mut notice_msg = Vec::new();
+        pb_uint(&mut notice_msg, 4, 1672502400150000);
+        pb_uint(&mut notice_msg, 6, 1001);
+        pb_uint(&mut notice_msg, 7, 9);
+        pb_str(&mut notice_msg, 8, "{\"aweType\":100149,\"locale_resources\":[{\"text\":\"x\"}]}");
+        pb_bytes(&mut notice_msg, 9, &ext);
+        pb_uint(&mut notice_msg, 10, 1000);
+        pb_uint(&mut notice_msg, 17, 15);
+        let parsed = parse_msg_body(&notice_msg, 1).expect("msg parsed");
+        assert!(parsed.no_unread_increase);
+        assert_eq!(parsed.seq, 15);
+    }
+
+    #[test]
+    fn unread_total_sums_all_chats_and_saturates() {
         let chats = vec![
             ChatEntry { unread: 2, ..Default::default() },
             ChatEntry { unread: 3, ..Default::default() },
@@ -8419,6 +8720,8 @@ mod im_unread_tests {
         assert_eq!(chats_unread_total(&chats), 5);
         let huge = vec![ChatEntry { unread: u32::MAX, ..Default::default() }, ChatEntry { unread: 1, ..Default::default() }];
         assert_eq!(chats_unread_total(&huge), u32::MAX);
+        assert_eq!(chats_unread_total(&[]), 0);
+        assert_eq!(parse_chat_entries_from_init(&[], 1).unwrap().len(), 0);
     }
 }
 
@@ -8468,6 +8771,12 @@ mod im_mark_read_tests {
         pb_uint(&mut info, 2, 42);
         pb_uint(&mut info, 3, 1);
         pb_uint(&mut info, 10, 2);
+        let mut setting = Vec::new();
+        pb_uint(&mut setting, 5, 1672502400110000);
+        pb_uint(&mut setting, 14, 11);
+        pb_uint(&mut setting, 6, 1);
+        pb_uint(&mut setting, 7, 0);
+        pb_bytes(&mut info, 51, &setting);
         let mut m1 = Vec::new();
         pb_uint(&mut m1, 3, 100);
         pb_uint(&mut m1, 4, 111);
@@ -8475,6 +8784,7 @@ mod im_mark_read_tests {
         pb_uint(&mut m1, 7, 9);
         pb_str(&mut m1, 8, "{\"text\":\"old\"}");
         pb_uint(&mut m1, 10, 1000);
+        pb_uint(&mut m1, 17, 10);
         let mut m2 = Vec::new();
         pb_uint(&mut m2, 3, 101);
         pb_uint(&mut m2, 4, 222);
@@ -8482,12 +8792,173 @@ mod im_mark_read_tests {
         pb_uint(&mut m2, 7, 9);
         pb_str(&mut m2, 8, "{\"text\":\"new\"}");
         pb_uint(&mut m2, 10, 2000);
+        pb_uint(&mut m2, 17, 11);
         let mut entry = Vec::new();
         pb_bytes(&mut entry, 1, &info);
         pb_bytes(&mut entry, 2, &m1);
         pb_bytes(&mut entry, 2, &m2);
         let ch = parse_chat_entry(&entry, 1).expect("chat parsed");
-        assert_eq!(ch.unread, 2);
+        let cur = ch.self_read.expect("setting read cursor parsed");
+        assert_eq!(cur.read_index, 1672502400110000);
+        assert_eq!(cur.read_seq, 11);
+        assert_eq!(ch.unread, 0, "field 10 不再当未读；本人已读到 seq=11");
         assert_eq!(ch.last_msg_index, 222, "应取会话消息中的最大会话内索引");
+        assert_eq!(ch.last_msg_seq, 11, "应取会话消息中的最大序号 seq(field 17)");
+    }
+}
+
+#[cfg(test)]
+mod net_redaction_tests {
+    use super::*;
+
+    #[test]
+    fn http_request_error_redacts_query_tokens_and_chat_content() {
+        let mut http = Http::new_with_jar(crate::login::CookieJar::default()).expect("http init");
+        let url = "http://127.0.0.1:1/aweme/v1/web/test?msToken=marker_ms_123&verifyFp=marker_fp_456&fp=marker_fp_456&a_bogus=marker_sig_789&content=secret_chat_msg";
+        let err = http.get(url, &[]).expect_err("port 1 must fail connection");
+        for needle in [
+            "marker_ms_123",
+            "marker_fp_456",
+            "marker_sig_789",
+            "secret_chat_msg",
+            "msToken=",
+            "verifyFp=",
+            "a_bogus=",
+            "content=",
+            "?",
+        ] {
+            assert!(!err.contains(needle), "redacted error leaked {:?}: {}", needle, err);
+        }
+        assert!(err.contains("/aweme/v1/web/test"), "should keep API path: {}", err);
+    }
+
+    #[test]
+    fn redact_url_query_strips_query_and_fragment() {
+        assert_eq!(
+            Http::redact_url_query("https://example.invalid/api/path?msToken=abc#frag"),
+            "https://example.invalid/api/path"
+        );
+        assert_eq!(
+            Http::redact_url_query("https://example.invalid/api/path#frag"),
+            "https://example.invalid/api/path"
+        );
+    }
+
+    fn short_test_agent() -> ureq::Agent {
+        ureq::AgentBuilder::new()
+            .timeout_connect(std::time::Duration::from_millis(800))
+            .timeout_read(std::time::Duration::from_millis(800))
+            .build()
+    }
+
+    fn serve_redirect_once(location: String) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind redirect server");
+        let port = listener.local_addr().unwrap().port();
+        let h = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1000)));
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    location
+                );
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        (port, h)
+    }
+
+    fn serve_status_once(status_line: &str) -> (u16, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind status server");
+        let port = listener.local_addr().unwrap().port();
+        let line = status_line.to_string();
+        let h = std::thread::spawn(move || {
+            if let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.set_read_timeout(Some(std::time::Duration::from_millis(1000)));
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf);
+                let resp = format!("{}\r\nContent-Length: 5\r\nConnection: close\r\n\r\ndenied", line);
+                let _ = sock.write_all(resp.as_bytes());
+            }
+        });
+        (port, h)
+    }
+
+    fn assert_no_sensitive_markers(label: &str, text: &str) {
+        for needle in [
+            "marker_ms",
+            "marker_tok",
+            "marker_amz",
+            "marker_fp",
+            "secret_chat_msg",
+            "msToken=",
+            "X-Amz-Signature=",
+            "a_bogus=",
+            "?",
+            "http://",
+            "https://",
+        ] {
+            assert!(!text.contains(needle), "{} leaked {:?} in: {}", label, needle, text);
+        }
+    }
+
+    #[test]
+    fn transport_err_kind_strips_loopback_transport_and_redirect_signature_query() {
+        let agent = short_test_agent();
+        // 1) 直连拒绝（127.0.0.1:1）的 Transport 错误：原始 Display 确实带 URL 含 marker（自证非空转），kind 脱敏后不含。
+        let direct_err = agent
+            .get("http://127.0.0.1:1/aweme/v1/web/test?msToken=marker_ms_direct1&verifyFp=marker_fp_direct2&a_bogus=marker_tok_direct3&content=secret_chat_msg")
+            .call()
+            .expect_err("port 1 must refuse TCP connection");
+        let raw_direct = format!("{}", direct_err);
+        eprintln!("[P1-18] direct raw Display contains marker_ms_direct1 = {}", raw_direct.contains("marker_ms_direct1"));
+        assert!(raw_direct.contains("marker_ms_direct1"), "test precondition: ureq raw Display carries URL query marker");
+        let kind_direct = Http::transport_err_kind(&direct_err);
+        assert_no_sensitive_markers("direct transport_err_kind", &kind_direct);
+        assert!(!kind_direct.contains("127.0.0.1"));
+        // shell 下载处（{:?} e.kind()）与 feed 状态码辅助函数双重格式均验证：
+        let shell_download_fmt = format!("下载请求失败: {:?}", direct_err.kind());
+        assert_no_sensitive_markers("shell download map_err fmt", &shell_download_fmt);
+
+        // 2) 302 跳转到带签名 query 的不可达 URL：Transport 错误内部携带重定向后的签名 URL，脱敏后不含任何签名片段。
+        let (port302, h302) = serve_redirect_once(
+            "http://127.0.0.1:1/cdn/play.mp4?X-Amz-Signature=marker_amz_redir9&msToken=marker_ms_redir8&fp=marker_fp_redir7".into(),
+        );
+        let redir_err = agent
+            .get(&format!("http://127.0.0.1:{}/entry?msToken=marker_ms_entry6", port302))
+            .call()
+            .expect_err("redirect to refused port 1 must fail");
+        h302.join().unwrap();
+        let raw_redir_dbg = format!("{:?}", redir_err);
+        let raw_redir_disp = format!("{}", redir_err);
+        eprintln!(
+            "[P1-18] redirect raw Display (fake markers only) = {}",
+            raw_redir_disp
+        );
+        assert!(
+            raw_redir_disp.contains("marker_ms_entry6") || raw_redir_dbg.contains("marker_amz_redir9") || raw_redir_dbg.contains("marker_ms_entry6"),
+            "test precondition: redirect Transport error raw output carries request-chain URL query marker"
+        );
+        let kind_redir = Http::transport_err_kind(&redir_err);
+        assert_no_sensitive_markers("redirect transport_err_kind", &kind_redir);
+        assert!(!kind_redir.contains("127.0.0.1"));
+        eprintln!("[P1-18] redacted transport kind outputs: direct={} redirect={}", kind_direct, kind_redir);
+    }
+
+    #[test]
+    fn transport_err_kind_keeps_http_status_code_without_url_query() {
+        let agent = short_test_agent();
+        let (port, h) = serve_status_once("HTTP/1.1 403 Forbidden");
+        let err = agent
+            .get(&format!("http://127.0.0.1:{}/api/item?msToken=marker_ms_403&verifyFp=marker_fp_403", port))
+            .call()
+            .expect_err("403 must return ureq Status error");
+        h.join().unwrap();
+        let s = Http::transport_err_kind(&err);
+        assert_eq!(s, "HTTP 403", "Status error must preserve HTTP status code: {}", s);
+        assert_no_sensitive_markers("status kind", &s);
     }
 }

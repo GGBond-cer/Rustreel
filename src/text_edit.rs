@@ -282,11 +282,6 @@ impl EditState {
     }
 }
 
-/// 是否属于编辑类按键（长按自动重复需要进入编辑队列）。
-pub fn is_edit_key(vk: u32) -> bool {
-    matches!(vk, VK_BACKSPACE | VK_DELETE | VK_LEFT | VK_RIGHT | VK_HOME | VK_END)
-}
-
 /// 处理编辑类按键（退格 / Delete / 方向 / Home / End），自动重复次数 `repeat_count` 逐次执行。
 /// 返回 None 表示不是编辑类按键；Some(true) 表示文本变化；Some(false) 表示仅 caret/选区变化或已到边界。
 pub fn handle_edit_key(edit: &mut EditState, buf: &mut String, vk: u32, shift: bool, repeat_count: u16) -> Option<bool> {

@@ -100,6 +100,7 @@ fn parse_args(args: &[String]) -> Args {
         "--raw",
         "--full",
         "--conv",
+        "--batch",
         "--short",
         "--conv-type",
         "--dir",
