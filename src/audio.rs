@@ -95,6 +95,11 @@ pub struct AudioShared {
     pub pad_frames: AtomicU32,
     pub clock_freq: AtomicU64,
     pub frames_written: AtomicU64,
+    /// P1-11 看门狗口径：真正从 PCM 环取出并写入端点的非静音（非填充）帧数；
+    /// 与 `frames_written` 不同，静音 padding 不计入。
+    pub real_pcm_frames: AtomicU64,
+    /// 连续音频欠载（开始填充静音后尚未恢复缓冲垫）已持续的毫秒数；0=健康。
+    pub underrun_streak_ms: AtomicU64,
     pub underruns: AtomicU64,
     pub ring_drops: AtomicU64,
     pub resets: AtomicU64,
@@ -137,6 +142,8 @@ impl AudioEngine {
             pad_frames: AtomicU32::new(0),
             clock_freq: AtomicU64::new(0),
             frames_written: AtomicU64::new(0),
+            real_pcm_frames: AtomicU64::new(0),
+            underrun_streak_ms: AtomicU64::new(0),
             underruns: AtomicU64::new(0),
             ring_drops: AtomicU64::new(0),
             resets: AtomicU64::new(0),
@@ -357,6 +364,17 @@ impl AudioEngine {
     pub fn ring_ms(&self) -> f32 {
         let r = self.shared.ring.lock().unwrap();
         (r.buf.len() / 2) as f32 * 1000.0 / self.shared.stream_rate as f32
+    }
+
+    /// P1-11 看门狗真实进展信号：从 PCM 环取出并写入端点的非静音帧累计数。
+    pub fn real_pcm_frames(&self) -> u64 {
+        self.shared.real_pcm_frames.load(Ordering::Relaxed)
+    }
+
+    /// 连续音频欠载毫秒数：静音填充开始后计时，直到 PCM 环重新攒回恢复水位、
+    /// 暂停/切换/重缓冲/重置才清零。零星 23ms 包不足以清零。
+    pub fn underrun_streak_ms(&self) -> u64 {
+        self.shared.underrun_streak_ms.load(Ordering::Relaxed)
     }
 
     /// Diagnostics: frames currently queued in the endpoint ahead of the play cursor (ms).
@@ -678,6 +696,44 @@ unsafe fn audio_init(sh: &AudioShared, enumerator: &IMMDeviceEnumerator) -> Resu
     Ok(Engine { client, render, clock, buf_frames, freq, device_id })
 }
 
+/// 连续欠载的恢复水位（ms）：欠载开始后，只有 PCM 环重新攒回该缓冲垫才结束本轮欠载；
+/// 单个 AAC 帧（约 23ms）或 0.3× 实时滴流不足以清零，避免“持续欠载”被零星包切成碎片。
+const STARVE_RECOVER_RING_MS: f32 = 200.0;
+
+/// 连续欠载计时器（纯状态，便于单测）：静音填充开始计时，恢复水位/暂停/切源清零。
+#[derive(Default)]
+struct StarvationState {
+    since: Option<Instant>,
+}
+
+impl StarvationState {
+    fn reset(&mut self) {
+        self.since = None;
+    }
+
+    fn on_underflow(&mut self, now: Instant) {
+        if self.since.is_none() {
+            self.since = Some(now);
+        }
+    }
+
+    fn on_real_pcm(&mut self, ring_ms: f32) {
+        if self.since.is_some() && ring_ms >= STARVE_RECOVER_RING_MS {
+            self.since = None;
+        }
+    }
+
+    fn streak_ms(&self, now: Instant) -> u64 {
+        self.since
+            .map(|t| now.saturating_duration_since(t).as_millis().min(u64::MAX as u128) as u64)
+            .unwrap_or(0)
+    }
+
+    fn is_active(&self) -> bool {
+        self.since.is_some()
+    }
+}
+
 unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDeviceEnumerator) {
     // P1-2: subscribe to default-endpoint notifications. If registration fails we simply keep
     // the 250 ms polling probe below as the fallback.
@@ -700,6 +756,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
     let mut last_pos: u64 = u64::MAX;
     let mut last_pos_change = Instant::now();
     let mut in_underrun = false;
+    let mut starve = StarvationState::default();
     // Live-reconnect re-buffer: master value frozen while the ring refills after running dry.
     let mut rebuffer_frozen: i64 = NO_CLOCK;
     let mut last_endpoint_probe = Instant::now();
@@ -763,6 +820,8 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                             last_pos = u64::MAX;
                             last_pos_change = Instant::now();
                             in_underrun = false;
+                            starve.reset();
+                            sh.underrun_streak_ms.store(0, Ordering::Relaxed);
                             anchored = false;
                             started = false;
                             if old_master != NO_CLOCK {
@@ -842,6 +901,8 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             started = false;
             anchored = false;
             in_underrun = false;
+            starve.reset();
+            sh.underrun_streak_ms.store(0, Ordering::Relaxed);
             rebuffer_frozen = NO_CLOCK;
             rp.reset();
             sh.rebuffering.store(false, Ordering::Release);
@@ -858,6 +919,8 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 frozen_master = sh.master_us.load(Ordering::Acquire);
                 was_paused = true;
                 in_underrun = false;
+                starve.reset();
+                sh.underrun_streak_ms.store(0, Ordering::Relaxed);
                 if started {
                     let _ = e.client.Stop();
                 }
@@ -1017,6 +1080,8 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 anchored = false;
                 started = false;
                 in_underrun = false;
+                starve.reset();
+                sh.underrun_streak_ms.store(0, Ordering::Relaxed);
                 sh.rebuffering.store(true, Ordering::Release);
                 last_pos = u64::MAX;
                 last_pos_change = Instant::now();
@@ -1054,6 +1119,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 let goal_db = sh.loudness.goal_db();
                 let cur_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
                 let mut take: u32 = 0;
+                let mut ring_after_ms = 0.0f32;
                 let mut stale_gen = false;
                 {
                     let mut r = sh.ring.lock().unwrap();
@@ -1064,6 +1130,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                         if take > 0 {
                             rp.pop_out(&mut dsp_in[..take as usize * 2]);
                         }
+                        ring_after_ms = (r.buf.len() / 2) as f32 * 1000.0 / sh.stream_rate as f32;
                     } else {
                         stale_gen = true;
                     }
@@ -1087,12 +1154,16 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                             let _ = e.render.ReleaseBuffer(take, 0);
                             sh.pad_frames.store(padding + take, Ordering::Relaxed);
                             sh.frames_written.fetch_add(take as u64, Ordering::Relaxed);
+                            sh.real_pcm_frames.fetch_add(take as u64, Ordering::Relaxed);
+                            starve.on_real_pcm(ring_after_ms);
                             did_work = true;
                             endpoint_full = take >= avail;
                         }
                         Err(_) => {
                             let _ = e.client.Stop();
                             started = false;
+                            starve.reset();
+                            sh.underrun_streak_ms.store(0, Ordering::Relaxed);
                         }
                     }
                 } else if stale_gen || sh.gen.load(Ordering::Acquire) != gen {
@@ -1106,6 +1177,8 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                         anchored = false;
                         started = false;
                         in_underrun = false;
+                        starve.reset();
+                        sh.underrun_streak_ms.store(0, Ordering::Relaxed);
                         rp.reset();
                         sh.rebuffering.store(true, Ordering::Release);
                         last_pos = u64::MAX;
@@ -1118,6 +1191,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                             gate_ms, rebuffer_frozen, pos
                         );
                     } else {
+                    starve.on_underflow(Instant::now());
                     if !in_underrun {
                         in_underrun = true;
                         let n = sh.underruns.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1156,6 +1230,8 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                             Err(_) => {
                                 let _ = e.client.Stop();
                                 started = false;
+                                starve.reset();
+                                sh.underrun_streak_ms.store(0, Ordering::Relaxed);
                             }
                         }
                     }
@@ -1194,6 +1270,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             last_pos = u64::MAX;
             last_pos_change = Instant::now();
         }
+        sh.underrun_streak_ms.store(starve.streak_ms(Instant::now()), Ordering::Relaxed);
         if did_work && !endpoint_full {
             // More room is available immediately because take < avail was limited by ring size.
             if iter % 64 == 0 {
@@ -1819,6 +1896,43 @@ mod norm_tests {
                 assert!((ratio - 3.0).abs() < 0.05, "限幅不得破坏声像比例 L/R=3: ratio={}", ratio);
             }
         }
+    }
+
+    #[test]
+    fn starvation_streak_survives_sparse_pcm_trickle_and_resets_on_cushion() {
+        use super::StarvationState;
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let mut s = StarvationState::default();
+        // 正常播放时 real_pcm 调用不产生欠载状态。
+        s.on_real_pcm(1000.0);
+        assert!(!s.is_active());
+        assert_eq!(s.streak_ms(t0), 0);
+
+        // 0.3× 实时滴流：每 80ms 只到 1 个 23ms AAC 帧，环始终低于 200ms 恢复水位，
+        // 欠载计时不能被零星 PCM 清零。
+        s.on_underflow(t0);
+        for i in 1..=25u64 {
+            let now = t0 + Duration::from_millis(i * 80);
+            s.on_real_pcm(23.0);
+            assert!(s.is_active(), "sparse 23ms packet must not reset starvation at step {}", i);
+            assert!(s.streak_ms(now) >= i * 80);
+        }
+        assert!(s.streak_ms(t0 + Duration::from_millis(2000)) >= 2000);
+
+        // 缓冲垫恢复到 199ms 仍不算恢复，到 200ms 才结束本轮欠载。
+        s.on_real_pcm(199.0);
+        assert!(s.is_active());
+        s.on_real_pcm(200.0);
+        assert!(!s.is_active());
+        assert_eq!(s.streak_ms(t0 + Duration::from_millis(2100)), 0);
+
+        // 显式 reset（暂停/切源/重建/重缓冲）立即清零。
+        s.on_underflow(t0);
+        assert!(s.is_active());
+        s.reset();
+        assert!(!s.is_active());
+        assert_eq!(s.streak_ms(t0 + Duration::from_millis(500)), 0);
     }
 }
 

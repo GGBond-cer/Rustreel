@@ -4427,6 +4427,17 @@ enum DemuxMsg {
 /// 其 worker、排队结果与连接一律按旧 epoch 废弃。
 static NEXT_DEMUX_EPOCH: AtomicU64 = AtomicU64::new(1);
 
+/// demux 读流诊断计数（锁自由累计，由 `[playstat]` 每秒取差值算速率/耗时）。
+#[derive(Default)]
+struct DemuxStats {
+    pkts: AtomicU64,
+    bytes: AtomicU64,
+    read_calls: AtomicU64,
+    read_ns_total: AtomicU64,
+    read_ns_max: AtomicU64,
+    read_errors: AtomicU64,
+}
+
 struct Demux {
     cmd: mpsc::Sender<DemuxCmd>,
     out: mpsc::Receiver<DemuxMsg>,
@@ -4440,6 +4451,8 @@ struct Demux {
     epoch: u64,
     /// AVIO 打断标志：置位后阻塞在 av_read_frame 的 worker 经 interrupt_callback 立即退出。
     interrupt: Arc<AtomicBool>,
+    /// 读流吞吐/av_read_frame 耗时诊断计数。
+    stats: Arc<DemuxStats>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -4455,6 +4468,8 @@ impl Demux {
         let wake = Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new()));
         let wk = wake.clone();
         let interrupt_w = interrupt.clone();
+        let stats = Arc::new(DemuxStats::default());
+        let st = stats.clone();
         let join = std::thread::Builder::new()
             .name("demux".into())
             .spawn(move || {
@@ -4522,7 +4537,19 @@ impl Demux {
                         }
                         continue;
                     }
+                    let read_t0 = Instant::now();
                     let r = (f.av_read_frame)(ic, pkt);
+                    let read_ns = read_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+                    st.read_calls.fetch_add(1, Ordering::Relaxed);
+                    st.read_ns_total.fetch_add(read_ns, Ordering::Relaxed);
+                    st.read_ns_max.fetch_max(read_ns, Ordering::Relaxed);
+                    if r >= 0 {
+                        let sz = crate::ffi::packet(pkt).size.max(0) as u64;
+                        st.pkts.fetch_add(1, Ordering::Relaxed);
+                        st.bytes.fetch_add(sz, Ordering::Relaxed);
+                    } else {
+                        st.read_errors.fetch_add(1, Ordering::Relaxed);
+                    }
                     if r < 0 {
                         let mut p = pkt;
                         (f.av_packet_free)(&mut p);
@@ -4597,7 +4624,7 @@ impl Demux {
                 );
             })
             .ok();
-        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, join }
+        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, join }
     }
 
     /// Never blocks: returns whatever has arrived from the read-ahead queue.
@@ -6989,8 +7016,11 @@ fn decide_non403_read_error(
 }
 
 // ------------------------------------------------------------ P0 读包停滞看门狗
-/// VOD 正常播放中，连续这么久既没消费到新包、也没有新帧送显（播放时钟未推进），判定读包停滞。
+/// VOD 正常播放中，连续这么久既没有新帧送显推进、也没有非静音 PCM 实际消耗，判定播放停滞。
 const STALL_WATCHDOG_MS: u64 = 3000;
+/// 持续音频欠载触发阈值（ms）：P1-11 口径下 1~2s 持续欠载即发起换源续播；1500ms 落在区间内且
+/// 留出恢复验收到 2s 内的余量。短暂抖动（<1.5s 即恢复缓冲垫）不触发，避免误伤正常弱网。
+const STALL_UNDERRUN_MS: u64 = 1500;
 /// 连续自动重连上限：第 3 次仍失败（或重连后仍无新包）就停止后台自动重连，界面转为可手动重试。
 const STALL_MAX_AUTO_RETRIES: u32 = 3;
 /// 相邻自动重连的退避时长：第 1 次失败后等 1s，第 2 次失败后等 2s。
@@ -7013,6 +7043,57 @@ const STALL_RECOVER_MIN_SEG_PTS_US: i64 = 500_000;
 const STALL_RECOVER_MAX_GAP_MS: u64 = 500;
 /// 单次上屏 PTS 最大允许前跳步长（超过或倒退视为跳变，连续上屏段重新起算）。
 const STALL_RECOVER_MAX_STEP_US: i64 = 1_000_000;
+
+/// P1-11 真实进展看门狗跟踪：只认「新帧送显推进 + 非静音 PCM 实际消耗」，
+/// 消费零星压缩包、心跳重绘或静音 padding 推进主时钟都不算进展。
+#[derive(Clone, Copy, Debug)]
+struct StallWatchProgress {
+    last_pts_us: Option<i64>,
+    last_pcm_frames: u64,
+    progress_at: Instant,
+}
+
+impl StallWatchProgress {
+    fn arm(now: Instant, pts_us: Option<i64>, pcm_frames: u64) -> Self {
+        Self { last_pts_us: pts_us, last_pcm_frames: pcm_frames, progress_at: now }
+    }
+
+    fn observe(&mut self, now: Instant, pts_us: Option<i64>, pcm_frames: u64) -> bool {
+        let mut advanced = false;
+        if pts_us != self.last_pts_us {
+            self.last_pts_us = pts_us;
+            if pts_us.is_some() {
+                advanced = true;
+            }
+        }
+        if pcm_frames < self.last_pcm_frames {
+            // 音频引擎重建后计数从 0 重新累计：只重设基线，不误记为进展。
+            self.last_pcm_frames = pcm_frames;
+        } else if pcm_frames > self.last_pcm_frames {
+            self.last_pcm_frames = pcm_frames;
+            advanced = true;
+        }
+        if advanced {
+            self.progress_at = now;
+        }
+        advanced
+    }
+
+    fn idle_ms(&self, now: Instant) -> u64 {
+        now.saturating_duration_since(self.progress_at).as_millis().min(u64::MAX as u128) as u64
+    }
+}
+
+/// 看门狗 Watching 阶段判定：持续音频欠载优先于通用无进展超时。
+fn stall_watch_trigger(idle_ms: u64, underrun_ms: u64) -> Option<&'static str> {
+    if underrun_ms >= STALL_UNDERRUN_MS {
+        Some("audio_underrun")
+    } else if idle_ms >= STALL_WATCHDOG_MS {
+        Some("no_real_progress")
+    } else {
+        None
+    }
+}
 
 /// 恢复窗口内的持续上屏跟踪状态（进入 Recovering 时以恢复位置初始化）。
 #[derive(Clone, Copy, Debug, Default)]
@@ -8421,8 +8502,8 @@ struct Shell {
     stall_phase: StallPhase,
     /// 看门狗进度基线：布防/重试时重置，旧进度/旧帧不计入新一回合计时。
     stall_progress_at: Instant,
-    /// 最近一次从 demux 分流队列/读包消费到新包的时刻。
-    stall_pkt_progress_at: Instant,
+    /// P1-11 真实进展跟踪：仅新帧送显推进与非静音 PCM 消耗计入；零星包不算进展。
+    stall_watch_progress: StallWatchProgress,
     /// 连续未恢复的自动重连次数（成功消费到新包后清零；达到上限转 GaveUp）。
     stall_fail_count: u32,
     /// 恢复窗口持续上屏跟踪（进入 Recovering 初始化，退出/重置时清空）。
@@ -8759,6 +8840,15 @@ struct Shell {
     volume_normalize: bool,
     /// 每秒 `[loudness]` 诊断日志节流
     last_loudness_log: Option<Instant>,
+    /// 每秒 `[playstat]` 播放诊断日志节流及上一窗口基线
+    last_playstat_log: Option<Instant>,
+    playstat_demux_epoch: u64,
+    playstat_demux_pkts: u64,
+    playstat_demux_bytes: u64,
+    playstat_read_calls: u64,
+    playstat_read_ns: u64,
+    playstat_pcm_frames: u64,
+    playstat_drop_late: u64,
     /// 1.0.79 deband 去色带档位：0=关 1=低（默认）2=中（prefs 持久化）
     deband: u8,
     /// 1.0.62 双向流遮挡平滑开关（默认开；关闭回退旧硬回退路径）
@@ -9488,6 +9578,114 @@ fn note_video_presented(&mut self, now: Instant) {
         self.hud.errs = 0;
         self.hud.underruns = 0;
         self.hud.av_ms = 0.0;
+    }
+
+    /// 新会话安装时开启新的 `[playstat]` 诊断窗口（首个 tick 仅建基线，约 1s 后输出首条）。
+    fn reset_playstat_window(&mut self) {
+        self.last_playstat_log = None;
+        self.playstat_demux_epoch = 0;
+        self.playstat_demux_pkts = 0;
+        self.playstat_demux_bytes = 0;
+        self.playstat_read_calls = 0;
+        self.playstat_read_ns = 0;
+        self.playstat_pcm_frames = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+        self.playstat_drop_late = self.dropped_late;
+    }
+
+    /// 每秒输出 `[playstat]`：demux 读包/字节速率、av_read_frame 耗时、ring_ms、vq/vpkts 长度、
+    /// drop_late 增量与非静音 PCM 消耗（故障注入/卡顿定位用）。
+    fn maybe_log_playstat(&mut self, now: Instant) {
+        if self.s.is_none() {
+            self.last_playstat_log = None;
+            return;
+        }
+        let due = self
+            .last_playstat_log
+            .map(|t| now.saturating_duration_since(t) >= Duration::from_secs(1))
+            .unwrap_or(true);
+        if !due {
+            return;
+        }
+        let (epoch, pkts, bytes, calls, ns, max_ns) = match self.demux.as_ref() {
+            Some(d) => {
+                let st = &d.stats;
+                (
+                    d.epoch,
+                    st.pkts.load(Ordering::Relaxed),
+                    st.bytes.load(Ordering::Relaxed),
+                    st.read_calls.load(Ordering::Relaxed),
+                    st.read_ns_total.load(Ordering::Relaxed),
+                    st.read_ns_max.swap(0, Ordering::Relaxed),
+                )
+            }
+            None => (0, 0, 0, 0, 0, 0),
+        };
+        let (ring_ms, pcm_now, stream_rate, underrun_ms) = match self.audio.as_ref() {
+            Some(a) => (
+                a.ring_ms(),
+                a.real_pcm_frames(),
+                a.shared.stream_rate.max(1),
+                a.underrun_streak_ms(),
+            ),
+            None => (0.0, 0, 48_000, 0),
+        };
+        let Some(last_at) = self.last_playstat_log else {
+            self.last_playstat_log = Some(now);
+            self.playstat_demux_epoch = epoch;
+            self.playstat_demux_pkts = pkts;
+            self.playstat_demux_bytes = bytes;
+            self.playstat_read_calls = calls;
+            self.playstat_read_ns = ns;
+            self.playstat_pcm_frames = pcm_now;
+            self.playstat_drop_late = self.dropped_late;
+            return;
+        };
+        let dt = now.saturating_duration_since(last_at).as_secs_f64().max(0.001);
+        let epoch_changed = epoch != self.playstat_demux_epoch;
+        let (pkts_d, bytes_d, calls_d, ns_d) = if epoch_changed {
+            (pkts, bytes, calls, ns)
+        } else if epoch != 0 {
+            (
+                pkts.saturating_sub(self.playstat_demux_pkts),
+                bytes.saturating_sub(self.playstat_demux_bytes),
+                calls.saturating_sub(self.playstat_read_calls),
+                ns.saturating_sub(self.playstat_read_ns),
+            )
+        } else {
+            (0, 0, 0, 0)
+        };
+        let pcm_d = if pcm_now >= self.playstat_pcm_frames {
+            pcm_now - self.playstat_pcm_frames
+        } else {
+            pcm_now
+        };
+        let drop_late_d = self.dropped_late.saturating_sub(self.playstat_drop_late);
+        let read_ms_avg = if calls_d > 0 { ns_d as f64 / calls_d as f64 / 1e6 } else { 0.0 };
+        crate::logln!(
+            "[playstat] t_s={:.2} demux_epoch={} demux_pkts_s={:.1} demux_kbps={:.1} read_ms_avg={:.1} read_ms_max={:.1} ring_ms={:.1} vq={} vpkts={} apakts={} pcm_ms={:.0} drop_late_delta={} drop_late_total={} underrun_ms={}",
+            self.t_start.elapsed().as_secs_f64(),
+            epoch,
+            pkts_d as f64 / dt,
+            bytes_d as f64 * 8.0 / 1000.0 / dt,
+            read_ms_avg,
+            max_ns as f64 / 1e6,
+            ring_ms,
+            self.vq.len(),
+            self.vpkts.len(),
+            self.apakts.len(),
+            pcm_d as f64 * 1000.0 / stream_rate as f64,
+            drop_late_d,
+            self.dropped_late,
+            underrun_ms
+        );
+        self.last_playstat_log = Some(now);
+        self.playstat_demux_epoch = epoch;
+        self.playstat_demux_pkts = pkts;
+        self.playstat_demux_bytes = bytes;
+        self.playstat_read_calls = calls;
+        self.playstat_read_ns = ns;
+        self.playstat_pcm_frames = pcm_now;
+        self.playstat_drop_late = self.dropped_late;
     }
 
     fn note_present(&mut self, now: Instant) {
@@ -12876,6 +13074,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.last_av_t = None;
         // 新会话安装完成：切视频/切画质/重连都会开启新的统计窗口（转场会在 finish_slide 再重置一次）。
         self.reset_clip_hud_stats();
+        self.reset_playstat_window();
         self.ui_dirty = true;
         match pend.kind {
             OpenKind::Switch => {
@@ -12923,7 +13122,6 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.stall_phase = StallPhase::Recovering { started: now };
             self.stall_recover_track = StallRecoverTrack { base_pts_us: resume_us.max(0), ..StallRecoverTrack::default() };
             self.stall_progress_at = now;
-            self.stall_pkt_progress_at = now;
             crate::logln!(
                 "[watchdog] {{\"ev\":\"stall_retry_installed\",\"attempt\":{},\"resume_s\":{:.3}}}",
                 self.stall_fail_count, resume_us as f64 / 1e6
@@ -16032,6 +16230,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 if self.stall_watchdog_eligible() {
                     self.stall_phase = StallPhase::Watching;
                     self.stall_progress_at = now;
+                    let pcm = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+                    self.stall_watch_progress = StallWatchProgress::arm(now, self.last_presented_pts_us, pcm);
                     let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
                     crate::logln!(
                         "[watchdog] {{\"ev\":\"arm\",\"pos_s\":{:.3},\"threshold_ms\":{}}}",
@@ -16045,18 +16245,19 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     self.stall_progress_at = now;
                     return;
                 }
-                let pkt = self.stall_pkt_progress_at;
-                let frame = self.last_present_at.unwrap_or(self.stall_progress_at);
-                let last = pkt.max(frame);
-                if last > self.stall_progress_at {
-                    self.stall_progress_at = last;
-                }
-                let idle = now.saturating_duration_since(self.stall_progress_at);
-                if idle >= Duration::from_millis(STALL_WATCHDOG_MS) {
+                // P1-11 口径：真实进展只认新帧送显推进 + 非静音 PCM 实际消耗；
+                // 零星压缩包消费、静音填充推进主时钟都不再刷新进度基线。
+                let pcm = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+                self.stall_watch_progress.observe(now, self.last_presented_pts_us, pcm);
+                let idle_ms = self.stall_watch_progress.idle_ms(now);
+                let underrun_ms = self.audio.as_ref().map(|a| a.underrun_streak_ms()).unwrap_or(0);
+                if let Some(reason) = stall_watch_trigger(idle_ms, underrun_ms) {
                     let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
                     crate::logln!(
-                        "[watchdog] {{\"ev\":\"stall_detected\",\"idle_ms\":{:.0},\"pos_s\":{:.3},\"fails\":{},\"at_ms\":{:.0}}}",
-                        idle.as_secs_f64() * 1000.0,
+                        "[watchdog] {{\"ev\":\"stall_detected\",\"reason\":\"{}\",\"idle_ms\":{},\"underrun_ms\":{},\"pos_s\":{:.3},\"fails\":{},\"at_ms\":{:.0}}}",
+                        reason,
+                        idle_ms,
+                        underrun_ms,
                         pos_s,
                         self.stall_fail_count,
                         now.saturating_duration_since(self.t_start).as_secs_f64() * 1000.0
@@ -16138,6 +16339,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         self.stall_detected_at = None;
                         self.stall_phase = StallPhase::Watching;
                         self.stall_progress_at = now;
+                        let pcm = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+                        self.stall_watch_progress = StallWatchProgress::arm(now, self.last_presented_pts_us, pcm);
                         self.stall_recover_track = StallRecoverTrack::default();
                         return;
                     }
@@ -21709,8 +21912,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         has_audio: bool,
     ) -> Result<Option<Vp>, String> {
         if let Some(p) = self.pop_stream_q(is_video) {
-            // 停滞看门狗：每消费一个待解码包都算一次进度。
-            self.stall_pkt_progress_at = Instant::now();
             return Ok(Some(p));
         }
         let target_idx = if is_video { vidx } else { aidx };
@@ -21736,7 +21937,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     (self.f.av_packet_unref)(self.pkt);
                     return Err("packet alloc failed".into());
                 }
-                self.stall_pkt_progress_at = Instant::now();
                 return Ok(Some(std::mem::replace(&mut self.pkt, np)));
             }
             if si == vidx {
@@ -36560,6 +36760,7 @@ unsafe fn submit_search(&mut self) {
             } else if !self.volume_normalize {
                 self.last_loudness_log = None;
             }
+            self.maybe_log_playstat(iter_now);
             // P0-B：约每 200ms 检查一次设备丢失（Present 返回 REMOVED/RESET/HUNG 时也会即时置位）。
             if last_dev_check.map(|t: Instant| t.elapsed() >= Duration::from_millis(200)).unwrap_or(true) {
                 last_dev_check = Some(Instant::now());
@@ -38356,7 +38557,7 @@ pub fn cmd_shell(
             reconnect_prebuffer_until: None,
             stall_phase: StallPhase::Idle,
             stall_progress_at: Instant::now(),
-            stall_pkt_progress_at: Instant::now(),
+            stall_watch_progress: StallWatchProgress::arm(Instant::now(), None, 0),
             stall_fail_count: 0,
             stall_recover_track: StallRecoverTrack::default(),
             stall_pause_began: None,
@@ -38600,6 +38801,14 @@ pub fn cmd_shell(
             fsr_easu: prefs0.fsr_easu,
             volume_normalize: prefs0.volume_normalize,
             last_loudness_log: None,
+            last_playstat_log: None,
+            playstat_demux_epoch: 0,
+            playstat_demux_pkts: 0,
+            playstat_demux_bytes: 0,
+            playstat_read_calls: 0,
+            playstat_read_ns: 0,
+            playstat_pcm_frames: 0,
+            playstat_drop_late: 0,
             interp_occlusion: prefs0.interp_occlusion,
             interp_occl_scale: 1.0,
             interp_occl_base_ms: 0.0,
@@ -40623,5 +40832,74 @@ mod open_cancel_first_frame_tests {
         assert!(cc >= 3, "cancel closure must have been called at least 3 times, got {}", cc);
         assert!(cb_is_bridge && slot_cleared, "OpenCancelScope Drop must keep bridge callback and clear slot");
         assert!(decode_ms < 3000.0, "loop-top cancel must abort well before 8s rw_timeout, got {:.1}ms", decode_ms);
+    }
+
+    #[test]
+    fn p111_watch_progress_only_counts_new_frame_and_real_pcm() {
+        let t0 = Instant::now();
+        let mut p = StallWatchProgress::arm(t0, Some(1_000_000), 0);
+        // 零星压缩包/心跳/静音 padding 不改变 pts 与 real_pcm_frames，不算进展。
+        let t1 = t0 + Duration::from_millis(800);
+        assert!(!p.observe(t1, Some(1_000_000), 0));
+        assert_eq!(p.idle_ms(t1), 800);
+        // 新帧送显推进算真实进展。
+        let t2 = t0 + Duration::from_millis(1200);
+        assert!(p.observe(t2, Some(1_033_333), 0));
+        assert_eq!(p.idle_ms(t2), 0);
+        // 非静音 PCM 实际消耗（real_pcm_frames 增长）算真实进展。
+        let t3 = t0 + Duration::from_millis(1600);
+        assert!(p.observe(t3, Some(1_033_333), 44_100));
+        assert_eq!(p.idle_ms(t3), 0);
+        // 之后既无新帧也无真实 PCM：进度停止累计。
+        let t4 = t0 + Duration::from_millis(3100);
+        assert!(!p.observe(t4, Some(1_033_333), 44_100));
+        assert_eq!(p.idle_ms(t4), 1500);
+        // 音频引擎重建计数回退只重设基线，不误记进展；下一次真实增长才记。
+        assert!(!p.observe(t0 + Duration::from_millis(3200), Some(1_033_333), 100));
+        assert!(p.observe(t0 + Duration::from_millis(3300), Some(1_033_333), 1000));
+    }
+
+    #[test]
+    fn p111_watch_trigger_underrun_window_and_weak_net_no_false_positive() {
+        // 1.5s 持续欠载触发；1.499s 不触发；通用停滞阈值保持 3s。
+        assert_eq!(stall_watch_trigger(2999, 1499), None);
+        assert_eq!(stall_watch_trigger(2999, 1500), Some("audio_underrun"));
+        assert_eq!(stall_watch_trigger(2999, 0), None);
+        assert_eq!(stall_watch_trigger(3000, 1499), Some("no_real_progress"));
+        assert_eq!(stall_watch_trigger(3000, 1500), Some("audio_underrun"));
+
+        // 0.3× 滴流：每 80ms 有一小包 PCM 让 progress_at 刷新（idle 永远 <300ms），
+        // 但持续欠载累计到 1500ms 必须由 underrun 分支触发。
+        let t0 = Instant::now();
+        let mut p = StallWatchProgress::arm(t0, Some(0), 0);
+        let mut pcm = 0u64;
+        let mut triggered = None;
+        for step in 1..=30u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            if step % 4 == 0 {
+                pcm += 22_050; // ~0.5s 真实 PCM/400ms 的稀疏滴流（远低于实时）
+            }
+            p.observe(now, Some(0), pcm);
+            let underrun_ms = step * 80; // 80ms 墙钟/100ms 步进 → 约 0.8 实时欠载计时
+            if triggered.is_none() {
+                triggered = stall_watch_trigger(p.idle_ms(now), underrun_ms);
+            }
+        }
+        assert_eq!(triggered, Some("audio_underrun"), "sparse PCM must not mask sustained underrun");
+
+        // 正常弱网：短暂 400ms 欠载后缓冲垫恢复、真实 PCM/新帧继续推进，不触发。
+        let mut p2 = StallWatchProgress::arm(t0, Some(0), 0);
+        let mut pcm2 = 0u64;
+        let mut any = None;
+        for step in 1..=40u64 {
+            let now = t0 + Duration::from_millis(step * 100);
+            pcm2 += 4_410; // 约 1.0× 实时的真实 PCM，持续消耗
+            p2.observe(now, Some((step * 33_000) as i64), pcm2);
+            let underrun_ms = if (4..=7).contains(&step) { (step - 3) * 100 } else { 0 };
+            if any.is_none() {
+                any = stall_watch_trigger(p2.idle_ms(now), underrun_ms);
+            }
+        }
+        assert_eq!(any, None, "brief underrun <1.5s with real progress must not trigger");
     }
 }
