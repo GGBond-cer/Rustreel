@@ -10,7 +10,6 @@
   <a href="https://github.com/GGBond-cer/Rustreel/stargazers"><img src="https://img.shields.io/github/stars/GGBond-cer/Rustreel?style=social" alt="Stars"></a>
   <img src="https://img.shields.io/badge/Windows%2011-555555?style=flat" alt="Windows 11">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-555555?style=flat" alt="license"></a>
-  <a href="https://github.com/GGBond-cer/Rustreel/issues"><img src="https://img.shields.io/github/issues/GGBond-cer/Rustreel?style=flat&label=Issues&color=22b6ee" alt="Issues"></a>
 </p>
 
 <img width="2133" height="1149" alt="主界面演示图片" src="https://github.com/user-attachments/assets/04f1925b-4bf2-44c8-bf88-8c042e489767" />
