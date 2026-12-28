@@ -5170,6 +5170,134 @@ unsafe fn open_one_candidate(
     }
 }
 
+fn make_bounded_open_cancel(
+    superseded: OpenCancelFn,
+    abort: Arc<AtomicBool>,
+    deadline_hit: Arc<AtomicBool>,
+    started: Instant,
+    budget: Duration,
+) -> OpenCancelFn {
+    Arc::new(move || {
+        if superseded() {
+            return true;
+        }
+        if abort.load(Ordering::Relaxed) {
+            return true;
+        }
+        if started.elapsed() >= budget {
+            deadline_hit.store(true, Ordering::Relaxed);
+            return true;
+        }
+        false
+    })
+}
+
+/// 同步 fallback 候选的硬超时包装：候选放到独立线程执行，open worker 最多等 timeout_ms；
+/// 超时后置取消标志立即返回，不再让单次 avformat_open_input 阻塞占住 worker 十几秒。
+unsafe fn open_one_candidate_bounded(
+    ffi_addr: usize,
+    hwdev_addr: usize,
+    idx: usize,
+    kind: OpenKind,
+    resume_us: i64,
+    cand: &CandReq,
+    timeout_ms: u32,
+    cancel: &OpenCancelFn,
+) -> (Result<OpenReady, String>, Vec<String>, f64) {
+    let budget_ms = timeout_ms.max(1);
+    let budget = Duration::from_millis(budget_ms as u64);
+    let started = Instant::now();
+    let abort = Arc::new(AtomicBool::new(false));
+    let deadline_hit = Arc::new(AtomicBool::new(false));
+    let thread_cancel = make_bounded_open_cancel(
+        cancel.clone(),
+        abort.clone(),
+        deadline_hit.clone(),
+        started,
+        budget,
+    );
+    let (tx, rx) = mpsc::channel();
+    let cand_owned = cand.clone();
+    let spawn = std::thread::Builder::new().name("open-fallback".into()).spawn(move || {
+        let out = unsafe {
+            open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, &cand_owned, timeout_ms, &thread_cancel)
+        };
+        if let Err(e) = tx.send(out) {
+            let (ready, _logs, _ms) = e.0;
+            if let Ok(ready) = ready {
+                unsafe { close_open_ready_addr(ffi_addr, ready) };
+            }
+        }
+    });
+    if spawn.is_err() {
+        return open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, cand, timeout_ms, cancel);
+    }
+    match rx.recv_timeout(budget) {
+        Ok((res, mut logs, ms)) => {
+            if deadline_hit.load(Ordering::Relaxed) && res.is_err() {
+                logs.push(format!(
+                    "[switch] open timeout idx={} kind={:?} quality={} gear={} src={} budget_ms={} ms={:.0}",
+                    idx, kind, cand.label, cand.gear, cand.source, budget_ms, ms
+                ));
+                return (Err(format!("open timeout ({}ms budget)", budget_ms)), logs, ms);
+            }
+            (res, logs, ms)
+        }
+        Err(_) => {
+            abort.store(true, Ordering::Relaxed);
+            let ms = started.elapsed().as_secs_f64() * 1000.0;
+            let logs = vec![format!(
+                "[switch] open timeout idx={} kind={:?} quality={} gear={} src={} budget_ms={} ms={:.0}",
+                idx, kind, cand.label, cand.gear, cand.source, budget_ms, ms
+            )];
+            (Err(format!("open timeout ({}ms budget)", budget_ms)), logs, ms)
+        }
+    }
+}
+
+#[cfg(test)]
+mod open_fallback_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn bounded_open_cancel_respects_superseded_abort_and_deadline() {
+        let budget = Duration::from_millis(20);
+        let mk = |superseded: bool| {
+            let sup_flag = Arc::new(AtomicBool::new(superseded));
+            let sup: OpenCancelFn = {
+                let f = sup_flag.clone();
+                Arc::new(move || f.load(Ordering::Relaxed))
+            };
+            let abort = Arc::new(AtomicBool::new(false));
+            let deadline_hit = Arc::new(AtomicBool::new(false));
+            let started = Instant::now();
+            let cancel = make_bounded_open_cancel(sup, abort.clone(), deadline_hit.clone(), started, budget);
+            (cancel, abort, deadline_hit)
+        };
+
+        // 尚未超时且未被取代：不取消。
+        let (cancel, abort, deadline_hit) = mk(false);
+        assert!(!cancel());
+        assert!(!deadline_hit.load(Ordering::Relaxed));
+        // 主线程超时置 abort：立即取消，但不冒充 deadline。
+        abort.store(true, Ordering::Relaxed);
+        assert!(cancel());
+        assert!(!deadline_hit.load(Ordering::Relaxed));
+
+        // 超过预算：取消并标记 deadline_hit（日志据此区分 timeout 与 superseded）。
+        let (cancel, _abort, deadline_hit) = mk(false);
+        std::thread::sleep(budget + Duration::from_millis(15));
+        assert!(cancel());
+        assert!(deadline_hit.load(Ordering::Relaxed));
+
+        // 已被新切换取代：优先按取代取消，不标 deadline。
+        let (cancel, _abort, deadline_hit) = mk(true);
+        std::thread::sleep(budget + Duration::from_millis(15));
+        assert!(cancel());
+        assert!(!deadline_hit.load(Ordering::Relaxed));
+    }
+}
+
 fn spawn_race_candidate(
     ffi_addr: usize,
     hwdev_addr: usize,
@@ -5376,7 +5504,7 @@ unsafe fn run_open_req(
         } else {
             M5_RACE_TIMEOUT_MS
         };
-        let (res, clogs, _ms) = open_one_candidate(
+        let (res, clogs, _ms) = open_one_candidate_bounded(
             ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us, cand, timeout_ms, &superseded
         );
         logs.extend(clogs);
@@ -7086,6 +7214,285 @@ fn advance_loading_overlay(ended: bool, pending_advance: bool) -> bool {
     ended && pending_advance
 }
 
+/// 快速连发切条时的合并窗口：已有切条在途或处于窗口内时，只暂存最新目标，
+/// 静默期满后再发起一次最终切条，避免每一次滚轮/按键都取消上一路尚未出首帧的请求。
+const SWITCH_COALESCE_QUIET_MS: u64 = 180;
+
+#[derive(Clone, Debug)]
+struct CoalescedSwitch {
+    idx: usize,
+    reason: String,
+    due: Instant,
+}
+
+/// 作者作品 / 相关推荐 / 合集二级播放返回主推荐时的在途返回态。
+/// `author_detail_home` 仍保存主推荐队列，旧详情画面与操作栏保持显示；
+/// 主推荐首帧就绪后再在 `install_resp` 里原子换回主推荐数据。
+#[derive(Clone, Debug)]
+struct AuthorDetailReturn {
+    target_idx: usize,
+    via: String,
+    restore_paused: bool,
+    restore_comments_open: bool,
+    restore_comment_tab: u8,
+    restore_author_works_entry: bool,
+    restore_author_collection_open: bool,
+    retry_used: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum AuthorDetailBackFailureAction {
+    Retry,
+    FallbackToDetail,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthorDetailCloseTrigger {
+    CloseButton,
+    Avatar,
+    KeyF,
+    KeyX,
+    Esc,
+    BackArrow,
+}
+
+impl AuthorDetailCloseTrigger {
+    #[cfg(test)]
+    const ALL: [Self; 6] = [Self::CloseButton, Self::Avatar, Self::KeyF, Self::KeyX, Self::Esc, Self::BackArrow];
+    fn via(self) -> &'static str {
+        match self {
+            Self::CloseButton => "close_btn",
+            Self::Avatar => "avatar",
+            Self::KeyF => "key_f",
+            Self::KeyX => "key_x",
+            Self::Esc => "esc",
+            Self::BackArrow => "back_arrow",
+        }
+    }
+}
+
+fn make_author_detail_return(
+    target_idx: usize,
+    via: &str,
+    paused: bool,
+    comments_open: bool,
+    comment_tab: u8,
+    author_works_entry: bool,
+    author_collection_open: bool,
+) -> AuthorDetailReturn {
+    AuthorDetailReturn {
+        target_idx,
+        via: via.to_string(),
+        restore_paused: paused,
+        restore_comments_open: comments_open,
+        restore_comment_tab: comment_tab,
+        restore_author_works_entry: author_works_entry,
+        restore_author_collection_open: author_collection_open,
+        retry_used: false,
+    }
+}
+
+fn author_detail_return_target(home_len: usize, saved_cur: Option<usize>) -> Option<usize> {
+    if home_len == 0 {
+        None
+    } else {
+        Some(saved_cur.unwrap_or(0).min(home_len - 1))
+    }
+}
+
+fn author_detail_back_failure_action(retry_used: bool, err: &str) -> AuthorDetailBackFailureAction {
+    if retry_used || err.contains("superseded") || err.contains("canceled") {
+        AuthorDetailBackFailureAction::FallbackToDetail
+    } else {
+        AuthorDetailBackFailureAction::Retry
+    }
+}
+
+#[cfg(test)]
+mod author_detail_return_tests {
+    use super::*;
+
+    #[test]
+    fn return_target_uses_saved_home_index_and_clamps() {
+        assert_eq!(author_detail_return_target(0, Some(3)), None);
+        assert_eq!(author_detail_return_target(5, Some(3)), Some(3));
+        assert_eq!(author_detail_return_target(5, None), Some(0));
+        // 主推荐队列进二级页后可能缩短/索引越界：必须钳制到有效范围，不能拿详情索引去索引主推荐。
+        assert_eq!(author_detail_return_target(3, Some(9)), Some(2));
+    }
+
+    #[test]
+    fn return_failure_retries_once_then_falls_back_to_detail() {
+        assert_eq!(author_detail_back_failure_action(false, "open timeout (2500ms budget)"), AuthorDetailBackFailureAction::Retry);
+        assert_eq!(author_detail_back_failure_action(true, "open timeout (2500ms budget)"), AuthorDetailBackFailureAction::FallbackToDetail);
+        // 被更新操作取代/取消不是网络失败：不重试，直接退回详情，避免与用户新动作打架。
+        assert_eq!(author_detail_back_failure_action(false, "open canceled"), AuthorDetailBackFailureAction::FallbackToDetail);
+        assert_eq!(author_detail_back_failure_action(false, "superseded by newer switch"), AuthorDetailBackFailureAction::FallbackToDetail);
+        // 第二次失败明确给出错误提示，不允许静默停住。
+        assert_eq!(author_detail_back_failure_action(true, "all candidates failed"), AuthorDetailBackFailureAction::FallbackToDetail);
+    }
+
+    #[test]
+    fn pending_return_keeps_detail_chrome_visible_until_first_frame() {
+        // 返回态：browse_detail=false、旧详情 current/s/held 均保留、browse_page=NONE，操作栏/控制条不得隐藏。
+        assert!(draw_video_chrome_visible(true, true, true, false, false));
+        // 对照：真正离开到浏览页或无会话时仍隐藏。
+        assert!(!draw_video_chrome_visible(true, true, true, true, false));
+        assert!(!draw_video_chrome_visible(true, false, true, false, false));
+    }
+
+    #[test]
+    fn close_matrix_covers_all_entry_modes_and_triggers() {
+        // 回归矩阵：从 作品 / 相关推荐 / 合集 三个入口进入二级页，分别用 X(关闭钮/键)、头像、F、Esc、返回箭头关闭。
+        // 每个组合都必须能生成同一套返回快照（保留原详情现场供失败退回，目标指向主推荐原视频）。
+        let entry_modes = [
+            ("works", true, 1u8, true, false),
+            ("related", false, 2u8, true, false),
+            ("collection", true, 1u8, false, false),
+        ];
+        let mut covered = 0usize;
+        for (name, works_entry, tab, comments_open, collection_open) in entry_modes {
+            for trigger in AuthorDetailCloseTrigger::ALL {
+                let ret = make_author_detail_return(
+                    4,
+                    trigger.via(),
+                    false,
+                    comments_open,
+                    tab,
+                    works_entry,
+                    collection_open,
+                );
+                assert_eq!(ret.target_idx, 4, "{name}/{} target", trigger.via());
+                assert_eq!(ret.via, trigger.via(), "{name}/{} via", trigger.via());
+                assert_eq!(ret.restore_author_works_entry, works_entry, "{name}/{} works_entry", trigger.via());
+                assert_eq!(ret.restore_comment_tab, tab, "{name}/{} tab", trigger.via());
+                assert_eq!(ret.restore_comments_open, comments_open, "{name}/{} comments_open", trigger.via());
+                assert_eq!(ret.restore_author_collection_open, collection_open, "{name}/{} collection", trigger.via());
+                assert!(!ret.retry_used, "{name}/{} starts with retry available", trigger.via());
+                covered += 1;
+            }
+        }
+        assert_eq!(covered, 18);
+        // 5 类触发方式（X 同时覆盖关闭钮 + 键盘 X）标签固定，路由与日志一致。
+        assert_eq!(AuthorDetailCloseTrigger::CloseButton.via(), "close_btn");
+        assert_eq!(AuthorDetailCloseTrigger::Avatar.via(), "avatar");
+        assert_eq!(AuthorDetailCloseTrigger::KeyF.via(), "key_f");
+        assert_eq!(AuthorDetailCloseTrigger::KeyX.via(), "key_x");
+        assert_eq!(AuthorDetailCloseTrigger::Esc.via(), "esc");
+        assert_eq!(AuthorDetailCloseTrigger::BackArrow.via(), "back_arrow");
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchStep {
+    Go(usize),
+    WaitNextPage,
+    Ignore,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CoalesceTickAction {
+    Drop,
+    CancelToCurrent(usize),
+    Start(usize),
+}
+
+fn switch_reason_coalescable(reason: &str) -> bool {
+    matches!(reason, "wheel" | "key_next" | "key_prev" | "arrow_next" | "arrow_prev")
+}
+
+fn switch_step(base: Option<usize>, dir: i32, len: usize) -> SwitchStep {
+    if dir > 0 {
+        match base {
+            None => {
+                if len > 0 {
+                    SwitchStep::Go(0)
+                } else {
+                    SwitchStep::WaitNextPage
+                }
+            }
+            Some(cur) if cur + 1 < len => SwitchStep::Go(cur + 1),
+            Some(_) => SwitchStep::WaitNextPage,
+        }
+    } else if dir < 0 {
+        match base {
+            Some(cur) if cur > 0 => SwitchStep::Go(cur - 1),
+            _ => SwitchStep::Ignore,
+        }
+    } else {
+        SwitchStep::Ignore
+    }
+}
+
+fn coalesce_tick_action(
+    target: usize,
+    current: Option<usize>,
+    inflight_idx: Option<usize>,
+    has_inflight: bool,
+    len: usize,
+) -> CoalesceTickAction {
+    if len == 0 {
+        return CoalesceTickAction::Drop;
+    }
+    let target = target.min(len - 1);
+    if current == Some(target) {
+        return if has_inflight {
+            CoalesceTickAction::CancelToCurrent(target)
+        } else {
+            CoalesceTickAction::Drop
+        };
+    }
+    if inflight_idx == Some(target) {
+        return CoalesceTickAction::Drop;
+    }
+    CoalesceTickAction::Start(target)
+}
+
+#[cfg(test)]
+mod switch_coalesce_tests {
+    use super::*;
+
+    #[test]
+    fn rapid_next_prev_accumulates_from_coalesced_target() {
+        assert_eq!(switch_step(Some(12), 1, 20), SwitchStep::Go(13));
+        assert_eq!(switch_step(Some(13), 1, 20), SwitchStep::Go(14));
+        assert_eq!(switch_step(Some(14), -1, 20), SwitchStep::Go(13));
+        assert_eq!(switch_step(Some(0), -1, 20), SwitchStep::Ignore);
+    }
+
+    #[test]
+    fn at_end_or_empty_feed_requests_next_page() {
+        assert_eq!(switch_step(Some(19), 1, 20), SwitchStep::WaitNextPage);
+        assert_eq!(switch_step(None, 1, 0), SwitchStep::WaitNextPage);
+        assert_eq!(switch_step(None, 1, 5), SwitchStep::Go(0));
+    }
+
+    #[test]
+    fn coalesce_fires_latest_target_once_and_cancels_when_back_to_current() {
+        // 在途 idx=12，用户最终停在 idx=14：只保留最后一次 14 并重新发起。
+        assert_eq!(coalesce_tick_action(14, Some(11), Some(12), true, 20), CoalesceTickAction::Start(14));
+        // 用户滚回当前已显示的 idx=11：取消在途 12，直接恢复旧画面。
+        assert_eq!(
+            coalesce_tick_action(11, Some(11), Some(12), true, 20),
+            CoalesceTickAction::CancelToCurrent(11)
+        );
+        // 最终目标与在途目标一致：不必重启，让在途请求自然完成。
+        assert_eq!(coalesce_tick_action(12, Some(11), Some(12), true, 20), CoalesceTickAction::Drop);
+        // 没有在途且目标就是当前：直接丢弃。
+        assert_eq!(coalesce_tick_action(11, Some(11), None, false, 20), CoalesceTickAction::Drop);
+    }
+
+    #[test]
+    fn coalescable_reasons_cover_manual_paging_only() {
+        for r in ["wheel", "key_next", "key_prev", "arrow_next", "arrow_prev"] {
+            assert!(switch_reason_coalescable(r), "{} should coalesce", r);
+        }
+        for r in ["auto_next", "skip_403", "not_interested", "live_next", "author_detail_back"] {
+            assert!(!switch_reason_coalescable(r), "{} should stay immediate", r);
+        }
+    }
+}
+
 /// 应用 demux seek 返回结果：成功（rc >= 0）才执行解码器 flush 与音频 reset 闭包、设置新丢弃门槛并清播放终点态；
 /// 失败（rc < 0，如 3s 超时或 av_seek_frame 返回负值）只清掉 seek 快照与新旧丢弃门槛，绝不 flush/reset、不改主时钟与终点态，
 /// 保持原地续播并弹出提示（demux_seek 内部已清的少量未解码排队包属于已知边界）。
@@ -7861,6 +8268,8 @@ struct Shell {
     /// v1.0.43：个人作品详情二级播放时暂存主推荐队列（videos/seen/current），返回即恢复，
     /// 不再把个人作品插进主界面推荐队列。仅搜索/精选详情走 browse_detail 原有逻辑。
     author_detail_home: Option<(Vec<VideoItem>, std::collections::HashSet<String>, Option<usize>)>,
+    /// 二级播放关闭后、主推荐首帧就绪前的后台返回态（取旧画面与操作栏直到换回）。
+    author_detail_return: Option<AuthorDetailReturn>,
     browse_scroll: f32,
     /// 推荐 / 浏览页滚轮平滑目标（`browse_scroll` 每帧向它指数逼近，收敛即停）。
     browse_scroll_target: f32,
@@ -8582,6 +8991,8 @@ struct Shell {
     open_workers: Vec<std::thread::JoinHandle<()>>,
     open_seq: u64,
     pending_switch: Option<PendingSwitch>,
+    /// 快速连发切条的合并目标：在途请求不立即取消，静默窗口结束后只切到最新目标。
+    coalesced_switch: Option<CoalescedSwitch>,
     pref_ready: Vec<OpenResp>,
     pref_inflight: [Option<(usize, String, u64)>; 2],
     /// v1.0.47：预取开始时刻，用于切换时只在预取刚启动的短暂窗口内等待，超时直接发 Switch。
@@ -8690,6 +9101,47 @@ fn stall_fail_disposition(reason: &str, phase: StallPhase) -> StallFailDispositi
 
 fn stall_context_flags_ok(paused: bool, ended: bool, has_image_view: bool, minimized: bool, live_ctx: bool, has_current_in_videos: bool) -> bool {
     !(paused || ended || has_image_view || minimized || live_ctx) && has_current_in_videos
+}
+
+/// 视频舞台 UI（右侧操作栏 / 字幕 / 底部控制条）的显示条件。
+/// 加载态只应影响“是否显示加载指示”，不应在旧画面仍有效时把整套操作栏隐藏：
+/// 只有存在可用的当前视频、会话与已持有的旧帧且不在浏览网格页时才显示舞台 UI。
+fn draw_video_chrome_visible(
+    held_present: bool,
+    current_present: bool,
+    session_present: bool,
+    on_browse_page: bool,
+    image_view_present: bool,
+) -> bool {
+    (held_present && current_present && session_present && !on_browse_page) || image_view_present
+}
+
+#[cfg(test)]
+mod video_chrome_visibility_tests {
+    use super::draw_video_chrome_visible;
+
+    #[test]
+    fn retained_old_frame_keeps_chrome_visible_during_switch_loading() {
+        // 旧视频会话仍在、旧帧未释放：切条加载期间操作栏/字幕/控制条必须保持显示。
+        assert!(draw_video_chrome_visible(true, true, true, false, false));
+    }
+
+    #[test]
+    fn chrome_hidden_when_no_current_video_or_no_frame_or_on_browse_page() {
+        // 刷新/返回主推荐时 current 被清空，即使还留着旧帧也不再显示旧视频操作栏。
+        assert!(!draw_video_chrome_visible(true, false, true, false, false));
+        // 初始打开尚无首帧。
+        assert!(!draw_video_chrome_visible(false, true, true, false, false));
+        // 会话已释放。
+        assert!(!draw_video_chrome_visible(true, true, false, false, false));
+        // 处于推荐/搜索/直播网格页。
+        assert!(!draw_video_chrome_visible(true, true, true, true, false));
+    }
+
+    #[test]
+    fn image_view_keeps_its_own_chrome() {
+        assert!(draw_video_chrome_visible(false, false, false, false, true));
+    }
 }
 
 #[cfg(test)]
@@ -10500,6 +10952,7 @@ fn note_video_presented(&mut self, now: Instant) {
                         self.pref_inflight = [None, None];
                         self.pref_started = [None, None];
                         self.pending_switch = None;
+                        self.coalesced_switch = None;
                         self.blur(ui::InputFieldId::Comment);
                         apply_feed_queue_reset_lists(
                             &mut self.reset_on_next_page,
@@ -10847,6 +11300,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.pref_inflight = [None, None];
             self.pref_started = [None, None];
             self.pending_switch = None;
+            self.coalesced_switch = None;
             self.pending_advance = false;
             self.videos.clear();
             self.seen.clear();
@@ -11152,6 +11606,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
     // ------------------------------------------------------------ switching / loading
     unsafe fn begin_switch(&mut self, idx: usize, reason: &str) {
+        if self.author_detail_return.is_some() {
+            crate::logln!("[author-back] begin_switch blocked idx={} reason={}", idx, reason);
+            return;
+        }
+        self.coalesced_switch = None;
         if idx >= self.videos.len() {
             return;
         }
@@ -11196,41 +11655,114 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             crate::logln!("[live_multi] switch request blocked dir={} reason={}", dir, reason);
             return;
         }
+        if self.author_detail_return.is_some() {
+            crate::logln!("[author-back] switch request blocked dir={} reason={}", dir, reason);
+            return;
+        }
         let base = self
-            .pending_switch
+            .coalesced_switch
             .as_ref()
-            .map(|p| p.idx)
+            .map(|c| c.idx)
+            .or_else(|| self.pending_switch.as_ref().map(|p| p.idx))
             .or(self.current);
-        if dir > 0 {
-            match base {
-                None => {
-                    if !self.videos.is_empty() {
-                        self.begin_switch(0, reason);
-                    } else {
-                        self.pending_advance = true;
-                        let feed_ok = self.request_feed_more(false);
-                        apply_pending_advance_result(&mut self.pending_advance, feed_ok);
-                        self.ui_dirty = true;
-                    }
+        match switch_step(base, dir, self.videos.len()) {
+            SwitchStep::Go(idx) => {
+                if switch_reason_coalescable(reason) {
+                    self.queue_user_switch(idx, reason);
+                } else {
+                    self.coalesced_switch = None;
+                    self.begin_switch(idx, reason);
                 }
-                Some(cur) => {
-                    if cur + 1 < self.videos.len() {
-                        self.begin_switch(cur + 1, reason);
-                    } else {
-                        self.pending_advance = true;
-                        let feed_ok = self.request_feed_more(false);
-                        apply_pending_advance_result(&mut self.pending_advance, feed_ok);
-                        self.ui_dirty = true;
+            }
+            SwitchStep::WaitNextPage => {
+                if dir > 0 {
+                    self.pending_advance = true;
+                    let feed_ok = self.request_feed_more(false);
+                    apply_pending_advance_result(&mut self.pending_advance, feed_ok);
+                    self.ui_dirty = true;
+                    if let Some(cur) = base {
                         crate::logln!("[switch] at end ({}), waiting for next page", cur);
                     }
                 }
             }
-        } else {
-            match base {
-                Some(cur) if cur > 0 => self.begin_switch(cur - 1, reason),
-                _ => {}
+            SwitchStep::Ignore => {}
+        }
+    }
+
+    /// 手动翻页合并：第一下立即切保持零额外延迟；在途/已有合并目标时只记录最新目标并顺延静默期。
+    unsafe fn queue_user_switch(&mut self, idx: usize, reason: &str) {
+        let has_inflight = self.pending_switch.is_some() || self.pref_wait_by.is_some();
+        if !has_inflight && self.coalesced_switch.is_none() {
+            self.begin_switch(idx, reason);
+            return;
+        }
+        let prev = self.coalesced_switch.as_ref().map(|c| c.idx);
+        let inflight_idx = self.pending_switch.as_ref().map(|p| p.idx);
+        self.coalesced_switch = Some(CoalescedSwitch {
+            idx,
+            reason: reason.to_string(),
+            due: Instant::now() + Duration::from_millis(SWITCH_COALESCE_QUIET_MS),
+        });
+        crate::logln!(
+            "[switch] coalesce defer target_idx={} prev_target={:?} inflight_idx={:?} quiet_ms={} reason={}",
+            idx, prev, inflight_idx, SWITCH_COALESCE_QUIET_MS, reason
+        );
+    }
+
+    unsafe fn tick_switch_coalesce(&mut self) {
+        if self.author_detail_return.is_some() {
+            self.coalesced_switch = None;
+            return;
+        }
+        let Some(c) = self.coalesced_switch.as_ref() else { return };
+        if Instant::now() < c.due {
+            return;
+        }
+        let c = self.coalesced_switch.take().unwrap();
+        let inflight_idx = self.pending_switch.as_ref().map(|p| p.idx);
+        let has_inflight = self.pending_switch.is_some() || self.pref_wait_by.is_some();
+        match coalesce_tick_action(c.idx, self.current, inflight_idx, has_inflight, self.videos.len()) {
+            CoalesceTickAction::Drop => {
+                crate::logln!(
+                    "[switch] coalesce drop target_idx={} current={:?} inflight_idx={:?}",
+                    c.idx, self.current, inflight_idx
+                );
+            }
+            CoalesceTickAction::CancelToCurrent(target) => {
+                self.cancel_inflight_switch_to_current(target, &c.reason);
+            }
+            CoalesceTickAction::Start(target) => {
+                crate::logln!(
+                    "[switch] coalesce fire target_idx={} inflight_idx={:?} quiet_ms={} reason={}",
+                    target, inflight_idx, SWITCH_COALESCE_QUIET_MS, c.reason
+                );
+                self.begin_switch(target, &c.reason);
             }
         }
+    }
+
+    /// 用户很快滚回当前正在显示的视频：作废发往其它 idx 的在途请求，清加载态并恢复旧会话声音。
+    unsafe fn cancel_inflight_switch_to_current(&mut self, target: usize, reason: &str) {
+        let pend = self.pending_switch.take();
+        self.pref_wait_by = None;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.pending_advance = false;
+        if let Some(p) = pend {
+            SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+            crate::logln!(
+                "[switch] coalesce cancel inflight idx={} keep_idx={} reason={}",
+                p.idx, target, reason
+            );
+        }
+        if self.s.is_some() {
+            set_paused_audio(&self.audio, self.paused || self.ended);
+            self.last_master = None;
+            self.wc_base = None;
+            self.none_since = None;
+        }
+        self.ui_dirty = true;
     }
 
     fn make_candidates(v: &VideoItem, only: Option<Pick>) -> Vec<CandReq> {
@@ -11461,6 +11993,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         self.pref_wait_by = None;
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         self.loading_since = None;
         self.switch_t0 = None;
@@ -12114,6 +12647,34 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 return;
             }
         };
+        // 作者二级页返回主推荐：首帧已经就绪，这里先恢复主推荐队列再安装新会话。
+        // 旧详情会话仍走下方统一 reaper 回收，不阻塞 UI 线程；旧帧保留做转场首帧前的最后画面。
+        if pend.reason == "author_detail_back" && self.author_detail_return.is_some() {
+            if self.image_view.is_some() {
+                self.stop_image_post();
+            }
+            if let Some((home_videos, home_seen, _)) = self.author_detail_home.take() {
+                self.videos = home_videos;
+                self.seen = home_seen;
+            }
+            if let Some(ret) = self.author_detail_return.take() {
+                crate::logln!(
+                    "[author-back] install ok idx={} via={} retry={}",
+                    pend.idx, ret.via, if ret.retry_used { 1 } else { 0 }
+                );
+                self.log_ctl(&format!(
+                    "\"ev\":\"author_detail_back_ok\",\"via\":\"{}\",\"idx\":{},\"retry\":{}",
+                    ret.via, pend.idx, if ret.retry_used { 1 } else { 0 }
+                ));
+            }
+            self.browse_detail = false;
+            self.author_works_entry = false;
+            self.comments_open = false;
+            self.author_collection_open = false;
+            self.comment_anim.set_target(0.0);
+            self.reply_pf_prewarm_due = None;
+            self.ui_dirty = true;
+        }
         // Old session teardown is offloaded to the reaper thread: no GPU/driver wait on UI thread.
         let t_inst = Instant::now();
         let prev_idx = self.current;
@@ -12373,6 +12934,10 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
 
     unsafe fn fail_pending(&mut self, pend: PendingSwitch, err: String, elapsed_ms: f64) {
+        if pend.reason == "author_detail_back" && self.author_detail_return.is_some() {
+            self.fail_author_detail_back(err, elapsed_ms);
+            return;
+        }
         if stall_fail_disposition(&pend.reason, self.stall_phase) == StallFailDisposition::RetryBackoffOrGiveUp {
             self.loading_since = None;
             self.ui_dirty = true;
@@ -15424,6 +15989,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let fails = self.stall_fail_count.max(1);
         self.stall_phase = StallPhase::GaveUp;
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.loading_since = None;
         self.switch_t0 = None;
         self.await_first_for_switch = false;
@@ -15525,6 +16091,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     // 在途重连超时：票据作废让 worker 取消旧候选，按失败进入退避/放弃。
                     SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
                     self.pending_switch = None;
+                    self.coalesced_switch = None;
                     self.loading_since = None;
                     self.switch_t0 = None;
                     self.on_stall_attempt_failed(now, "retry attempt timeout");
@@ -15826,6 +16393,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             } else {
                 ui::OverlayKind::ErrorRetry
             }
+        } else if self.author_detail_return.is_some() {
+            // 返回主推荐的首帧等待期：保留旧画面、操作栏与加载指示，不弹 Loading/Replay 遮罩盖住舞台。
+            ui::OverlayKind::None
         } else if self.current.is_none() && self.feed_error.is_some() {
             ui::OverlayKind::ErrorRetry
         } else if self.current.is_none() {
@@ -18673,6 +19243,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.pref_started = [None, None];
         self.stop_live_worker();
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         if let Some(a) = &self.audio {
             a.set_paused(true);
@@ -18810,6 +19381,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     /// 出声或跑帧。目标页若自带视频流（推荐/朋友/直播），会在新数据到达后自动起播；返回原页时
     /// 由 `resume_main_playback` 恢复（如关闭「我的」）。
     unsafe fn pause_main_playback(&mut self, reason: &str) {
+        if self.author_detail_return.is_some() {
+            self.abort_author_detail_return_to_detail("leave_page");
+        }
         self.reset_stall_state("leave_page");
         let had_pending = self.pending_switch.is_some();
         let was_playing = !self.paused && !self.ended && self.s.is_some() && self.current.is_some();
@@ -18817,6 +19391,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         self.pref_wait_by = None;
         if had_pending {
@@ -18865,33 +19440,425 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.log_ctl(&format!("\"ev\":\"leave_resume\",\"reason\":\"{}\"", reason));
     }
 
-    unsafe fn suspend_for_browse(&mut self) {
-        // 图文播放页退出（Esc 返回主推荐 feed）：先停背景音乐与图文状态（D17）。
-        self.stop_image_post();
-        // 从个人作品二级播放返回：恢复主推荐队列并重新加载原来的主界面视频。
-        let restored = self.author_detail_home.take().map(|(videos, seen, cur)| {
-            self.clear_pref_ready();
-            self.pref_inflight = [None, None];
-            self.pref_started = [None, None];
-            self.pending_switch = None;
-            self.videos = videos;
-            self.seen = seen;
-            self.current = None;
-            cur.unwrap_or(0).min(self.videos.len().saturating_sub(1))
-        });
-        if let Some(a) = &self.audio {
-            a.set_paused(restored.is_none());
+    /// 关闭作者二级页上的评论/相关推荐/合集等表面浮层；保留详情画面、会话与 `author_detail_home`。
+    fn close_author_detail_panels(&mut self) {
+        self.clear_comment_selection();
+        self.close_comment_image_view();
+        self.comments_open = false;
+        self.comment_anim.set_target(0.0);
+        self.reply_pf_prewarm_due = None;
+        ui::set_comment_t(self.comment_anim.value());
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::CommentEmoji);
+        self.close_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::CommentSortMenu);
+        self.close_overlay(Overlay::SearchFilter);
+        self.author_collection_open = false;
+        self.side_panel = 0;
+        self.settings_open = false;
+        self.profile_user = None;
+        self.ui_dirty = true;
+    }
+
+    /// 关闭二级页的统一入口：不立即清空当前详情画面/会话/右侧操作栏，
+    /// 后台打开主推荐保存的原视频，首帧就绪后由 `install_resp` 原子换回主推荐队列。
+    unsafe fn begin_author_detail_return(&mut self, via: &str) {
+        if self.author_detail_home.is_none() {
+            return;
         }
-        self.paused = restored.is_none();
-        if let Some(idx) = restored {
-            if !self.videos.is_empty() {
-                self.begin_switch(idx, "author_detail_back");
-                if let Some(a) = &self.audio {
-                    a.set_paused(false);
-                }
-                self.paused = false;
+        if self.author_detail_return.is_some() {
+            crate::logln!("[author-back] ignore duplicate close via={}", via);
+            return;
+        }
+        let (home_len, home_cur) = self
+            .author_detail_home
+            .as_ref()
+            .map(|(videos, _, cur)| (videos.len(), *cur))
+            .unwrap_or((0, None));
+        let Some(target_idx) = author_detail_return_target(home_len, home_cur) else {
+            // 主推荐队列为空：没有可换回的视频，恢复到空主推荐态并重新拉取。
+            if let Some((home_videos, home_seen, _)) = self.author_detail_home.take() {
+                SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+                self.clear_pref_ready();
+                self.pref_inflight = [None, None];
+                self.pref_started = [None, None];
+                self.pending_switch = None;
+                self.coalesced_switch = None;
+                self.pending_advance = false;
+                self.pref_wait_by = None;
+                self.loading_since = None;
+                self.switch_t0 = None;
+                self.await_first_for_switch = false;
+                self.videos = home_videos;
+                self.seen = home_seen;
+                self.current = None;
+                self.browse_detail = false;
+                self.author_works_entry = false;
+                self.close_author_detail_panels();
+                self.paused = true;
+                set_paused_audio(&self.audio, true);
+                let _ = self.request_feed_more(false);
+                crate::logln!("[author-back] empty home via={} -> reset recommend", via);
+                self.log_ctl(&format!("\"ev\":\"author_detail_back\",\"via\":\"{}\",\"idx\":-1", via));
+                self.ui_dirty = true;
+            }
+            return;
+        };
+        let ret = make_author_detail_return(
+            target_idx,
+            via,
+            self.paused,
+            self.comments_open,
+            self.comment_tab,
+            self.author_works_entry,
+            self.author_collection_open,
+        );
+        self.author_detail_return = Some(ret);
+        self.log_ctl(&format!("\"ev\":\"author_detail_back\",\"via\":\"{}\",\"idx\":{}", via, target_idx));
+        crate::logln!(
+            "[author-back] start via={} target_idx={} current={:?} comments_open={} tab={} works_entry={}",
+            via,
+            target_idx,
+            self.current,
+            self.comments_open,
+            self.comment_tab,
+            self.author_works_entry
+        );
+        if self.current.is_none() {
+            self.restore_home_feed_without_detail_frame(via, target_idx);
+            return;
+        }
+        // 关键：不置 current=None，不释放旧详情会话/旧帧，也不先恢复主推荐队列；
+        // browse_detail 先收起返回箭头和详情表面，旧详情画面与操作栏继续显示到新首帧就绪。
+        self.browse_detail = false;
+        self.author_works_entry = false;
+        self.close_author_detail_panels();
+        self.paused = false;
+        self.ended = false;
+        self.eof_pending = false;
+        self.eof_time = None;
+        self.last_master = None;
+        self.wc_base = None;
+        self.none_since = None;
+        self.ui_dirty = true;
+        self.start_author_detail_return_open(target_idx, via);
+    }
+
+    unsafe fn start_author_detail_return_open(&mut self, target_idx: usize, via: &str) {
+        let Some(v) = self.author_detail_home.as_ref().and_then(|h| h.0.get(target_idx)).cloned() else {
+            self.fallback_author_detail_return("home target missing", 0.0, true);
+            return;
+        };
+        // 主推荐目标本身是图文作品：不走视频打开链，直接恢复主推荐队列并进入图文页。
+        if !v.images.is_empty() {
+            self.finish_author_detail_return_to_image(target_idx);
+            return;
+        }
+        self.clear_pref_ready();
+        self.pref_inflight = [None, None];
+        self.pref_started = [None, None];
+        self.pref_wait_by = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+        // 作废旧详情尚未返回的请求；旧票据响应会在 poll/install 的票据校验处被丢弃并回收。
+        SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+        let now = Instant::now();
+        self.loading_since = Some(now);
+        self.switch_t0 = Some(now);
+        self.switch_max_gap_ms = 0.0;
+        self.switch_reason = "author_detail_back".into();
+        self.cancel_right_hold();
+        self.pending_video_click = None;
+        self.flash = None;
+        self.close_overlay(Overlay::QualityMenu);
+        self.close_overlay(Overlay::SpeedMenu);
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.none_since = None;
+        self.ui_dirty = true;
+        let candidates = self.candidates_for(&v);
+        if candidates.is_empty() {
+            crate::logln!("[author-back] no playable candidates idx={} via={}", target_idx, via);
+            self.fallback_author_detail_return("no playable URL candidates", 0.0, true);
+            return;
+        }
+        self.open_seq += 1;
+        let req_id = self.open_seq;
+        let req = OpenReq {
+            id: req_id,
+            idx: target_idx,
+            aweme_id: v.aweme_id.clone(),
+            kind: OpenKind::Switch,
+            candidates,
+            resume_us: 0,
+        };
+        let retry_used = self.author_detail_return.as_ref().map(|r| r.retry_used).unwrap_or(false);
+        self.pending_switch = Some(PendingSwitch {
+            id: req_id,
+            idx: target_idx,
+            aweme_id: v.aweme_id.clone(),
+            reason: "author_detail_back".into(),
+            kind: OpenKind::Switch,
+            resume_us: 0,
+            resume_paused: false,
+            quality_canon: String::new(),
+        });
+        if self.s.is_some() {
+            set_paused_audio(&self.audio, true);
+        }
+        self.switch_mb.submit(req);
+        crate::logln!(
+            "[author-back] open submitted idx={} aweme_id={} via={} retry={}",
+            target_idx,
+            v.aweme_id,
+            via,
+            if retry_used { 1 } else { 0 }
+        );
+    }
+
+    unsafe fn finish_author_detail_return_to_image(&mut self, target_idx: usize) {
+        let Some((home_videos, home_seen, _)) = self.author_detail_home.take() else {
+            self.fallback_author_detail_return("home queue missing", 0.0, true);
+            return;
+        };
+        let ret = self.author_detail_return.take();
+        SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+        self.clear_pref_ready();
+        self.pref_inflight = [None, None];
+        self.pref_started = [None, None];
+        self.pref_wait_by = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.videos = home_videos;
+        self.seen = home_seen;
+        self.browse_detail = false;
+        self.author_works_entry = false;
+        self.comments_open = false;
+        self.author_collection_open = false;
+        self.paused = false;
+        self.play_error = None;
+        self.play_error_skip = false;
+        // begin_image_post 会停止旧图文并异步回收旧视频会话，同时重建图文状态。
+        self.begin_image_post(target_idx, "author_detail_back");
+        if let Some(ret) = ret {
+            crate::logln!("[author-back] install ok image idx={} via={} retry={}", target_idx, ret.via, if ret.retry_used { 1 } else { 0 });
+            self.log_ctl(&format!(
+                "\"ev\":\"author_detail_back_ok\",\"via\":\"{}\",\"idx\":{},\"retry\":{}",
+                ret.via, target_idx, if ret.retry_used { 1 } else { 0 }
+            ));
+        }
+        self.ui_dirty = true;
+    }
+
+    /// 进入二级页后详情首帧尚未上屏就关闭：旧会话/旧帧仍属于主推荐，直接换回主推荐队列，
+    /// 避免 current=None 把操作栏与旧画面隐藏；无可用旧会话时再按普通切条打开主推荐目标。
+    unsafe fn restore_home_feed_without_detail_frame(&mut self, via: &str, target_idx: usize) {
+        let Some((home_videos, home_seen, home_cur)) = self.author_detail_home.take() else {
+            self.author_detail_return = None;
+            return;
+        };
+        let ret = self.author_detail_return.take();
+        let restore_paused = ret.as_ref().map(|r| r.restore_paused).unwrap_or(false);
+        SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+        self.clear_pref_ready();
+        self.pref_inflight = [None, None];
+        self.pref_started = [None, None];
+        self.pref_wait_by = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.videos = home_videos;
+        self.seen = home_seen;
+        self.browse_detail = false;
+        self.author_works_entry = false;
+        self.close_author_detail_panels();
+        if self.s.is_some() && home_cur == Some(target_idx) {
+            self.current = Some(target_idx);
+            self.paused = restore_paused;
+            self.ended = false;
+            self.eof_pending = false;
+            self.eof_time = None;
+            self.open_auto_retried = false;
+            self.play_error = None;
+            self.play_error_skip = false;
+            set_paused_audio(&self.audio, self.paused);
+            self.last_master = None;
+            self.wc_base = None;
+            self.none_since = None;
+            self.ui_dirty = true;
+            crate::logln!("[author-back] fast_restore via={} idx={} old_session=1", via, target_idx);
+            self.log_ctl(&format!("\"ev\":\"author_detail_back_ok\",\"via\":\"{}\",\"idx\":{},\"retry\":0", via, target_idx));
+            return;
+        }
+        // 没有可复用的旧主推荐会话：清掉无主旧会话后沿普通切条加载主推荐目标。
+        if self.image_view.is_some() {
+            self.stop_image_post();
+        }
+        let old_s = self.s.take();
+        let old_demux = self.demux.take();
+        let mut reap_frames: Vec<Vp> = Vec::new();
+        while let Some(qf) = self.vq.pop_front() {
+            reap_frames.push(qf.frm);
+        }
+        self.clear_demux_queues();
+        if let Some(h) = self.held.take() {
+            if !h.snap && !h.frm.is_null() {
+                reap_frames.push(h.frm);
+            } else if h.snap && !h.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                    windows::core::Interface::from_raw(h.data0 as *mut std::ffi::c_void);
+                drop(t);
             }
         }
+        if !reap_frames.is_empty() || old_s.is_some() || old_demux.is_some() {
+            let job = ReapJob { frames: reap_frames, sess: old_s, demux: old_demux, barrier: None, delay_ms: 0 };
+            let sent = match REAP_TX.get() {
+                Some(tx) => tx.lock().ok().and_then(|g| g.send(job).ok()),
+                None => None,
+            };
+            if sent.is_none() {
+                crate::logln!("[author-back] reaper unavailable fast_restore idx={}", target_idx);
+            }
+        }
+        self.current = None;
+        self.paused = false;
+        self.ui_dirty = true;
+        crate::logln!("[author-back] fast_restore via={} idx={} old_session=0 -> begin_switch", via, target_idx);
+        // 此时 author_detail_return 已清空，begin_switch 不会被返回态守卫拦截；失败走通用错误态。
+        self.begin_switch(target_idx, "author_detail_back");
+    }
+
+    /// 返回主推荐打开失败：先自动重试一次；再次失败则恢复作者详情现场并给出错误提示，绝不静默冻帧。
+    unsafe fn fail_author_detail_back(&mut self, err: String, elapsed_ms: f64) {
+        let Some((retry_used, target_idx, via)) = self
+            .author_detail_return
+            .as_ref()
+            .map(|r| (r.retry_used, r.target_idx, r.via.clone()))
+        else {
+            return;
+        };
+        let action = author_detail_back_failure_action(retry_used, &err);
+        if action == AuthorDetailBackFailureAction::Retry {
+            if let Some(r) = self.author_detail_return.as_mut() {
+                r.retry_used = true;
+            }
+            crate::logln!(
+                "[author-back] open failed idx={} via={} after_ms={:.0} err={} -> auto retry",
+                target_idx, via, elapsed_ms, err
+            );
+            self.log_ctl(&format!(
+                "\"ev\":\"author_detail_back_retry\",\"via\":\"{}\",\"idx\":{},\"err\":\"{}\"",
+                via, target_idx, err.replace('"', "'")
+            ));
+            self.start_author_detail_return_open(target_idx, &via);
+            return;
+        }
+        self.fallback_author_detail_return(&err, elapsed_ms, true);
+    }
+
+    /// 返回主推荐失败收尾：保留详情 videos/current/会话并恢复二级页表面状态，显示错误提示。
+    unsafe fn fallback_author_detail_return(&mut self, err: &str, elapsed_ms: f64, toast: bool) {
+        let Some(ret) = self.author_detail_return.take() else {
+            return;
+        };
+        SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pref_wait_by = None;
+        self.pending_advance = false;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.open_auto_retried = false;
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.browse_detail = true;
+        self.author_works_entry = ret.restore_author_works_entry;
+        self.comments_open = ret.restore_comments_open;
+        self.comment_tab = ret.restore_comment_tab;
+        self.author_collection_open = ret.restore_author_collection_open;
+        if ret.restore_comments_open {
+            self.comment_anim.set_target(1.0);
+            ui::set_comment_t(self.comment_anim.value());
+        }
+        self.paused = ret.restore_paused;
+        if self.s.is_some() {
+            set_paused_audio(&self.audio, self.paused || self.ended);
+            self.last_master = None;
+            self.wc_base = None;
+            self.none_since = None;
+        } else if self.image_view.is_some() {
+            if let Some(a) = &self.audio {
+                a.set_paused(self.paused);
+            }
+        }
+        self.ui_dirty = true;
+        crate::logln!(
+            "[author-back] fallback_to_detail via={} idx={} retry_used={} after_ms={:.0} err={}",
+            ret.via, ret.target_idx, if ret.retry_used { 1 } else { 0 }, elapsed_ms, err
+        );
+        self.log_ctl(&format!(
+            "\"ev\":\"author_detail_back_failed\",\"via\":\"{}\",\"idx\":{},\"retry_used\":{},\"err\":\"{}\"",
+            ret.via, ret.target_idx, if ret.retry_used { 1 } else { 0 }, err.replace('"', "'")
+        ));
+        if toast {
+            self.toast_msg("返回推荐失败，已退回原页面");
+        }
+    }
+
+    /// 离开页面/切源导致返回主推荐被打断：撤销在途返回，恢复详情页表面状态；不弹错误提示。
+    unsafe fn abort_author_detail_return_to_detail(&mut self, reason: &str) {
+        let Some(ret) = self.author_detail_return.take() else {
+            return;
+        };
+        SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pref_wait_by = None;
+        self.pending_advance = false;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.browse_detail = true;
+        self.author_works_entry = ret.restore_author_works_entry;
+        self.comments_open = ret.restore_comments_open;
+        self.comment_tab = ret.restore_comment_tab;
+        self.author_collection_open = ret.restore_author_collection_open;
+        if ret.restore_comments_open {
+            self.comment_anim.set_target(1.0);
+            ui::set_comment_t(self.comment_anim.value());
+        }
+        self.paused = ret.restore_paused;
+        self.ui_dirty = true;
+        crate::logln!("[author-back] abort_to_detail reason={} via={} idx={}", reason, ret.via, ret.target_idx);
+    }
+
+    unsafe fn suspend_for_browse(&mut self) {
+        // 作者作品/相关推荐/合集二级页返回：保留旧画面与操作栏，后台打开主推荐后再换回。
+        if self.author_detail_home.is_some() {
+            if self.author_detail_return.is_none() {
+                self.begin_author_detail_return("suspend_for_browse");
+            }
+            self.side_panel = 0;
+            self.settings_open = false;
+            self.close_overlay(Overlay::SearchFilter);
+            self.ui_dirty = true;
+            return;
+        }
+        // 图文播放页退出（Esc 返回主推荐 feed）：先停背景音乐与图文状态（D17）。
+        self.stop_image_post();
+        if let Some(a) = &self.audio {
+            a.set_paused(true);
+        }
+        self.paused = true;
         self.comments_open = false;
         self.blur(ui::InputFieldId::Comment);
         self.side_panel = 0;
@@ -19304,6 +20271,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if !keep_recommend_playback {
             self.pause_main_playback(reason);
         }
+        let leaves_author_detail = self.author_detail_home.is_some() && !keep_recommend_playback;
+        if leaves_author_detail {
+            // 切源/切页离开二级播放：丢弃暂存的主推荐队列与返回态，由目标页重新建立自己的队列。
+            self.author_detail_home = None;
+            self.author_detail_return = None;
+            self.author_works_entry = false;
+            self.comments_open = false;
+            self.comment_anim.set_target(0.0);
+            self.reply_pf_prewarm_due = None;
+        }
         // 图文播放页切走（回推荐/搜索/精选等）时先停背景音乐与图文状态（D17）。
         self.stop_image_post();
         self.feed_source = source.clone();
@@ -19345,6 +20322,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.pref_inflight = [None, None];
                 self.pref_started = [None, None];
                 self.pending_switch = None;
+                self.coalesced_switch = None;
                 self.pending_advance = false;
                 self.comments_open = false;
                 self.blur(ui::InputFieldId::Comment);
@@ -19410,6 +20388,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if to_browse {
             // 不恢复之前的详情来源列表（否则 suspend_for_browse 会 begin_switch 拉起旧推荐播放画面）
             self.author_detail_home = None;
+            self.author_detail_return = None;
+            self.author_works_entry = false;
             self.suspend_for_browse();
             // 立即清空旧 videos：切到搜索页第一帧网格即 n==0，立刻显示「正在搜索…」，
             // 绝不把上一页推荐/精选残留卡片当搜索结果先画出来（图5根因）。
@@ -19418,6 +20398,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.startup_cache_ids.clear();
             self.current = None;
             self.pending_switch = None;
+            self.coalesced_switch = None;
             self.pending_advance = false;
             self.reset_on_next_page = false;
         }
@@ -21166,7 +22147,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.log_ctl(&format!("\"ev\":\"comments\",\"open\":true,\"via\":\"{}\"", via));
     }
 
-    fn open_author_profile(&mut self) {
+    fn open_author_profile(&mut self, via: &str) {
+        if self.author_detail_return.is_some() {
+            // 正在后台返回主推荐：忽略返回途中的 F/头像点击，避免打断原子换回。
+            return;
+        }
+        // 作者作品/相关推荐/合集二级播放页内再次按 F/点头像 = 关闭二级页并平滑返回主推荐。
+        if self.browse_detail && self.author_detail_home.is_some() {
+            unsafe { self.close_author_profile(via); }
+            return;
+        }
         // P1-3：作者分栏已停在「TA的作品」时，再次点击头像 / 按 F = 收起分栏并回到原推荐视频；
         // 停留在评论/相关推荐页签时点击作者头像则切到「TA的作品」并保持展开，不整栏收起。
         if self.comments_open && self.comment_tab == 1 {
@@ -21408,19 +22398,24 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// P1-3：作者分栏关闭（再次点击头像 / 按 F / 点 ×）——收起分栏；若正在看作者作品详情，
     /// 同时恢复进入作者主页前的主推荐队列与视频。
     unsafe fn close_author_profile(&mut self, via: &str) {
+        if self.author_detail_home.is_some() {
+            self.begin_author_detail_return(via);
+            self.profile_user = None;
+            self.ui_dirty = true;
+            self.log_ctl(&format!("\"ev\":\"author_profile\",\"open\":false,\"via\":\"{}\"", via));
+            return;
+        }
         self.clear_comment_selection();
         self.close_comment_image_view();
         self.author_collection_open = false;
-        if self.author_detail_home.is_some() {
-            self.browse_detail = false;
-            self.suspend_for_browse();
-        } else {
-            self.comments_open = false;
-            self.blur(ui::InputFieldId::Comment);
-            self.close_overlay(Overlay::CommentEmoji);
-            self.close_overlay(Overlay::CommentMention);
-            self.close_overlay(Overlay::CommentSortMenu);
+        if self.author_detail_return.is_some() {
+            self.abort_author_detail_return_to_detail("close_author_profile");
         }
+        self.comments_open = false;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::CommentEmoji);
+        self.close_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::CommentSortMenu);
         self.profile_user = None;
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"author_profile\",\"open\":false,\"via\":\"{}\"", via));
@@ -21501,6 +22496,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         self.author_collection_open = false;
         let aid = items[idx].aweme_id.clone();
+        self.author_detail_return = None;
         if self.author_detail_home.is_none() {
             let home_videos = std::mem::take(&mut self.videos);
             let home_seen = std::mem::take(&mut self.seen);
@@ -21511,6 +22507,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         self.videos = items;
         self.seen = self.videos.iter().map(|v| v.aweme_id.clone()).collect();
@@ -21872,6 +22869,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.log_ctl(&format!("\"ev\":\"author_work_play\",\"idx\":{}", idx));
+        self.author_detail_return = None;
         // 抖音原版：个人页作品在独立二级播放页打开，不插入主界面推荐队列。
         if self.author_detail_home.is_none() {
             let home_videos = std::mem::take(&mut self.videos);
@@ -21883,6 +22881,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         self.videos = items;
         self.seen = self.videos.iter().map(|v| v.aweme_id.clone()).collect();
@@ -21914,6 +22913,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.log_ctl(&format!("\"ev\":\"author_related_play\",\"idx\":{}", idx));
+        self.author_detail_return = None;
         if self.author_detail_home.is_none() {
             let home_videos = std::mem::take(&mut self.videos);
             let home_seen = std::mem::take(&mut self.seen);
@@ -21924,6 +22924,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         self.videos = items;
         self.seen = self.videos.iter().map(|v| v.aweme_id.clone()).collect();
@@ -23696,6 +24697,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         if let Some(a) = &self.audio {
             a.set_paused(true);
@@ -23823,6 +24825,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         if let Some(a) = &self.audio {
             a.set_paused(true);
@@ -23960,6 +24963,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
         self.pending_switch = None;
+        self.coalesced_switch = None;
         self.pending_advance = false;
         if let Some(a) = &self.audio {
             a.set_paused(true);
@@ -27996,6 +29000,10 @@ unsafe fn submit_search(&mut self) {
                 if k == render::VK_ESCAPE {
                     if self.dismiss_top_overlay() {
                         // 已关掉栈顶轻量浮层
+                    } else if self.browse_detail && self.author_detail_home.is_some() {
+                        // 作者作品/相关推荐/合集二级页：Esc 统一关闭二级页并平滑返回主推荐。
+                        self.begin_author_detail_return(AuthorDetailCloseTrigger::Esc.via());
+                        self.log_ctl("\"ev\":\"browse_back\"");
                     } else if self.comments_open {
                         self.clear_comment_selection();
                         self.comments_open = false;
@@ -28022,7 +29030,7 @@ unsafe fn submit_search(&mut self) {
                 }
                 if self.browse_detail && k == 0x46 && !ctrl && !shift {
                     // P1-3：详情页/作者作品二级播放页内 F 打开或收起作者分栏（收起时恢复原推荐视频）。
-                    self.open_author_profile();
+                    self.open_author_profile(AuthorDetailCloseTrigger::KeyF.via());
                     continue;
                 }
                 // 详情页键盘与鼠标滚轮对齐：除基础播放键外，同步放开 ↑↓ / W / S / PgUp / PgDn 切换上下条。
@@ -28114,7 +29122,16 @@ unsafe fn submit_search(&mut self) {
                     self.request_switch(1, "key_next");
                 }
                 0x5A => self.do_like(),                        // Z 赞/取消赞
-                0x58 => self.toggle_comments_action("key_x"),    // X 评论
+                0x58 => {
+                    if self.author_detail_return.is_some() {
+                        // 主推荐首帧换回中，忽略重复关闭。
+                    } else if self.browse_detail && self.author_detail_home.is_some() {
+                        // 作者作品/相关推荐/合集二级页：X 统一关闭二级页并平滑返回主推荐。
+                        self.begin_author_detail_return(AuthorDetailCloseTrigger::KeyX.via());
+                    } else {
+                        self.toggle_comments_action("key_x");    // X 评论
+                    }
+                }
                 0x43 => self.do_collect(),                      // C 收藏/取消收藏
                 0x56 => self.share_copy_token(),               // V 复制分享口令
                 0x47 => self.do_follow(),                       // G 关注/取消关注
@@ -28148,13 +29165,16 @@ unsafe fn submit_search(&mut self) {
                         // v1.0.87 U12：F 进入客户端内作者主页（右侧主页页签：作品 / 喜欢 / 合集 / 关注·粉丝），
                         // 不再跳系统浏览器。
                         self.log_ctl("\"ev\":\"hotkey\",\"key\":\"f\",\"action\":\"author_profile\"");
-                        self.open_author_profile();
+                        self.open_author_profile(AuthorDetailCloseTrigger::KeyF.via());
                     }
                 }
                 0x48 | render::VK_F11 => self.toggle_fullscreen_shell(),
                 render::VK_ESCAPE => {
                     if self.dismiss_top_overlay() {
                         // 已关掉栈顶轻量浮层
+                    } else if self.browse_detail && self.author_detail_home.is_some() {
+                        self.begin_author_detail_return(AuthorDetailCloseTrigger::Esc.via());
+                        self.log_ctl("\"ev\":\"browse_back\"");
                     } else if self.browse_page_visible() == ui::BROWSE_SEARCH && self.browse_detail {
                         self.browse_detail = false;
                         self.comments_open = false;
@@ -28695,15 +29715,19 @@ unsafe fn submit_search(&mut self) {
                         && !self.overlay_open(Overlay::Report)
                         && !self.overlay_open(Overlay::Share)
                         && self.context_menu.is_none()
-                        && !(self.browse_page_visible() == ui::BROWSE_NONE && !self.mine.open)
+                        && (self.browse_page_visible() != ui::BROWSE_NONE || self.mine.open || self.author_detail_home.is_some())
                     {
                         let (bx, by, bw, bh) = ui::browse_detail_back_rect(cw, ch);
                         let fx = x as f32;
                         let fy = y as f32;
                         if fx >= bx && fx <= bx + bw && fy >= by && fy <= by + bh {
-                            self.browse_detail = false;
-                            self.comments_open = false;
-                            self.suspend_for_browse();
+                            if self.author_detail_home.is_some() {
+                                self.begin_author_detail_return(AuthorDetailCloseTrigger::BackArrow.via());
+                            } else {
+                                self.browse_detail = false;
+                                self.comments_open = false;
+                                self.suspend_for_browse();
+                            }
                             self.log_ctl("\"ev\":\"browse_back\"");
                             continue;
                         }
@@ -28909,13 +29933,17 @@ unsafe fn submit_search(&mut self) {
                         }
                         match h {
                             ui::CommentHit::Close => {
-                                self.clear_comment_selection();
-                                self.close_comment_image_view();
-                                self.comments_open = false;
-                                self.close_overlay(Overlay::CommentEmoji);
-                                self.close_overlay(Overlay::CommentMention);
-                                self.blur(ui::InputFieldId::Comment);
-                                self.author_collection_open = false;
+                                if self.browse_detail && self.author_detail_home.is_some() {
+                                    self.begin_author_detail_return(AuthorDetailCloseTrigger::CloseButton.via());
+                                } else {
+                                    self.clear_comment_selection();
+                                    self.close_comment_image_view();
+                                    self.comments_open = false;
+                                    self.close_overlay(Overlay::CommentEmoji);
+                                    self.close_overlay(Overlay::CommentMention);
+                                    self.blur(ui::InputFieldId::Comment);
+                                    self.author_collection_open = false;
+                                }
                                 self.ui_dirty = true;
                                 self.log_ctl("\"ev\":\"comments\",\"open\":false");
                                 continue;
@@ -29507,8 +30535,12 @@ unsafe fn submit_search(&mut self) {
                             }
                         }
                         ui::UiHit::CommentClose => {
-                            self.clear_comment_selection();
-                            self.comments_open = false;
+                            if self.browse_detail && self.author_detail_home.is_some() {
+                                self.begin_author_detail_return(AuthorDetailCloseTrigger::CloseButton.via());
+                            } else {
+                                self.clear_comment_selection();
+                                self.comments_open = false;
+                            }
                             self.ui_dirty = true;
                             self.log_ctl("\"ev\":\"comments\",\"open\":false");
                         }
@@ -30032,11 +31064,15 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::SearchSwallow => {}
                         ui::UiHit::BackArrow => {
                             if self.browse_detail {
-                                self.browse_detail = false;
-                                self.comments_open = false;
-                                self.suspend_for_browse();
-                                if self.browse_page_kind() == ui::BROWSE_SEARCH {
-                                    self.pause_main_playback("search_detail_backarrow");
+                                if self.author_detail_home.is_some() {
+                                    self.begin_author_detail_return(AuthorDetailCloseTrigger::BackArrow.via());
+                                } else {
+                                    self.browse_detail = false;
+                                    self.comments_open = false;
+                                    self.suspend_for_browse();
+                                    if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                                        self.pause_main_playback("search_detail_backarrow");
+                                    }
                                 }
                             } else if self.browse_page_kind() == ui::BROWSE_SEARCH {
                                 if self.search_user_home.is_some() {
@@ -30086,11 +31122,15 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::BrowseBack => {
                             if self.browse_detail {
-                                self.browse_detail = false;
-                                self.comments_open = false;
-                                self.suspend_for_browse();
-                                if self.browse_page_kind() == ui::BROWSE_SEARCH {
-                                    self.pause_main_playback("search_detail_back");
+                                if self.author_detail_home.is_some() {
+                                    self.begin_author_detail_return(AuthorDetailCloseTrigger::BackArrow.via());
+                                } else {
+                                    self.browse_detail = false;
+                                    self.comments_open = false;
+                                    self.suspend_for_browse();
+                                    if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                                        self.pause_main_playback("search_detail_back");
+                                    }
                                 }
                                 self.log_ctl("\"ev\":\"browse_back\"");
                             } else if self.browse_page_kind() == ui::BROWSE_SEARCH {
@@ -30559,7 +31599,7 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::Like => self.do_like(),
                         ui::UiHit::Collect => self.do_collect(),
-                        ui::UiHit::AuthorHome => self.open_author_profile(),
+                        ui::UiHit::AuthorHome => self.open_author_profile(AuthorDetailCloseTrigger::Avatar.via()),
                         ui::UiHit::Follow => self.do_follow(),
                         ui::UiHit::Share => self.do_share(),
                         ui::UiHit::More => self.open_more_menu(),
@@ -31876,7 +32916,13 @@ unsafe fn submit_search(&mut self) {
             switch_loading = false;
             overlay = ui::Overlay::None;
         }
-        let has_video = (self.held.is_some() && !loading_active && browse_visible == ui::BROWSE_NONE) || self.image_view.is_some();
+        let has_video = draw_video_chrome_visible(
+            self.held.is_some(),
+            self.current.is_some(),
+            self.s.is_some(),
+            browse_visible != ui::BROWSE_NONE,
+            self.image_view.is_some(),
+        );
         let flash = self.flash.and_then(|(k, t)| {
             let age = t.elapsed().as_secs_f32();
             if age < 0.7 {
@@ -35574,6 +36620,7 @@ unsafe fn submit_search(&mut self) {
             }
             self.handle_resize();
             self.poll_open_responses();
+            self.tick_switch_coalesce();
             self.poll_refresh_stage();
             self.drain_feed_messages();
             self.drain_comments();
@@ -37183,6 +38230,7 @@ pub fn cmd_shell(
             browse_detail: false,
             author_works_entry: false,
             author_detail_home: None,
+            author_detail_return: None,
             browse_scroll: 0.0,
             browse_scroll_target: 0.0,
             browse_single: false,
@@ -37702,6 +38750,7 @@ pub fn cmd_shell(
             open_workers: Vec::new(),
             open_seq: 0,
             pending_switch: None,
+            coalesced_switch: None,
             pref_ready: Vec::new(),
             pref_inflight: [None, None],
             pref_started: [None, None],
