@@ -1504,6 +1504,14 @@ pub fn live_interp_bypass(is_live_item: bool, live_overlay_open: bool, live_sour
     is_live_item || live_overlay_open || live_source
 }
 
+/// 多屏直播间（测试版）页面独占主界面输入的判定（纯函数）。
+/// 多屏打开期间：滚轮只归多屏页面、不得落入推荐流滚轮切条；主流水线的切条/起播入口
+/// （`request_switch` / `begin_switch`）也必须全部拒绝，防止任何入口在多屏页面背后起播主流水视频
+/// （表现为空占位格/画面格透出正在播放的视频，且多屏画面冻结）。
+pub fn live_multi_owns_main_input(live_multi_open: bool) -> bool {
+    live_multi_open
+}
+
 /// 独立搜索请求 worker：只处理搜索分页拉取（及登录态同步），与 feed-worker 的推荐/精选拉流、
 /// 联想请求完全隔离，按下回车毫秒级直达抖音搜索接口，不排在任何慢请求后面。
 fn apply_search_worker_login(
@@ -11116,6 +11124,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if idx >= self.videos.len() {
             return;
         }
+        // 多屏页面独占播放期间，主流水线一律不得切条/起播（滚轮、feed 回包等任何入口都拦在这里）。
+        if live_multi_owns_main_input(self.live_multi.is_some()) {
+            crate::logln!("[live_multi] switch blocked idx={} reason={}", idx, reason);
+            return;
+        }
         // 用户切条/重试/连播等新动作打断停滞恢复状态机；stall_retry 自身的重连不重置。
         if reason != "stall_retry" {
             self.reset_stall_state("switch");
@@ -11147,6 +11160,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     }
 
     unsafe fn request_switch(&mut self, dir: i32, reason: &str) {
+        // 多屏页面独占播放期间，主流水线不响应切条请求（也不改 pending_advance / 触发拉流）。
+        if live_multi_owns_main_input(self.live_multi.is_some()) {
+            crate::logln!("[live_multi] switch request blocked dir={} reason={}", dir, reason);
+            return;
+        }
         let base = self
             .pending_switch
             .as_ref()
@@ -24076,6 +24094,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 lm.enqueue(i);
             }
         }
+        // 清空滚轮累计，避免进入多屏前的残留滚轮量在退出后误触发推荐流切条。
+        self.wheel_accum = 0;
+        self.last_wheel_ev = None;
         crate::logln!(
             "[live_multi] enter pane0={} pane1={}",
             room_id,
@@ -24118,6 +24139,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         // 多屏期间没有单屏会话：清掉可能残留的旧帧展示
         self.held = None;
+        // 多屏期间吞掉过滚轮：退出时清空累计量，避免回到单屏/推荐流后残留滚轮触发切条。
+        self.wheel_accum = 0;
+        self.last_wheel_ev = None;
         self.ui_dirty = true;
     }
 
@@ -28102,6 +28126,14 @@ unsafe fn submit_search(&mut self) {
                                 (self.settings_scroll_target.clamp(0.0, max_s) - (d as f32 / 120.0) * 56.0).clamp(0.0, max_s);
                         }
                         self.ui_dirty = true;
+                        continue;
+                    }
+                    // 测试版：多屏页面独占滚轮（选房面板/画面区都不滚动推荐流）。
+                    // 之前这里没有拦截：多屏选房列表上滚一下滚轮就落入下方推荐流滚轮切条 → 主流水线
+                    // 开始播放一条推荐视频，多屏页面却没退出（空占位格透出播放中的画面、多屏画面冻结）。
+                    if live_multi_owns_main_input(self.live_multi.is_some()) {
+                        self.wheel_accum = 0;
+                        self.last_wheel_ev = None;
                         continue;
                     }
                     // D19：直播间 / 关注页接管滚轮
@@ -38259,7 +38291,7 @@ mod download_pick_tests {
 
 #[cfg(test)]
 mod fix_regress_tests {
-    use super::{build_search_chips, live_interp_bypass};
+    use super::{build_search_chips, live_interp_bypass, live_multi_owns_main_input};
 
     #[test]
     fn search_chips_never_mix_stale_sugs_or_history() {
@@ -38293,6 +38325,15 @@ mod fix_regress_tests {
         assert!(live_interp_bypass(false, false, true));   // 直播频道源
         assert!(live_interp_bypass(true, true, true));
         assert!(!live_interp_bypass(false, false, false)); // 普通点播不受影响
+    }
+
+    #[test]
+    fn live_multi_page_owns_main_pipeline_wheel_and_switch() {
+        // 多屏页面打开：滚轮归多屏，推荐流滚轮切条与 begin_switch/request_switch 全部屏蔽，
+        // 避免多屏背后起播主流水视频（空占位格透出画面、多屏冻结）。
+        assert!(live_multi_owns_main_input(true));
+        // 非多屏页面：主流水线滚轮切条/切条起播保持原样。
+        assert!(!live_multi_owns_main_input(false));
     }
 }
 

@@ -4544,8 +4544,9 @@ fn speed_menu_active(current: &str, idx: usize) -> bool {
     let cur = current.strip_suffix('x').unwrap_or(current).parse::<f32>().ok();
     cur.map(|v| (v - SPEED_MENU_OPTIONS[idx]).abs() < 0.005).unwrap_or(false)
 }
-/// 紧凑尺寸：上拉菜单在控制条上方保持小巧，同时给文字留出舒适边距。
-pub const SPEED_MENU_W: f32 = 86.0;
+/// 紧凑尺寸：上拉菜单在控制条上方保持小巧；实际宽度由 `speed_menu_width()` 按当前字号与
+/// 最长档位文案自适应，本常量只作为默认档下的最小宽度。
+pub const SPEED_MENU_MIN_W: f32 = 86.0;
 /// 选项行左右各内缩 4px（hover 背景块与菜单边缘留 4px，不贴边）。
 pub const SPEED_MENU_PAD_X: f32 = 4.0;
 /// 菜单上下内边距。
@@ -4558,11 +4559,42 @@ pub const SPEED_MENU_RADIUS: f32 = 12.0;
 pub const SPEED_MENU_HOVER_RADIUS: f32 = 7.0;
 /// hover 背景块在行内上下各内缩 4px。
 const SPEED_MENU_HOVER_INSET_Y: f32 = 4.0;
-/// 文字距选项行左侧内边距（相对行矩形；菜单边到文字 = PAD_X + 该值 = 19px，比原先多 4px）。
+/// 文字距选项行左侧内边距（相对行矩形；菜单边到文字 = PAD_X + 该值，比原先多 4px）。
 const SPEED_MENU_TEXT_X: f32 = 15.0;
+/// 文字列与勾选列之间的最小间隙。
+const SPEED_MENU_LABEL_GAP: f32 = 4.0;
+/// 估算字宽相对 DWrite 实际字宽（含选中行 700 加粗）的安全余量，避免末尾 `x` 被裁剪。
+const SPEED_MENU_LABEL_SLACK: f32 = 6.0;
 /// 勾选标记尺寸与右侧内缩（独立一列、右对齐）。
 const SPEED_MENU_CHECK_SIZE: f32 = 11.0;
 const SPEED_MENU_CHECK_RIGHT: f32 = 10.0;
+
+fn speed_menu_scale() -> f32 {
+    font_scale().max(0.5)
+}
+
+/// 当前字号下倍速菜单最长文案的估算宽度（已乘字号缩放）。
+pub fn speed_menu_longest_label_w() -> f32 {
+    SPEED_MENU_LABELS
+        .iter()
+        .map(|s| est_text_w(s, 12.5))
+        .fold(0.0f32, f32::max)
+}
+
+/// 随界面字号自适应的倍速菜单宽度：内边距与勾选列沿用紧凑常量，仅按当前字号下
+/// 最长档位文案宽度增长（并留出加粗/估算误差余量），保证末尾 `x` 不被裁剪。
+pub fn speed_menu_width() -> f32 {
+    let sc = speed_menu_scale();
+    let slack = SPEED_MENU_LABEL_SLACK * sc;
+    let need = SPEED_MENU_PAD_X * 2.0
+        + SPEED_MENU_TEXT_X
+        + speed_menu_longest_label_w()
+        + SPEED_MENU_LABEL_GAP
+        + SPEED_MENU_CHECK_SIZE
+        + SPEED_MENU_CHECK_RIGHT
+        + slack;
+    need.max(SPEED_MENU_MIN_W).ceil()
+}
 
 /// 上拉菜单弹出动画参数：120ms 淡入 + 从下方 4px 上移 ease-out；关闭无动画直接消失。
 pub const MENU_OPEN_ANIM_SECS: f32 = 0.12;
@@ -4580,7 +4612,7 @@ pub fn menu_open_anim(t: Option<f32>) -> (f32, f32) {
 /// 倍速按钮正上方的上拉菜单矩形（水平居中对齐倍速按钮，底部与控制条留 6px 间隙）。
 pub fn speed_menu_geometry(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> (f32, f32, f32, f32) {
     let l = controls_layout(cw, ch, fullscreen, comments_open, quality, speed);
-    let mw = SPEED_MENU_W;
+    let mw = speed_menu_width();
     let mh = SPEED_MENU_PAD_Y * 2.0 + SPEED_MENU_LABELS.len() as f32 * SPEED_MENU_ROW_H;
     let cx = l.speed.0 + l.speed.2 * 0.5;
     let mx = (cx - mw * 0.5).clamp(8.0, (cw - mw - 8.0).max(8.0));
@@ -4601,7 +4633,7 @@ pub fn speed_option_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool
 /// 勾选标记的固定列 x（所有行同一列、右对齐；独立于文字宽度）。
 pub fn speed_menu_check_x(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> f32 {
     let (mx, _, mw, _) = speed_menu_geometry(cw, ch, fullscreen, comments_open, quality, speed);
-    mx + SPEED_MENU_PAD_X + (mw - SPEED_MENU_PAD_X * 2.0) - SPEED_MENU_CHECK_RIGHT - SPEED_MENU_CHECK_SIZE
+    mx + mw - SPEED_MENU_PAD_X - SPEED_MENU_CHECK_RIGHT - SPEED_MENU_CHECK_SIZE
 }
 
 /// v1.0.92：音量悬浮触发展开区 —— 只覆盖音量喇叭按钮本体（含 2px 余量），
@@ -11267,6 +11299,37 @@ pub struct Ui {
     nav_hover_anim: RefCell<NavHoverAnim>,
 }
 
+/// 悬停气泡字号与基础尺寸（实际绘制时整体乘以当前界面字号缩放）。
+pub const TOOLTIP_FONT_SIZE: f32 = 11.5;
+const TOOLTIP_PAD_X: f32 = 9.0;
+const TOOLTIP_HEIGHT: f32 = 24.0;
+const TOOLTIP_KEY_W: f32 = 18.0;
+const TOOLTIP_KEY_GAP: f32 = 8.0;
+const TOOLTIP_VERTICAL_GAP: f32 = 8.0;
+
+/// 悬停 Tooltip 的统一布局：
+/// - 水平方向以按钮悬停高亮盒中心为锚点居中，不再跟随鼠标位置偏移；靠近窗口左右边缘时夹在安全区内；
+/// - 下半屏/控制条按钮显示在按钮上方，上半屏/顶栏按钮显示在按钮下方；
+/// - 气泡宽高、左右内边距、快捷键角标随当前界面字号档位同步缩放。
+/// 返回 `(x, y, w, h)`。需在对应字体档位作用域内调用（`font_scope` / `with_font_scale`），与绘制共用同一缩放。
+pub fn hover_tooltip_rect(cw: f32, ch: f32, anchor: (f32, f32, f32, f32), label: &str, has_key_hint: bool) -> (f32, f32, f32, f32) {
+    let sc = font_scale().max(0.5);
+    let pad_x = TOOLTIP_PAD_X * sc;
+    let th = TOOLTIP_HEIGHT * sc;
+    let key_w = if has_key_hint { TOOLTIP_KEY_W * sc } else { 0.0 };
+    let key_gap = if has_key_hint { TOOLTIP_KEY_GAP * sc } else { 0.0 };
+    let tw = est_text_w(label, TOOLTIP_FONT_SIZE) + pad_x * 2.0 + key_w + key_gap;
+    let cx = anchor.0 + anchor.2 * 0.5;
+    let bx = (cx - tw * 0.5).clamp(4.0, (cw - tw - 4.0).max(4.0));
+    let gap_y = TOOLTIP_VERTICAL_GAP * sc;
+    let above_y = anchor.1 - th - gap_y;
+    let below_y = anchor.1 + anchor.3 + gap_y;
+    let prefer_above = anchor.1 + anchor.3 * 0.5 > ch * 0.5;
+    let use_above = if prefer_above { above_y >= 4.0 } else { below_y + th > ch - 4.0 && above_y >= 4.0 };
+    let by = if use_above { above_y } else { below_y }.clamp(4.0, (ch - th - 4.0).max(4.0));
+    (bx, by, tw, th)
+}
+
 impl Ui {
     pub unsafe fn new(device: &ID3D11Device, _swap: &IDXGISwapChain1) -> Result<Ui, String> {
         let dxgi_dev: IDXGIDevice = device.cast().map_err(|e| format!("cast IDXGIDevice: {}", e))?;
@@ -15721,6 +15784,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     /// Soft white hover wash (fades in/out via `AnimKey::Hover`) for clickable controls that previously had
     /// no hover feedback at all: control bar, right rail, top bar buttons, nav items, pick chips.
     unsafe fn draw_hover_overlay(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
+        // 悬停高亮盒与 Tooltip 都在动态层绘制，必须和静态控制条/命中路径使用同一 UI 字体档位缩放，
+        // 否则字号档位变化后动态层的按钮盒与气泡尺寸会停留在 1.0 倍基准。
+        let _fg_hover = font_scope(model.font_ui_level);
         if model.browse_page != 0 || model.browse_detail {
             return;
         }
@@ -15818,22 +15884,34 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 UiHit::WinClose => Some("关闭".to_string()),
                 _ => None,
             };
-            if let (Some(label), Some((mx, my))) = (label, model.mouse) {
+            if let (Some(label), Some(_)) = (label.as_ref(), model.mouse) {
                 let key_hint: Option<&str> = match self.hov_hit {
                     UiHit::AuthorHome => Some("F"),
                     _ => None,
                 };
-                let tw = est_text_w(&label, 11.5) + 18.0 + if key_hint.is_some() { 26.0 } else { 0.0 };
-                let th = 24.0f32;
-                let bx = (mx - tw * 0.5).clamp(4.0, (cw - tw - 4.0).max(4.0));
-                let by = if my > ch - 150.0 { (my - th - 16.0).max(4.0) } else { (my + 18.0).min(ch - th - 4.0) };
-                self.fill_rr(bx, by, tw, th, 6.0, &solid(&self.ctx, 0.10, 0.11, 0.14, 0.96));
-                self.text(&label, 11.5, 500, 0, 1, false, bx + 9.0, by, tw - 9.0 - if key_hint.is_some() { 30.0 } else { 9.0 }, th, &self.pal.text);
-                if key_hint.is_some() {
-                    let kx = bx + tw - 26.0;
-                    let ky = by + 4.0;
-                    self.fill_rr(kx, ky, 18.0, 16.0, 4.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.18));
-                    self.text("F", 10.0, 600, 1, 1, false, kx, ky, 18.0, 16.0, &self.pal.text);
+                // 图片上一张/下一张在命中表里只注册点击矩形（hover 盒为 None），几何单独从箭头区域取；
+                // 其余带 Tooltip 的元素都以各自悬停高亮盒中心作为气泡锚点。
+                let anchor = r.map(|(x, y, w, h, _)| (x, y, w, h)).or_else(|| match self.hov_hit {
+                    UiHit::ImgPrev => Some(image_arrows_rects(cw, ch, full, comments_open).0),
+                    UiHit::ImgNext => Some(image_arrows_rects(cw, ch, full, comments_open).1),
+                    _ => None,
+                }).or_else(|| model.mouse.map(|(mx, my)| (mx - 1.0, my - 1.0, 2.0, 2.0)));
+                if let Some(anchor) = anchor {
+                    let sc = font_scale().max(0.5);
+                    let (bx, by, tw, th) = hover_tooltip_rect(cw, ch, anchor, &label, key_hint.is_some());
+                    let pad_x = TOOLTIP_PAD_X * sc;
+                    let key_w = if key_hint.is_some() { TOOLTIP_KEY_W * sc } else { 0.0 };
+                    let key_gap = if key_hint.is_some() { TOOLTIP_KEY_GAP * sc } else { 0.0 };
+                    self.fill_rr(bx, by, tw, th, 6.0 * sc, &solid(&self.ctx, 0.10, 0.11, 0.14, 0.96));
+                    let label_w = (tw - pad_x * 2.0 - key_w - key_gap).max(1.0);
+                    self.text(&label, TOOLTIP_FONT_SIZE, 500, 0, 1, false, bx + pad_x, by, label_w, th, &self.pal.text);
+                    if let Some(key) = key_hint {
+                        let kx = bx + tw - pad_x - key_w;
+                        let kh = 16.0 * sc;
+                        let ky = by + (th - kh) * 0.5;
+                        self.fill_rr(kx, ky, key_w, kh, 4.0 * sc, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.18));
+                        self.text(key, 10.0, 600, 1, 1, false, kx, ky, key_w, kh, &self.pal.text);
+                    }
                 }
             }
         }
@@ -22501,7 +22579,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         false,
                         r.0 + SPEED_MENU_TEXT_X,
                         row_y,
-                        check_x - (r.0 + SPEED_MENU_TEXT_X) - 4.0,
+                        (check_x - (r.0 + SPEED_MENU_TEXT_X) - SPEED_MENU_LABEL_GAP).max(1.0),
                         SPEED_MENU_ROW_H,
                         col,
                     );
@@ -23742,6 +23820,18 @@ struct DetailSeg {
     term: Option<String>,
 }
 
+/// 黄色关键词与紧邻普通文字之间的呼吸间距（em，随简介字号缩放），避免「同字和 M」这类
+/// 中文/英文直接相接时两个 run 的包围盒贴在一起。
+const DETAIL_KEYWORD_GAP_EM: f32 = 0.20;
+
+fn detail_keyword_gap(size_px: f32) -> f32 {
+    size_px * DETAIL_KEYWORD_GAP_EM
+}
+
+fn detail_run_end_x(line: &DetailLine) -> f32 {
+    line.runs.iter().map(|r| r.x + r.w).fold(0.0f32, f32::max)
+}
+
 /// 把正文拆成普通片段与黄色关键词片段（#话题 / @提及，含全角形式）。
 fn detail_segments(s: &str) -> Vec<DetailSeg> {
     let chars: Vec<char> = s
@@ -23807,17 +23897,35 @@ fn layout_detail_lines(title: &str, max_w: f32, size_px: f32) -> Vec<DetailLine>
     let mut cur: Vec<DetailRun> = Vec::new();
     let mut x = 0.0f32;
     let max_w = max_w.max(20.0);
+    let kw_gap = detail_keyword_gap(size_px);
+    let mut prev_yellow: Option<bool> = None;
     for seg in segs {
         let seg_w = detail_text_w(&seg.text, size_px);
         if seg.yellow && seg_w <= max_w {
-            // 黄色关键词整词换行：当前行放不下时整体挪到下一行，不拆词、不截断。
-            if x > 0.0 && x + seg_w > max_w {
+            // 黄色关键词与前面的白色普通文字直接相接时补一段呼吸间距；若前文以空格结尾则空格已起分隔作用。
+            let prev_ends_space = cur
+                .last()
+                .and_then(|r| r.text.chars().last())
+                .map(|c| c.is_whitespace())
+                .unwrap_or(false);
+            let mut gap = if prev_yellow == Some(false) && x > 0.0 && !prev_ends_space { kw_gap } else { 0.0 };
+            // 黄色关键词整词换行：当前行放不下（含关键词前间距）时整体挪到下一行，不拆词、不截断。
+            if x > 0.0 && x + gap + seg_w > max_w {
                 lines.push(DetailLine { runs: std::mem::take(&mut cur) });
                 x = 0.0;
+                gap = 0.0;
             }
+            x += gap;
             cur.push(DetailRun { text: seg.text.clone(), x, w: seg_w, yellow: true, term: seg.term.clone() });
             x += seg_w;
+            prev_yellow = Some(true);
         } else {
+            // 黄色关键词后接普通文字：始终补一段呼吸间距（即便原文紧跟一个普通空格，
+            // 关键词与普通文字的视觉分隔也要明显区别于词内字距，避免「同」和「M」贴边）。
+            if prev_yellow == Some(true) && x > 0.0 {
+                x += kw_gap;
+            }
+            prev_yellow = Some(seg.yellow);
             for ch in seg.text.chars() {
                 let cw = detail_char_w(ch, size_px);
                 // 中文避头尾：句号/逗号/顿号/右括号等标点不另起一行，放不下时允许略微悬挂在本行末尾。
@@ -23857,27 +23965,27 @@ fn layout_detail_lines(title: &str, max_w: f32, size_px: f32) -> Vec<DetailLine>
 /// 若黄色关键词只露出一部分，被截断片段的 `term` 置为 None，避免半截关键词仍可点击跳搜索。
 fn truncate_detail_line(line: &DetailLine, max_w: f32, size_px: f32) -> DetailLine {
     let mut runs: Vec<DetailRun> = Vec::new();
-    let mut x = 0.0f32;
     for r in &line.runs {
-        if x >= max_w {
+        if r.x >= max_w {
             break;
         }
-        if x + r.w <= max_w + 0.01 {
-            x += r.w;
+        if r.x + r.w <= max_w + 0.01 {
             runs.push(r.clone());
         } else {
+            // 保留该 run 在行内的原始起点（其中可能包含关键词与普通文字之间的间距）。
+            let avail = (max_w - r.x).max(0.0);
             let mut text = String::new();
             let mut used = 0.0f32;
             for ch in r.text.chars() {
                 let cw = detail_char_w(ch, size_px);
-                if used + cw > max_w - x {
+                if used + cw > avail {
                     break;
                 }
                 text.push(ch);
                 used += cw;
             }
             if !text.is_empty() {
-                runs.push(DetailRun { text, x, w: used, yellow: r.yellow, term: None });
+                runs.push(DetailRun { text, x: r.x, w: used, yellow: r.yellow, term: None });
             }
             break;
         }
@@ -23940,7 +24048,7 @@ pub fn detail_caption_layout(
         let max_last_w = (cap_w - reserve).max(20.0 * sc);
         if let Some(last) = v.last_mut() {
             *last = truncate_detail_line(last, max_last_w, ts);
-            let last_w: f32 = last.runs.iter().map(|r| r.w).sum();
+            let last_w = detail_run_end_x(last);
             last.runs.push(DetailRun { text: "…".into(), x: last_w, w: ellipsis_w, yellow: false, term: None });
             let rel_x = last_w + ellipsis_w + gap_after;
             toggle_rel = Some((rel_x, (DETAIL_COLLAPSED_LINES - 1) as f32 * line_h, pill_w, line_h));
@@ -23952,7 +24060,7 @@ pub fn detail_caption_layout(
 
     if toggle_rel.is_none() && expanded && over_limit {
         if let Some(last) = lines.last() {
-            let last_w: f32 = last.runs.iter().map(|r| r.w).sum();
+            let last_w = detail_run_end_x(last);
             if last_w + gap_after + pill_w <= cap_w {
                 toggle_rel = Some((last_w + gap_after, (lines.len() - 1) as f32 * line_h, pill_w, line_h));
             } else {
@@ -24137,6 +24245,56 @@ mod detail_caption_tests {
             detail_keyword_at(1280.0, 720.0, false, false, false, title, "个人观点，仅供参考", "", false, true, l0.x + 3.0, l0.y + 5.0)
         });
         assert_eq!(hit.as_deref(), Some("三国志战略版"));
+    }
+
+    #[test]
+    fn keyword_and_adjacent_plain_text_keep_scaled_gap() {
+        // 截图场景：黄色 @方大同 紧贴白色 Merry，两个 run 包围盒没有间距导致「同」和「M」粘在一起。
+        let title = "@方大同 Merry Christmas #方大同#邓紫棋";
+        for level in 0..3u8 {
+            with_font_scale(level, || {
+                let lay = detail_caption_layout(1280.0, 720.0, false, false, false, title, "", "", false, true);
+                let runs: Vec<&DetailRun> = lay.lines.iter().flat_map(|ln| ln.runs.iter()).collect();
+                let idx = runs.iter().position(|r| r.yellow && r.text == "@方大同").expect("yellow mention run");
+                let y = runs[idx];
+                let n = runs[idx + 1];
+                assert!(!n.yellow && n.text.trim_start().starts_with("Merry"), "next run should be plain Merry, got {:?}", n.text);
+                let gap = n.x - (y.x + y.w);
+                let expected = DETAIL_DESC_SIZE * font_scale() * DETAIL_KEYWORD_GAP_EM;
+                assert!(gap > 2.0, "level {level} keyword gap too small: {gap}");
+                assert!((gap - expected).abs() < 0.05, "level {level} gap {gap} != expected {expected}");
+                // 关键词链接矩形仍只覆盖关键词本身，不把间距算进可点区域。
+                let link = lay.links.iter().find(|l| l.term == "方大同").expect("mention link");
+                assert!(link.x + link.w <= lay.x + n.x + 0.01, "link overlaps plain run");
+                // 行内所有 run 不重叠（含空格分隔、相邻黄色关键词边界）。
+                for ln in &lay.lines {
+                    for pair in ln.runs.windows(2) {
+                        assert!(pair[1].x >= pair[0].x + pair[0].w - 0.01, "runs overlap: {:?} / {:?}", pair[0].text, pair[1].text);
+                    }
+                    assert!(detail_run_end_x(ln) <= 1280.0 + 1.0);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn collapsed_caption_keeps_run_positions_and_no_overlap() {
+        // 收起态截断时保留 run.x 中的关键词间距，末行省略号与展开按钮不压到正文。
+        let title = format!("@方大同 Merry Christmas {} #话题结尾", "普通文字继续".repeat(30));
+        for level in 0..3u8 {
+            with_font_scale(level, || {
+                let c = detail_caption_layout(1280.0, 720.0, false, false, false, &title, "", "", false, false);
+                assert_eq!(c.lines.len(), DETAIL_COLLAPSED_LINES);
+                let last = c.lines.last().unwrap();
+                for pair in last.runs.windows(2) {
+                    assert!(pair[1].x >= pair[0].x + pair[0].w - 0.01, "level {level} collapsed runs overlap");
+                }
+                let tr = c.toggle.expect("long caption should show expand toggle");
+                let last_end = detail_run_end_x(last);
+                assert!(last_end + 4.0 <= tr.0, "level {level} ellipsis/button overlaps text: end={last_end} toggle_x={}", tr.0);
+                assert_eq!(last.runs.last().unwrap().text, "…");
+            });
+        }
     }
 
     #[test]
@@ -27168,8 +27326,10 @@ mod speed_menu_tests {
     fn speed_menu_aesthetic_metrics() {
         let (cw, ch) = (1280.0, 720.0);
         let (mx, my, mw, mh) = speed_menu_geometry(cw, ch, false, false, "智能", "1.0x");
-        // 1. 左右内边距各 +4px（相对上一版 78 宽增加 8px）；2. 行高 30（26 + 4）。
-        assert_eq!(mw, 86.0);
+        // 1. 最小宽度 86px（默认档下按最长文案 + 内边距 + 勾选列算出 89px）；2. 行高 30（26 + 4）。
+        assert_eq!(mw, speed_menu_width());
+        assert!(mw >= SPEED_MENU_MIN_W && mw <= 96.0, "mw={mw}");
+        assert_eq!(mw, 89.0);
         assert_eq!(mh, SPEED_MENU_PAD_Y * 2.0 + SPEED_MENU_ROW_H * SPEED_MENU_LABELS.len() as f32);
         assert_eq!(SPEED_MENU_ROW_H, 30.0);
         // 3. hover 块四边内缩：行矩形左右各距菜单边 4px，上下各内缩 4px 后高度仍足够容纳文字。
@@ -27187,6 +27347,35 @@ mod speed_menu_tests {
         let label_end = r0.0 + SPEED_MENU_TEXT_X + base_label_w();
         assert!(check_x > label_end + 4.0, "check_x {check_x} should leave gap after label end {label_end}");
         assert!(check_x + SPEED_MENU_CHECK_SIZE <= mx + mw - 10.0);
+        // 文字可用区至少覆盖最长文案估算宽度 + 安全余量，保证 12.5px 五字符（含选中行加粗）不被裁剪。
+        let text_avail = check_x - (r0.0 + SPEED_MENU_TEXT_X) - SPEED_MENU_LABEL_GAP;
+        assert!(text_avail >= base_label_w() + SPEED_MENU_LABEL_SLACK - 0.01, "avail {text_avail} label {}", base_label_w());
+    }
+
+    #[test]
+    fn speed_menu_width_adapts_to_font_level_without_clipping() {
+        let (cw, ch) = (1280.0, 720.0);
+        let mut widths = Vec::new();
+        for level in 0..3u8 {
+            with_font_scale(level, || {
+                let sc = speed_menu_scale();
+                let (mx, my, mw, mh) = speed_menu_geometry(cw, ch, false, false, "智能", "1.0x");
+                let r0 = speed_option_rect(cw, ch, false, false, "智能", "1.0x", 0);
+                let check_x = speed_menu_check_x(cw, ch, false, false, "智能", "1.0x");
+                let text_x = r0.0 + SPEED_MENU_TEXT_X;
+                let avail = check_x - text_x - SPEED_MENU_LABEL_GAP;
+                let longest = speed_menu_longest_label_w();
+                assert!(mw >= SPEED_MENU_MIN_W, "level {level} mw={mw}");
+                assert!(avail >= longest + (SPEED_MENU_LABEL_SLACK - 0.02) * sc, "level {level} avail={avail} longest={longest} sc={sc}");
+                assert!(check_x + SPEED_MENU_CHECK_SIZE <= mx + mw - SPEED_MENU_CHECK_RIGHT + 0.01, "level {level} check overflows");
+                assert!(mx >= 8.0 && mx + mw <= cw - 8.0 + 0.01);
+                assert!((mx + mw * 0.5 - (controls_layout(cw, ch, false, false, "智能", "1.0x").speed.0 + controls_layout(cw, ch, false, false, "智能", "1.0x").speed.2 * 0.5)).abs() < 0.01);
+                assert!(my >= 8.0 && my + mh <= ch);
+                widths.push(mw);
+            });
+        }
+        assert!(widths[0] < widths[1] && widths[1] < widths[2], "widths should grow with font level: {widths:?}");
+        assert!(widths[1] > 100.0, "default level width {widths:?} must exceed old fixed 86 to fit 16.5px labels");
     }
 
     fn base_label_w() -> f32 {
@@ -27314,6 +27503,121 @@ mod speed_menu_tests {
             }
             // 最后一行底部与菜单底部仅剩内边距。
             assert!((my + mh - prev_bottom - SPEED_MENU_PAD_Y).abs() < 0.02);
+        }
+    }
+}
+
+#[cfg(test)]
+mod hover_tooltip_tests {
+    use super::*;
+
+    fn chrome_hits(cw: f32, ch: f32, mouse: Option<(f32, f32)>) -> HitTable {
+        player_chrome_hits(&ChromeHits {
+            cw,
+            ch,
+            fullscreen: false,
+            comments_open: false,
+            immersive: false,
+            show_controls: true,
+            quality: "1080P",
+            speed: "1.0x",
+            volume_open: false,
+            has_video: true,
+            image_post: false,
+            image_count: 0,
+            clear_screen: false,
+            mini: false,
+            rail_item_level: 1,
+            mine_open: false,
+            collection: "",
+            overlay_none: true,
+            logged_in: true,
+            mouse,
+        })
+    }
+
+    #[test]
+    fn tooltip_centers_on_button_hover_box_with_font_scale() {
+        let (cw, ch) = (1280.0, 720.0);
+        let cases: &[(UiHit, &str)] = &[
+            (UiHit::PlayPause, "播放"),
+            (UiHit::AutoNext, "自动连播"),
+            (UiHit::ClearScreen, "清屏"),
+            (UiHit::Smart, "画质"),
+            (UiHit::Speed, "倍速"),
+            (UiHit::Quality, "清晰度"),
+            (UiHit::Pip, "小窗播放"),
+            (UiHit::VolumeIcon, "静音"),
+            (UiHit::Fullscreen, "全屏"),
+        ];
+        let mut widths = Vec::new();
+        for level in 0..3u8 {
+            with_font_scale(level, || {
+                let table = chrome_hits(cw, ch, Some((640.0, 360.0)));
+                let sc = font_scale();
+                for &(hit, label) in cases {
+                    let anchor = table
+                        .hover_of(hit)
+                        .map(|(x, y, w, h, _)| (x, y, w, h))
+                        .unwrap_or_else(|| panic!("missing hover box for {hit:?}"));
+                    let (bx, by, tw, th) = hover_tooltip_rect(cw, ch, anchor, label, false);
+                    let anchor_cx = anchor.0 + anchor.2 * 0.5;
+                    let expect_cx = anchor_cx.clamp(4.0 + tw * 0.5, cw - 4.0 - tw * 0.5);
+                    let tip_cx = bx + tw * 0.5;
+                    assert!((tip_cx - expect_cx).abs() < 0.01, "level {level} {hit:?}: tooltip cx {tip_cx} != button cx {expect_cx}");
+                    // 控制条在屏幕下方 → 气泡在按钮上方，且不压住按钮。
+                    assert!(by + th <= anchor.1 - 4.0 + 0.01, "level {level} {hit:?}: tooltip bottom {} should be above button top {}", by + th, anchor.1);
+                    assert!(bx >= 4.0 - 0.01 && bx + tw <= cw - 4.0 + 0.01, "level {level} {hit:?}: tooltip out of window");
+                    assert!(by >= 4.0 - 0.01 && by + th <= ch - 4.0 + 0.01);
+                    // 气泡内文字区足够容纳当前字号下的完整文案。
+                    let text_w = est_text_w(label, TOOLTIP_FONT_SIZE);
+                    assert!(tw - 2.0 * TOOLTIP_PAD_X * sc >= text_w - 0.01, "level {level} {hit:?}: tooltip too narrow");
+                    assert!((th - TOOLTIP_HEIGHT * sc).abs() < 0.01);
+                }
+                widths.push(hover_tooltip_rect(cw, ch, (640.0, 640.0, 100.0, 30.0), "自动连播", false));
+            });
+        }
+        assert!(widths[0].2 < widths[1].2 && widths[1].2 < widths[2].2, "tooltip width should scale with font level: {:?}", widths);
+        assert!(widths[0].3 < widths[1].3 && widths[1].3 < widths[2].3, "tooltip height should scale with font level");
+    }
+
+    #[test]
+    fn tooltip_top_controls_sit_below_and_edge_anchors_clamp() {
+        let (cw, ch) = (1280.0, 720.0);
+        with_font_scale(1, || {
+            let top = (cw - 120.0, 8.0, 32.0, 32.0);
+            let (bx, by, tw, th) = hover_tooltip_rect(cw, ch, top, "键盘快捷键", false);
+            assert!((bx + tw * 0.5 - (top.0 + top.2 * 0.5)).abs() < 0.01);
+            assert!(by >= top.1 + top.3 + 4.0, "top bar tooltip should be below the button");
+            assert!(by + th <= ch - 4.0);
+
+            let left = (0.0, 8.0, 32.0, 32.0);
+            let (lbx, _, ltw, _) = hover_tooltip_rect(cw, ch, left, "键盘快捷键", false);
+            assert!((lbx - 4.0).abs() < 0.01, "left-edge bubble clamps to 4px padding");
+            assert!(lbx + ltw <= cw - 4.0 + 0.01);
+
+            let right = (cw - 32.0, 8.0, 32.0, 32.0);
+            let (rbx, _, rtw, _) = hover_tooltip_rect(cw, ch, right, "键盘快捷键", false);
+            assert!((rbx + rtw - (cw - 4.0)).abs() < 0.01, "right-edge bubble clamps to 4px padding");
+            assert!(rbx >= 4.0);
+        });
+    }
+
+    #[test]
+    fn tooltip_reserves_key_hint_space_and_scales_with_font() {
+        let (cw, ch) = (1280.0, 720.0);
+        let anchor = (cw - 300.0, ch - 60.0, 48.0, 48.0);
+        for level in 0..3u8 {
+            with_font_scale(level, || {
+                let sc = font_scale();
+                let plain = hover_tooltip_rect(cw, ch, anchor, "进入作者主页", false);
+                let keyed = hover_tooltip_rect(cw, ch, anchor, "进入作者主页", true);
+                let extra = (TOOLTIP_KEY_W + TOOLTIP_KEY_GAP) * sc;
+                assert!((keyed.2 - plain.2 - extra).abs() < 0.01);
+                let label_w = keyed.2 - (TOOLTIP_PAD_X * sc) * 2.0 - extra;
+                assert!(label_w >= est_text_w("进入作者主页", TOOLTIP_FONT_SIZE) - 0.01);
+                assert!((keyed.0 + keyed.2 * 0.5 - (anchor.0 + anchor.2 * 0.5)).abs() < 0.01);
+            });
         }
     }
 }
