@@ -6060,6 +6060,10 @@ struct LiveMultiPane {
     /// 正在等待 FetchLiveRoom 回包
     resolving: bool,
     resolve_rx: Option<Receiver<Result<Value, String>>>,
+    /// 当前 item 是否已经过 FetchLiveRoom 房间详情（reflow）解析/确认：
+    /// 直播广场/推荐候选条目只带「流畅 240P/360P」预览单档流，需补拉一次完整分档；
+    /// 补拉过（含详情失败回退预览 / 房间本身只有单档 H.264）后不再重复请求，避免死循环。
+    detail_fetched: bool,
     /// 轻量解码 worker 句柄
     pane: Option<crate::live_pane::LivePane>,
     started: Option<Instant>,
@@ -6088,6 +6092,7 @@ impl LiveMultiPane {
             online: 0,
             resolving: false,
             resolve_rx: None,
+            detail_fetched: false,
             pane: None,
             started: None,
             cur_frame: None,
@@ -6192,6 +6197,8 @@ struct LiveMulti {
     quality_menu: Option<usize>,
     /// 正在展开音量滑条弹层的格
     volume_menu: Option<usize>,
+    /// 音量弹层是否由点击固定展开（false = 鼠标悬停临时展开，移出胶囊/弹层/连接带后自动收起）
+    volume_menu_pinned: bool,
     /// 正在拖动音量滑条的格
     vol_drag: Option<usize>,
     /// 最大化单格：Some(i) 时只播放/显示第 i 格，其余格释放解码暂停
@@ -6225,6 +6232,7 @@ impl LiveMulti {
             halted: None,
             quality_menu: None,
             volume_menu: None,
+            volume_menu_pinned: false,
             vol_drag: None,
             maximized: None,
             pre_max_mute: [true; 4],
@@ -6372,6 +6380,7 @@ impl LiveMulti {
         self.focus = i;
         self.quality_menu = None;
         self.volume_menu = None;
+        self.volume_menu_pinned = false;
         self.vol_drag = None;
         for k in 0..4 {
             self.panes[k].muted = k != i;
@@ -6393,6 +6402,7 @@ impl LiveMulti {
         self.halted = None;
         self.quality_menu = None;
         self.volume_menu = None;
+        self.volume_menu_pinned = false;
         self.vol_drag = None;
         for k in 0..layout {
             if k == mi {
@@ -6465,6 +6475,15 @@ fn live_multi_urls_from(tiers: &[LiveTier], start_idx: usize) -> Vec<String> {
 fn live_multi_is_risk_err(e: &str) -> bool {
     let low = e.to_ascii_lowercase();
     e.contains("风控") || e.contains("签名被拒") || e.contains("empty 200") || e.contains("x-vc-bdturing") || low.contains("captcha") || low.contains("verify")
+}
+
+/// 多屏某格是否需要先补拉 FetchLiveRoom 房间详情（reflow）：
+/// - 尚无 item：需要；
+/// - 有 item 但只解析出 <2 个清晰度档位、且还没补拉过详情：需要。直播广场 / 推荐候选条目里的房间流
+///   只有「流畅 240P/360P」预览单档，直接起播会一直停在预览画质且没有画质按钮（单屏直播间同样会补拉详情）；
+/// - 已补拉过详情（详情回包确认只有单档，或详情失败回退预览流）或已有 ≥2 档：不再重复请求，避免死循环。
+fn live_multi_need_resolve(has_item: bool, tier_count: usize, detail_fetched: bool) -> bool {
+    !has_item || (tier_count < 2 && !detail_fetched)
 }
 
 /// 多屏页面 UI 视图快照（只借用 live_multi 内字段，便于与 self.ui 的可变借用并存）。
@@ -24165,6 +24184,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         lm.layout = n;
         lm.quality_menu = None;
         lm.volume_menu = None;
+        lm.volume_menu_pinned = false;
         lm.vol_drag = None;
         if lm.focus >= n as usize {
             lm.focus = 0;
@@ -24296,25 +24316,96 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         lm.quality_menu = if open { Some(i) } else { None };
         if open {
             lm.volume_menu = None;
+            lm.volume_menu_pinned = false;
             lm.vol_drag = None;
         }
         crate::logln!("[live_multi] quality menu pane={} open={}", i, lm.quality_menu.is_some());
         self.ui_dirty = true;
     }
 
-    /// 点击某格左上角音量胶囊：展开/收起该格的音量滑条弹层。
+    /// 音量胶囊悬停触发/保持：鼠标移到某格右下角音量胶囊上自动展开该格的音量上拉弹层；
+    /// 悬停展开（非点击固定）的弹层在鼠标离开「胶囊 + 弹层 + 连接带」后自动收起；
+    /// 点击展开的弹层仍保持原有「点外部 / Esc / 点按钮收起」语义。
+    fn live_multi_sync_volume_hover(&mut self, cw: f32, ch: f32) {
+        let Some((mx, my)) = self.mouse else { return };
+        let mut log_chg: Option<(usize, bool)> = None;
+        if let Some(lm) = self.live_multi.as_mut() {
+            if lm.picker_open || lm.vol_drag.is_some() {
+                return;
+            }
+            let layout = lm.layout.clamp(2, 4) as usize;
+            let maxi = lm.maximized.filter(|&m| m < layout);
+            let pane_rect = |i: usize| -> (f32, f32, f32, f32) {
+                if maxi.is_some() {
+                    ui::live_multi_pane_maximized_rect(cw, ch)
+                } else {
+                    ui::live_multi_pane_rect(cw, ch, layout, i)
+                }
+            };
+            // 鼠标当前悬停在哪一格音量胶囊上（仅激活且可交互的格）
+            let mut hover_btn: Option<usize> = None;
+            for i in 0..layout {
+                if maxi.map(|m| m != i).unwrap_or(false) {
+                    continue;
+                }
+                if !lm.panes[i].has_room() || lm.pane_phase(i) == 3 {
+                    continue;
+                }
+                if ui::live_multi_volume_btn_hovered(pane_rect(i), mx, my) {
+                    hover_btn = Some(i);
+                    break;
+                }
+            }
+            if let Some(i) = hover_btn {
+                if lm.volume_menu != Some(i) {
+                    // 悬停到某格（原来未展开或展开的是别的格）：切到该格并按悬停临时展开，同时收起画质菜单
+                    lm.volume_menu = Some(i);
+                    lm.volume_menu_pinned = false;
+                    lm.vol_drag = None;
+                    lm.quality_menu = None;
+                    log_chg = Some((i, true));
+                }
+            } else if let Some(vi) = lm.volume_menu {
+                // 仅悬停临时展开的弹层会在移出保持区后自动收起；点击固定展开的保持原语义
+                if !lm.volume_menu_pinned {
+                    let vi_ok = vi < layout && maxi.map(|m| m == vi).unwrap_or(true) && lm.panes.get(vi).map(|p| p.has_room()).unwrap_or(false) && lm.pane_phase(vi) != 3;
+                    let keep = vi_ok && ui::live_multi_volume_hover_zone(pane_rect(vi), mx, my);
+                    if !keep {
+                        lm.volume_menu = None;
+                        lm.vol_drag = None;
+                        log_chg = Some((vi, false));
+                    }
+                }
+            }
+        }
+        if let Some((pane, open)) = log_chg {
+            crate::logln!("[live_multi] volume menu pane={} open={}", pane, open);
+            self.ui_dirty = true;
+        }
+    }
+
+    /// 点击某格右下角音量胶囊：展开/收起该格的音量滑条弹层。
+    /// 悬停临时展开时点击 = 固定展开（避免点击瞬间收起又被悬停重新弹出）；
+    /// 点击固定的弹层再次点击 = 收起（点外部 / Esc 同样收起并解除固定）。
     unsafe fn live_multi_toggle_volume_menu(&mut self, i: usize) {
         let Some(lm) = self.live_multi.as_mut() else { return };
         if !lm.pane_active(i) || !lm.panes[i].has_room() || lm.pane_phase(i) == 3 {
             return;
         }
         let open = lm.volume_menu != Some(i);
-        lm.volume_menu = if open { Some(i) } else { None };
-        lm.vol_drag = None;
         if open {
+            lm.volume_menu = Some(i);
+            lm.volume_menu_pinned = true;
+            lm.vol_drag = None;
             lm.quality_menu = None;
+        } else if !lm.volume_menu_pinned {
+            lm.volume_menu_pinned = true;
+        } else {
+            lm.volume_menu = None;
+            lm.volume_menu_pinned = false;
+            lm.vol_drag = None;
         }
-        crate::logln!("[live_multi] volume menu pane={} open={}", i, open);
+        crate::logln!("[live_multi] volume menu pane={} open={}", i, lm.volume_menu.is_some());
         self.ui_dirty = true;
     }
 
@@ -24371,6 +24462,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let Some(lm) = self.live_multi.as_mut() else { return };
         lm.quality_menu = None;
         lm.volume_menu = None;
+        lm.volume_menu_pinned = false;
         lm.vol_drag = None;
         if !lm.pane_active(pi) || !lm.panes[pi].has_room() {
             self.ui_dirty = true;
@@ -24410,6 +24502,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let was_max = lm.maximized == Some(i);
         lm.quality_menu = None;
         lm.volume_menu = None;
+        lm.volume_menu_pinned = false;
         if lm.vol_drag == Some(i) {
             lm.vol_drag = None;
             let _ = ReleaseCapture();
@@ -24462,6 +24555,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         lm.halted = None;
         lm.quality_menu = None;
         lm.volume_menu = None;
+        lm.volume_menu_pinned = false;
         lm.vol_drag = None;
         lm.release_pane(i, false);
         {
@@ -24915,6 +25009,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             match res {
                 Ok(item) => {
                     let ok = !item.live_tiers.is_empty() || !item.default_play_url.is_empty();
+                    let n_tiers = item.live_tiers.len();
                     {
                         let p = &mut lm.panes[pi];
                         if p.nickname.is_empty() {
@@ -24930,7 +25025,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             p.online = item.live_online;
                         }
                         p.item = Some(item);
+                        // 已拿到房间详情回包：单档房间也不再反复补拉（避免 tiers<2 时死循环）
+                        p.detail_fetched = true;
                     }
+                    crate::logln!("[live_multi] detail pane={} tiers={} ok={}", pi, n_tiers, ok);
                     if ok {
                         lm.panes[pi].err.clear();
                         if lm.pane_active(pi) {
@@ -24942,7 +25040,27 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     }
                 }
                 Err(e) => {
-                    Self::live_multi_pane_fail(lm, pi, e, layout);
+                    // 候选条目自带预览流（直播广场/推荐卡片单档流）：详情补拉失败不阻断播放，
+                    // 回退用现有预览流起播（无画质按钮），并标记已尝试详情，避免反复请求。
+                    let has_preview = lm
+                        .panes
+                        .get(pi)
+                        .and_then(|p| p.item.as_ref())
+                        .map(|v| !v.default_play_url.is_empty() || !v.live_tiers.is_empty())
+                        .unwrap_or(false);
+                    if has_preview {
+                        if let Some(p) = lm.panes.get_mut(pi) {
+                            p.detail_fetched = true;
+                            p.resolving = false;
+                            p.err.clear();
+                        }
+                        crate::logln!("[live_multi] detail pane={} err fallback preview err={}", pi, e.chars().take(80).collect::<String>());
+                        if lm.pane_active(pi) {
+                            lm.enqueue(pi);
+                        }
+                    } else {
+                        Self::live_multi_pane_fail(lm, pi, e, layout);
+                    }
                 }
             }
         }
@@ -24991,11 +25109,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 let pi = lm.queue.remove(0);
                 let can = pi < 4 && lm.pane_active(pi) && lm.panes[pi].has_room() && !lm.panes[pi].given_up && lm.panes[pi].pane.is_none() && !lm.panes[pi].resolving;
                 if can {
-                    let need_resolve = lm.panes[pi]
-                        .item
-                        .as_ref()
-                        .map(|v| v.live_tiers.len() < 2 && v.default_play_url.is_empty())
-                        .unwrap_or(true);
+                    let need_resolve = {
+                        let p = &lm.panes[pi];
+                        let tiers = p.item.as_ref().map(|v| v.live_tiers.len()).unwrap_or(0);
+                        live_multi_need_resolve(p.item.is_some(), tiers, p.detail_fetched)
+                    };
                     if need_resolve {
                         let room_id = lm.panes[pi].room_id.clone();
                         let (tx, rx) = mpsc::channel();
@@ -25009,10 +25127,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         }
                     } else {
                         let tiers = lm.panes[pi].item.as_ref().map(|v| v.live_tiers.clone()).unwrap_or_default();
-                        let urls = match lm.pane_tier_index(pi) {
+                        let mut urls = match lm.pane_tier_index(pi) {
                             Some(k) => live_multi_urls_from(&tiers, k),
                             None => Vec::new(),
                         };
+                        if urls.is_empty() {
+                            // 仅带 play_url 无分档的条目：直接用默认流地址兜底起播
+                            if let Some(u) = lm.panes[pi].item.as_ref().map(|v| v.default_play_url.clone()).filter(|u| !u.is_empty()) {
+                                urls.push(u);
+                            }
+                        }
                         if urls.is_empty() {
                             lm.last_start = Some(now);
                             lm.panes[pi].item = None;
@@ -25151,6 +25275,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 lm.minimized = false;
                 lm.quality_menu = None;
                 lm.volume_menu = None;
+                lm.volume_menu_pinned = false;
                 lm.vol_drag = None;
                 let layout = lm.layout.clamp(2, 4) as usize;
                 for i in 0..layout {
@@ -27732,6 +27857,7 @@ unsafe fn submit_search(&mut self) {
                                     let _ = ReleaseCapture();
                                 }
                                 lm.volume_menu = None;
+                                lm.volume_menu_pinned = false;
                             }
                             self.ui_dirty = true;
                         } else if qmenu {
@@ -29622,6 +29748,7 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::LiveMultiVolumeDismiss => {
                             if let Some(lm) = self.live_multi.as_mut() {
                                 lm.volume_menu = None;
+                                lm.volume_menu_pinned = false;
                                 lm.vol_drag = None;
                             }
                             self.ui_dirty = true;
@@ -30523,6 +30650,10 @@ unsafe fn submit_search(&mut self) {
                     let now = Instant::now();
                     self.mouse = Some((x as f32, y as f32));
                     self.last_activity = now;
+                    // 多屏音量胶囊悬停触发/保持：鼠标移动即同步悬停展开状态（拖动音量条时 sync 内部跳过）
+                    if self.live_multi.is_some() {
+                        self.live_multi_sync_volume_hover(cw, ch);
+                    }
                     // 多屏音量竖条拖动：实时按鼠标 y 换算该格音量（仅影响该格，不重启解码）
                     if let Some(pi) = self.live_multi.as_ref().and_then(|l| l.vol_drag) {
                         if let Some(pr) = self.live_multi_pane_rect_at(cw, ch, pi) {
@@ -35519,6 +35650,8 @@ unsafe fn submit_search(&mut self) {
             self.tick_anims();
             self.tick_plaza_preview();
             if self.live_multi.is_some() {
+                let (cw, ch) = self.logical_size();
+                self.live_multi_sync_volume_hover(cw, ch);
                 self.poll_live_multi();
             }
             self.update_hud(iter_now);
@@ -38291,7 +38424,7 @@ mod download_pick_tests {
 
 #[cfg(test)]
 mod fix_regress_tests {
-    use super::{build_search_chips, live_interp_bypass, live_multi_owns_main_input};
+    use super::{build_search_chips, live_interp_bypass, live_multi_need_resolve, live_multi_owns_main_input};
 
     #[test]
     fn search_chips_never_mix_stale_sugs_or_history() {
@@ -38334,6 +38467,24 @@ mod fix_regress_tests {
         assert!(live_multi_owns_main_input(true));
         // 非多屏页面：主流水线滚轮切条/切条起播保持原样。
         assert!(!live_multi_owns_main_input(false));
+    }
+
+    #[test]
+    fn live_multi_preview_single_tier_resolves_room_detail_once() {
+        // 第三格无画质按钮根因：直播广场/推荐候选条目只带「流畅 240P」预览单档流且带 play_url，
+        // 旧判据 tiers<2 && default_play_url.is_empty() 跳过 FetchLiveRoom 详情补拉 → 永远只有 1 档。
+        // 修复后：只要有 item 但档位 <2 且未补拉过详情，就补拉一次完整房间详情拿到全部清晰度档位。
+        assert!(live_multi_need_resolve(true, 1, false), "预览单档条目（带 play_url）也必须补拉详情");
+        assert!(live_multi_need_resolve(true, 0, false), "无档位条目需要拉详情");
+        assert!(live_multi_need_resolve(false, 0, false), "无 item 需要拉详情");
+        // 已补拉过详情（单档房间 / 详情失败回退预览）不再重复请求，避免死循环。
+        assert!(!live_multi_need_resolve(true, 1, true));
+        assert!(!live_multi_need_resolve(true, 0, true));
+        // 候选条目自带 ≥2 档：直接起播，不额外请求。
+        assert!(!live_multi_need_resolve(true, 4, false));
+        assert!(!live_multi_need_resolve(true, 2, false));
+        // item 被清空（失败重试/切换布局恢复）后重新拉详情。
+        assert!(live_multi_need_resolve(false, 4, true));
     }
 }
 

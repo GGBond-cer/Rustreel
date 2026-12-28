@@ -7255,6 +7255,21 @@ pub fn live_multi_pane_volume_rect(p: (f32, f32, f32, f32)) -> (f32, f32, f32, f
     let q = live_multi_pane_quality_rect(p);
     (q.0 - 6.0 - 66.0, q.1, 66.0, 26.0)
 }
+/// 多屏单格音量胶囊悬停触发区：按钮本体四周各扩 2px（鼠标移到胶囊上即展开音量上拉弹层）。
+pub fn live_multi_volume_btn_hovered(p: (f32, f32, f32, f32), mx: f32, my: f32) -> bool {
+    let vb = live_multi_pane_volume_rect(p);
+    mx >= vb.0 - 2.0 && mx <= vb.0 + vb.2 + 2.0 && my >= vb.1 - 2.0 && my <= vb.1 + vb.3 + 2.0
+}
+/// 多屏单格音量弹层「悬停保持区」：音量胶囊（±2px）+ 弹层（±4px）+ 连接两者的竖向连接带。
+/// 鼠标从胶囊向上移入弹层要经过 6px 间隙，连接带保证途中不断档、弹层不闪关。
+pub fn live_multi_volume_hover_zone(p: (f32, f32, f32, f32), mx: f32, my: f32) -> bool {
+    let vb = live_multi_pane_volume_rect(p);
+    let pop = live_multi_volume_popup_rect(p);
+    let in_btn = mx >= vb.0 - 2.0 && mx <= vb.0 + vb.2 + 2.0 && my >= vb.1 - 2.0 && my <= vb.1 + vb.3 + 2.0;
+    let in_pop = mx >= pop.0 - 4.0 && mx <= pop.0 + pop.2 + 4.0 && my >= pop.1 - 4.0 && my <= pop.1 + pop.3 + 4.0;
+    let in_stem = mx >= vb.0 - 2.0 && mx <= vb.0 + vb.2 + 2.0 && my >= pop.1 + pop.3 * 0.5 && my <= vb.1 + vb.3 + 2.0;
+    in_btn || in_pop || in_stem
+}
 /// 音量竖条弹层（drop-up）：锚定在音量按钮正上方展开，竖向滑条，宽度适中。
 pub fn live_multi_volume_popup_rect(p: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let vb = live_multi_pane_volume_rect(p);
@@ -26880,6 +26895,46 @@ mod reply_vol_unit_tests {
             let pcx = row.pip.0 + row.pip.2 * 0.5;
             assert!(!live_volume_trigger(cw, ch, open, pcx, vcy), "pip button is not volume trigger");
             assert!(!live_volume_popup_hover(cw, ch, open, pcx, vcy), "pip button center exits volume keep zone");
+        }
+    }
+
+    #[test]
+    fn live_multi_volume_hover_geometry_covers_button_popup_and_gap() {
+        for (cw, ch) in [(1600.0f32, 900.0f32), (2560.0, 1380.0)] {
+            for layout in [2usize, 3, 4] {
+                let pr = live_multi_pane_rect(cw, ch, layout, 0);
+                let vb = live_multi_pane_volume_rect(pr);
+                let pop = live_multi_volume_popup_rect(pr);
+                let qr = live_multi_pane_quality_rect(pr);
+                let vcx = vb.0 + vb.2 * 0.5;
+                let vcy = vb.1 + vb.3 * 0.5;
+                // 音量胶囊中心：悬停触发成立，且在保持区内
+                assert!(live_multi_volume_btn_hovered(pr, vcx, vcy), "layout={} button center must trigger hover", layout);
+                assert!(live_multi_volume_hover_zone(pr, vcx, vcy));
+                // 弹层中心：在保持区内（可移入拖动滑条）
+                let pcx = pop.0 + pop.2 * 0.5;
+                let pcy = pop.1 + pop.3 * 0.5;
+                assert!(!live_multi_volume_btn_hovered(pr, pcx, pcy), "popup area must not re-trigger as button");
+                assert!(live_multi_volume_hover_zone(pr, pcx, pcy), "layout={} popup center must keep open", layout);
+                // 弹层紧贴胶囊上方（留 6px 间隙），间隙中心通过连接带仍保持在保持区，移动不断档
+                assert!(pop.1 + pop.3 <= vb.1, "popup sits above volume capsule");
+                let gap_y = (pop.1 + pop.3 + vb.1) * 0.5;
+                assert!(live_multi_volume_hover_zone(pr, vcx, gap_y), "layout={} gap between button and popup must stay hovered", layout);
+                // 弹层不越出格子
+                assert!(pop.0 >= pr.0 + 8.0 - 0.01 && pop.0 + pop.2 <= pr.0 + pr.2 - 8.0 + 0.01, "popup stays inside pane");
+                // 右侧相邻画质按钮中心不属于音量悬停区；同一格远处也不属于
+                let qcx = qr.0 + qr.2 * 0.5;
+                let qcy = qr.1 + qr.3 * 0.5;
+                assert!(!live_multi_volume_btn_hovered(pr, qcx, qcy), "quality button must not trigger volume hover");
+                assert!(!live_multi_volume_hover_zone(pr, qcx, qcy), "quality button is outside volume keep zone");
+                assert!(!live_multi_volume_btn_hovered(pr, pr.0 + 10.0, pr.1 + 10.0));
+            }
+            // 最大化单格（整块可用区域）同样成立
+            let mpr = live_multi_pane_maximized_rect(cw, ch);
+            let mvb = live_multi_pane_volume_rect(mpr);
+            assert!(live_multi_volume_btn_hovered(mpr, mvb.0 + mvb.2 * 0.5, mvb.1 + mvb.3 * 0.5));
+            let mpop = live_multi_volume_popup_rect(mpr);
+            assert!(live_multi_volume_hover_zone(mpr, mpop.0 + mpop.2 * 0.5, mpop.1 + mpop.3 * 0.5));
         }
     }
 
