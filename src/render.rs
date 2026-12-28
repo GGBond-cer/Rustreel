@@ -4155,4 +4155,17 @@ mod installer_quit_message_tests {
         assert!(iss.contains("if I = 5 then"));
         assert!(iss.contains("PostMessage(Wnd, WM_CLOSE, 0, 0);"));
     }
+
+    #[test]
+    fn iss_upgrade_state_preservation_guards_profile_and_settings() {
+        let iss = include_str!("../packaging/Rustreel.iss");
+        assert!(iss.contains("login.json guard.json device.json prefs.json window.json"));
+        assert!(iss.contains("HadProfileBeforeBackup := ProfileDirPresent(StateDir);"));
+        assert!(iss.contains("or (HadProfileBeforeBackup and (not ProfileDirPresent(StateDir)))"));
+        assert!(iss.contains("CopyProfileDir(StateDir, StateBackupNewDir, False)"));
+        assert!(iss.contains("CopyProfileDir(StateBackupDir, StateDir, True)"));
+        assert!(iss.contains("function InitializeUninstall(): Boolean;"));
+        assert!(iss.contains("if not ClearUserData then"));
+        assert!(iss.contains("'/CLEARDATA'"));
+    }
 }

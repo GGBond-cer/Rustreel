@@ -88,6 +88,38 @@ var
   HadGuardBeforeBackup: Boolean;
   HadDeviceBeforeBackup: Boolean;
   HadPrefsBeforeBackup: Boolean;
+  HadProfileBeforeBackup: Boolean;
+  ClearUserData: Boolean;
+
+function ProfileDirPresent(BaseDir: String): Boolean;
+begin
+  Result := DirExists(BaseDir + '\webview2-profile\EBWebView');
+end;
+
+{ 复制同源 WebView2 Profile（含 Cookies / Local Storage / 安全 SDK 素材）。
+  仅复制 Profile 本身，不触碰 image_cache 等可再生缓存；旧实例已退出后再调用。 }
+function CopyProfileDir(SrcBase, DstBase: String; NoOverwrite: Boolean): Boolean;
+var
+  RC: Integer;
+  Params: String;
+begin
+  Result := True;
+  if not ProfileDirPresent(SrcBase) then
+    exit;
+  Params := '"' + SrcBase + '\webview2-profile" "' + DstBase + '\webview2-profile" /E';
+  if NoOverwrite then
+    Params := Params + ' /XO';
+  Params := Params + ' /COPY:DAT /R:2 /W:2 /XJ /NFL /NDL /NJH /NJS /NP';
+  RC := -1;
+  if not Exec('robocopy.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, RC) then
+  begin
+    Log('ERROR: profile backup/restore robocopy could not start');
+    Result := False;
+    exit;
+  end;
+  Log('Profile robocopy: ' + SrcBase + '\webview2-profile -> ' + DstBase + '\webview2-profile exit=' + IntToStr(RC));
+  Result := (RC >= 0) and (RC < 8) and ProfileDirPresent(DstBase);
+end;
 
 function ShouldCreateDesktopIcon(): Boolean;
 begin
@@ -166,7 +198,8 @@ begin
     or (HadLoginBeforeBackup and (not FileExists(StateDir + '\login.json')))
     or (HadGuardBeforeBackup and (not FileExists(StateDir + '\guard.json')))
     or (HadDeviceBeforeBackup and (not FileExists(StateDir + '\device.json')))
-    or (HadPrefsBeforeBackup and (not FileExists(StateDir + '\prefs.json')));
+    or (HadPrefsBeforeBackup and (not FileExists(StateDir + '\prefs.json')))
+    or (HadProfileBeforeBackup and (not ProfileDirPresent(StateDir)));
 end;
 
 function BackupVerifiedIn(Dir: String): Boolean;
@@ -175,7 +208,8 @@ begin
     and ((not HadLoginBeforeBackup) or FileExists(Dir + '\login.json'))
     and ((not HadGuardBeforeBackup) or FileExists(Dir + '\guard.json'))
     and ((not HadDeviceBeforeBackup) or FileExists(Dir + '\device.json'))
-    and ((not HadPrefsBeforeBackup) or FileExists(Dir + '\prefs.json'));
+    and ((not HadPrefsBeforeBackup) or FileExists(Dir + '\prefs.json'))
+    and ((not HadProfileBeforeBackup) or ProfileDirPresent(Dir));
 end;
 
 function StateIntactRelativeToExistingBackup(): Boolean;
@@ -184,7 +218,8 @@ begin
     and ((not FileExists(StateBackupDir + '\login.json')) or FileExists(StateDir + '\login.json'))
     and ((not FileExists(StateBackupDir + '\guard.json')) or FileExists(StateDir + '\guard.json'))
     and ((not FileExists(StateBackupDir + '\device.json')) or FileExists(StateDir + '\device.json'))
-    and ((not FileExists(StateBackupDir + '\prefs.json')) or FileExists(StateDir + '\prefs.json'));
+    and ((not FileExists(StateBackupDir + '\prefs.json')) or FileExists(StateDir + '\prefs.json'))
+    and ((not ProfileDirPresent(StateBackupDir)) or ProfileDirPresent(StateDir));
 end;
 
 { 更新前仅把关键小状态文件白名单备份到同级临时目录再原子轮转，避免缓存/锁文件触发失败或破坏上一份救命备份；
@@ -210,6 +245,7 @@ begin
   HadGuardBeforeBackup := FileExists(StateDir + '\guard.json');
   HadDeviceBeforeBackup := FileExists(StateDir + '\device.json');
   HadPrefsBeforeBackup := FileExists(StateDir + '\prefs.json');
+  HadProfileBeforeBackup := ProfileDirPresent(StateDir);
   HadOldBackup := DirExists(StateBackupDir);
   if HadOldBackup and (not StateIntactRelativeToExistingBackup()) then
   begin
@@ -218,10 +254,10 @@ begin
   end;
   if DirExists(StateBackupNewDir) then
     DelTree(StateBackupNewDir, True, True, True);
-  Log('State backup: copying whitelist files ' + StateDir + ' -> ' + StateBackupNewDir);
+  Log('State backup: copying whitelist files and webview2-profile ' + StateDir + ' -> ' + StateBackupNewDir);
   Params := '"' + StateDir + '" "' + StateBackupNewDir + '" ' + STATE_BACKUP_FILES + ' /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP';
   RC := -1;
-  if (not Exec('robocopy.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, RC)) or (RC < 0) or (RC >= 8) or (not BackupVerifiedIn(StateBackupNewDir)) then
+  if (not Exec('robocopy.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, RC)) or (RC < 0) or (RC >= 8) or (not CopyProfileDir(StateDir, StateBackupNewDir, False)) or (not BackupVerifiedIn(StateBackupNewDir)) then
   begin
     Log('WARNING: State backup failed (robocopy exit=' + IntToStr(RC) + '); degrading to mutex protection (RustreelSetupInProgress) and continuing install');
     if DirExists(StateBackupNewDir) then
@@ -268,6 +304,7 @@ procedure RestoreStateBackupIfNeeded(Context: String);
 var
   RC: Integer;
   Params: String;
+  Restored: Boolean;
 begin
   if (not StateBackupDone) or StateRestoreAttempted then
     exit;
@@ -293,10 +330,13 @@ begin
   end;
   if not DirExists(StateDir) then
     ForceDirectories(StateDir);
-  Log('State restore (' + Context + '): copying whitelist files ' + StateBackupDir + ' -> ' + StateDir);
+  Log('State restore (' + Context + '): copying whitelist files and webview2-profile ' + StateBackupDir + ' -> ' + StateDir);
   Params := '"' + StateBackupDir + '" "' + StateDir + '" ' + STATE_BACKUP_FILES + ' /XO /COPY:DAT /R:1 /W:1 /NFL /NDL /NJH /NJS /NP';
   RC := -1;
-  if Exec('robocopy.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, RC) and (RC >= 0) and (RC < 8) and (not StateDirDamaged()) then
+  Restored := Exec('robocopy.exe', Params, '', SW_HIDE, ewWaitUntilTerminated, RC) and (RC >= 0) and (RC < 8);
+  if Restored and ProfileDirPresent(StateBackupDir) then
+    Restored := CopyProfileDir(StateBackupDir, StateDir, True);
+  if Restored and (not StateDirDamaged()) then
   begin
     StateRestoreDone := True;
     Log('State restore completed: ' + StateDir + ' (robocopy exit=' + IntToStr(RC) + ')');
@@ -372,19 +412,57 @@ begin
     Result := 0;
 end;
 
+function HasClearDataArg(): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  for I := 1 to ParamCount do
+    if CompareText(ParamStr(I), '/CLEARDATA') = 0 then
+    begin
+      Result := True;
+      exit;
+    end;
+end;
+
+{ 卸载默认保留登录态和设置，不再自动删除用户状态目录：
+  - 交互卸载明确询问，默认「否」；
+  - 静默卸载（/SILENT、/VERYSILENT）保留，仅显式传 /CLEARDATA 才清理；
+  - 覆盖安装/升级期间即使旧卸载器被触发也跳过清理。 }
+function InitializeUninstall(): Boolean;
+begin
+  Result := True;
+  if HasClearDataArg() then
+  begin
+    ClearUserData := True;
+    exit;
+  end;
+  if UninstallSilent() then
+  begin
+    ClearUserData := False;
+    exit;
+  end;
+  ClearUserData := MsgBox('是否同时删除 Rustreel 的登录态和个人设置？' + #13#10 + '选择「否」将保留登录态和设置，方便以后重新安装。', mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES;
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   DataDir: String;
 begin
   if CurUninstallStep = usUninstall then
   begin
-    { 更新/覆盖安装过程中不清理数据目录，保留登录态与设置；仅在用户独立卸载时全清 }
+    { 更新/覆盖安装过程中不清理数据目录，保留登录态与设置。 }
     if CheckForMutexes('RustreelSetupInProgress') then
     begin
       Log('Uninstall cleanup skipped: setup/update in progress');
       exit;
     end;
-    { 卸载时清除应用运行期在本地生成的全部用户数据（登录态、设置、缓存、更新下载缓存）；目录不存在则无操作，失败不弹窗不报错 }
+    if not ClearUserData then
+    begin
+      Log('Uninstall cleanup skipped: user data retained (pass /CLEARDATA to remove login state and settings)');
+      exit;
+    end;
+    { 仅显式要求清理时清除本地用户数据（登录态、设置、缓存、更新下载缓存）；目录不存在则无操作，失败不弹窗不报错 }
     DataDir := ExpandConstant('{localappdata}\{#MyDataDirName}');
     DelTree(DataDir, True, True, True);
     { 同时清理旧版数据目录名 douyin-rs（新版本首次启动会自动改名迁移，这里兜底未启动过就卸载的情况） }

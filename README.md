@@ -104,6 +104,7 @@ cargo test --offline
 
 - 便携版：ZIP 内为 `Rustreel.exe` + 四个 FFmpeg DLL + `THIRD_PARTY/` 许可材料 + `LICENSE` + `README.md`，解压到任意目录即可运行；`scripts/package-portable.ps1` 生成。
 - 安装版：`packaging/Rustreel.iss`（Inno Setup 6）脚本，输出安装程序。
+- **卸载与更新状态保护**：安装器更新前会备份 `login.json`、`guard.json`、`prefs.json` 等状态文件以及完整的 `webview2-profile`，检测到状态目录缺失或受损时自动恢复；卸载器默认保留登录态和设置（交互卸载会询问，静默卸载仅在显式传 `/CLEARDATA` 时清理）。验证旧版卸载器或 `/CLEARDATA` 清理路径前，仍必须先完整备份真实状态目录 `%LOCALAPPDATA%\Rustreel`，并在隔离的 `LOCALAPPDATA` 或独立测试账户下运行；`DOUYIN_RS_STATE` 只隔离应用自身，不能阻止 Inno 卸载器清理真实状态目录。验证结束需确认真实状态目录完整未变。
 - **不做代码签名，也不使用 UPX 或单文件内嵌**。首次运行 SmartScreen 可能提示「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」即可。
 
 ## 许可证

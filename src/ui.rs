@@ -7542,6 +7542,26 @@ pub fn live_ctl_row(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> LiveCtlRo
     let qual = (qx, y, qw, sz);
     LiveCtlRow { qual, font, dm, gift, vol, pip, webfs, fs }
 }
+/// 直播间底部控制行压暗渐变高度（乘 live_k）：从底边向上 152k 内由透明过渡到深色，
+/// 让控制行（y = ch-72k..ch-28k）恰好落在较暗的区段，浅色视频画面上白字/白图标仍可读。
+pub const LIVE_CTL_SCRIM_H: f32 = 152.0;
+/// 直播间底部控制行压暗渐变停靠点：(位置 0→1 自上而下, r, g, b, a)。
+/// 控制行字形区域（约 t=0.59..0.76）透明度 0.61→0.75，纯白视频底上 #EBEBED 文字/图标对比度仍 ≥ 4.5:1。
+pub const LIVE_CTL_SCRIM_STOPS: [(f32, f32, f32, f32, f32); 6] = [
+    (0.00, 0.0, 0.0, 0.0, 0.00),
+    (0.25, 0.0, 0.0, 0.0, 0.16),
+    (0.45, 0.0, 0.0, 0.0, 0.42),
+    (0.60, 0.0, 0.0, 0.0, 0.63),
+    (0.75, 0.0, 0.0, 0.0, 0.75),
+    (1.00, 0.0, 0.0, 0.0, 0.87),
+];
+/// 直播间底部控制行压暗渐变矩形 `(x, y, w, h)`：覆盖视频区宽度（不含右侧侧栏）、贴窗口底边、向上淡出。
+pub fn live_ctl_scrim_rect(cw: f32, ch: f32, panel_open: bool) -> (f32, f32, f32, f32) {
+    let k = live_k(cw);
+    let w = live_video_right_ex(cw, panel_open);
+    let h = (LIVE_CTL_SCRIM_H * k).min(ch.max(0.0));
+    (0.0, ch - h, w, h)
+}
 pub fn live_quality_rect_ex(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> (f32, f32, f32, f32) {
     live_ctl_row(cw, ch, qtxt, panel_open).qual
 }
@@ -14247,6 +14267,13 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」；顶栏与侧栏常驻（cf 由 shell 按空闲时长维护）。
         let cf = lr.ctl_show;
         if cf {
+        // 浅色视频画面（亮黄绿 / 纯白）上白色控制项几乎看不清：控制行显示期间只在视频区底部铺一层渐变压暗，
+        // 让清晰度 / 评论区字号 / 弹・礼贴纸 / 音量・小窗・网页全屏・全屏与左下暂停・刷新都落在暗区上；
+        // 控制行 6 秒自动隐藏时压暗随之消失，不长期遮挡画面，也不盖右侧侧栏。
+        {
+            let (sx, sy, sw, sh_s) = live_ctl_scrim_rect(cw, ch, panel_open);
+            grad_rr(sx, sy, sw, sh_s, 0.0, &LIVE_CTL_SCRIM_STOPS, (sx, sy), (sx, sy + sh_s));
+        }
         // ── 视频区左下：暂停 / 刷新 ──
         let pr = live_pause_rect(cw, ch);
         let pcx = pr.0 + pr.2 * 0.5;
@@ -24765,6 +24792,100 @@ mod live_room_chrome_tests {
             assert_eq!(row.font.2, 0.0, "放不下时字号胶囊应收起");
         }
         set_live_panel_width(old);
+    }
+
+    /// 按停靠点线性插值压暗透明度（与 D2D 线性渐变一致）。
+    fn live_ctl_scrim_alpha(stops: &[(f32, f32, f32, f32, f32)], t: f32) -> f32 {
+        if t <= stops[0].0 {
+            return stops[0].4;
+        }
+        for w in stops.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if t <= b.0 {
+                let f = ((t - a.0) / (b.0 - a.0).max(1e-6)).clamp(0.0, 1.0);
+                return a.4 + (b.4 - a.4) * f;
+            }
+        }
+        stops[stops.len() - 1].4
+    }
+
+    /// sRGB 分量 → 相对亮度分量（WCAG 对比度口径）。
+    fn srgb_lin(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn srgb_lum(r: f32, g: f32, b: f32) -> f32 {
+        0.2126 * srgb_lin(r) + 0.7152 * srgb_lin(g) + 0.0722 * srgb_lin(b)
+    }
+
+    #[test]
+    fn live_ctl_scrim_covers_row_without_touching_panel() {
+        for &cw in &[960.0f32, 1280.0, 1920.0, 2560.0, 3840.0] {
+            for &ch in &[540.0f32, 860.0, 1080.0, 1440.0] {
+                for &panel_open in &[false, true] {
+                    let k = live_k(cw);
+                    let (x, y, w, h) = live_ctl_scrim_rect(cw, ch, panel_open);
+                    let vr = live_video_right_ex(cw, panel_open);
+                    assert_eq!(x, 0.0);
+                    assert!((w - vr).abs() < 0.01, "压暗只铺视频区，不盖右侧侧栏 cw={cw} panel={panel_open}");
+                    assert!(y >= 0.0 && (y + h - ch).abs() < 0.01, "压暗贴窗口底边 cw={cw} ch={ch}");
+                    assert!((h - (LIVE_CTL_SCRIM_H * k).min(ch)).abs() < 0.01, "压暗高度应随 live_k 缩放 cw={cw}");
+                    let row = live_ctl_row(cw, ch, "蓝光 1080P60", panel_open);
+                    let pr = live_pause_rect(cw, ch);
+                    let rr = live_refresh_rect(cw, ch);
+                    assert!(y <= row.qual.1 - 40.0 * k, "渐变顶应在控制行上方留足过渡 cw={cw} ch={ch}");
+                    assert!(y <= pr.1 && y <= rr.1, "左下暂停/刷新也须落在压暗内");
+                    for r in [row.qual, row.font, row.dm, row.gift, row.vol, row.pip, row.webfs, row.fs] {
+                        if r.2 <= 0.0 && r.3 <= 0.0 {
+                            continue;
+                        }
+                        assert!(r.0 >= x && r.0 + r.2 <= x + w + 0.01, "控制项应在压暗宽度内 cw={cw} r={r:?}");
+                        assert!(r.1 >= y && r.1 + r.3 <= y + h + 0.01, "控制项应在压暗高度内 cw={cw} r={r:?}");
+                    }
+                    assert!(pr.0 >= x && pr.0 + pr.2 <= x + w + 0.01 && rr.0 + rr.2 <= x + w + 0.01);
+                }
+            }
+        }
+        // 侧栏展开时压暗右缘与侧栏左缘相接，不盖侧栏。
+        for &(cw, ch) in &[(1920.0f32, 1080.0f32), (2560.0, 1440.0)] {
+            let px = live_panel_rect(cw, ch).0;
+            let (_, _, w, _) = live_ctl_scrim_rect(cw, ch, true);
+            assert!((w - px).abs() < 0.01, "压暗右缘应贴侧栏左缘 cw={cw} w={w} px={px}");
+        }
+    }
+
+    #[test]
+    fn live_ctl_scrim_alpha_meets_contrast_on_bright_video() {
+        // 控制行字形带：控制项 y = ch-72k..ch-28k（中心 ch-50k），图标 24~26k 高；
+        // 取字形最上缘（ch-63k）、中心（ch-50k）、最下缘（ch-37k）对应渐变位置做最坏情况对比度核算。
+        let t_of = |above_bottom_k: f32| 1.0 - above_bottom_k / LIVE_CTL_SCRIM_H;
+        let a_top = live_ctl_scrim_alpha(&LIVE_CTL_SCRIM_STOPS, t_of(63.0));
+        let a_mid = live_ctl_scrim_alpha(&LIVE_CTL_SCRIM_STOPS, t_of(50.0));
+        let a_bot = live_ctl_scrim_alpha(&LIVE_CTL_SCRIM_STOPS, t_of(37.0));
+        assert!(a_top >= 0.60, "字形顶部透明度不足: {a_top}");
+        assert!(a_mid >= 0.66, "字形中部透明度不足: {a_mid}");
+        assert!(a_bot >= 0.72, "字形底部透明度不足: {a_bot}");
+        // pal.text = #EBEBED（0.92, 0.92, 0.93）。
+        let text_l = srgb_lum(0.92, 0.92, 0.93);
+        for (name, bg) in [
+            ("纯白 #FFFFFF", (1.0f32, 1.0f32, 1.0f32)),
+            ("亮黄绿 #C6D371（截图实测背景）", (198.0 / 255.0, 211.0 / 255.0, 113.0 / 255.0)),
+        ] {
+            for (label, a) in [("字形顶", a_top), ("字形中", a_mid), ("字形底", a_bot)] {
+                let f = 1.0 - a;
+                let bg_l = srgb_lum(bg.0 * f, bg.1 * f, bg.2 * f);
+                let ratio = (text_l.max(bg_l) + 0.05) / (text_l.min(bg_l) + 0.05);
+                assert!(ratio >= 4.5, "{name} {label} 对比度 {ratio:.2} < 4.5（alpha={a:.3}）");
+            }
+        }
+        // 回归对照：未铺压暗时（alpha=0）亮黄绿底上 #EBEBED 对比度仅约 1.36:1，正是截图里看不清的数值原因。
+        let raw_l = srgb_lum(198.0 / 255.0, 211.0 / 255.0, 113.0 / 255.0);
+        let raw_ratio = (text_l.max(raw_l) + 0.05) / (text_l.min(raw_l) + 0.05);
+        assert!(raw_ratio < 2.0, "无压暗时对比度应明显不足: {raw_ratio:.2}");
     }
 
     #[test]
