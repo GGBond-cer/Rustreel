@@ -8549,7 +8549,6 @@ struct Shell {
     /// 1.0.10: 画质偏好。None = 智能（自动选当前视频最高画质），Some(cat) = 固定档位。
     quality_pref: Option<String>,
     play_speed: f32,
-    stretch: crate::audio::TimeStretch,
     speed_hold_prev: f32,
     speed_holding: bool,
     right_down: Option<Instant>,
@@ -9438,6 +9437,7 @@ fn note_video_presented(&mut self, now: Instant) {
         let rail = ui::RAIL_SAFE * ui::ui_scale();
         let now_arrival = Instant::now();
         let src_fps = self.current_src_fps().unwrap_or(30.0);
+        let eff_src_fps = (src_fps * self.play_speed.max(0.25) as f32).max(1.0);
 
         // 分辨率/flow_scale 变化：自动整体复位（即使调用方漏掉重置，也不会带旧纹理/旧排队帧）。
         let key = (fw, fh, q);
@@ -9466,8 +9466,8 @@ fn note_video_presented(&mut self, now: Instant) {
             self.interp_out_step,
         );
         let out_hz = if policy_out > 0.0 { policy_out } else { self.interp_target_hz };
-        let ratio = if out_hz > 0.0 && src_fps > 1.0 {
-            out_hz as f64 / src_fps as f64
+        let ratio = if out_hz > 0.0 && eff_src_fps > 1.0 {
+            out_hz as f64 / eff_src_fps as f64
         } else {
             0.0
         };
@@ -9502,7 +9502,7 @@ fn note_video_presented(&mut self, now: Instant) {
 
         // 输出帧率不高于源帧率：不插帧，显示当前真实帧；slot0 保持当前帧。
         if !(ratio > 1.02) {
-            self.interp_out_hz = src_fps;
+            self.interp_out_hz = eff_src_fps;
             let ins = self.interp_show_real_now(flow_scale, fw, fh, sx, sy, sw, sh, rail, cur_pts_us);
             self.interp_had_pair = false;
             return Ok(ins);
@@ -9533,7 +9533,7 @@ fn note_video_presented(&mut self, now: Instant) {
             if ratio > 1.02 && out_hz > 0.0 {
                 let ins = self.interp_schedule_hold_pair(
                     flow_scale, fw, fh, sx, sy, sw, sh, rail, cur_pts_us, None,
-                    ratio, out_hz, src_fps, now_arrival,
+                    ratio, out_hz, eff_src_fps, now_arrival,
                 );
                 return Ok(ins);
             }
@@ -9607,7 +9607,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 }
                 let ins = self.interp_schedule_hold_pair(
                     flow_scale, fw, fh, sx, sy, sw, sh, rail, cur_pts_us, Some(look_pts_us),
-                    ratio, out_hz, src_fps, now_arrival,
+                    ratio, out_hz, eff_src_fps, now_arrival,
                 );
                 return Ok(ins);
             }
@@ -9685,7 +9685,7 @@ fn note_video_presented(&mut self, now: Instant) {
             // 不降档时仍按输出时隙网格重复当前真实帧 B，避免直接掉到源帧率。
             let ins = self.interp_schedule_hold_pair(
                 flow_scale, fw, fh, sx, sy, sw, sh, rail, cur_pts_us, Some(look_pts_us),
-                ratio, out_hz, src_fps, now_arrival,
+                ratio, out_hz, eff_src_fps, now_arrival,
             );
             return Ok(ins);
         }
@@ -9740,7 +9740,7 @@ fn note_video_presented(&mut self, now: Instant) {
             self.interp_over_budget = 0;
             let ins = self.interp_schedule_hold_pair(
                 flow_scale, fw, fh, sx, sy, sw, sh, rail, cur_pts_us, Some(look_pts_us),
-                ratio, out_hz, src_fps, now_arrival,
+                ratio, out_hz, eff_src_fps, now_arrival,
             );
             return Ok(ins);
         }
@@ -9980,7 +9980,7 @@ fn note_video_presented(&mut self, now: Instant) {
         }
 
         // 10) 正常路径：以当前帧到达时刻 t_pair 为锚点排 (B,C) 时隙网格并逐张送显。
-        let expected_dt = Duration::from_secs_f32(1.0 / src_fps.max(1.0));
+        let expected_dt = Duration::from_secs_f32(1.0 / eff_src_fps.max(1.0));
         let tol = expected_dt.mul_f32(0.3).min(Duration::from_millis(6));
         let t_pair = match self.interp_pair_t0 {
             Some(prev) => {
@@ -10043,10 +10043,22 @@ fn note_video_presented(&mut self, now: Instant) {
         self.interp_swap_pending = false;
     }
 
+    fn interp_speed_allows(&self) -> bool {
+        let src_fps = self.current_src_fps().unwrap_or(30.0);
+        let eff = src_fps * self.play_speed.max(0.25);
+        let policy_out = crate::interp_policy::resolve_output_hz(
+            self.display_hz,
+            self.interp_target_choice,
+            self.interp_out_step,
+        );
+        let out_hz = if policy_out > 0.0 { policy_out } else { self.interp_target_hz };
+        out_hz > 0.0 && eff < out_hz * 0.98
+    }
+
     /// 运行时真实生效的插帧开关：用户开了 `interp_on` 且当前不在直播场景时才为 true。
     /// 只旁路运行时行为，绝不修改 `self.interp_on`（设置页开关状态不变），退出直播自动恢复。
     fn interp_effectively_on(&self) -> bool {
-        if !self.interp_on {
+        if !self.interp_on || !self.interp_speed_allows() {
             return false;
         }
         let is_live_item = self
@@ -10064,7 +10076,7 @@ fn note_video_presented(&mut self, now: Instant) {
         if self.interp_on && !self.interp_effectively_on() {
             if !self.interp_pending.is_empty() || self.interp_pair_ready {
                 self.interp_reset_runtime(false);
-                crate::logln!("[interp] live bypass: runtime pipeline paused (setting preserved)");
+                crate::logln!("[interp] runtime bypass: pipeline paused (setting preserved, speed={:.2})", self.play_speed);
             }
         }
     }
@@ -11386,6 +11398,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             match AudioEngine::start(rate) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.set_speed(1.0);
                     e.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
                     e.set_normalize(self.volume_normalize);
                     e.set_paused(false);
@@ -11400,6 +11413,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             }
         } else if let Some(a) = &self.audio {
             a.reset();
+            a.set_speed(1.0);
             a.set_volume(self.eff_volume());
             a.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
             a.set_normalize(self.volume_normalize);
@@ -12267,7 +12281,6 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             a.set_paused(self.paused || self.ended || (pend.kind == OpenKind::Switch && self.slide_prev_held.is_some()));
         }
         let sr_now = self.s.as_ref().map(|s| s.a_sample_rate).unwrap_or(48000).max(8000) as u32;
-        self.stretch.reset(sr_now);
         let sr_hz = sr_now as f64;
         let mut audio_dropped = 0usize;
         let mut audio_trimmed = 0usize;
@@ -12288,14 +12301,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             audio_kept += 1;
             let pcm: &[f32] = &chunk.pcm[skip * 2..];
             if let Some(a) = &self.audio {
-                if (self.play_speed - 1.0).abs() > 0.01 {
-                    let (out, out_pts) = self.stretch.process(pcm, self.play_speed, chunk_pts_us);
-                    if !out.is_empty() {
-                        a.push(&out, out_pts);
-                    }
-                } else {
-                    a.push(pcm, chunk_pts_us);
-                }
+                a.push(pcm, chunk_pts_us);
             }
         }
         if resume_us > 0 && (audio_dropped + audio_trimmed) > 0 {
@@ -12564,6 +12570,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             return;
         }
         self.play_speed = s;
+        if self.interp_on && (!self.interp_pending.is_empty() || self.interp_pair_ready) {
+            self.interp_reset_runtime(false);
+        }
         if let Some(a) = &self.audio {
             a.set_speed(s);
         }
@@ -14823,6 +14832,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             match AudioEngine::start(rate as u32) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.set_speed(self.play_speed);
                     e.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
                     e.set_normalize(self.volume_normalize);
                     e.set_paused(false);
@@ -14838,6 +14848,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         } else if let Some(a) = &self.audio {
             a.reset();
             a.set_volume(self.eff_volume());
+            a.set_speed(self.play_speed);
             a.configure_loudness(lctx, crate::loudness::LoudnessStart::Auto);
             a.set_normalize(self.volume_normalize);
             a.set_paused(false);
@@ -14878,6 +14889,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             match AudioEngine::start(rate as u32) {
                 Ok(e) => {
                     e.set_volume(self.eff_volume());
+                    e.set_speed(self.play_speed);
                     e.set_normalize(self.volume_normalize);
                     // 引擎重建从重建前实际生效增益平滑续接（不跳回 0 dB，也不重新扫缓存改变响度）。
                     e.configure_loudness(
@@ -31748,14 +31760,7 @@ unsafe fn submit_search(&mut self) {
         if ns > 0 {
             if let Some(a) = &self.audio {
                 let start_us = pts_us.unwrap_or_else(|| self.last_presented_pts_us.unwrap_or(0));
-                if (self.play_speed - 1.0).abs() > 0.01 {
-                    let (out, out_pts) = self.stretch.process(&self.pcm, self.play_speed, start_us);
-                    if !out.is_empty() {
-                        a.push(&out, out_pts);
-                    }
-                } else {
-                    a.push(&self.pcm, start_us);
-                }
+                a.push(&self.pcm, start_us);
             }
         }
         (self.f.av_frame_unref)(frame);
@@ -37669,7 +37674,6 @@ pub fn cmd_shell(
             pacing_base_src: "window_panel",
             manual_hz_by_mon: Vec::new(),
             play_speed: if prefs0.remember_settings { prefs0.play_speed.clamp(0.5, 4.0) } else { 1.0 },
-            stretch: crate::audio::TimeStretch::new(),
             speed_hold_prev: if prefs0.remember_settings { prefs0.play_speed.clamp(0.5, 4.0) } else { 1.0 },
             speed_holding: false,
             right_down: None,

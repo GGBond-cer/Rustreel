@@ -71,7 +71,7 @@ pub struct AudioShared {
     /// extrapolator used to read `master_us` and `master_wall_us` as two independent atomics;
     /// a publish between the two loads produced a torn pair and ±10 ms jumps in the smooth
     /// clock (HUD p95 38 ms, occasional 5 ms early/late frames). Keep the pair consistent.
-    clock_pair: Mutex<(i64, u64)>,
+    clock_pair: Mutex<(i64, u64, f32)>,
     dev_pos_us: AtomicI64,
     paused: AtomicBool,
     /// True while the engine is re-buffering (ring ran low/dry in live-reconnect mode): the
@@ -121,7 +121,7 @@ impl AudioEngine {
             gen: AtomicU32::new(0),
             master_us: AtomicI64::new(NO_CLOCK),
             prebuffer_ms: AtomicI64::new(0),
-            clock_pair: Mutex::new((NO_CLOCK, 0)),
+            clock_pair: Mutex::new((NO_CLOCK, 0, 1.0)),
             dev_pos_us: AtomicI64::new(0),
             paused: AtomicBool::new(false),
             rebuffering: AtomicBool::new(false),
@@ -321,7 +321,6 @@ impl AudioEngine {
         }
     }
 
-    /// Playback rate for clock slope (audio samples are resampled by the caller before push).
     pub fn set_speed(&self, s: f32) {
         self.shared.speed.store(s.clamp(0.5, 4.0).to_bits(), Ordering::Relaxed);
     }
@@ -340,7 +339,7 @@ impl AudioEngine {
     /// 10-20 ms (30 fps p95 45 ms / max 48 ms). Extrapolation is clamped to 50 ms so a real
     /// audio stall still stops the video clock before the watchdog restarts the engine.
     pub fn master_us_smooth(&self) -> Option<i64> {
-        let (m, t) = *self.shared.clock_pair.lock().unwrap();
+        let (m, t, slope) = *self.shared.clock_pair.lock().unwrap();
         if m == NO_CLOCK {
             return None;
         }
@@ -351,7 +350,7 @@ impl AudioEngine {
             return Some(m);
         }
         let dt_us = audio_now_us().saturating_sub(t).min(50_000) as f64;
-        let speed = f32::from_bits(self.shared.speed.load(Ordering::Relaxed)) as f64;
+        let speed = if slope > 0.0 { slope } else { f32::from_bits(self.shared.speed.load(Ordering::Relaxed)) } as f64;
         Some(m + (dt_us * speed) as i64)
     }
 
@@ -369,7 +368,8 @@ impl AudioEngine {
     pub fn take_ring(&self) -> (Vec<f32>, Option<i64>) {
         let mut r = self.shared.ring.lock().unwrap();
         let samples: Vec<f32> = r.buf.drain(..).collect();
-        let start = r.pending_start_us.take();
+        let start = r.head_pts_us.take().or_else(|| r.pending_start_us.take());
+        r.pending_start_us = None;
         r.head_pts_us = None;
         (samples, start)
     }
@@ -420,21 +420,29 @@ fn audio_now_us() -> u64 {
 /// starts from a fresh time base even if the media time value itself did not change.
 fn set_clock_pair(sh: &AudioShared, media_us: i64, wall_us: u64) {
     let mut g = sh.clock_pair.lock().unwrap();
-    *g = (media_us, wall_us);
+    *g = (media_us, wall_us, 1.0);
+    sh.master_us.store(media_us, Ordering::Release);
+}
+
+fn publish_master_rate(sh: &AudioShared, media_us: i64, force_wall: bool, slope: f32) {
+    let mut g = sh.clock_pair.lock().unwrap();
+    if media_us == NO_CLOCK {
+        *g = (NO_CLOCK, 0, 1.0);
+        sh.master_us.store(NO_CLOCK, Ordering::Release);
+        return;
+    }
+    let slope = if slope > 0.0 { slope } else { 1.0 };
+    if force_wall || g.0 != media_us {
+        *g = (media_us, audio_now_us(), slope);
+    } else if (g.2 - slope).abs() > 1e-4 {
+        g.2 = slope;
+    }
     sh.master_us.store(media_us, Ordering::Release);
 }
 
 fn publish_master(sh: &AudioShared, media_us: i64, force_wall: bool) {
-    let mut g = sh.clock_pair.lock().unwrap();
-    if media_us == NO_CLOCK {
-        *g = (NO_CLOCK, 0);
-        sh.master_us.store(NO_CLOCK, Ordering::Release);
-        return;
-    }
-    if force_wall || g.0 != media_us {
-        *g = (media_us, audio_now_us());
-    }
-    sh.master_us.store(media_us, Ordering::Release);
+    let slope = f32::from_bits(sh.speed.load(Ordering::Relaxed));
+    publish_master_rate(sh, media_us, force_wall, slope);
 }
 
 fn get_pos_us(clock: &IAudioClock, freq: u64) -> i64 {
@@ -683,7 +691,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
     let mut anchored = false;
     let mut anchor_media: i64 = 0;
     let mut anchor_pos_us: i64 = 0;
-    let mut anchor_speed: f32 = 1.0;
+    let mut rp = RatePipeline::new(sh.stream_rate);
     let mut last_gen: u32 = u32::MAX;
     let mut was_paused = false;
     let mut frozen_master: i64 = NO_CLOCK;
@@ -738,18 +746,14 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     let trigger = if notified { "notify" } else { "poll" };
                     match audio_init(sh, &enumerator) {
                         Ok(new_e) => {
-                            let cur_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
                             let was_playing = anchored && started;
                             let old_pos = if was_playing { get_pos_us(&e.clock, e.freq) } else { 0 };
-                            // Pause and playback-ended are both represented by `sh.paused` in
-                            // Shell (set_paused_audio(self.paused || self.ended)); capture it
-                            // explicitly here so a device switch never starts a frozen stream.
                             let sh_paused = sh.paused.load(Ordering::Acquire);
                             let frozen = was_paused || sh_paused;
                             let old_master = if was_paused && frozen_master != NO_CLOCK {
                                 frozen_master
-                            } else if was_playing && old_pos >= anchor_pos_us {
-                                anchor_media + (((old_pos - anchor_pos_us) as f64) * anchor_speed as f64) as i64
+                            } else if was_playing {
+                                rp.master_at(old_pos, anchor_pos_us).map(|v| v.0).unwrap_or_else(|| sh.master_us.load(Ordering::Acquire))
                             } else {
                                 sh.master_us.load(Ordering::Acquire)
                             };
@@ -768,7 +772,6 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                                     was_paused = true;
                                     anchor_media = old_master;
                                     anchor_pos_us = 0;
-                                    anchor_speed = cur_speed;
                                     anchored = true;
                                     publish_master(sh, old_master, true);
                                     sh.dev_pos_us.store(0, Ordering::Release);
@@ -840,6 +843,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             anchored = false;
             in_underrun = false;
             rebuffer_frozen = NO_CLOCK;
+            rp.reset();
             sh.rebuffering.store(false, Ordering::Release);
             sh.rebuffer_req.store(false, Ordering::Release);
             last_pos = u64::MAX;
@@ -854,6 +858,9 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 frozen_master = sh.master_us.load(Ordering::Acquire);
                 was_paused = true;
                 in_underrun = false;
+                if started {
+                    let _ = e.client.Stop();
+                }
             }
             std::thread::sleep(Duration::from_millis(16));
             continue;
@@ -862,17 +869,9 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             was_paused = false;
             if anchored && frozen_master != NO_CLOCK {
                 if started {
-                    // Normal pause/resume without endpoint rebuild: FIFO and endpoint queue both
-                    // kept their state, so resuming continues the exact delayed stream.
-                    anchor_media = frozen_master;
-                    anchor_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
+                    let _ = e.client.Start();
                     publish_master(sh, frozen_master, true);
-                    let pos = get_pos_us(&e.clock, e.freq);
-                    anchor_pos_us = pos;
                 } else {
-                    // Endpoint was rebuilt while paused (its queued buffer and our FIFO contents
-                    // no longer line up): fall through to unified priming anchor below, which
-                    // anchors on the actual ring head PCM frame.
                     anchored = false;
                 }
             }
@@ -883,6 +882,16 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             let d = lookahead_frames;
             let gate_ms = sh.prebuffer_ms.load(Ordering::Acquire);
             let norm_on = sh.normalize.load(Ordering::Relaxed);
+            let speed_now = f32::from_bits(sh.speed.load(Ordering::Relaxed));
+            let bypass_now = (speed_now - 1.0).abs() < 0.01;
+            let sr_now = sh.stream_rate;
+            let n_frame = (((sr_now as f32) * 0.020).round() as usize).max(64) & !1usize;
+            let delta_f = (((sr_now as f32) * 0.005).round() as usize).max(8);
+            let prime_raw_need = if d == 0 || bypass_now {
+                d
+            } else {
+                ((d as f64 * speed_now as f64).ceil() as usize).saturating_add(n_frame).saturating_add(delta_f)
+            };
             let mut primed_media: Option<i64> = None;
             'prime: {
                 let start_media = {
@@ -894,14 +903,9 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                         break 'prime;
                     }
                     let have_frames = r.buf.len() / 2;
-                    if have_frames < d {
-                        // Never pad the FIFO with zeros that would later be played as silence;
-                        // wait a few ms until D real frames are queued.
+                    if have_frames < prime_raw_need {
                         break 'prime;
                     }
-                    // One-shot prebuffer gate (live reconnect): do not start the endpoint on the
-                    // bare first block; wait until the ring holds `prebuffer_ms` of audio so the
-                    // clock lags the incoming stream by a real cushion (same as a cold start).
                     let have_ms = have_frames as f64 * 1000.0 / sh.stream_rate as f64;
                     if gate_ms > 0 && have_ms < gate_ms as f64 {
                         break 'prime;
@@ -920,27 +924,27 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 }
                 dsp_stats = DspChunkStats::default();
 
-                // Push D real frames into the delay line and discard its D pre-roll zeros:
-                // afterwards the FIFO's next D output frames are exactly `start_media ..` PCM.
-                if dsp_in.capacity() < d * 2 {
-                    dsp_in.reserve(d * 2);
-                }
-                dsp_in.resize(d * 2, 0.0);
-                {
+                if d > 0 {
+                    if dsp_in.capacity() < d * 2 {
+                        dsp_in.reserve(d * 2);
+                    }
+                    dsp_in.resize(d * 2, 0.0);
                     let mut r = match sh.ring.try_lock() {
                         Ok(g) => g,
                         Err(_) => break 'prime,
                     };
-                    if r.gen != gen || r.buf.len() / 2 < d {
+                    if r.gen != gen {
                         break 'prime;
                     }
-                    for v in dsp_in[..d * 2].iter_mut() {
-                        *v = r.buf.pop_front().unwrap_or(0.0);
+                    rp.start_timeline(start_media, speed_now);
+                    rp.produce(&mut r, d, speed_now);
+                    if rp.out_q_frames() < d {
+                        rp.reset();
+                        break 'prime;
                     }
-                    let adv = d as i64 * 1_000_000 / sh.stream_rate.max(1) as i64;
-                    if let Some(h) = r.head_pts_us.as_mut() {
-                        *h = h.saturating_add(adv);
-                    }
+                    rp.pop_out(&mut dsp_in[..d * 2]);
+                } else {
+                    rp.start_timeline(start_media, speed_now);
                 }
                 let (ru, rd) = sh.loudness.rates();
                 let p = LoudnessParams {
@@ -954,7 +958,9 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     dsp_out.reserve(d * 2);
                 }
                 dsp_out.resize(d * 2, 0.0);
-                dsp.process(&dsp_in[..d * 2], &mut dsp_out[..d * 2], &p, &mut dsp_stats);
+                if d > 0 {
+                    dsp.process(&dsp_in[..d * 2], &mut dsp_out[..d * 2], &p, &mut dsp_stats);
+                }
                 sh.loudness.record_dsp(dsp_stats.gain_db, dsp_stats.max_gr_db, dsp_stats.events, dsp_stats.gr_area_db_ms);
                 primed_media = Some(start_media);
             }
@@ -979,7 +985,6 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 rebuffer_frozen = NO_CLOCK;
                 anchor_media = start_media;
                 anchor_pos_us = pos;
-                anchor_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
                 anchored = true;
                 last_pos = u64::MAX;
                 last_pos_change = Instant::now();
@@ -1007,11 +1012,7 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
             let gate_ms = sh.prebuffer_ms.load(Ordering::Acquire);
             if gate_ms > 0 && sh.rebuffer_req.swap(false, Ordering::AcqRel) {
                 let pos = get_pos_us(&e.clock, e.freq);
-                let frozen = if pos >= anchor_pos_us {
-                    anchor_media + (((pos - anchor_pos_us) as f64) * anchor_speed as f64) as i64
-                } else {
-                    sh.master_us.load(Ordering::Acquire)
-                };
+                let frozen = rp.master_at(pos, anchor_pos_us).map(|v| v.0).unwrap_or_else(|| sh.master_us.load(Ordering::Acquire));
                 rebuffer_frozen = if frozen == NO_CLOCK { anchor_media } else { frozen };
                 anchored = false;
                 started = false;
@@ -1051,23 +1052,20 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                 }
                 let (ru, rd) = sh.loudness.rates();
                 let goal_db = sh.loudness.goal_db();
-                // copy out of ring while holding the lock, then release it before ReleaseBuffer
+                let cur_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
                 let mut take: u32 = 0;
+                let mut stale_gen = false;
                 {
                     let mut r = sh.ring.lock().unwrap();
                     if r.gen == gen {
-                        let ring_frames = r.buf.len() / 2;
-                        take = (avail as usize).min(ring_frames) as u32;
+                        rp.produce(&mut r, avail as usize, cur_speed);
+                        let q = rp.out_q_frames();
+                        take = (avail as usize).min(q).min(avail as usize) as u32;
                         if take > 0 {
-                            for v in dsp_in[..take as usize * 2].iter_mut() {
-                                *v = r.buf.pop_front().unwrap_or(0.0);
-                            }
-                            // Advance the head PTS of the ring by the frames consumed.
-                            let adv = take as i64 * 1_000_000 / sh.stream_rate.max(1) as i64;
-                            if let Some(h) = r.head_pts_us.as_mut() {
-                                *h = h.saturating_add(adv);
-                            }
+                            rp.pop_out(&mut dsp_in[..take as usize * 2]);
                         }
+                    } else {
+                        stale_gen = true;
                     }
                 }
                 if take > 0 {
@@ -1093,35 +1091,22 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                             endpoint_full = take >= avail;
                         }
                         Err(_) => {
-                            // device went away: stop; main will see err via clock stall
                             let _ = e.client.Stop();
                             started = false;
                         }
                     }
-                } else if sh.gen.load(Ordering::Acquire) != gen {
-                    // A video switch raced between the anchor check and the ring read: the ring
-                    // was cleared for the next generation, so this is a stale-buffer moment, not
-                    // an audio starvation. The next loop iteration resets the endpoint.
+                } else if stale_gen || sh.gen.load(Ordering::Acquire) != gen {
                     did_work = false;
                 } else if padding < silence_target_frames {
                     let gate_ms = sh.prebuffer_ms.load(Ordering::Acquire);
                     if gate_ms > 0 {
-                        // Live-reconnect connection ran dry: some CDN edges deliver the fresh FLV
-                        // just-in-time with no forward buffer, so the cushion drains on the first
-                        // network gap. Freeze the master and re-buffer instead of padding silence
-                        // (padding let the master run ahead of arriving media, making every later
-                        // video frame >100 ms late). The anchor gate above restarts playback once
-                        // the ring holds `gate_ms` again, re-anchored at the head block's PTS.
                         let pos = get_pos_us(&e.clock, e.freq);
-                        let frozen = if pos >= anchor_pos_us {
-                            anchor_media + (((pos - anchor_pos_us) as f64) * anchor_speed as f64) as i64
-                        } else {
-                            sh.master_us.load(Ordering::Acquire)
-                        };
+                        let frozen = rp.master_at(pos, anchor_pos_us).map(|v| v.0).unwrap_or_else(|| sh.master_us.load(Ordering::Acquire));
                         rebuffer_frozen = if frozen == NO_CLOCK { anchor_media } else { frozen };
                         anchored = false;
                         started = false;
                         in_underrun = false;
+                        rp.reset();
                         sh.rebuffering.store(true, Ordering::Release);
                         last_pos = u64::MAX;
                         last_pos_change = Instant::now();
@@ -1133,12 +1118,6 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                             gate_ms, rebuffer_frozen, pos
                         );
                     } else {
-                    // Ring is empty and the endpoint buffer is nearly dry: a real starvation
-                    // episode. In WASAPI shared mode a started endpoint only advances
-                    // IAudioClock while frames are queued; leaving the buffer dry froze
-                    // GetPosition and tripped the stall watchdog. Count the episode once, then
-                    // queue a small silence cushion to keep the clock running without adding
-                    // noticeable A/V latency when data returns.
                     if !in_underrun {
                         in_underrun = true;
                         let n = sh.underruns.fetch_add(1, Ordering::Relaxed) + 1;
@@ -1152,10 +1131,9 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     }
                     let fill = (silence_target_frames - padding).min(avail);
                     if fill > 0 {
-                        // Feed the silence input through the same delay FIFO instead of bypassing it,
-                        // so every frame written to WASAPI is a FIFO pop and FIFO/endpoint offsets stay locked.
+                        rp.feed_silence(fill as usize, cur_speed);
+                        rp.pop_out(&mut dsp_in[..fill as usize * 2]);
                         let n2 = fill as usize * 2;
-                        dsp_in[..n2].fill(0.0);
                         let p = LoudnessParams {
                             enabled: norm_on,
                             goal_gain_db: goal_db,
@@ -1203,22 +1181,10 @@ unsafe fn audio_loop(sh: &Arc<AudioShared>, mut e: Engine, enumerator: IMMDevice
                     sh.fail(format!("audio clock stalled: device position frozen at {} ({:.1}s of media) while stream is started", raw, pos as f64 / 1e6));
                     break;
                 }
-                if pos >= anchor_pos_us {
-                    let mut reanchored = false;
-                    let cur_speed = f32::from_bits(sh.speed.load(Ordering::Relaxed));
-                    if (cur_speed - anchor_speed).abs() > 1e-3 {
-                        // Re-anchor timeline at the current media time with the new slope.
-                        let m_now = anchor_media + (((pos - anchor_pos_us) as f64) * anchor_speed as f64) as i64;
-                        anchor_media = m_now;
-                        anchor_pos_us = pos;
-                        anchor_speed = cur_speed;
-                        reanchored = true;
+                if pos >= anchor_pos_us || anchored {
+                    if let Some((master, slope)) = rp.master_at(pos, anchor_pos_us) {
+                        publish_master_rate(sh, master, false, slope);
                     }
-                    let master = anchor_media + (((pos - anchor_pos_us) as f64) * anchor_speed as f64) as i64;
-                    // Only advance while not paused (pause is handled above). The wall time is
-                    // refreshed only when the device position actually steps, so the render
-                    // thread can interpolate between 10 ms WASAPI clock updates.
-                    publish_master(sh, master, reanchored);
                 }
             } else if last_pos_change.elapsed() > Duration::from_millis(1200) {
                 sh.fail("audio clock GetPosition failed while stream is started (device invalidated?)".to_string());
@@ -1262,16 +1228,12 @@ pub struct TimeStretch {
     hs: usize,
     delta: usize,
     win: Vec<f32>,
-    buf: Vec<f32>, // interleaved stereo frames
-    origin: usize, // absolute frame index of buf[0]
-    prev_a: usize, // absolute frame index of previous (phase-aligned) grain start
-    nominal: usize, // exact tempo schedule: next grain's nominal input position
+    buf: Vec<f32>,
+    origin: usize,
+    prev_a: usize,
+    schedule: f64,
     started: bool,
-    speed: f32,
-    out_tail: Vec<f32>, // pending second half of previous grain (2*hs)
-    stream_pts0: i64,
-    emitted_frames: u64,
-    have_pts: bool,
+    out_tail: Vec<f32>,
 }
 
 impl TimeStretch {
@@ -1285,13 +1247,9 @@ impl TimeStretch {
             buf: Vec::new(),
             origin: 0,
             prev_a: 0,
-            nominal: 0,
+            schedule: 0.0,
             started: false,
-            speed: 1.0,
             out_tail: Vec::new(),
-            stream_pts0: 0,
-            emitted_frames: 0,
-            have_pts: false,
         };
         s.configure(48000);
         s
@@ -1300,7 +1258,7 @@ impl TimeStretch {
     fn configure(&mut self, sr: u32) {
         let sr = sr.max(8000).min(192000);
         let n = (((sr as f32) * 0.020).round() as usize).max(64);
-        let n = n & !1usize; // even, so hop = N/2 is exact
+        let n = n & !1usize;
         self.sr = sr;
         self.frame = n;
         self.hs = n / 2;
@@ -1324,47 +1282,23 @@ impl TimeStretch {
         self.buf.clear();
         self.origin = 0;
         self.prev_a = 0;
-        self.nominal = 0;
+        self.schedule = 0.0;
         self.started = false;
         for v in self.out_tail.iter_mut() {
             *v = 0.0;
         }
-        self.emitted_frames = 0;
-        self.have_pts = false;
     }
 
-    fn out_pts_us(&self) -> i64 {
-        self.stream_pts0 + (self.emitted_frames as f64 * 1_000_000.0 / self.sr as f64) as i64
-    }
-
-    /// Feed one decoded stereo chunk. Returns (stretched PCM, media PTS of its first frame).
-    /// For speed == 1.0 the input is passed through untouched.
-    pub fn process(&mut self, src: &[f32], speed: f32, in_pts_us: i64) -> (Vec<f32>, i64) {
-        if (speed - 1.0).abs() < 0.01 {
-            if self.started || !self.buf.is_empty() {
-                self.clear_stream();
-            }
-            return (src.to_vec(), in_pts_us);
-        }
-        if (speed - self.speed).abs() > 0.001 {
-            self.speed = speed;
-            self.clear_stream();
-        }
-        if !self.have_pts {
-            self.stream_pts0 = in_pts_us;
-            self.have_pts = true;
-        }
+    pub fn feed(&mut self, src: &[f32], speed: f32, out: &mut Vec<f32>) {
+        let speed = speed.clamp(0.5, 4.0);
         let sframes = src.len() / 2;
         if sframes == 0 {
-            return (Vec::new(), self.stream_pts0);
+            return;
         }
         self.buf.extend_from_slice(&src[..sframes * 2]);
         let n = self.frame;
         let hs = self.hs;
-        let _h = self.hs;
         let delta = self.delta;
-        let ha = ((hs as f32) * speed).round().max(1.0) as usize;
-        let mut out: Vec<f32> = Vec::new();
         loop {
             let buf_frames = self.buf.len() / 2;
             let abs_end = self.origin + buf_frames;
@@ -1372,23 +1306,15 @@ impl TimeStretch {
                 if buf_frames < n {
                     break;
                 }
-                // First grain starts at the stream head; the tempo schedule advances by ha.
-                self.nominal = ha;
-                // After the first grain prev_a becomes 0.
-                self.prev_a = 0;
                 0usize
             } else {
-                // Long-term tempo must stay exact: advance the schedule by ha, never by
-                // (chosen candidate + ha), otherwise correlation drift accumulates and the
-                // playback speed drifts away from the requested multiplier.
-                let nominal = self.nominal;
+                let nominal = self.schedule.round() as usize;
                 let lo = nominal.saturating_sub(delta).max(self.origin);
                 let hi = nominal + delta;
-                if abs_end < hi + n {
+                let need = hi.saturating_add(n).max(self.prev_a.saturating_add(n));
+                if abs_end < need {
                     break;
                 }
-                // Overlap alignment: the new grain's head must be phase-continuous with the previous
-                // grain's second half, i.e. resemble x[prev_a + hs .. prev_a + 2*hs].
                 let target_abs = self.prev_a + hs;
                 let t_lo = target_abs - self.origin;
                 let mut best_d: isize = 0;
@@ -1421,14 +1347,10 @@ impl TimeStretch {
                     }
                     d += 2;
                 }
-                let chosen = (nominal as isize + best_d) as usize;
-                self.nominal = nominal + ha;
-                chosen
+                (nominal as isize + best_d) as usize
             };
             let c_off = (cand - self.origin) * 2;
-            // overlap-add: emit hs frames (prev tail + this grain's windowed head), keep tail
-            let win_head_len = hs;
-            for i in 0..win_head_len {
+            for i in 0..hs {
                 let w = self.win[i];
                 let l = self.buf[c_off + i * 2] * w;
                 let r = self.buf[c_off + i * 2 + 1] * w;
@@ -1442,9 +1364,8 @@ impl TimeStretch {
             }
             self.prev_a = cand;
             self.started = true;
-            self.emitted_frames += hs as u64;
-            // Drop input no longer needed (keep delta frames of history before prev_a).
-            let keep_from = self.prev_a.saturating_sub(delta);
+            self.schedule += hs as f64 * speed as f64;
+            let keep_from = self.prev_a.min(self.schedule.floor() as usize).saturating_sub(delta);
             if keep_from > self.origin {
                 let drop_frames = keep_from - self.origin;
                 let drop_samples = drop_frames * 2;
@@ -1454,11 +1375,178 @@ impl TimeStretch {
                 }
             }
         }
-        let pts = self.out_pts_us();
-        (out, pts)
     }
 }
 
+#[derive(Clone, Copy)]
+struct SpeedSeg {
+    start_frame: u64,
+    media_start_us: i64,
+    speed: f32,
+}
+
+struct RatePipeline {
+    sr: u32,
+    stretch: TimeStretch,
+    ws_mode: bool,
+    out_q: VecDeque<f32>,
+    produced_frames: u64,
+    segs: VecDeque<SpeedSeg>,
+    scratch_in: Vec<f32>,
+    scratch_out: Vec<f32>,
+}
+
+impl RatePipeline {
+    fn new(sr: u32) -> Self {
+        let mut stretch = TimeStretch::new();
+        stretch.reset(sr);
+        RatePipeline {
+            sr,
+            stretch,
+            ws_mode: false,
+            out_q: VecDeque::new(),
+            produced_frames: 0,
+            segs: VecDeque::new(),
+            scratch_in: Vec::new(),
+            scratch_out: Vec::new(),
+        }
+    }
+
+    fn reset(&mut self) {
+        self.stretch.reset(self.sr);
+        self.ws_mode = false;
+        self.out_q.clear();
+        self.produced_frames = 0;
+        self.segs.clear();
+    }
+
+    fn start_timeline(&mut self, media_us: i64, speed: f32) {
+        self.reset();
+        self.segs.push_back(SpeedSeg { start_frame: 0, media_start_us: media_us, speed });
+    }
+
+    fn seg_media_at(seg: &SpeedSeg, frame: u64, sr: u32) -> i64 {
+        seg.media_start_us
+            + ((frame.saturating_sub(seg.start_frame) as f64) * 1_000_000.0 / sr as f64 * seg.speed as f64) as i64
+    }
+
+    fn ensure_seg(&mut self, speed: f32) {
+        let pf = self.produced_frames;
+        let sr = self.sr;
+        match self.segs.back() {
+            None => {
+                self.segs.push_back(SpeedSeg { start_frame: 0, media_start_us: 0, speed });
+            }
+            Some(back) => {
+                if (back.speed - speed).abs() > 1e-3 {
+                    if back.start_frame == pf {
+                        if let Some(b) = self.segs.back_mut() {
+                            b.speed = speed;
+                        }
+                    } else {
+                        let m = Self::seg_media_at(back, pf, sr);
+                        self.segs.push_back(SpeedSeg { start_frame: pf, media_start_us: m, speed });
+                    }
+                }
+            }
+        }
+    }
+
+    fn out_q_frames(&self) -> usize {
+        self.out_q.len() / 2
+    }
+
+    fn produce(&mut self, ring: &mut RingState, want: usize, speed: f32) {
+        if want == 0 {
+            return;
+        }
+        let sr = self.sr;
+        if (speed - 1.0).abs() < 0.01 {
+            if self.ws_mode {
+                self.stretch.reset(sr);
+                self.ws_mode = false;
+            }
+            while self.out_q_frames() < want {
+                let ring_frames = ring.buf.len() / 2;
+                if ring_frames == 0 {
+                    break;
+                }
+                let take = (want - self.out_q_frames()).min(ring_frames).min(4096);
+                self.ensure_seg(1.0);
+                for _ in 0..take * 2 {
+                    self.out_q.push_back(ring.buf.pop_front().unwrap_or(0.0));
+                }
+                let adv = take as i64 * 1_000_000 / sr as i64;
+                if let Some(h) = ring.head_pts_us.as_mut() {
+                    *h = h.saturating_add(adv);
+                }
+                self.produced_frames += take as u64;
+            }
+        } else {
+            if !self.ws_mode {
+                self.stretch.reset(sr);
+                self.ws_mode = true;
+            }
+            while self.out_q_frames() < want {
+                let ring_frames = ring.buf.len() / 2;
+                if ring_frames == 0 {
+                    break;
+                }
+                let deficit = want - self.out_q_frames();
+                let batch = ring_frames.min(2048).min(deficit.saturating_mul(2).saturating_add(2048));
+                self.scratch_in.clear();
+                self.scratch_in.reserve(batch * 2);
+                for _ in 0..batch * 2 {
+                    self.scratch_in.push(ring.buf.pop_front().unwrap_or(0.0));
+                }
+                let adv = batch as i64 * 1_000_000 / sr as i64;
+                if let Some(h) = ring.head_pts_us.as_mut() {
+                    *h = h.saturating_add(adv);
+                }
+                self.ensure_seg(speed);
+                self.scratch_out.clear();
+                self.stretch.feed(&self.scratch_in, speed, &mut self.scratch_out);
+                let out_frames = self.scratch_out.len() / 2;
+                self.out_q.extend(self.scratch_out.iter().copied());
+                self.produced_frames += out_frames as u64;
+                if out_frames == 0 && ring_frames <= batch {
+                    break;
+                }
+            }
+        }
+    }
+
+    fn feed_silence(&mut self, frames: usize, speed: f32) {
+        if frames == 0 {
+            return;
+        }
+        self.ensure_seg(speed);
+        self.out_q.extend(std::iter::repeat(0.0f32).take(frames * 2));
+        self.produced_frames += frames as u64;
+    }
+
+    fn pop_out(&mut self, dst: &mut [f32]) -> usize {
+        let frames = (dst.len() / 2).min(self.out_q_frames());
+        for v in dst[..frames * 2].iter_mut() {
+            *v = self.out_q.pop_front().unwrap_or(0.0);
+        }
+        frames
+    }
+
+    fn master_at(&mut self, pos_us: i64, anchor_pos_us: i64) -> Option<(i64, f32)> {
+        if self.segs.is_empty() {
+            return None;
+        }
+        let sr = self.sr;
+        let f = (((pos_us - anchor_pos_us).max(0) as f64) * sr as f64 / 1_000_000.0) as u64;
+        while self.segs.len() > 1 && self.segs[1].start_frame <= f {
+            self.segs.pop_front();
+        }
+        let seg = self.segs.front().copied()?;
+        let f = f.max(seg.start_frame);
+        Some((Self::seg_media_at(&seg, f, sr), seg.speed))
+    }
+}
 #[cfg(test)]
 mod endpoint_notify_tests {
     use super::*;
@@ -1481,7 +1569,80 @@ mod endpoint_notify_tests {
 
 #[cfg(test)]
 mod stretch_tests {
-    use super::TimeStretch;
+    use super::{RatePipeline, RingState, TimeStretch};
+    use std::collections::VecDeque;
+
+    fn make_ring(frames: usize, pts_us: i64) -> RingState {
+        let mut buf = VecDeque::with_capacity(frames * 2);
+        for i in 0..frames {
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin() * 0.5;
+            buf.push_back(s);
+            buf.push_back(s);
+        }
+        RingState { buf, gen: 0, pending_start_us: None, head_pts_us: Some(pts_us) }
+    }
+
+    fn drain_pipeline(rp: &mut RatePipeline, ring: &mut RingState, speed: f32, chunk: usize) -> usize {
+        let mut out = vec![0.0f32; chunk * 2];
+        let mut produced = 0usize;
+        let mut idle = 0;
+        loop {
+            rp.produce(ring, chunk, speed);
+            let got = rp.pop_out(&mut out);
+            produced += got;
+            if got == 0 {
+                idle += 1;
+                if idle > 4 || ring.buf.is_empty() {
+                    break;
+                }
+            } else {
+                idle = 0;
+            }
+        }
+        produced
+    }
+
+    #[test]
+    fn rate_pipeline_speed_two_halves_output_and_maps_clock() {
+        let sr = 48000u32;
+        let mut ring = make_ring(48000, 1_000_000);
+        let mut rp = RatePipeline::new(sr);
+        rp.start_timeline(1_000_000, 2.0);
+        let produced = drain_pipeline(&mut rp, &mut ring, 2.0, 480);
+        assert!((produced as i64 - 24000).abs() < 1000, "produced {}", produced);
+        assert_eq!(ring.buf.len(), 0);
+        let head = ring.head_pts_us.unwrap();
+        assert!((head - 2_000_000).abs() < 5000, "head {}", head);
+        let (m, slope) = rp.master_at(250_000, 0).unwrap();
+        assert!((slope - 2.0).abs() < 1e-3);
+        assert!((m - 1_500_000).abs() < 1000, "master {}", m);
+    }
+
+    #[test]
+    fn rate_pipeline_live_speed_change_keeps_clock_continuous() {
+        let sr = 48000u32;
+        let mut rp = RatePipeline::new(sr);
+        rp.start_timeline(2_000_000, 1.0);
+        let mut ring = make_ring(4800, 2_000_000);
+        let mut buf = vec![0.0f32; 960];
+        rp.produce(&mut ring, 480, 1.0);
+        assert_eq!(rp.pop_out(&mut buf), 480);
+        let (m0, s0) = rp.master_at(10_000, 0).unwrap();
+        assert!((s0 - 1.0).abs() < 1e-3);
+        assert!((m0 - 2_010_000).abs() < 50, "m0 {}", m0);
+        ring.buf.clear();
+        let mut more = make_ring(9600, 2_100_000);
+        more.buf.extend(ring.buf.drain(..));
+        ring = more;
+        rp.produce(&mut ring, 480, 2.0);
+        assert_eq!(rp.pop_out(&mut buf), 480);
+        let (m1, s1) = rp.master_at(10_000, 0).unwrap();
+        assert!((s1 - 2.0).abs() < 1e-3);
+        assert!((m1 - 2_010_000).abs() < 100, "m1 {}", m1);
+        let (m2, s2) = rp.master_at(20_000, 0).unwrap();
+        assert!((s2 - 2.0).abs() < 1e-3);
+        assert!((m2 - 2_030_000).abs() < 100, "m2 {}", m2);
+    }
 
     #[test]
     fn wsola_preserves_pitch_and_halves_duration() {
@@ -1495,7 +1656,8 @@ mod stretch_tests {
         }
         let mut ts = TimeStretch::new();
         ts.reset(sr);
-        let (out, _) = ts.process(&input, 2.0, 0);
+        let mut out = Vec::new();
+        ts.feed(&input, 2.0, &mut out);
         let out_frames = out.len() / 2;
         assert!((out_frames as i64 - 24000).abs() < 1200, "frames {}", out_frames);
         // Autocorrelation pitch on the steady middle part (skip fade-in/out grains).
@@ -1532,13 +1694,37 @@ mod stretch_tests {
         for speed in [1.25f32, 1.5, 2.0] {
             let mut ts = TimeStretch::new();
             ts.reset(sr);
-            let (out, _) = ts.process(&input, speed, 0);
+            let mut out = Vec::new();
+            ts.feed(&input, speed, &mut out);
             let out_frames = (out.len() / 2) as f32;
             let expect = n as f32 / speed;
             let ratio = out_frames / expect;
             println!("speed={} frames={} expect={} ratio={:.4}", speed, out_frames, expect, ratio);
             assert!((ratio - 1.0).abs() < 0.03, "speed {} ratio {} frames {}", speed, ratio, out_frames);
         }
+    }
+
+    #[test]
+    fn wsola_live_speed_change_keeps_stream() {
+        let sr = 48000u32;
+        let n = 48000usize;
+        let mut input = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s = (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin() * 0.5;
+            input.push(s);
+            input.push(s);
+        }
+        let mut ts = TimeStretch::new();
+        ts.reset(sr);
+        let mut out = Vec::new();
+        ts.feed(&input[..24000 * 2], 2.0, &mut out);
+        let first = out.len() / 2;
+        ts.feed(&input[24000 * 2..], 1.0, &mut out);
+        let total = out.len() / 2;
+        let second = total - first;
+        println!("speed change first={} second={} total={}", first, second, total);
+        assert!((first as i64 - 12000).abs() < 1500, "first {}", first);
+        assert!((second as i64 - 24000).abs() < 2000, "second {}", second);
     }
 }
 
