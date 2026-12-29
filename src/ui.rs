@@ -5425,7 +5425,6 @@ pub fn mine_list_item_rect(cw: f32, ch: f32, idx: usize, scroll: f32) -> (f32, f
 }
 
 // ---------------------------------------------------------------- P0：关注页站内播放流几何
-pub const FOLLOW_RAIL_W: f32 = 66.0;
 pub const FOLLOW_CTRL_BAR_H: f32 = 46.0;
 
 pub fn follow_content_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f32) {
@@ -5437,20 +5436,14 @@ pub fn follow_content_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f
     }
 }
 
-/// 中栏播放器区域（视频 + 模糊边都以该矩形为舞台等比适配）。
-/// 直播预览在 theater（全窗）下不画右侧互动栏，舞台直接铺满整窗，不再预留 FOLLOW_RAIL_W 的空白带。
-pub fn follow_player_rect_ex(cw: f32, ch: f32, theater: bool, live_preview: bool) -> (f32, f32, f32, f32) {
+/// 中栏播放器区域（视频 + 模糊边都以该矩形为舞台等比适配），右侧互动栏悬浮在播放器内部。
+pub fn follow_player_rect_ex(cw: f32, ch: f32, theater: bool, _live_preview: bool) -> (f32, f32, f32, f32) {
     if theater {
-        if live_preview {
-            return (0.0, 0.0, cw.max(1.0), ch.max(1.0));
-        }
-        let w = (cw - FOLLOW_RAIL_W - 10.0).max(1.0);
-        (0.0, 0.0, w, ch.max(1.0))
-    } else {
-        let (cx, cy, cw0, ch0) = follow_content_rect(cw, ch, false);
-        let pad = 16.0;
-        (cx + pad, cy + pad, (cw0 - FOLLOW_RAIL_W - pad * 2.0).max(1.0), (ch0 - pad * 2.0).max(1.0))
+        return (0.0, 0.0, cw.max(1.0), ch.max(1.0));
     }
+    let (cx, cy, cw0, ch0) = follow_content_rect(cw, ch, false);
+    let pad = 16.0;
+    (cx + pad, cy + pad, (cw0 - pad * 2.0).max(1.0), (ch0 - pad * 2.0).max(1.0))
 }
 pub fn follow_player_rect(cw: f32, ch: f32, theater: bool) -> (f32, f32, f32, f32) {
     follow_player_rect_ex(cw, ch, theater, false)
@@ -5570,19 +5563,69 @@ pub fn follow_live_ctrl_layout(cw: f32, ch: f32, theater: bool) -> FollowLiveCtr
     }
 }
 
-pub fn follow_rail_center(cw: f32) -> f32 {
-    (cw - FOLLOW_RAIL_W * 0.5).max(20.0)
+pub fn follow_rail_layout(cw: f32, ch: f32, theater: bool, rail_level: u8) -> RailLayout {
+    let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
+    let rs = rail_item_scale_factor(rail_level);
+    let cx = (px + pw - 46.0).max(px + 46.0);
+    let sb = py + ph - FOLLOW_CTRL_BAR_H - 0.4;
+    let h_eff = (sb - py).max(1.0);
+    let k = (h_eff / 910.0).clamp(0.72, 1.12);
+    if compact_chrome(cw) {
+        let rs0 = rail_item_scale_factor(rail_level.saturating_sub(1));
+        let mut crs = rs0.min(0.9);
+        for _ in 0..6 {
+            let my = sb - 16.0 * crs;
+            let top = py + 12.0 + 23.0 * crs;
+            let stp = ((my - top).max(120.0)) / 5.0;
+            crs = rs0.min(stp / 65.0).max(0.28);
+        }
+        let my = sb - 16.0 * crs;
+        let top = py + 12.0 + 23.0 * crs;
+        let stp = ((my - top) / 5.0).max(1.0);
+        let yy = |i: usize| top + stp * i as f32;
+        return RailLayout {
+            avatar: (cx, yy(0)), like: (cx, yy(1)), comment: Some((cx, yy(2))),
+            collect: (cx, yy(3)), share: (cx, yy(4)), listen: (cx, yy(5)), more: (cx, yy(5)), scale: crs,
+            show_collect: true, show_share: true, show_listen: false,
+        };
+    }
+    let more_y = sb - 38.0 * k * rs;
+    let min_cy = py + 34.0 + 23.0 * rs;
+    let span_top = (more_y - (sb - 515.0 * k * rs)).max(1.0);
+    let avail = (more_y - min_cy).max(90.0);
+    let fit = (avail / span_top).clamp(0.42, 1.0);
+    let min_fit = (50.0 / (75.0 * k * rs)).clamp(0.35, 1.0);
+    if fit < min_fit {
+        let top = py + 12.0 + 23.0 * rs;
+        let step = ((more_y - top) / 5.0).max(1.0);
+        let yy = |i: usize| top + step * i as f32;
+        return RailLayout {
+            avatar: (cx, yy(0)), like: (cx, yy(1)), comment: Some((cx, yy(2))),
+            collect: (cx, yy(3)), share: (cx, yy(4)), listen: (cx, yy(5)), more: (cx, yy(5)), scale: rs,
+            show_collect: true, show_share: true, show_listen: false,
+        };
+    }
+    let y_at = |off: f32| more_y - (off - 38.0) * k * rs * fit;
+    RailLayout {
+        avatar: (cx, y_at(515.0)), like: (cx, y_at(440.0)), comment: Some((cx, y_at(359.0))),
+        collect: (cx, y_at(274.0)), share: (cx, y_at(192.0)), listen: (cx, more_y), more: (cx, y_at(38.0)),
+        scale: rs, show_collect: true, show_share: true, show_listen: false,
+    }
 }
 
-pub fn follow_rail_rect(cw: f32, ch: f32, theater: bool, i: u8) -> (f32, f32, f32, f32) {
-    let cx = follow_rail_center(cw);
-    let ry0 = if theater { (ch * 0.22).max(96.0) } else { TOP_H + 44.0 };
+pub fn follow_rail_rect(cw: f32, ch: f32, theater: bool, rail_level: u8, i: u8) -> (f32, f32, f32, f32) {
+    let rail = follow_rail_layout(cw, ch, theater, rail_level);
+    let rs = rail.scale;
     match i {
-        0 => (cx - 23.0, ry0 - 23.0, 46.0, 46.0),
-        6 => (cx - 12.0, ry0 + 8.0, 24.0, 24.0),
+        0 => (rail.avatar.0 - 23.0 * rs, rail.avatar.1 - 23.0 * rs, 46.0 * rs, 46.0 * rs),
+        6 => {
+            let (bx, by, br) = rail_follow_badge(&rail, false);
+            (bx - br - 2.0, by - br - 2.0, (br + 2.0) * 2.0, (br + 2.0) * 2.0)
+        }
         1..=5 => {
-            let y = ry0 + 82.0 + (i as f32 - 1.0) * 64.0;
-            (cx - 18.0, y - 18.0, 36.0, 40.0)
+            let acts = rail_action_rects(&rail, false);
+            let idx = (i - 1) as usize;
+            acts.get(idx).map(|a| a.1).unwrap_or((0.0, 0.0, 0.0, 0.0))
         }
         _ => (0.0, 0.0, 0.0, 0.0),
     }
@@ -8090,8 +8133,8 @@ fn follow_page_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
         return UiHit::FollowSwallow;
     }
-    for i in 0..=6u8 {
-        if in_r(follow_rail_rect(cw, ch, theater, i)) {
+    for i in [6u8, 0, 1, 2, 3, 4, 5] {
+        if in_r(follow_rail_rect(cw, ch, theater, m.rail_item_level, i)) {
             return UiHit::FollowRail(i);
         }
     }
@@ -13901,59 +13944,75 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
 
         // 右互动栏（头像 + 关注加号 + 赞/评/藏/分享/更多）；P1-2：直播预览不显示互动栏。
         if !fp.live_preview {
-        let rail_bg = solid(&self.ctx, 0.0, 0.0, 0.0, if theater { 0.22 } else { 0.0 });
-        if theater {
-            let (rcx, rcy, rcw, rch) = follow_rail_rect(cw, ch, theater, 1);
-            let _ = (rcx, rcy, rcw, rch);
-            self.fill_r(cw - FOLLOW_RAIL_W, 0.0, FOLLOW_RAIL_W, ch, &rail_bg);
-        }
-        let ar = follow_rail_rect(cw, ch, theater, 0);
-        let acx = ar.0 + ar.2 * 0.5;
-        let acy = ar.1 + ar.3 * 0.5;
-        self.fill_circle(acx, acy, 23.0, &self.pal.pill);
-        if model.author_avatar.is_empty() || !self.draw_avatar_url(model.author_avatar, acx, acy, 21.0) {
-            self.icon(&self.icons.person, acx - 11.0, acy - 11.0, 22.0, &self.pal.sub, 1.6);
-        }
-        self.stroke_circle(acx, acy, 23.0, 1.2, &self.pal.track);
-        let fr = follow_rail_rect(cw, ch, theater, 6);
-        self.fill_circle(fr.0 + fr.2 * 0.5, fr.1 + fr.3 * 0.5, 10.5, &self.pal.red);
-        self.icon(&self.icons.plus, fr.0 + 4.5, fr.1 + 4.5, 15.0, &self.pal.text, 2.0);
-        for i in 1..=5u8 {
-            let r = follow_rail_rect(cw, ch, theater, i);
-            let icx = r.0 + r.2 * 0.5;
-            let icy = r.1 + 13.0;
-            if in_r(r) {
-                self.fill_circle(icx, icy + 2.0, 19.0, &self.pal.hover);
+            let rail = follow_rail_layout(cw, ch, theater, model.rail_item_level);
+            let rs = rail.scale;
+            let (acx, acy) = rail.avatar;
+            let av_r = 23.0 * rs;
+            self.fill_circle(acx, acy, av_r, &self.pal.pill);
+            if model.author_avatar.is_empty() || !self.draw_avatar_url(model.author_avatar, acx, acy, (av_r - 2.0 * rs).max(10.0)) {
+                self.icon(&self.icons.person, acx - av_r * 0.48, acy - av_r * 0.48, av_r * 0.96, &self.pal.sub, 1.6);
             }
-            match i {
-                1 => {
-                    self.icon_fill(&self.icons.heart, icx - 14.0, icy - 12.0, 28.0, if model.liked { &self.pal.red } else { &self.pal.text });
-                    self.text(&fmt_count(model.like_count), 11.5, 500, 1, 1, false, r.0 - 6.0, r.1 + 28.0, r.2 + 12.0, 16.0, &self.pal.sub);
+            self.stroke_circle(acx, acy, av_r, 1.2 * rs, &self.pal.track);
+            let (_, bcy, _) = rail_follow_badge(&rail, false);
+            let br_r = 11.2 * rs;
+            self.fill_circle(acx, bcy, br_r, &self.pal.red);
+            if model.followed {
+                let bs = 13.6 * rs;
+                self.icon(&self.icons.check, acx - bs * 0.5, bcy - bs * 0.5, bs, &self.pal.text, 2.0);
+            } else {
+                let bs = 14.4 * rs;
+                self.icon(&self.icons.plus, acx - bs * 0.5, bcy - bs * 0.5, bs, &self.pal.text, 2.3);
+            }
+            let rsize = 30.0 * rs;
+            let heart_col = if model.liked { &self.pal.red } else { &self.pal.text };
+            if model.mouse.map(|(mx, my)| {
+                let r = follow_rail_rect(cw, ch, theater, model.rail_item_level, 1);
+                mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
+            }).unwrap_or(false) {
+                self.fill_circle(rail.like.0, rail.like.1, 20.0 * rs, &self.pal.hover);
+            }
+            self.draw_rail_item_sized(rail.like.0, rail.like.1, rsize, &self.icons.heart, model.like_count, heart_col, false);
+            if let Some((cx, cy)) = rail.comment {
+                if model.mouse.map(|(mx, my)| {
+                    let r = follow_rail_rect(cw, ch, theater, model.rail_item_level, 2);
+                    mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
+                }).unwrap_or(false) {
+                    self.fill_circle(cx, cy, 20.0 * rs, &self.pal.hover);
                 }
-                2 => {
-                    self.icon(&self.icons.comment, icx - 14.0, icy - 13.0, 28.0, &self.pal.text, 1.8);
-                    self.text(&fmt_count(model.comment_count), 11.5, 500, 1, 1, false, r.0 - 6.0, r.1 + 28.0, r.2 + 12.0, 16.0, &self.pal.sub);
-                }
-                3 => {
-                    if model.collected {
-                        self.icon_fill(&self.icons.star, icx - 14.0, icy - 13.0, 28.0, &self.pal.yellow);
-                    } else {
-                        self.icon(&self.icons.star, icx - 14.0, icy - 13.0, 28.0, &self.pal.text, 1.8);
-                    }
-                    self.text(&fmt_count(model.collect_count), 11.5, 500, 1, 1, false, r.0 - 6.0, r.1 + 28.0, r.2 + 12.0, 16.0, &self.pal.sub);
-                }
-                4 => {
-                    self.icon(&self.icons.share, icx - 14.0, icy - 13.0, 28.0, &self.pal.text, 1.8);
-                    self.text(&fmt_count(model.share_count), 11.5, 500, 1, 1, false, r.0 - 6.0, r.1 + 28.0, r.2 + 12.0, 16.0, &self.pal.sub);
-                }
-                _ => {
-                    for k in 0..3 {
-                        self.fill_circle(icx, icy - 6.0 + k as f32 * 6.0, 2.2, &self.pal.text);
-                    }
-                    self.text("更多", 11.5, 400, 1, 1, false, r.0 - 6.0, r.1 + 28.0, r.2 + 12.0, 16.0, &self.pal.weak);
+                self.draw_rail_item_sized(cx, cy, rsize, &self.icons.bubble_fill, model.comment_count, &self.pal.text, false);
+                let dots = &self.pal.bg0;
+                for k in [-1.0f32, 0.0, 1.0] {
+                    self.fill_circle(cx + k * 4.9 * rs, cy - 1.4 * rs, 1.65 * rs, dots);
                 }
             }
-        }
+            let star_col = if model.collected { &self.pal.yellow } else { &self.pal.text };
+            if rail.show_collect {
+                if model.mouse.map(|(mx, my)| {
+                    let r = follow_rail_rect(cw, ch, theater, model.rail_item_level, 3);
+                    mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
+                }).unwrap_or(false) {
+                    self.fill_circle(rail.collect.0, rail.collect.1, 20.0 * rs, &self.pal.hover);
+                }
+                self.draw_rail_item_sized(rail.collect.0, rail.collect.1, rsize, &self.icons.star, model.collect_count, star_col, false);
+            }
+            if rail.show_share {
+                if model.mouse.map(|(mx, my)| {
+                    let r = follow_rail_rect(cw, ch, theater, model.rail_item_level, 4);
+                    mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
+                }).unwrap_or(false) {
+                    self.fill_circle(rail.share.0, rail.share.1, 20.0 * rs, &self.pal.hover);
+                }
+                self.draw_rail_item_sized(rail.share.0, rail.share.1, rsize, &self.icons.share_fill, model.share_count, &self.pal.text, false);
+            }
+            if model.mouse.map(|(mx, my)| {
+                let r = follow_rail_rect(cw, ch, theater, model.rail_item_level, 5);
+                mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
+            }).unwrap_or(false) {
+                self.fill_circle(rail.more.0, rail.more.1, 20.0 * rs, &self.pal.hover);
+            }
+            for k in [-1.0f32, 0.0, 1.0] {
+                self.fill_circle(rail.more.0 + k * 6.2 * rs, rail.more.1, 1.8 * rs, &self.pal.text);
+            }
         }
         /***** 轻提示 *****/
         if let Some(t) = model.toast {
@@ -25743,19 +25802,51 @@ mod live_room_chrome_tests {
         assert_eq!(full.2, 172.0 * k);
         assert!((full.1 - 9.0 * k).abs() < 0.01);
         assert!(full.0 >= 8.0 && full.0 + full.2 <= cw);
-        // 关注页直播预览 theater：舞台铺满整窗（不预留右侧互动栏空带），精简控制条同样整窗宽；
-        // 普通作品 theater 仍保留右侧互动栏宽度；非 theater 直播预览布局不变。
+        // 关注页播放器占满中栏内容区（右侧互动栏悬浮在播放器右缘内部，不再预留独立空带）。
         let (ch, cw2) = (1080.0, 1920.0);
         assert_eq!(follow_player_rect_ex(cw2, ch, true, true), (0.0, 0.0, cw2, ch));
-        let vid = follow_player_rect_ex(cw2, ch, true, false);
-        assert!((vid.2 - (cw2 - FOLLOW_RAIL_W - 10.0)).abs() < 0.01);
+        assert_eq!(follow_player_rect_ex(cw2, ch, true, false), (0.0, 0.0, cw2, ch));
         let ll = follow_live_ctrl_layout(cw2, ch, true);
         assert!(ll.bar.0.abs() < 0.01 && (ll.bar.2 - cw2).abs() < 0.01);
         assert_eq!(
             follow_player_rect_ex(1600.0, 900.0, false, true),
             follow_player_rect_ex(1600.0, 900.0, false, false)
         );
+        let (cx0, cy0, cw0, _) = follow_content_rect(1600.0, 900.0, false);
+        let (px, py, pw, ph) = follow_player_rect_ex(1600.0, 900.0, false, false);
+        assert!((px - (cx0 + 16.0)).abs() < 0.01);
+        assert!((py - (cy0 + 16.0)).abs() < 0.01);
+        assert!((pw - (cw0 - 32.0)).abs() < 0.01);
+        assert!((ph - (900.0 - TOP_H - 32.0)).abs() < 0.01);
         let _ = k;
+    }
+
+    #[test]
+    fn follow_rail_overlays_inside_player_without_overlap() {
+        for (cw, ch) in [(1200.0f32, 700.0f32), (1600.0, 900.0), (1920.0, 1080.0), (2560.0, 1380.0)] {
+            for theater in [false, true] {
+                for level in 0..3u8 {
+                    let rail = follow_rail_layout(cw, ch, theater, level);
+                    let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
+                    let rs = rail.scale;
+                    assert!(rail.avatar.0 > px + pw - 80.0 && rail.avatar.0 < px + pw, "rail center must sit inside player right edge: cw={cw} theater={theater}");
+                    assert!(rail.avatar.1 - 23.0 * rs >= py - 0.01, "avatar clipped at player top: cw={cw} ch={ch} theater={theater} level={level}");
+                    assert!(rail.more.1 <= py + ph - FOLLOW_CTRL_BAR_H, "more must stay above control bar: cw={cw} ch={ch}");
+                    let acts = rail_action_rects(&rail, false);
+                    let mut prev_bottom = f32::MIN;
+                    for (hit, r) in acts {
+                        assert!(r.2 >= 36.0 && r.3 >= 8.0, "bad hit rect for {hit:?}: {r:?}");
+                        assert!(r.0 >= px && r.0 + r.2 <= px + pw + 0.01, "hit rect escapes player horizontally: {hit:?} {r:?} px={px} pw={pw}");
+                        assert!(r.1 >= prev_bottom - 0.01, "rail hit slots overlap: {hit:?} {r:?} prev_bottom={prev_bottom}");
+                        prev_bottom = r.1 + r.3;
+                    }
+                    for i in 0..=6u8 {
+                        let r = follow_rail_rect(cw, ch, theater, level, i);
+                        assert!(r.2 > 0.0 && r.3 > 0.0, "missing follow rail rect {i}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
