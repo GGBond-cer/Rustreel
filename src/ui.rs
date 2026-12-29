@@ -8194,12 +8194,13 @@ pub fn live_volume_popup_geom(cw: f32, ch: f32, panel_open: bool) -> (f32, f32, 
     let k = live_k(cw);
     let row = live_ctl_row(cw, ch, "", panel_open);
     let vr = live_video_right_ex(cw, panel_open);
-    let pw = 164.0 * k;
+    let pct_w = 50.0 * k * font_scale().max(1.0);
+    let pw = (164.0 * k).max(pct_w + 120.0 * k);
     let ph = 36.0 * k;
     let cx = row.vol.0 + row.vol.2 * 0.5;
     let px = (cx - pw * 0.5).clamp(8.0 * k, (vr - pw - 8.0 * k).max(8.0 * k));
     let py = (row.vol.1 - 8.0 * k - ph).max(8.0 * k);
-    let x0 = px + 48.0 * k;
+    let x0 = px + 16.0 * k + pct_w;
     let x1 = px + pw - 14.0 * k;
     let ty = py + ph * 0.5;
     (px, py, pw, ph, x0, ty, x1)
@@ -10384,7 +10385,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::LivePlazaSwallow;
         }
     }
-    if model.pick_active && !model.fullscreen {
+    if model.pick_active && !model.fullscreen && !model.live_room_open {
         for (i, r) in pick_tab_rects(cw, ch, model.fullscreen, model.comments_open).into_iter().enumerate() {
             if in_r(r) {
                 return UiHit::PickTab(i);
@@ -14953,10 +14954,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 layerOptions: d2d::D2D1_LAYER_OPTIONS1_NONE,
             };
             let _ = self.ctx.PushLayer(&params, None::<&d2d::ID2D1Layer>);
-            self.fill_rr(px, py + oy, pw, ph, 10.0 * k, &solid(&self.ctx, 0.09, 0.10, 0.13, 0.97));
+            self.fill_rr(px, py + oy, pw, ph, 10.0 * k, &solid(&self.ctx, 0.09, 0.10, 0.13, 0.62));
             let vpos = model.volume.clamp(0.0, 1.0);
             let label = format!("{}%", (vpos * 100.0).round() as i32);
-            self.text(&label, 12.5 * k, 500, 0, 1, false, px + 10.0 * k, py + oy, x0 - px - 12.0 * k, ph, &self.pal.text);
+            self.text(&label, 12.5 * k, 500, 0, 1, false, px + 12.0 * k, py + oy, x0 - px - 16.0 * k, ph, &self.pal.text);
             let track_bg = solid(&self.ctx, 1.0, 1.0, 1.0, 0.24);
             self.fill_r(x0, ty - 1.5 * k + oy, x1 - x0, 3.0 * k, &track_bg);
             let kx = x0 + (x1 - x0) * vpos;
@@ -18573,7 +18574,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     unsafe fn draw_pick_tabs(&self, model: &UiModel, cw: f32, ch: f32, comments_open: bool) {
-        if !model.pick_active || model.fullscreen {
+        if !model.pick_active || model.fullscreen || model.live_room.open || model.live_multi.open {
             return;
         }
         let rects = pick_tab_rects(cw, ch, model.fullscreen, comments_open);
@@ -27808,6 +27809,22 @@ mod reply_vol_unit_tests {
             let pcx = row.pip.0 + row.pip.2 * 0.5;
             assert!(!live_volume_trigger(cw, ch, open, pcx, vcy), "pip button is not volume trigger");
             assert!(!live_volume_popup_hover(cw, ch, open, pcx, vcy), "pip button center exits volume keep zone");
+        }
+    }
+
+    #[test]
+    fn live_volume_percent_label_fits_widest_text() {
+        for (cw, ch) in [(1200.0f32, 760.0f32), (1600.0, 900.0), (2560.0, 1380.0)] {
+            for sc in [1.0f32, 1.25, 1.5] {
+                let _g = font_scale_guard(sc);
+                let k = live_k(cw);
+                let (px, _, pw, _, x0, _, x1) = live_volume_popup_geom(cw, ch, false);
+                let label_w = x0 - px - 16.0 * k;
+                let need = est_text_w("100%", 12.5 * k);
+                assert!(label_w >= need * 1.35, "label_w={label_w} need={need} cw={cw} scale={sc}");
+                assert!(x1 - x0 >= 80.0 * k, "slider too short: x0={x0} x1={x1} pw={pw}");
+                assert!(pw >= 164.0 * k);
+            }
         }
     }
 

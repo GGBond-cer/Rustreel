@@ -17133,10 +17133,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     /// 性能监测小窗矩形：使用与 ui::draw_perf_hud 相同的舞台/位置/夹取公式。
     fn perf_hud_rect_with(&self, cw: f32, ch: f32, pos: Option<(f32, f32)>) -> (f32, f32, f32, f32) {
         let bp = self.browse_page_visible();
-        let pick_active = self.nav_sel == 0
-            && matches!(self.feed_source, feed::FeedSource::Picks(_))
-            && bp == ui::BROWSE_NONE
-            && !self.browse_detail;
+        let pick_active = pick_tabs_active(
+            self.nav_sel,
+            matches!(self.feed_source, feed::FeedSource::Picks(_)),
+            bp == ui::BROWSE_NONE,
+            self.browse_detail,
+            self.live_room.is_some(),
+        );
         ui::perf_hud_rect(
             cw,
             ch,
@@ -20124,7 +20127,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             login_modal: self.login_ui.modal,
             login_verify: self.login_ui.verify,
             account_menu: self.overlay_open(Overlay::AccountMenu),
-            pick_active: self.nav_sel == 0 && matches!(self.feed_source, feed::FeedSource::Picks(_)) && bp == ui::BROWSE_NONE && !self.browse_detail,
+            pick_active: pick_tabs_active(self.nav_sel, matches!(self.feed_source, feed::FeedSource::Picks(_)), bp == ui::BROWSE_NONE, self.browse_detail, self.live_room.is_some()),
             help_open: self.help_open,
             settings_open: self.settings_open,
             settings_dropdown: self.settings_dropdown,
@@ -33847,7 +33850,7 @@ unsafe fn submit_search(&mut self) {
             search_sugs: &self.search_sugs,
             search_sug_sel: self.search_sug_sel,
             search_guess: &search_guess_owned,
-            pick_active: self.nav_sel == 0 && matches!(self.feed_source, feed::FeedSource::Picks(_)) && browse_visible == ui::BROWSE_NONE && !self.browse_detail,
+            pick_active: pick_tabs_active(self.nav_sel, matches!(self.feed_source, feed::FeedSource::Picks(_)), browse_visible == ui::BROWSE_NONE, self.browse_detail, self.live_room.is_some()),
             pick_tab: self.pick_tab,
             help_open: self.help_open,
             settings_open: self.settings_open,
@@ -37927,6 +37930,29 @@ fn video_to_resume_value(v: &VideoItem) -> Value {
 
 fn mine_paused_by_leave(paused: bool, ended: bool, has_current: bool) -> bool {
     !paused && !ended && has_current
+}
+
+fn pick_tabs_active(nav_sel: usize, is_picks: bool, browse_none: bool, browse_detail: bool, live_room_open: bool) -> bool {
+    nav_sel == 0 && is_picks && browse_none && !browse_detail && !live_room_open
+}
+
+#[cfg(test)]
+mod pick_tabs_active_tests {
+    use super::pick_tabs_active;
+
+    #[test]
+    fn hidden_while_live_room_open_from_picks() {
+        assert!(!pick_tabs_active(0, true, true, false, true));
+    }
+
+    #[test]
+    fn visible_only_on_picks_home_without_live() {
+        assert!(pick_tabs_active(0, true, true, false, false));
+        assert!(!pick_tabs_active(1, true, true, false, false));
+        assert!(!pick_tabs_active(0, false, true, false, false));
+        assert!(!pick_tabs_active(0, true, false, false, false));
+        assert!(!pick_tabs_active(0, true, true, true, false));
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
