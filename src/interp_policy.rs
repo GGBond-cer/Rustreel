@@ -368,6 +368,10 @@ pub fn flow_unreliable(raw_avg: f32, comp_avg: f32, min_raw: f32, min_ratio: f32
 pub const FLOW_UNRELIABLE_MIN_RAW: f32 = 8.0;
 pub const FLOW_UNRELIABLE_MIN_RATIO: f32 = 0.75;
 
+pub fn sparse_gap_hold_due(remain_us: f64, slot_us: f64) -> bool {
+    remain_us.is_finite() && slot_us.is_finite() && slot_us > 0.0 && remain_us > slot_us * 1.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -719,5 +723,16 @@ mod tests {
         assert!(!flow_unreliable(f32::NAN, 1.0, MIN_RAW, MIN_RATIO));
         assert!(!flow_unreliable(10.0, f32::NAN, MIN_RAW, MIN_RATIO));
         assert!(flow_unreliable(10.0, f32::INFINITY, MIN_RAW, MIN_RATIO));
+    }
+
+    #[test]
+    fn sparse_gap_hold_due_only_on_wide_gaps() {
+        assert!(!sparse_gap_hold_due(16_667.0, 16_667.0));
+        assert!(!sparse_gap_hold_due(25_000.0, 16_667.0));
+        assert!(sparse_gap_hold_due(25_001.0, 16_667.0));
+        assert!(sparse_gap_hold_due(1_000_000.0, 16_667.0));
+        assert!(!sparse_gap_hold_due(f64::NAN, 16_667.0));
+        assert!(!sparse_gap_hold_due(100_000.0, 0.0));
+        assert!(!sparse_gap_hold_due(100_000.0, f64::INFINITY));
     }
 }

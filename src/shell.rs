@@ -10852,6 +10852,40 @@ fn note_video_presented(&mut self, now: Instant) {
         }
     }
 
+    fn sparse_hold_due_in(&self) -> Option<Duration> {
+        if !self.interp_effectively_on()
+            || self.slide.is_some()
+            || self.switch_t0.is_some()
+            || self.paused
+            || self.ended
+            || self.pending_switch.is_some()
+            || self.await_first_for_switch
+            || !self.interp_pending.is_empty()
+            || self.held.is_none()
+            || self.reconnect_prebuffer_wait
+            || self.audio.as_ref().map(|a| a.is_rebuffering()).unwrap_or(false)
+        {
+            return None;
+        }
+        let front_pts = self.vq.front()?.pts_us;
+        let speed = self.play_speed.max(0.25) as f64;
+        let master = self
+            .audio
+            .as_ref()
+            .and_then(|a| a.master_us_smooth())
+            .or_else(|| {
+                let b = self.wc_base?;
+                Some(self.wc_pts0 + (b.elapsed().as_secs_f64() * speed * 1e6) as i64)
+            })?;
+        let remain_us = front_pts.saturating_sub(master) as f64 / speed;
+        let slot = Duration::from_secs_f32(1.0 / self.interp_out_hz.max(24.0));
+        if !crate::interp_policy::sparse_gap_hold_due(remain_us, slot.as_secs_f64() * 1e6) {
+            return None;
+        }
+        let elapsed = self.perf.last_present.map(|t| t.elapsed()).unwrap_or(slot);
+        Some(slot.saturating_sub(elapsed))
+    }
+
     /// 1.0.19：把已到期的帧送显（非阻塞，主循环每轮调用）。
     ///
     /// 队列里既有合成帧（t<1，用 interp_synthesize + draw_stage_rgba）也有真实帧
@@ -37393,6 +37427,12 @@ unsafe fn submit_search(&mut self) {
             if self.pending_seek.is_some() {
                 continue;
             }
+            if let Some(wait) = self.sparse_hold_due_in() {
+                if wait.is_zero() {
+                    self.repaint_heartbeat();
+                    self.mark_input_response();
+                }
+            }
 
             // test hook: inject a real playback-layer 403 at a given media position
             self.check_inject_403();
@@ -37509,6 +37549,9 @@ unsafe fn submit_search(&mut self) {
                             / self.play_speed.max(0.25) as f64;
                         wait = Duration::from_micros(remain_us.max(0.0).min(6000.0) as u64);
                     }
+                }
+                if let Some(hw) = self.sparse_hold_due_in() {
+                    wait = wait.min(hw);
                 }
                 let tw = Instant::now();
                 wait_precise(wait);
