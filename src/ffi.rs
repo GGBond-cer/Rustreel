@@ -44,6 +44,7 @@ pub const DLL_SWRESAMPLE: &str = "swresample-6.dll";
 // ---------------------------------------------------------------- constants
 pub const AV_NUM_DATA_POINTERS: usize = 8;
 pub const AVERROR_AGAIN: i32 = -11;
+pub const AVERROR_EIO: i32 = -5;
 pub const AVERROR_EOF: i32 = -541478725;
 pub const AV_PIX_FMT_NONE: i32 = -1;
 /// D3D11_BIND_DECODER | D3D11_BIND_SHADER_RESOURCE

@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -4014,6 +4014,48 @@ enum PumpStep {
 }
 /// 音频环预喂目标水位（ms）：AudioEngine 环容量上限为 4s，1200ms 水位既防欠载又不会造成明显回灌延迟。
 const PUMP_AUDIO_TARGET_MS: f32 = 1200.0;
+const TAIL_DRAIN_MARGIN_S: f64 = 0.5;
+const REOPEN_RESUME_MIN_US: i64 = 500_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadEndDecision {
+    TailDrain,
+    EarlyEofReconnect,
+    StallRetry,
+}
+
+impl ReadEndDecision {
+    fn label(self) -> &'static str {
+        match self {
+            ReadEndDecision::TailDrain => "tail_drain",
+            ReadEndDecision::EarlyEofReconnect => "early_eof_reconnect",
+            ReadEndDecision::StallRetry => "stall_retry",
+        }
+    }
+}
+
+fn av_error_code_from_str(e: &str) -> Option<i32> {
+    let t = e.trim_end();
+    let inner = t.strip_suffix(')')?;
+    let l = inner.rfind('(')?;
+    inner[l + 1..].trim().parse::<i32>().ok()
+}
+
+fn decide_read_end(is_eof: bool, err_code: Option<i32>, demux_max_s: f64, dur_s: f64) -> ReadEndDecision {
+    let dur_known = dur_s.is_finite() && dur_s > 0.0;
+    let tail = dur_known && demux_max_s.is_finite() && demux_max_s >= dur_s - TAIL_DRAIN_MARGIN_S;
+    if is_eof {
+        if tail {
+            ReadEndDecision::TailDrain
+        } else {
+            ReadEndDecision::EarlyEofReconnect
+        }
+    } else if err_code == Some(AVERROR_EIO) && tail {
+        ReadEndDecision::TailDrain
+    } else {
+        ReadEndDecision::StallRetry
+    }
+}
 
 /// 单步喂包门控判定（纯函数，独立于解码/渲染线程便于完整覆盖不变量）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -4104,6 +4146,58 @@ mod pump_gate_tests {
         assert!(pump_gate(false, 0, 12, None, None, false, 1199.0, true, 0, 0).audio_needs);
         assert!(!pump_gate(false, 0, 12, None, None, false, 1200.0, true, 0, 0).audio_needs);
         assert!(!pump_gate(true, 0, 12, None, None, false, 0.0, false, 0, 0).audio_needs);
+    }
+}
+
+#[cfg(test)]
+mod tail_read_end_tests {
+    use super::{
+        av_error_code_from_str, decide_read_end, ReadEndDecision, TAIL_DRAIN_MARGIN_S,
+    };
+
+    #[test]
+    fn error_code_parsed_from_ffmpeg_message() {
+        assert_eq!(av_error_code_from_str("I/O error (-5)"), Some(-5));
+        assert_eq!(av_error_code_from_str("Connection reset by peer (-10054)"), Some(-10054));
+        assert_eq!(av_error_code_from_str("packet alloc failed"), None);
+        assert_eq!(av_error_code_from_str("demux thread gone"), None);
+    }
+
+    #[test]
+    fn eio_near_tail_uses_tail_drain() {
+        assert_eq!(TAIL_DRAIN_MARGIN_S, 0.5);
+        assert_eq!(decide_read_end(false, Some(-5), 59.96, 60.0), ReadEndDecision::TailDrain);
+        assert_eq!(decide_read_end(false, Some(-5), 59.50, 60.0), ReadEndDecision::TailDrain);
+        assert_eq!(decide_read_end(false, Some(-5), 59.49, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, Some(-5), 58.80, 60.0), ReadEndDecision::StallRetry);
+    }
+
+    #[test]
+    fn eio_mid_stream_keeps_stall_retry() {
+        assert_eq!(decide_read_end(false, Some(-5), 15.4, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, Some(-5), 4.2, 15.0), ReadEndDecision::StallRetry);
+    }
+
+    #[test]
+    fn non_eio_error_at_tail_is_not_swallowed() {
+        assert_eq!(decide_read_end(false, Some(-10054), 59.99, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, None, 59.99, 60.0), ReadEndDecision::StallRetry);
+    }
+
+    #[test]
+    fn unknown_duration_keeps_original_paths() {
+        assert_eq!(decide_read_end(false, Some(-5), 59.99, 0.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, Some(-5), 59.99, f64::NAN), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(true, None, 59.99, 0.0), ReadEndDecision::EarlyEofReconnect);
+        assert_eq!(decide_read_end(true, None, 59.99, f64::NAN), ReadEndDecision::EarlyEofReconnect);
+    }
+
+    #[test]
+    fn normal_eof_uses_demux_read_max_not_presented_pos() {
+        assert_eq!(decide_read_end(true, None, 60.0, 60.0), ReadEndDecision::TailDrain);
+        assert_eq!(decide_read_end(true, None, 59.50, 60.0), ReadEndDecision::TailDrain);
+        assert_eq!(decide_read_end(true, None, 59.48, 60.0), ReadEndDecision::EarlyEofReconnect);
+        assert_eq!(decide_read_end(true, None, 41.0, 60.0), ReadEndDecision::EarlyEofReconnect);
     }
 }
 
@@ -4370,11 +4464,12 @@ struct Demux {
     interrupt: Arc<AtomicBool>,
     /// 读流吞吐/av_read_frame 耗时诊断计数。
     stats: Arc<DemuxStats>,
+    max_pts_us: Arc<AtomicI64>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Demux {
-    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, interrupt: Arc<AtomicBool>) -> Demux {
+    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>) -> Demux {
         let (ctx, crx) = mpsc::channel::<DemuxCmd>();
         let (otx, orx) = mpsc::channel::<DemuxMsg>();
         let fptr = f as *const Ffi as usize;
@@ -4387,6 +4482,8 @@ impl Demux {
         let interrupt_w = interrupt.clone();
         let stats = Arc::new(DemuxStats::default());
         let st = stats.clone();
+        let max_pts = Arc::new(AtomicI64::new(0));
+        let mp = max_pts.clone();
         let join = std::thread::Builder::new()
             .name("demux".into())
             .spawn(move || {
@@ -4404,6 +4501,7 @@ impl Demux {
                         match crx.try_recv() {
                             Ok(DemuxCmd::Seek { units, gen: g, ack }) => {
                                 gen = g;
+                                mp.store(0, Ordering::Release);
                                 let rc = (f.av_seek_frame)(ic, vidx, units, 1);
                                 let _ = ack.send(rc);
                             }
@@ -4436,6 +4534,7 @@ impl Demux {
                         }
                         if let Some((units, g2, ack)) = seek_now {
                             gen = g2;
+                            mp.store(0, Ordering::Release);
                             let rc = (f.av_seek_frame)(ic, vidx, units, 1);
                             let _ = ack.send(rc);
                         }
@@ -4447,6 +4546,7 @@ impl Demux {
                         match crx.recv() {
                             Ok(DemuxCmd::Seek { units, gen: g, ack }) => {
                                 gen = g;
+                                mp.store(0, Ordering::Release);
                                 let rc = (f.av_seek_frame)(ic, vidx, units, 1);
                                 let _ = ack.send(rc);
                             }
@@ -4464,6 +4564,15 @@ impl Demux {
                         let sz = crate::ffi::packet(pkt).size.max(0) as u64;
                         st.pkts.fetch_add(1, Ordering::Relaxed);
                         st.bytes.fetch_add(sz, Ordering::Relaxed);
+                        let pk = crate::ffi::packet(pkt);
+                        let raw_pts = if pk.pts == i64::MIN { pk.dts } else { pk.pts };
+                        if raw_pts >= 0 {
+                            let tb = if pk.stream_index == vidx { vtb } else if pk.stream_index == aidx { atb } else { 0.0 };
+                            if tb.is_finite() && tb > 0.0 {
+                                let us = (raw_pts as f64 * tb * 1e6) as i64;
+                                mp.fetch_max(us, Ordering::Relaxed);
+                            }
+                        }
                     } else {
                         st.read_errors.fetch_add(1, Ordering::Relaxed);
                     }
@@ -4484,6 +4593,7 @@ impl Demux {
                         match crx.recv() {
                             Ok(DemuxCmd::Seek { units, gen: g, ack }) => {
                                 gen = g;
+                                mp.store(0, Ordering::Release);
                                 let rc = (f.av_seek_frame)(ic, vidx, units, 1);
                                 let _ = ack.send(rc);
                             }
@@ -4500,6 +4610,7 @@ impl Demux {
                                 let mut p = pkt;
                                 (f.av_packet_free)(&mut p);
                                 gen = g;
+                                mp.store(0, Ordering::Release);
                                 let rc = (f.av_seek_frame)(ic, vidx, units, 1);
                                 let _ = ack.send(rc);
                                 discard = true;
@@ -4541,7 +4652,7 @@ impl Demux {
                 );
             })
             .ok();
-        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, join }
+        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, max_pts_us: max_pts, join }
     }
 
     /// Never blocks: returns whatever has arrived from the read-ahead queue.
@@ -8119,11 +8230,13 @@ struct Shell {
     apakts_bytes: usize,
     /// 当前 demux 会话已读到 EOF：等 `vpkts`/`apakts` 全部送入解码器后再上报 `__eof__`，不丢尾部压缩包。
     demux_eof: bool,
+    demux_max_pts_us: i64,
     frame: Vp,
     aframe: Vp,
     s: Option<Session>,
     vq: VecDeque<QFrame>,
     held: Option<HeldFrame>,
+    reopen_kept: Option<HeldFrame>,
     pcm: Vec<f32>,
 
     // feed
@@ -11085,17 +11198,42 @@ fn note_video_presented(&mut self, now: Instant) {
         crate::logln!("[anim] slide done frames={} fps~{:.0} actual_ms={:.1}", frames, frames as f32 * 1000.0 / SWITCH_FADE_MS.max(1.0), slide_ms);
     }
 
-    unsafe fn free_held(&mut self) {
-        if let Some(h) = self.held.take() {
-            if h.snap {
+    unsafe fn release_held_frame(&self, h: HeldFrame) {
+        if h.snap {
+            if !h.data0.is_null() {
                 let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D = windows::core::Interface::from_raw(h.data0 as *mut std::ffi::c_void);
                 drop(t);
-            } else {
-                (self.f.av_frame_unref)(h.frm);
-                let mut p = h.frm;
-                (self.f.av_frame_free)(&mut p);
             }
-        }    }
+        } else if !h.frm.is_null() {
+            (self.f.av_frame_unref)(h.frm);
+            let mut p = h.frm;
+            (self.f.av_frame_free)(&mut p);
+        }
+    }
+
+    unsafe fn drop_reopen_kept(&mut self, reason: &str) {
+        if let Some(h) = self.reopen_kept.take() {
+            crate::logln!("[held] reopen_kept release reason={}", reason);
+            self.release_held_frame(h);
+        }
+    }
+
+    unsafe fn keep_held_for_reopen(&mut self) {
+        if let Some(h) = self.held.take() {
+            if let Some(old) = self.reopen_kept.take() {
+                self.release_held_frame(old);
+            }
+            self.reopen_kept = Some(h);
+            crate::logln!("[held] reopen_kept hold");
+        }
+    }
+
+    unsafe fn free_held(&mut self) {
+        if let Some(h) = self.held.take() {
+            self.release_held_frame(h);
+        }
+        self.drop_reopen_kept("free_held");
+    }
 
     unsafe fn drop_queue(&mut self) {
         self.clear_demux_queues();
@@ -11898,6 +12036,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.live_read_err_streak = 0;
             self.live_reconnect_at = None;
             self.live_reconnect_ok_at = None;
+        }
+        if reason != "stall_retry" && reason != "device_recover" {
+            self.drop_reopen_kept("switch");
         }
         if let Some(rr) = self.rend.as_mut() {
             rr.invalidate_bg();
@@ -12970,6 +13111,21 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 !h.frm.is_null(),
             ) {
                 preserved_old = Some(h);
+            } else if !live_switch && !self.follow_page.open && pend.resume_us >= REOPEN_RESUME_MIN_US {
+                if let Some(old) = self.reopen_kept.take() {
+                    if !old.snap && !old.frm.is_null() {
+                        reap_frames.push(old.frm);
+                    } else if old.snap && !old.data0.is_null() {
+                        let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                            windows::core::Interface::from_raw(old.data0 as *mut std::ffi::c_void);
+                        drop(t);
+                    }
+                }
+                self.reopen_kept = Some(h);
+                crate::logln!(
+                    "[held] reopen_kept hold idx={} reason={} resume_s={:.3}",
+                    pend.idx, pend.reason, pend.resume_us as f64 / 1e6
+                );
             } else if !h.snap && !h.frm.is_null() {
                 reap_frames.push(h.frm);
             } else if h.snap && !h.data0.is_null() {
@@ -16463,7 +16619,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         );
         crate::logln!("[reconnect] {}", line);
         self.reconnect_log.push(line);
-        self.free_held();
+        self.keep_held_for_reopen();
         self.drop_queue();
         self.retire_current_session();
         let url = self.active_url.clone();
@@ -21894,9 +22050,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.demux.is_some() {
             return;
         }
-        let Some(s) = self.s.as_ref() else { return };
-        let interrupt = s.interrupt.clone();
-        self.demux = Some(Demux::spawn(&self.f, s.ic, s.vidx, interrupt));
+        let (interrupt, vidx, aidx, vtb, atb) = match self.s.as_ref() {
+            Some(s) => (s.interrupt.clone(), s.vidx, s.aidx, s.tb(), s.atb()),
+            None => return,
+        };
+        self.demux = Some(Demux::spawn(&self.f, self.s.as_ref().unwrap().ic, vidx, aidx, vtb, atb, interrupt));
     }
 
     /// Hand the current session (and its demux worker) to the reaper. Never blocks the caller:
@@ -21980,6 +22138,41 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.vpkts_bytes = 0;
         self.apakts_bytes = 0;
         self.demux_eof = false;
+        self.demux_max_pts_us = 0;
+    }
+
+    fn demux_read_max_s(&self) -> f64 {
+        let worker = self.demux.as_ref().map(|d| d.max_pts_us.load(Ordering::Relaxed)).unwrap_or(0);
+        worker.max(self.demux_max_pts_us).max(0) as f64 / 1e6
+    }
+
+    unsafe fn note_read_packet_max_pts(&mut self) {
+        if self.pkt.is_null() {
+            return;
+        }
+        let (vidx, aidx, vtb, atb) = match &self.s {
+            Some(s) => (s.vidx, s.aidx, s.tb(), s.atb()),
+            None => return,
+        };
+        let pk = crate::ffi::packet(self.pkt);
+        let raw = if pk.pts == i64::MIN { pk.dts } else { pk.pts };
+        if raw < 0 {
+            return;
+        }
+        let tb = if pk.stream_index == vidx {
+            vtb
+        } else if pk.stream_index == aidx {
+            atb
+        } else {
+            return;
+        };
+        if !(tb.is_finite() && tb > 0.0) {
+            return;
+        }
+        let us = (raw as f64 * tb * 1e6) as i64;
+        if us > self.demux_max_pts_us {
+            self.demux_max_pts_us = us;
+        }
     }
 
     /// 从指定分流队列（`is_video` 决定取 `vpkts` 还是 `apakts`）队首取一个压缩包并同步扣减字节计数。
@@ -22024,6 +22217,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if let Some(p) = self.pop_stream_q(is_video) {
             return Ok(Some(p));
         }
+        if self.demux_eof {
+            return Ok(None);
+        }
         let target_idx = if is_video { vidx } else { aidx };
         let mut scanned = 0usize;
         while scanned < 64 {
@@ -22039,6 +22235,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 Some(Ok(())) => {}
             }
+            self.note_read_packet_max_pts();
             let si = crate::ffi::packet(self.pkt).stream_index;
             if si == target_idx {
                 // 换出自含句柄，`self.pkt` 换入新分配的空 AVPacket 保持有效非空供后续 read_packet 复用。
@@ -22244,8 +22441,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if e == "__eof__" {
             let dur = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
             let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
-            let real_end = dur > 0.0 && pos_s >= dur - 1.5;
-            if real_end {
+            let demux_max_s = self.demux_read_max_s();
+            let decision = decide_read_end(true, None, demux_max_s, dur);
+            crate::logln!(
+                "[play] read_end kind=eof code=0 pos_s={:.2} demux_max_s={:.2} dur_s={:.1} decision={}",
+                pos_s, demux_max_s, dur, decision.label()
+            );
+            if decision == ReadEndDecision::TailDrain {
                 // v1.0.82：EOF 到达但队列可能还有尾部帧，先排空播完再结束。
                 if !self.eof_pending {
                     self.eof_pending = true;
@@ -22260,7 +22462,26 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             if self.errs < 20 {
                 crate::logln!("[play] av_read_frame: {}", e);
             }
-            self.handle_playback_error(&e);
+            let code = av_error_code_from_str(&e);
+            let dur = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
+            let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
+            let demux_max_s = self.demux_read_max_s();
+            let decision = decide_read_end(false, code, demux_max_s, dur);
+            let kind = if code == Some(AVERROR_EIO) { "eio" } else { "error" };
+            let code_s = code.map(|c| c.to_string()).unwrap_or_else(|| "?".to_string());
+            crate::logln!(
+                "[play] read_end kind={} code={} pos_s={:.2} demux_max_s={:.2} dur_s={:.1} decision={}",
+                kind, code_s, pos_s, demux_max_s, dur, decision.label()
+            );
+            if decision == ReadEndDecision::TailDrain {
+                self.demux_eof = true;
+                crate::logln!(
+                    "[play] tail_drain armed at {:.2}s / {:.1}s demux_max_s={:.2}",
+                    pos_s, dur, demux_max_s
+                );
+            } else {
+                self.handle_playback_error(&e);
+            }
         }
     }
 
@@ -33118,6 +33339,7 @@ unsafe fn submit_search(&mut self) {
         }
         self.paused = !self.paused;
         if self.paused {
+            self.drop_reopen_kept("pause");
             // 暂停期间不保留邻片预取会话/预解帧（2 路 D3D11VA 解码池+帧缓冲是暂停显存大头）；
             // 当前视频会话、解码队列与音频位置保持不动，恢复播放依旧原地秒续。
             // 暂停不清零恢复尝试计数、不退出恢复相位（交由看门狗冻结计时并在恢复播放后续跑）；
@@ -33170,6 +33392,7 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn do_seek(&mut self, target_s: f64) {
+        self.drop_reopen_kept("seek");
         let dur = self.duration_s();
         let t = if dur > 0.0 { target_s.clamp(0.0, (dur - 0.3).max(0.0)) } else { target_s.max(0.0) };
         // seek 后以新位置为恢复基准：退出旧位置恢复相位并作废在途 stall_retry 票据
@@ -34549,7 +34772,8 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn repaint_current(&mut self) {
-        if let Some(h) = self.held {
+        let hold = self.held.or(self.reopen_kept);
+        if let Some(h) = hold {
             self.draw_held_stage(h);
         } else if let Some(rr) = self.rend.as_mut() {
             rr.clear_black();
@@ -36704,6 +36928,7 @@ unsafe fn submit_search(&mut self) {
                 //   * 下一帧进来时由 `free_held()` 统一释放上一份，所有权链始终唯一。
                 let mut interp_owns_present = false;
                 if self.interp_effectively_on() && interp_fmt_ok {
+                    self.drop_reopen_kept("first_frame_present");
                     self.free_held();
                     self.held = Some(HeldFrame {
                         frm: qf.frm,
@@ -36793,6 +37018,7 @@ unsafe fn submit_search(&mut self) {
             }
             PROF_FRAMES.fetch_add(1, Ordering::Relaxed);
             // hold the last presented AVFrame (keeps its D3D11 texture alive) for paused redraws
+            self.drop_reopen_kept("first_frame_present");
             self.free_held();
             self.held = Some(HeldFrame {
                 frm: qf.frm,
@@ -37057,6 +37283,13 @@ unsafe fn submit_search(&mut self) {
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(5.0);
         let mut seek_sim_fired = false;
+        let eio_sim_at: Option<f64> = std::env::var("RUSTDY_INJECT_EIO_AT_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok());
+        let eof_sim_at: Option<f64> = std::env::var("RUSTDY_INJECT_EOF_AT_S")
+            .ok()
+            .and_then(|s| s.parse::<f64>().ok());
+        let mut read_sim_fired = false;
         // 1.0.18：窗口以隐藏方式创建，首帧真正画完后才显示（消除冷启动白屏）。
         let mut shown = false;
         // 1.0.21：验证参数在首帧之后应用，避免被启动流程关闭
@@ -37403,7 +37636,7 @@ unsafe fn submit_search(&mut self) {
                 };
                 let due = self.ui_dirty || self.ui.anim_active() || last_idle_paint.map(|t| now.duration_since(t) >= interval).unwrap_or(true);
                 if due {
-                    if self.held.is_some() {
+                    if self.held.is_some() || self.reopen_kept.is_some() {
                         self.repaint_current();
                     } else {
                         if let Some(rr) = self.rend.as_mut() {
@@ -37766,6 +37999,29 @@ unsafe fn submit_search(&mut self) {
 
             // test hook: inject a real playback-layer 403 at a given media position
             self.check_inject_403();
+            if !read_sim_fired
+                && self.pending_switch.is_none()
+                && self.s.is_some()
+                && !self.paused
+                && !self.ended
+                && !self.eof_pending
+            {
+                let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
+                if let Some(t) = eio_sim_at {
+                    if pos_s >= t {
+                        read_sim_fired = true;
+                        crate::logln!("[inject] read_eio at pos_s={:.2}", pos_s);
+                        self.handle_pump_read_error("I/O error (-5)".into());
+                    }
+                } else if let Some(t) = eof_sim_at {
+                    if pos_s >= t {
+                        read_sim_fired = true;
+                        crate::logln!("[inject] read_eof at pos_s={:.2}", pos_s);
+                        self.demux_eof = true;
+                        self.handle_pump_read_error("__eof__".into());
+                    }
+                }
+            }
             if self.s.is_none() {
                 continue;
             }
@@ -38652,11 +38908,13 @@ pub fn cmd_shell(
             vpkts_bytes: 0,
             apakts_bytes: 0,
             demux_eof: false,
+            demux_max_pts_us: 0,
             frame,
             aframe,
             s: None,
             vq: VecDeque::new(),
             held: None,
+            reopen_kept: None,
             pcm: Vec::with_capacity(4096),
             cmd_tx,
             cmt_tx,
