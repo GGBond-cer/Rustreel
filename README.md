@@ -1,6 +1,6 @@
 <p align="center"><img src="icons/rustreel.ico" width="96" height="96" alt="Rustreel"></p>
 
-<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-transparent.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-black.png"><img src="icons/rustreel-wordmark-black.png" width="340" alt="Rustreel"></picture></h1>
+<h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-modern.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-modern-black.png"><img src="icons/rustreel-wordmark-modern-black.png" width="340" alt="Rustreel"></picture></h1>
 
 <p align="center"><b>原生、轻量级 Rust 桌面客户端</b></p>
 
@@ -13,7 +13,7 @@
 </p>
 
 <img width="2133" height="1149" alt="主界面演示图片" src="https://github.com/user-attachments/assets/04f1925b-4bf2-44c8-bf88-8c042e489767" />
-<img width="951" height="681" alt="image" src="https://github.com/user-attachments/assets/cc944118-83c4-48d7-9deb-fb42bde676ec" />
+<img width="1184" height="860" alt="设置界面" src="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/readme-settings.png" />
 
 使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染，仅在登录期间启用 WebView2 完成官方扫码登录。
 
@@ -115,5 +115,5 @@ cargo test --offline
 
 ## 说明
 
-- 本仓库只包含源码与运行资源，不包含登录状态、Cookie、日志、截图及构建产物。
+- 本仓库只包含源码与运行资源，不包含登录状态、Cookie、日志及构建产物（README 展示图除外）。
 - 默认状态目录为 `%LOCALAPPDATA%\Rustreel`。
