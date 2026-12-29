@@ -33,6 +33,11 @@ pub const OVER_GAIN_RELEASE_DB_S: f32 = 3.0;
 pub const OVER_GAIN_ATTACK_MS: f64 = 1.2;
 pub const MIN_GAIN_DB: f64 = -24.0;
 pub const MAX_GAIN_DB: f64 = 12.0;
+pub const LIVE_QUIET_ENTER_I_LUFS: f64 = -32.0;
+pub const LIVE_QUIET_EXIT_I_LUFS: f64 = -28.0;
+pub const LIVE_QUIET_MAX_GAIN_DB: f64 = 24.0;
+pub const LIVE_QUIET_PEAK_BUDGET_DB: f64 = 6.0;
+pub const LIVE_QUIET_UP_DB_S: f32 = 1.0;
 pub const MUTE_SHORT_LUFS: f64 = -50.0;
 pub const MIN_WINDOW_BLOCKS: u64 = 4; // 400 ms 起有 Short-term 读数，之前保持初始增益
 pub const VOD_UP_DB_S: f32 = 1.0;
@@ -223,6 +228,8 @@ fn load_map_from_file(path: &Path) -> HashMap<String, CacheEntry> {
 }
 
 fn write_map_to_file(path: &Path, map: &HashMap<String, CacheEntry>) -> std::io::Result<usize> {
+    static WRITE_LOCK: Mutex<()> = Mutex::new(());
+    let _write_guard = WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut entries: Vec<CacheEntry> = map.values().cloned().collect();
     entries.sort_by(|a, b| b.updated_ts.cmp(&a.updated_ts).then_with(|| a.key.cmp(&b.key)));
     entries.truncate(CACHE_MAX_ENTRIES);
@@ -541,6 +548,7 @@ pub struct LoudnessMeter {
     fixed_gain_db: Option<f32>,
     goal_gain_db: f32,
     cache_hit: bool,
+    live_quiet_boost: bool,
     i_lufs: f64,
     s_lufs: f64,
     tp_db: f64,
@@ -575,6 +583,7 @@ impl LoudnessMeter {
             fixed_gain_db: None,
             goal_gain_db: 0.0,
             cache_hit: false,
+            live_quiet_boost: false,
             i_lufs: f64::NEG_INFINITY,
             s_lufs: f64::NEG_INFINITY,
             tp_db: 0.0,
@@ -626,11 +635,13 @@ impl LoudnessMeter {
         self.peak_block_count = 0;
         self.temp_entry = None;
         self.persisted_cov = -1.0;
+        self.live_quiet_boost = false;
     }
 
     fn set_rates_for_ctx(&self, at: &LoudnessAtomics) {
         if self.ctx.is_live {
-            at.set_rates(LIVE_UP_DB_S, LIVE_DOWN_DB_S);
+            let up = if self.live_quiet_boost { LIVE_QUIET_UP_DB_S } else { LIVE_UP_DB_S };
+            at.set_rates(up, LIVE_DOWN_DB_S);
         } else {
             at.set_rates(VOD_UP_DB_S, VOD_DOWN_DB_S);
         }
@@ -675,7 +686,8 @@ impl LoudnessMeter {
             LoudnessStart::ContinueAt(g) => {
                 self.fixed_gain_db = None;
                 self.cache_hit = false;
-                self.goal_gain_db = (g as f64).clamp(MIN_GAIN_DB, MAX_GAIN_DB) as f32;
+                let max_g = if self.ctx.is_live { LIVE_QUIET_MAX_GAIN_DB } else { MAX_GAIN_DB };
+                self.goal_gain_db = (g as f64).clamp(MIN_GAIN_DB, max_g) as f32;
             }
             _ => {
                 let fixed = if self.ctx.is_live {
@@ -752,14 +764,14 @@ impl LoudnessMeter {
                 self.block_buf.clear();
                 self.blocks_fed += 1;
                 self.measured_s += self.samples_100 as f64 / self.sr as f64;
-                self.update_loudness();
+                self.update_loudness(at);
             }
         }
         at.set_goal(self.goal_gain_db);
         self.maybe_persist(false);
     }
 
-    fn update_loudness(&mut self) {
+    fn update_loudness(&mut self, at: &LoudnessAtomics) {
         if self.blocks_fed >= MIN_WINDOW_BLOCKS {
             // ebur128 窗口缓冲从开头顺序写满；按已写入的整 100 ms 块数读取对应长度窗口，
             // 避免把窗口尾部的预分配零样本算进 3 秒分母导致起播响度偏低。
@@ -772,6 +784,22 @@ impl LoudnessMeter {
             self.i_lufs = f64::NEG_INFINITY;
         }
         self.tp_db = self.read_tp_db();
+
+        if self.ctx.is_live
+            && self.blocks_fed >= MIN_WINDOW_BLOCKS
+            && self.i_lufs.is_finite()
+            && self.i_lufs > -70.0
+        {
+            let was = self.live_quiet_boost;
+            if !was && self.i_lufs < LIVE_QUIET_ENTER_I_LUFS {
+                self.live_quiet_boost = true;
+            } else if was && self.i_lufs > LIVE_QUIET_EXIT_I_LUFS {
+                self.live_quiet_boost = false;
+            }
+            if self.live_quiet_boost != was {
+                self.set_rates_for_ctx(at);
+            }
+        }
 
         // 缓存固定增益模式：整条播放保持固定目标不变；ebur128 继续跑只为诊断与刷新缓存。
         if self.fixed_gain_db.is_some() {
@@ -794,6 +822,7 @@ impl LoudnessMeter {
         } else {
             self.s_lufs
         };
+        let live_quiet = self.ctx.is_live && self.live_quiet_boost;
         let mut g = TARGET_LUFS - l_est;
         // 最近 10s 滑窗峰值余量约束（点播/直播初播共用）：当素材峰值不允许更高整体增益时，
         // 让慢速整体增益按限速（升 1/0.5 dB/s、降 3/2 dB/s）下调承担，而不是让限幅器持续硬压峰值。
@@ -807,10 +836,12 @@ impl LoudnessMeter {
             }
             let recent_tp_db = linear_to_db(pk_lin as f64);
             if recent_tp_db.is_finite() {
-                g = g.min(CEILING_DBTP - recent_tp_db);
+                let budget = if live_quiet { LIVE_QUIET_PEAK_BUDGET_DB } else { 0.0 };
+                g = g.min(CEILING_DBTP - recent_tp_db + budget);
             }
         }
-        self.goal_gain_db = g.clamp(MIN_GAIN_DB, MAX_GAIN_DB) as f32;
+        let max_g = if live_quiet { LIVE_QUIET_MAX_GAIN_DB } else { MAX_GAIN_DB };
+        self.goal_gain_db = g.clamp(MIN_GAIN_DB, max_g) as f32;
     }
 
     pub fn coverage(&self) -> f64 {
@@ -860,7 +891,7 @@ impl LoudnessMeter {
         if !self.enabled_flag {
             return;
         }
-        self.update_loudness();
+        self.update_loudness(at);
         self.maybe_persist(true);
         at.set_goal(self.goal_gain_db);
     }
@@ -888,6 +919,7 @@ impl LoudnessMeter {
             tp_in_dbtp: self.tp_db,
             coverage: self.coverage(),
             cache_hit: self.cache_hit,
+            live_quiet_boost: self.live_quiet_boost,
         }
     }
 }
@@ -905,12 +937,13 @@ pub struct LoudnessSnapshot {
     pub tp_in_dbtp: f64,
     pub coverage: f64,
     pub cache_hit: bool,
+    pub live_quiet_boost: bool,
 }
 
 impl LoudnessSnapshot {
     pub fn log_line(&self) -> String {
         format!(
-            "[loudness] mode={} I={:.2} S={:.2} gain={:.2} GR={:.2} GR_max={:.2} GR_sum={:.2} lim_n={} tp_in={:.2} cov={:.3} fixed={}",
+            "[loudness] mode={} I={:.2} S={:.2} gain={:.2} GR={:.2} GR_max={:.2} GR_sum={:.2} lim_n={} tp_in={:.2} cov={:.3} fixed={}{}",
             self.mode,
             self.i_lufs,
             self.s_lufs,
@@ -921,7 +954,8 @@ impl LoudnessSnapshot {
             self.lim_events_total,
             self.tp_in_dbtp,
             self.coverage,
-            if self.cache_hit { 1 } else { 0 }
+            if self.cache_hit { 1 } else { 0 },
+            if self.live_quiet_boost { " quiet=1" } else { "" }
         )
     }
 }
@@ -1131,7 +1165,7 @@ impl LoudnessDsp {
     }
 
     pub fn set_gain_db(&mut self, g: f32) {
-        self.gain_db = g.clamp(MIN_GAIN_DB as f32, MAX_GAIN_DB as f32);
+        self.gain_db = g.clamp(MIN_GAIN_DB as f32, LIVE_QUIET_MAX_GAIN_DB as f32);
     }
 
     /// 清空固定前瞻延迟线并回到预卷零状态；下次 `process` 的前 D 帧输出为预卷静音（由调用方预充丢弃）。

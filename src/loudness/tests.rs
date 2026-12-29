@@ -385,6 +385,150 @@ fn live_uses_shortterm_rates_and_resets_gain_between_rooms() {
 }
 
 #[test]
+fn quiet_live_boost_lifts_gain_past_normal_cap_with_true_peak_protection() {
+    let sr = 48000u32;
+    let secs = 36usize;
+    let mut pcm = synth_pink_seconds(sr, secs as f32, 0.008, 9001);
+    let mut burst_f = sr as usize;
+    while burst_f + 384 < sr as usize * secs {
+        for k in 0..384 {
+            let s = (std::f32::consts::TAU * 1000.0 * k as f32 / sr as f32).sin() * 0.14;
+            pcm[(burst_f + k) * 2] += s;
+            pcm[(burst_f + k) * 2 + 1] += s;
+        }
+        burst_f += sr as usize * 4;
+    }
+    let (i_in, tp_in) = measure_ref(&pcm, sr);
+    let store = LoudnessStore::new_in_memory();
+    let mut proc = LoudnessProcessor::new(sr, store, true);
+    proc.configure(TrackContext::live("quiet-room", 2), LoudnessStart::Fresh);
+    let mut prev_gain = 0.0f32;
+    let mut max_up = 0.0f32;
+    let mut max_down = 0.0f32;
+    let mut max_stage_gr = 0.0f32;
+    let mut max_total_gr = 0.0f32;
+    let mut events = 0u64;
+    let rendered = collect_stream(&mut proc, &pcm, 1.0, 960, |_, _, n, st| {
+        let dt = n as f32 / sr as f32;
+        let dg = st.gain_db - prev_gain;
+        if dg > 0.0 {
+            max_up = max_up.max(dg / dt);
+        } else {
+            max_down = max_down.max(-dg / dt);
+        }
+        prev_gain = st.gain_db;
+        max_stage_gr = max_stage_gr.max(st.max_stage_gr_db);
+        max_total_gr = max_total_gr.max(st.max_gr_db);
+        events += st.events;
+    });
+    let mut recent_pk_lin = 0.0f32;
+    for &p in proc.meter.peak_blocks.iter().take(proc.meter.peak_block_count) {
+        if p > recent_pk_lin {
+            recent_pk_lin = p;
+        }
+    }
+    let recent_tp = linear_to_db(recent_pk_lin as f64);
+    let recent_cap = CEILING_DBTP - recent_tp + LIVE_QUIET_PEAK_BUDGET_DB;
+    let expected_goal = (TARGET_LUFS - proc.meter.s_lufs)
+        .min(recent_cap)
+        .clamp(MIN_GAIN_DB, LIVE_QUIET_MAX_GAIN_DB) as f32;
+    let tail_off = (secs - 10) * sr as usize * 2;
+    let (i_out_tail, tp_out_tail) = measure_ref(&rendered[tail_off..], sr);
+    let (_, tp_out) = measure_ref(&rendered, sr);
+    let (up, down) = proc.atomics.rates();
+    let clipped = rendered.iter().filter(|&&x| x.abs() >= 1.0).count();
+    println!(
+        "quiet live: I_in={:.2} TP_in={:.2} goal={:.2} exp_goal={:.2} I_out_tail={:.2} TP_out={:.2}/{:.2} max_up={:.3} max_down={:.3} stage_gr={:.2} total_gr={:.2} events={} boost={}",
+        i_in, tp_in, proc.meter.goal_gain_db, expected_goal, i_out_tail, tp_out, tp_out_tail, max_up, max_down, max_stage_gr, max_total_gr, events, proc.meter.live_quiet_boost
+    );
+    assert!(proc.meter.live_quiet_boost, "极低电平直播间应进入补偿模式");
+    assert!((up - LIVE_QUIET_UP_DB_S).abs() < 1e-5 && (down - LIVE_DOWN_DB_S).abs() < 1e-5);
+    assert!((proc.meter.goal_gain_db - expected_goal).abs() < 0.2, "目标增益 {} 应贴近余量帽 {}", proc.meter.goal_gain_db, expected_goal);
+    assert!(proc.meter.goal_gain_db > MAX_GAIN_DB as f32 + 3.0, "低电平直播补偿应明显超过常规 +12 dB 上限");
+    assert!(max_up <= LIVE_QUIET_UP_DB_S + 0.05, "quiet live up rate too high: {}", max_up);
+    assert!(max_down <= LIVE_DOWN_DB_S + 0.05, "quiet live down rate too high: {}", max_down);
+    assert!(max_stage_gr <= MAX_LIMITER_GR_DB as f32 + 1e-3, "limiter stage exceeded 6 dB: {}", max_stage_gr);
+    assert!(tp_out <= -0.9, "quiet live output TP over ceiling: {}", tp_out);
+    assert!(tp_out_tail <= -0.9);
+    assert_eq!(clipped, 0);
+    assert!(events > 0, "quiet live boost should rely on limiter for peaks");
+    assert!(i_out_tail - i_in > 17.0, "quiet live should be boosted substantially: in={} out={}", i_in, i_out_tail);
+}
+
+#[test]
+fn normal_live_keeps_normal_cap_and_quiet_boost_exits_on_loud_return() {
+    let sr = 48000u32;
+    let store = LoudnessStore::new_in_memory();
+    let mut proc = LoudnessProcessor::new(sr, store, true);
+    proc.configure(TrackContext::live("mixed-room", 2), LoudnessStart::Fresh);
+    let mut pcm = synth_pink_seconds(sr, 8.0, 0.2, 4101);
+    pcm.extend(synth_pink_seconds(sr, 14.0, 0.008, 4102));
+    let mut quiet_start_goal = 0.0f32;
+    let mut quiet_need = 0.0f64;
+    let rendered = collect_stream(&mut proc, &pcm, 1.0, 960, |p, start_f, _, _| {
+        if start_f == (sr as usize * 20) {
+            quiet_start_goal = p.meter.goal_gain_db;
+            quiet_need = TARGET_LUFS - p.meter.s_lufs;
+        }
+    });
+    let (_, tp_out) = measure_ref(&rendered, sr);
+    println!(
+        "normal live dip: boost={} goal={:.2} need={:.2} I={:.2} TP_out={:.2}",
+        proc.meter.live_quiet_boost, proc.meter.goal_gain_db, quiet_need, proc.meter.i_lufs, tp_out
+    );
+    assert!(!proc.meter.live_quiet_boost, "整体不低的直播间不应进入低电平补偿");
+    assert!(quiet_need > 18.0, "测试前提：安静段瞬时需求应远超 +12 dB，实得 {}", quiet_need);
+    assert!(quiet_start_goal <= MAX_GAIN_DB as f32 + 1e-3, "常规直播仍应受 +12 dB 上限约束: {}", quiet_start_goal);
+    assert!(tp_out <= -0.9);
+    assert_eq!(rendered.iter().filter(|&&x| x.abs() >= 1.0).count(), 0);
+
+    let mut proc2 = LoudnessProcessor::new(sr, LoudnessStore::new_in_memory(), true);
+    proc2.configure(TrackContext::live("quiet-then-loud", 2), LoudnessStart::Fresh);
+    let mut pcm2 = synth_pink_seconds(sr, 12.0, 0.008, 4201);
+    pcm2.extend(synth_pink_seconds(sr, 10.0, 0.2, 4202));
+    let mut exited_at = None;
+    let mut was_boosted = false;
+    let rendered2 = collect_stream(&mut proc2, &pcm2, 1.0, 960, |p, start_f, _, _| {
+        if start_f < sr as usize * 11 && p.meter.live_quiet_boost {
+            was_boosted = true;
+        }
+        if start_f >= sr as usize * 12 && !p.meter.live_quiet_boost && exited_at.is_none() && p.meter.blocks_fed > 0 {
+            exited_at = Some(start_f as f64 / sr as f64);
+        }
+    });
+    let (_, tp_out2) = measure_ref(&rendered2, sr);
+    println!(
+        "quiet->loud: was_boosted={} boost={} goal={:.2} I={:.2} exited_at={:?} TP_out={:.2}",
+        was_boosted, proc2.meter.live_quiet_boost, proc2.meter.goal_gain_db, proc2.meter.i_lufs, exited_at, tp_out2
+    );
+    assert!(was_boosted, "安静段应进入低电平补偿");
+    assert!(!proc2.meter.live_quiet_boost, "响度恢复后应退出低电平补偿");
+    assert!(exited_at.is_some(), "响段内应观察到退出低电平补偿");
+    assert!(proc2.meter.goal_gain_db <= MAX_GAIN_DB as f32 + 1e-3, "退出补偿后目标应回到常规上限内: {}", proc2.meter.goal_gain_db);
+    assert!(tp_out2 <= -0.9, "quiet->loud transition TP over ceiling: {}", tp_out2);
+    assert_eq!(rendered2.iter().filter(|&&x| x.abs() >= 1.0).count(), 0);
+}
+
+#[test]
+fn vod_quiet_tracks_stay_capped_at_12db() {
+    assert_eq!(compute_fixed_gain_db(-42.0, -15.5), MAX_GAIN_DB);
+    assert_eq!(compute_fixed_gain_db(-45.0, -15.5), MAX_GAIN_DB);
+    let sr = 48000u32;
+    let pcm = synth_pink_seconds(sr, 30.0, 0.008, 5101);
+    let store = LoudnessStore::new_in_memory();
+    let mut proc = LoudnessProcessor::new(sr, store, true);
+    proc.configure(TrackContext::vod("quiet-vod", 30_000_000, 2), LoudnessStart::Fresh);
+    let _ = collect_stream(&mut proc, &pcm, 1.0, 960, |_, _, _, _| {});
+    println!(
+        "quiet vod: goal={:.2} boost={} I={:.2} S={:.2} TP={:.2}",
+        proc.meter.goal_gain_db, proc.meter.live_quiet_boost, proc.meter.i_lufs, proc.meter.s_lufs, proc.meter.tp_db
+    );
+    assert!(!proc.meter.live_quiet_boost);
+    assert!(proc.meter.goal_gain_db <= MAX_GAIN_DB as f32 + 1e-3);
+    assert!(proc.dsp.current_gain_db() <= MAX_GAIN_DB as f32 + 1e-3);
+}
+
+#[test]
 fn limiter_stage_never_exceeds_6db_and_preserves_stereo_image() {
     let sr = 48000u32;
     // 底声 -32 LUFS（需要 +18dB 增益但被 +12dB 上限和 TP 帽约束），叠加巨大正交脉冲簇使限幅器被迫超 6 dB 能力。
