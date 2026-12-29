@@ -8727,19 +8727,20 @@ pub fn search_filter_option_apply(i: usize, sort_val: u8, time_val: u8) -> (u8, 
     }
 }
 
-/// 3:4 卡片网格列数随内容容器宽度自适应（2..=8 列），避免宽屏/最大化时左右大片留白。
+/// 3:4 卡片网格列数随内容容器宽度与字号档位自适应（2..=7 列），宽屏不挤成 8 列。
 pub fn search_multi_cols(cw: f32, ch: f32) -> usize {
     let k = search_win_scale(cw, ch);
     let (_, w) = search_multi_inner(cw);
     let gap = search_card_w_gap(cw).1;
-    let min_card = (210.0 * k).clamp(172.0, 252.0);
-    let mut cols = 8usize;
+    let font_k = 0.75 + 0.25 * font_scale();
+    let min_card = (195.0 * k * font_k).clamp(165.0, 300.0);
+    let mut cols = 7usize;
     while cols > 2 {
         let card_w = (w - (cols as f32 - 1.0) * gap) / cols as f32;
         if card_w >= min_card { break; }
         cols -= 1;
     }
-    cols.clamp(2, 8)
+    cols.clamp(2, 7)
 }
 
 /// 官方多列网格固定逻辑卡宽 240、列间距 22，整格居中（cw=1706.67 时 x0≈209.33，5 列 grid_w=1288）。
@@ -9135,7 +9136,7 @@ pub fn search_grid_metrics(cw: f32, ch: f32, chips: &[String], related_n: usize,
     let thumb_h = (card_w * 4.0 / 3.0).round();
     let txt_h = title_fs * fs * 2.75 + meta_fs * fs * 1.45 + (26.0 * k);
     let card_h = thumb_h + txt_h;
-    let related_slot = if related_n > 0 && n >= 8 { Some(7) } else { None };
+    let related_slot = if related_n > 0 && n >= 8 { Some(cols - 1) } else { None };
     let slots = n + usize::from(related_slot.is_some());
     let rows = if slots == 0 { 0 } else { (slots + cols - 1) / cols };
     let content_h = if rows == 0 { 0.0 } else { (rows as f32 - 1.0) * (card_h + gap) + card_h };
@@ -9630,9 +9631,7 @@ pub fn search_hit_test(cw: f32, ch: f32, p: &SearchHitParams, mx: f32, my: f32) 
                     if slot < m.slots {
                         let sr = search_slot_rect(&m, slot);
                         if mx >= sr.0 && mx <= sr.0 + sr.2 {
-                            if let Some(idx) = search_slot_video_idx(&m, slot) {
-                                if idx < p.browse_cards_len { return UiHit::BrowseCard(idx); }
-                            }
+                            return UiHit::BrowseCard(slot);
                         }
                     }
                 } else {
@@ -27653,8 +27652,8 @@ mod search_layout_fix_tests {
         let ch = 1011.0f32;
         let chips = vec!["全部".to_string(), "开荒".to_string(), "小程序".to_string(), "配将".to_string()];
         let m = search_grid_metrics(cw, ch, &chips, 8, 17, false);
-        assert_eq!(m.cols, 8, "cw=1918 按可用宽度排 8 列");
-        assert!(m.card_w >= 200.0, "card_w={}", m.card_w);
+        assert_eq!(m.cols, 7, "cw=1918 每行最多 7 张卡，相关搜索占首行最后一格");
+        assert!(m.card_w >= 240.0, "card_w={}", m.card_w);
         assert!(m.thumb_h > m.card_w * 1.3, "封面必须是竖版 3:4 而非横版: thumb_h={} card_w={}", m.thumb_h, m.card_w);
         assert!(m.title_fs >= 16.0, "标题须比原 14 大两号: {}", m.title_fs);
         assert!(m.meta_fs >= 14.0, "meta 须比原 12 大两号: {}", m.meta_fs);
@@ -27666,9 +27665,17 @@ mod search_layout_fix_tests {
         assert!((fr.0 + fr.2 - (m.x0 + m.w)).abs() < 0.5, "filter right={} grid right={}", fr.0 + fr.2, m.x0 + m.w);
         // 多列/筛选与 tabs 同一行
         assert!((fr.1 - browse_search_tab_rect(cw, ch, 0).1).abs() < 0.01);
-        assert_eq!(m.related_slot, Some(7));
-        assert!(search_slot_video_idx(&m, 7).is_none());
-        assert_eq!(search_slot_video_idx(&m, 8), Some(7));
+        let rr = search_slot_rect(&m, m.cols - 1);
+        assert_eq!(m.related_slot, Some(m.cols - 1));
+        assert!((rr.0 + rr.2 - (m.x0 + m.w)).abs() < 0.5, "相关搜索贴首行右缘");
+        assert!((rr.1 - m.top).abs() < 0.01, "相关搜索与首行卡片顶部对齐");
+        assert!(search_slot_video_idx(&m, m.cols - 1).is_none());
+        let next_row_first = search_slot_rect(&m, m.cols);
+        assert_eq!(search_slot_video_idx(&m, m.cols), Some(m.cols - 1));
+        assert!((next_row_first.0 - m.x0).abs() < 0.01 && next_row_first.1 > rr.1 + rr.3, "第二行从第 1 列继续排满 7 张卡");
+        let next_row_last = search_slot_rect(&m, m.cols * 2 - 1);
+        assert!((next_row_last.0 + next_row_last.2 - (m.x0 + m.w)).abs() < 0.5, "第二行延伸到最右缘，不留下方空栏");
+        assert!(rr.1 + rr.3 < next_row_first.1);
 
         // 15 个短筛选词单行排列不换行，y / h 自适应且大于原 24 高
         let many: Vec<String> = (0..15).map(|i| format!("词{}", i)).collect();
@@ -27686,6 +27693,75 @@ mod search_layout_fix_tests {
         let (_qx2, _qy2, qw2, qh2) = search_rect_ex(1280.0, true, false);
         assert!((qw2 - 520.0).abs() < 0.01 && (qh2 - 44.0).abs() < 0.01);
         set_immersive_layout(old_imm);
+    }
+
+    #[test]
+    fn search_grid_caps_seven_cards_and_widens_cards() {
+        let chips = vec!["全部".to_string()];
+        let old_w_at_2560 = (search_multi_inner(2560.0).1 - 7.0 * 22.0) / 8.0;
+        let m2560 = search_grid_metrics(2560.0, 1380.0, &chips, 8, 24, false);
+        assert_eq!(m2560.cols, 7);
+        assert!(m2560.card_w > old_w_at_2560 + 30.0, "card_w={} old={}", m2560.card_w, old_w_at_2560);
+        assert_eq!(m2560.related_slot, Some(6));
+        let rel = search_slot_rect(&m2560, 6);
+        assert!((rel.0 + rel.2 - (m2560.x0 + m2560.w)).abs() < 0.5);
+        let row2_first = search_slot_rect(&m2560, 7);
+        let row2_last = search_slot_rect(&m2560, 13);
+        assert!((row2_first.0 - m2560.x0).abs() < 0.01);
+        assert!((row2_last.0 + row2_last.2 - (m2560.x0 + m2560.w)).abs() < 0.5);
+        assert!(row2_first.1 > rel.1 + rel.3);
+        let no_related = search_grid_metrics(2560.0, 1380.0, &chips, 0, 24, false);
+        assert_eq!(no_related.cols, 7);
+        assert_eq!(no_related.card_w, m2560.card_w);
+        for &(cw, ch) in &[(1280.0, 900.0), (1706.0, 1000.0), (1918.0, 1011.0), (2048.0, 1100.0), (2560.0, 1380.0)] {
+            let m = search_grid_metrics(cw, ch, &chips, 8, 24, false);
+            assert!(m.cols >= 2 && m.cols <= 7, "cw={} cols={}", cw, m.cols);
+            assert!(m.card_w >= 200.0, "cw={} card_w={}", cw, m.card_w);
+            assert_eq!(m.related_slot, Some(m.cols - 1));
+            let rel = search_slot_rect(&m, m.cols - 1);
+            assert!((rel.0 + rel.2 - (m.x0 + m.w)).abs() < 0.5, "cw={} related slot right edge", cw);
+            let next_first = search_slot_rect(&m, m.cols);
+            let next_last = search_slot_rect(&m, m.cols * 2 - 1);
+            assert!((next_first.0 - m.x0).abs() < 0.01 && next_first.1 > m.top, "cw={} second row starts at first column", cw);
+            assert!((next_last.0 + next_last.2 - (m.x0 + m.w)).abs() < 0.5, "cw={} second row fills full width", cw);
+        }
+    }
+
+    #[test]
+    fn search_grid_adapts_to_ui_and_font_scale_levels() {
+        let chips = vec!["全部".to_string(), "开荒".to_string(), "小程序".to_string()];
+        for &factor in &UI_SIZE_FACTORS {
+            let cw = 2560.0 / factor;
+            let ch = 1380.0 / factor;
+            let m = search_grid_metrics(cw, ch, &chips, 8, 24, false);
+            assert_eq!(m.cols, 7, "ui_factor={} cw={} cols={}", factor, cw, m.cols);
+            assert_eq!(m.related_slot, Some(6));
+            let last = search_slot_rect(&m, 13);
+            assert!((last.0 + last.2 - (m.x0 + m.w)).abs() < 0.5, "factor={} row fills width", factor);
+            assert!(m.card_w >= 200.0, "factor={} card_w={}", factor, m.card_w);
+        }
+        let mut prev_card_h = 0.0f32;
+        for level in 0..=FONT_LEVEL_MAX {
+            with_font_scale(level, || {
+                let m = search_grid_metrics(2560.0, 1380.0, &chips, 8, 24, false);
+                assert_eq!(m.cols, 7, "font_level={} cols={}", level, m.cols);
+                assert!(m.card_h > prev_card_h, "font_level={} card_h={} prev={}", level, m.card_h, prev_card_h);
+                prev_card_h = m.card_h;
+                let fs = font_scale();
+                let text_bottom = m.thumb_h + 12.0 + m.title_fs * fs * 2.75 + m.meta_fs * fs * 1.45;
+                assert!(text_bottom <= m.card_h + 0.01, "font_level={} text_bottom={} card_h={}", level, text_bottom, m.card_h);
+                let rr = search_related_row_rect(&m, 6, 7);
+                assert!(rr.1 + rr.3 <= m.top + m.card_h + 0.01, "font_level={} related rows overflow", level);
+                let line_h = search_font(12.0, search_win_scale(2560.0, 1380.0)) * fs;
+                assert!(rr.3 + 0.01 >= line_h, "font_level={} related row too short: {} < {}", level, rr.3, line_h);
+                let narrow = search_grid_metrics(1638.0, 883.0, &chips, 8, 24, false);
+                assert!(narrow.cols >= 6 && narrow.cols <= 7, "font_level={} narrow cols={}", level, narrow.cols);
+                if level == 4 {
+                    assert_eq!(narrow.cols, 6, "特大字号下窄窗自动降为 6 列保持可读宽度");
+                    assert!((search_slot_rect(&narrow, 7).1 - (narrow.top + narrow.card_h + narrow.gap)).abs() < 0.01);
+                }
+            });
+        }
     }
 
     #[test]
@@ -27851,8 +27927,8 @@ mod search_upgrade_tests {
             let rr = browse_search_user_row_rect(cw, ch, &chips, 0, 0.0);
             assert!((rr.0 - x0).abs() < 0.01 && (rr.2 - w).abs() < 0.01);
             let m = search_grid_metrics(cw, ch, &chips, 0, 20, false);
-            assert!(m.cols >= 5 && m.cols <= 8, "cols should scale with width: {}", m.cols);
-            assert!(m.card_w >= 200.0 && m.card_w <= 310.0, "card_w out of range: {}", m.card_w);
+            assert!(m.cols >= 4 && m.cols <= 7, "cols should scale with width: {}", m.cols);
+            assert!(m.card_w >= 200.0 && m.card_w <= 420.0, "card_w out of range: {}", m.card_w);
             let lm = search_live_metrics(cw, ch, &chips, 20);
             assert!(lm.card_w >= 150.0 && lm.card_w <= 420.0, "live card_w out of range: {}", lm.card_w);
         }

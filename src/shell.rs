@@ -2493,95 +2493,12 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar, lates
                                 }
                                 st = Some(s);
                             }
-                            // 搜索直播间：优先用户搜索（/discover/search type=1，按主播名找匹配主播，稳定不进安全验证）；
-                            // 命中正在直播的主播直接用；只有未开播/没命中（或翻页 offset>0）时，才再用 live/search 补房间标题命中。
-                            let mut users_done: Option<Vec<Value>> = None;
-                            let mut users_err: Option<String> = None;
-                            if offset == 0 {
-                                match feed::fetch_live_search_users(st.as_mut().unwrap(), &keyword, include_offline) {
-                                    Ok(items) => {
-                                        crate::logln!("[live_multi] search users kw_len={} items={}", keyword.chars().count(), items.len());
-                                        users_done = Some(items);
-                                    }
-                                    Err(e) => {
-                                        crate::logln!("[live_multi] search users err={}", e);
-                                        users_err = Some(e);
-                                    }
-                                }
+                            if offset > 0 {
+                                return st.as_mut().unwrap().fetch_live_search(&keyword, offset, &search_id);
                             }
-                            let has_live_user = users_done
-                                .as_ref()
-                                .map(|v| v.iter().any(|x| x.get("live_room").and_then(|b| b.as_bool()).unwrap_or(false)))
-                                .unwrap_or(false);
-                            let first = if has_live_user {
-                                feed::LiveSearchPage {
-                                    items: users_done.unwrap_or_default(),
-                                    next_offset: 0,
-                                    has_more: false,
-                                    search_id: String::new(),
-                                }
-                            } else {
-                                match st.as_mut().unwrap().fetch_live_search(&keyword, offset, &search_id) {
-                                    Ok(p) if !p.items.is_empty() || users_done.is_none() => p,
-                                    Ok(_) => feed::LiveSearchPage {
-                                        // live/search 无命中：保留用户搜索里的「未开播」行
-                                        items: users_done.unwrap_or_default(),
-                                        next_offset: 0,
-                                        has_more: false,
-                                        search_id: String::new(),
-                                    },
-                                    Err(e) => match users_done {
-                                        // 用户搜索可用：live/search 的安全验证拦截不外抛，返回用户搜索已得条目（可能为空/仅未开播）
-                                        Some(items) => feed::LiveSearchPage { items, next_offset: 0, has_more: false, search_id: String::new() },
-                                        None => {
-                                            crate::logln!("[live_multi] search live err={}", e);
-                                            return Err(users_err.unwrap_or(e));
-                                        }
-                                    },
-                                }
-                            };
-                            // 首次加载自动连拉补足首屏卡片量：单页含非直播条目与已下播房，单页过滤后常只有十余个房间
-                            if offset != 0 || first.items.len() >= 40 || !first.has_more {
-                                return Ok(first);
-                            }
-                            let mut all = first.items;
-                            let mut seen: std::collections::HashSet<String> = all.iter()
-                                .filter_map(|v| v.get("live_room_id").and_then(|x| x.as_str()).map(|s| s.to_string()))
-                                .collect();
-                            let mut cur_offset = if first.next_offset > offset { first.next_offset } else { offset + 15 };
-                            let mut has_more = first.has_more;
-                            let sid = if !first.search_id.is_empty() { first.search_id } else { search_id.clone() };
-                            let mut pages = 1usize;
-                            while all.len() < 40 && has_more && pages < 6 {
-                                std::thread::sleep(std::time::Duration::from_millis(160));
-                                let page = match st.as_mut().unwrap().fetch_live_search(&keyword, cur_offset, &sid) {
-                                    Ok(p) => p,
-                                    Err(_) => break, // 后续页异常时保留已拉到的直播间，保证首屏可用
-                                };
-                                pages += 1;
-                                let got = page.items.len();
-                                let mut new_cnt = 0usize;
-                                for it in page.items {
-                                    let rid = it.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                                    if rid.is_empty() || seen.insert(rid) {
-                                        all.push(it);
-                                        new_cnt += 1;
-                                    }
-                                }
-                                has_more = page.has_more && got > 0;
-                                if page.next_offset > cur_offset {
-                                    cur_offset = page.next_offset;
-                                } else if got > 0 {
-                                    cur_offset += got as i64;
-                                } else {
-                                    break;
-                                }
-                                if new_cnt == 0 {
-                                    break;
-                                }
-                            }
-                            crate::logln!("[search] live initial multi-page pages={} rooms={} next_offset={} more={}", pages, all.len(), cur_offset, has_more);
-                            Ok(feed::LiveSearchPage { items: all, next_offset: cur_offset, has_more, search_id: sid })
+                            let items = feed::fetch_live_search_users(st.as_mut().unwrap(), &keyword, include_offline)?;
+                            crate::logln!("[live_multi] search users kw_len={} items={}", keyword.chars().count(), items.len());
+                            Ok(feed::LiveSearchPage { items, next_offset: 0, has_more: false, search_id: String::new() })
                         })();
                         let _ = reply.send(r);
                     }
@@ -8146,6 +8063,35 @@ mod picks_autofetch_tests {
     }
 }
 
+#[cfg(test)]
+mod search_tab_cache_tests {
+    use super::*;
+
+    #[test]
+    fn search_cache_key_distinguishes_sort_publish_time_and_source() {
+        let a = feed::SearchQueryOpts::default();
+        let b = feed::SearchQueryOpts { publish_time: "7".into(), ..a.clone() };
+        let c = feed::SearchQueryOpts { source: "guide_search".into(), ..a.clone() };
+        assert_ne!(Shell::search_cache_key("演说狼", 0, &a), Shell::search_cache_key("演说狼", 0, &b));
+        assert_ne!(Shell::search_cache_key("演说狼", 0, &a), Shell::search_cache_key("演说狼", 0, &c));
+        assert_ne!(Shell::search_cache_key("演说狼", 0, &a), Shell::search_cache_key("演说狼", 3, &a));
+    }
+}
+
+#[derive(Clone)]
+struct SearchTabSnapshot {
+    videos: Vec<VideoItem>,
+    seen: HashSet<String>,
+    cursor: i64,
+    has_more: bool,
+    empty_done: bool,
+    chips: Vec<String>,
+    chip_active: usize,
+    related_words: Vec<String>,
+    scroll: f32,
+    scroll_target: f32,
+}
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -8367,6 +8313,7 @@ struct Shell {
     /// 直播广场悬停预览：正在预览的卡片（hit 下标 / videos 池下标 / 封面矩形：逻辑窗口坐标，已扣滚动）。
     plaza_preview: Option<PlazaPreview>,
     search_tab: u8,
+    search_tab_cache: HashMap<String, SearchTabSnapshot>,
     search_chips: Vec<String>,
     search_chip_active: usize,
     search_back: Option<(feed::FeedSource, usize)>,
@@ -11396,13 +11343,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
     /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
     /// 当前搜索实际发给接口的 keyword（综合 tab 选中筛选胶囊时为 `原词 + 空格 + 胶囊词`，输入框仍只显示原词）。
-    fn search_query_kw(&self) -> String {
+    fn search_query_kw_for_tab(&self, tab: u8) -> String {
         let base = if !self.search_kw_base.trim().is_empty() {
             self.search_kw_base.trim().to_string()
         } else {
             self.search_kw_last.trim().to_string()
         };
-        if self.search_tab == 0 && self.search_chip_active > 0 {
+        if tab == 0 && self.search_chip_active > 0 {
             if let Some(chip) = self.search_chips.get(self.search_chip_active) {
                 let chip = chip.trim();
                 if !chip.is_empty() && chip != "全部" {
@@ -11413,8 +11360,12 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         base
     }
 
-    fn search_query_opts(&self) -> feed::SearchQueryOpts {
-        let is_general = self.search_tab == 0;
+    fn search_query_kw(&self) -> String {
+        self.search_query_kw_for_tab(self.search_tab)
+    }
+
+    fn search_query_opts_for_tab(&self, tab: u8) -> feed::SearchQueryOpts {
+        let is_general = tab == 0;
         let fs = if is_general {
             feed::general_filter_selected_json(self.search_filter_sort_val, self.search_filter_time_val)
         } else {
@@ -11427,8 +11378,88 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
     }
 
+    fn search_query_opts(&self) -> feed::SearchQueryOpts {
+        self.search_query_opts_for_tab(self.search_tab)
+    }
+
     fn search_cache_key(kw: &str, sort: u8, opts: &feed::SearchQueryOpts) -> String {
-        format!("{}|{}|{}|{}", kw, sort, opts.source, opts.filter_selected)
+        format!("{}|{}|{}|{}|{}", kw, sort, opts.source, opts.filter_selected, opts.publish_time)
+    }
+
+    fn search_tab_cache_key_for(&self, tab: u8) -> String {
+        if tab == 0 {
+            let kw = self.search_query_kw_for_tab(0);
+            let opts = self.search_query_opts_for_tab(0);
+            format!("g|{}", Self::search_cache_key(&kw, feed::SEARCH_GENERAL_MODE, &opts))
+        } else {
+            let kw = self.search_query_kw_for_tab(1);
+            let opts = self.search_query_opts_for_tab(1);
+            format!("v|{}", Self::search_cache_key(&kw, self.search_sort.min(2), &opts))
+        }
+    }
+
+    fn active_search_cache_key(&self) -> Option<String> {
+        let mode = match &self.feed_source {
+            feed::FeedSource::Search(_, m) => *m,
+            _ => return None,
+        };
+        if self.search_tab == 0 && mode == feed::SEARCH_GENERAL_MODE {
+            return Some(self.search_tab_cache_key_for(0));
+        }
+        if self.search_tab == 1 && mode < feed::SEARCH_GENERAL_MODE {
+            let kw = self.search_query_kw_for_tab(1);
+            let opts = self.search_query_opts_for_tab(1);
+            return Some(format!("v|{}", Self::search_cache_key(&kw, mode, &opts)));
+        }
+        None
+    }
+
+    fn save_current_search_tab_cache(&mut self) {
+        let Some(key) = self.active_search_cache_key() else { return };
+        if self.videos.is_empty() && !(self.search_empty_done && self.feed_error.is_none()) {
+            return;
+        }
+        let snap = SearchTabSnapshot {
+            videos: self.videos.clone(),
+            seen: self.seen.clone(),
+            cursor: self.search_cursor,
+            has_more: self.search_has_more,
+            empty_done: self.search_empty_done,
+            chips: self.search_chips.clone(),
+            chip_active: self.search_chip_active,
+            related_words: self.search_related_words.clone(),
+            scroll: self.browse_scroll,
+            scroll_target: self.browse_scroll_target,
+        };
+        self.search_tab_cache.insert(key, snap);
+    }
+
+    fn restore_search_tab_snapshot(&mut self, snap: SearchTabSnapshot, source: feed::FeedSource) {
+        self.search_gen = self.search_gen.wrapping_add(1);
+        if let Some(f) = self.search_cancel_flag.take() {
+            f.store(true, Ordering::Relaxed);
+        }
+        self.search_page_rx = None;
+        self.fetching = false;
+        self.feed_error = None;
+        self.fetch_cooldown = None;
+        self.feed_source = source;
+        self.videos = snap.videos;
+        self.seen = snap.seen;
+        self.search_cursor = snap.cursor;
+        self.search_has_more = snap.has_more;
+        self.search_empty_done = snap.empty_done;
+        self.search_chips = snap.chips;
+        self.search_chip_active = snap.chip_active;
+        self.search_related_words = snap.related_words;
+        self.browse_scroll = snap.scroll;
+        self.browse_scroll_target = snap.scroll_target;
+        self.current = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+        self.reset_on_next_page = false;
+        self.ui_dirty = true;
     }
 
     /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
@@ -11743,7 +11774,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             }
         }
         let (cw, ch) = self.logical_size();
-        let m = ui::search_grid_metrics(cw, ch, &self.search_chips, self.search_related_words.len(), self.videos.len(), self.browse_single);
+        let m = ui::with_font_scale(self.font_ui_level, || {
+            ui::search_grid_metrics(cw, ch, &self.search_chips, self.search_related_words.len(), self.videos.len(), self.browse_single)
+        });
         let near_bottom = m.scroll_h <= 0.0 || (m.scroll_h - self.browse_scroll).max(0.0) < 280.0;
         if near_bottom {
             self.request_search_page(false);
@@ -20550,6 +20583,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         // 图文播放页切走（回推荐/搜索/精选等）时先停背景音乐与图文状态（D17）。
         self.stop_image_post();
         self.feed_source = source.clone();
+        if !matches!(source, feed::FeedSource::Search(_, _)) {
+            self.search_tab_cache.clear();
+        }
         // 搜索代次递增 + 清空在途接收器：任何新切源都会作废旧的搜索回包。
         self.search_gen = self.search_gen.wrapping_add(1);
         if let Some(f) = self.search_cancel_flag.take() {
@@ -27924,6 +27960,7 @@ unsafe fn submit_search(&mut self) {
         self.search_chip_sug_rx = None;
         // 新关键词搜索：重置胶囊与筛选状态，胶囊词由综合响应 guide_search_words 填充。
         self.search_kw_base = kw.clone();
+        self.search_tab_cache.clear();
         self.search_chips = vec!["全部".to_string()];
         self.search_chip_active = 0;
         self.search_related_words.clear();
@@ -29698,7 +29735,7 @@ unsafe fn submit_search(&mut self) {
                             if (mx >= bx && mx <= bx + bw && my >= by && my <= by + bh) || (bp == ui::BROWSE_SEARCH && my >= ui::TOP_H) {
                                 // 搜索「用户」主页视图打开时：滚动该用户作品网格，接近底部自动加载下一页
                                 if bp == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
-                                    let max_s = ui::search_home_work_max_scroll(cw, ch, self.author_works.len());
+                                    let max_s = ui::with_font_scale(self.font_ui_level, || ui::search_home_work_max_scroll(cw, ch, self.author_works.len()));
                                     let before = self.search_user_home.as_ref().map(|h| h.scroll_target).unwrap_or(0.0);
                                     let after = (before.clamp(0.0, max_s) - d as f32 * 0.85).clamp(0.0, max_s);
                                     if let Some(h) = self.search_user_home.as_mut() {
@@ -29731,7 +29768,7 @@ unsafe fn submit_search(&mut self) {
                                 }
                                 // 搜索「直播」页签滚动直播卡片网格，接近底部自动加载下一页
                                 if bp == ui::BROWSE_SEARCH && self.search_tab == 3 {
-                                    let m = ui::search_live_metrics(cw, ch, &self.search_chips, self.search_live_videos.len());
+                                    let m = ui::with_font_scale(self.font_ui_level, || ui::search_live_metrics(cw, ch, &self.search_chips, self.search_live_videos.len()));
                                     let max_s = m.scroll_h;
                                     let before = self.search_live_scroll_target;
                                     self.search_live_scroll_target = (self.search_live_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85)
@@ -29745,7 +29782,7 @@ unsafe fn submit_search(&mut self) {
                                     continue;
                                 }
                                 let n_s = if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { self.videos.len() };
-                                let max_s = ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.search_related_words.len(), self.browse_single);
+                                let max_s = ui::with_font_scale(self.font_ui_level, || ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.search_related_words.len(), self.browse_single));
                                 let before = self.browse_scroll_target;
                                 self.browse_scroll_target = (self.browse_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85).clamp(0.0, max_s);
                                 if (self.browse_scroll_target - before).abs() > 0.01 {
@@ -31486,6 +31523,9 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::LivePlazaSwallow => {}
                         ui::UiHit::BrowseTab(t) => {
                             let t = t.min(3);
+                            if self.search_tab <= 1 {
+                                self.save_current_search_tab_cache();
+                            }
                             self.search_tab = t;
                             self.close_overlay(Overlay::SearchFilter);
                             self.browse_scroll = 0.0; self.browse_scroll_target = 0.0;
@@ -31500,13 +31540,21 @@ unsafe fn submit_search(&mut self) {
                                 let kw = self.search_kw_last.trim().to_string();
                                 if !kw.is_empty() {
                                     let want = if t == 0 { feed::SEARCH_GENERAL_MODE } else { self.search_sort.min(2) };
-                                    let qkw = self.search_query_kw();
-                                    let cur_mode = match &self.feed_source {
-                                        feed::FeedSource::Search(_, m) => Some(*m),
-                                        _ => None,
-                                    };
-                                    if cur_mode != Some(want) || t == 0 {
-                                        self.switch_feed_source(feed::FeedSource::Search(qkw, want), "search_tab");
+                                    let cache_key = self.search_tab_cache_key_for(t);
+                                    if let Some(snap) = self.search_tab_cache.remove(&cache_key) {
+                                        let qkw = self.search_query_kw_for_tab(t);
+                                        let cards = snap.videos.len();
+                                        self.restore_search_tab_snapshot(snap, feed::FeedSource::Search(qkw, want));
+                                        crate::logln!("[search] tab restore tab={} cards={}", t, cards);
+                                    } else {
+                                        let cur_mode = match &self.feed_source {
+                                            feed::FeedSource::Search(_, m) => Some(*m),
+                                            _ => None,
+                                        };
+                                        if cur_mode != Some(want) {
+                                            let qkw = self.search_query_kw_for_tab(t);
+                                            self.switch_feed_source(feed::FeedSource::Search(qkw, want), "search_tab");
+                                        }
                                     }
                                 }
                             }
@@ -33134,7 +33182,7 @@ unsafe fn submit_search(&mut self) {
         let live_plaza = if browse_visible == ui::BROWSE_LIVE { Some(self.live_plaza_lists()) } else { None };
         if browse_visible != ui::BROWSE_NONE {
             let n_scroll = match &live_plaza { Some((_, grid)) => grid.len(), None => self.videos.len() };
-            let max_s = ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.search_related_words.len(), self.browse_single);
+            let max_s = ui::with_font_scale(self.font_ui_level, || ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.search_related_words.len(), self.browse_single));
             self.browse_scroll = self.browse_scroll.clamp(0.0, max_s);
             self.browse_scroll_target = self.browse_scroll_target.clamp(0.0, max_s);
         }
@@ -38516,6 +38564,7 @@ pub fn cmd_shell(
             plaza_warm: None,
             plaza_preview: None,
             search_tab: 0,
+            search_tab_cache: HashMap::new(),
             search_chips: vec!["全部".to_string()],
             search_chip_active: 0,
             search_back: None,
