@@ -71,6 +71,10 @@ static UI_PROF_DYN_NS: AtomicU64 = AtomicU64::new(0);
 static UI_SCALE_BITS: AtomicU32 = AtomicU32::new(0x3F800000); // 1.0f32
 static COMMENT_T_BITS: AtomicU32 = AtomicU32::new(0x3F800000); // 0..1 slide-in progress
 static COMMENT_W_BITS: AtomicU32 = AtomicU32::new(0x43BE0000); // 380.0f32 default panel width
+static NOTIFY_PANEL_W_BITS: AtomicU32 = AtomicU32::new(0);
+static MESSAGE_PANEL_W_BITS: AtomicU32 = AtomicU32::new(0);
+#[cfg(test)]
+static SIDE_PANEL_WIDTH_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// 右侧消息/通知抽屉当前占用的净宽度（0 = 未打开）：与评论区抽屉一致，打开时舞台右缘
 /// 主动左移让出这块宽度，视频等比收缩而不被面板遮挡。由宿主每帧按当前窗口宽度写入。
 static SIDE_DOCK_BITS: AtomicU32 = AtomicU32::new(0);
@@ -270,10 +274,9 @@ pub const AVATAR_D: f32 = 38.0;
 /// Gap between the top-right avatar and caption buttons reserved for the pin + separator.
 pub const PIN_SLOT: f32 = 36.0;
 pub const SIDE_PANEL_W: f32 = 424.0;
-/// 私信（消息）列表抽屉默认宽度，与主评论区、直播间评论区统一 380。
-pub const MESSAGE_PANEL_W: f32 = 380.0;
-/// 消息/通知抽屉的最小宽度（极小窗口下仍保留可读的列表宽度）。
+pub const MESSAGE_PANEL_W: f32 = SIDE_PANEL_W;
 pub const SIDE_PANEL_W_MIN: f32 = 280.0;
+pub const SIDE_PANEL_W_MAX: f32 = 640.0;
 pub const PANEL_NONE: u8 = 0;
 pub const PANEL_NOTIFY: u8 = 1;
 pub const PANEL_MESSAGES: u8 = 2;
@@ -898,6 +901,7 @@ pub struct UiModel<'a> {
     pub comment_resizing: bool,
     /// 直播间右侧评论侧栏左缘正在被拖拽拉伸（用于手柄高亮与左右拉伸光标）。
     pub live_panel_resizing: bool,
+    pub side_panel_resizing: bool,
     /// 1.0.27: 评论区文字选中态（评论下标 + 字符区间 [start,end)）
     pub comment_sel: Option<CommentSelUi>,
     /// 1.0.27: 选中文字后右键弹出的「复制」浮层位置
@@ -3172,19 +3176,60 @@ pub fn ctrl_font_for(cw: f32) -> f32 {
     if compact_chrome(cw) { 11.0 } else { 13.0 }
 }
 
-/// 消息/通知抽屉的生效宽度：通知默认 424，私信（消息）列表默认 380；
-/// 最多占窗口 42%，并给左侧导航 + 视频舞台至少留 280px；极小窗口下先保面板可用宽再兜底不越界。
-pub fn side_panel_width_for(cw: f32, notify: bool) -> f32 {
-    let base = if notify { SIDE_PANEL_W } else { MESSAGE_PANEL_W };
+fn side_panel_w_bits(notify: bool) -> &'static AtomicU32 {
+    if notify { &NOTIFY_PANEL_W_BITS } else { &MESSAGE_PANEL_W_BITS }
+}
+
+pub fn side_panel_width_setting(notify: bool) -> f32 {
+    let w = f32::from_bits(side_panel_w_bits(notify).load(Ordering::Relaxed));
+    if w.is_finite() && w > 0.0 {
+        w.clamp(SIDE_PANEL_W_MIN, SIDE_PANEL_W_MAX)
+    } else {
+        SIDE_PANEL_W
+    }
+}
+
+pub fn set_side_panel_width(notify: bool, w: f32) {
+    let bits = if w.is_finite() && w > 0.0 {
+        w.clamp(SIDE_PANEL_W_MIN, SIDE_PANEL_W_MAX).to_bits()
+    } else {
+        0
+    };
+    side_panel_w_bits(notify).store(bits, Ordering::Relaxed);
+}
+
+fn clamp_side_panel_width_for(w: f32, cw: f32) -> f32 {
+    let w = if w.is_finite() { w.clamp(SIDE_PANEL_W_MIN, SIDE_PANEL_W_MAX) } else { SIDE_PANEL_W };
     if !cw.is_finite() || cw <= 1.0 {
-        return base;
+        return w;
     }
     let nav_w = nav_width_for(cw);
     let avail = (cw - nav_w - 4.0).max(1.0);
-    let rel_max = (cw * 0.42).max(SIDE_PANEL_W_MIN);
-    let stage_max = (cw - nav_w - 280.0).max(SIDE_PANEL_W_MIN);
-    let w = base.min(rel_max).min(stage_max).min(avail);
-    w.max(SIDE_PANEL_W_MIN.min(avail))
+    let max_rel = (cw * 0.62).min(SIDE_PANEL_W_MAX);
+    let max_stage = (cw - nav_w - 320.0).min(SIDE_PANEL_W_MAX);
+    let max_w = max_rel.min(max_stage).min(avail).max(SIDE_PANEL_W_MIN.min(avail));
+    let min_w = SIDE_PANEL_W_MIN.min(max_w);
+    w.clamp(min_w, max_w)
+}
+
+pub fn side_panel_width_for(cw: f32, notify: bool) -> f32 {
+    clamp_side_panel_width_for(side_panel_width_setting(notify), cw)
+}
+
+pub fn set_side_panel_width_drag(cw: f32, notify: bool, desired: f32) -> f32 {
+    let eff = clamp_side_panel_width_for(desired, cw);
+    side_panel_w_bits(notify).store(eff.to_bits(), Ordering::Relaxed);
+    eff
+}
+
+pub fn side_panel_resize_hit_rect(cw: f32, ch: f32, notify: bool) -> (f32, f32, f32, f32) {
+    let (px, py, _, ph) = side_panel_rect(cw, ch, notify);
+    (px - 5.0, py, 10.0, ph)
+}
+
+pub fn side_panel_resize_hit(cw: f32, ch: f32, notify: bool, mx: f32, my: f32) -> bool {
+    let r = side_panel_resize_hit_rect(cw, ch, notify);
+    mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3
 }
 
 /// Right-side drawer below the top bar (通知 / 消息) and its close button.
@@ -3407,37 +3452,55 @@ pub fn im_time_chat(ts: i64, now: i64) -> String {
 }
 
 fn im_char_w(c: char, size: f32) -> f32 {
-    if c.is_ascii() {
+    let u = c as u32;
+    if u == 0xFE0F || u == 0xFE0E || u == 0x200D {
+        0.0
+    } else if c.is_ascii() {
         if c == ' ' { size * 0.30 } else if c.is_ascii_punctuation() { size * 0.42 } else { size * 0.62 }
-    } else if (c as u32) < 0x2000 {
+    } else if u < 0x2000 {
         size * 0.6
+    } else if u >= 0x1F000 || (0x2600..=0x27BF).contains(&u) {
+        size * 1.2
     } else {
         size
     }
 }
 
-fn im_wrap(s: &str, size: f32, max_w: f32) -> (usize, f32) {
-    let mut lines = 1usize;
+fn im_wrap_lines(s: &str, size: f32, max_w: f32) -> (Vec<String>, f32) {
+    let mut lines: Vec<String> = Vec::new();
+    let mut cur_s = String::new();
     let mut cur = 0.0f32;
     let mut maxw = 0.0f32;
     for ch in s.chars() {
         if ch == '\n' {
             maxw = maxw.max(cur);
-            lines += 1;
+            lines.push(std::mem::take(&mut cur_s));
             cur = 0.0;
+            continue;
+        }
+        if ch == '\r' {
             continue;
         }
         let w = im_char_w(ch, size);
         if cur + w > max_w && cur > 0.0 {
             maxw = maxw.max(cur);
-            lines += 1;
-            cur = w;
-        } else {
-            cur += w;
+            lines.push(std::mem::take(&mut cur_s));
+            cur = 0.0;
         }
+        cur_s.push(ch);
+        cur += w;
     }
     maxw = maxw.max(cur);
-    (lines.max(1), maxw)
+    lines.push(cur_s);
+    if lines.is_empty() {
+        lines.push(String::new());
+    }
+    (lines, maxw)
+}
+
+fn im_wrap(s: &str, size: f32, max_w: f32) -> (usize, f32) {
+    let (lines, maxw) = im_wrap_lines(s, size, max_w);
+    (lines.len().max(1), maxw)
 }
 
 // ---------------------------------------------------------------- 聊天小表情（`[表情名]` 键值）
@@ -3545,6 +3608,7 @@ pub struct ImMixedLine {
 
 /// 文本 + 表情混排断行（断行规则与 `im_wrap` 相同，表情按方形小图占位）。
 pub fn im_mixed_layout(pieces: &[ImTextPiece], size: f32, max_w: f32) -> Vec<ImMixedLine> {
+    let emoji_w = IM_EMOJI_INLINE / IM_BUBBLE_FONT * size;
     let mut lines: Vec<ImMixedLine> = vec![ImMixedLine::default()];
     let mut cur = 0.0f32;
     let mut text_buf = String::new();
@@ -3591,13 +3655,13 @@ pub fn im_mixed_layout(pieces: &[ImTextPiece], size: f32, max_w: f32) -> Vec<ImM
                     line.segs.push(ImMixedSeg { x: text_x, w: text_w, text: Some(std::mem::take(&mut text_buf)), emoji_url: None });
                     line.w = line.w.max(text_x + text_w);
                 }
-                if cur + IM_EMOJI_INLINE > max_w && cur > 0.0 {
+                if cur + emoji_w > max_w && cur > 0.0 {
                     lines.push(ImMixedLine::default());
                     cur = 0.0;
                 }
                 let line = lines.last_mut().unwrap();
-                line.segs.push(ImMixedSeg { x: cur, w: IM_EMOJI_INLINE, text: None, emoji_url: Some(url.clone()) });
-                cur += IM_EMOJI_INLINE;
+                line.segs.push(ImMixedSeg { x: cur, w: emoji_w, text: None, emoji_url: Some(url.clone()) });
+                cur += emoji_w;
                 line.w = line.w.max(cur);
                 text_w = 0.0;
             }
@@ -3633,11 +3697,25 @@ const IM_BUBBLE_FONT: f32 = 19.5;
 const IM_BUBBLE_PAD_X: f32 = 13.0;
 const IM_BUBBLE_LINE_H: f32 = 27.0;
 
+fn im_bubble_font() -> f32 { IM_BUBBLE_FONT * font_scale() }
+fn im_bubble_pad_x() -> f32 { IM_BUBBLE_PAD_X * font_scale() }
+fn im_bubble_pad_y() -> f32 { 11.0 * font_scale() }
+fn im_bubble_line_h() -> f32 { IM_BUBBLE_LINE_H * font_scale() }
+fn im_inline_emoji_sz(font: f32) -> f32 { font * (IM_EMOJI_INLINE / IM_BUBBLE_FONT) }
+fn im_name_row_h() -> f32 { IM_NAME_ROW_H * font_scale() }
+pub fn im_list_row_h() -> f32 { IM_ROW_H * font_scale() }
+pub fn notice_row_h() -> f32 { 82.0 * font_scale() }
+
 /// 依据消息列表与面板宽度生成排版行；返回 (rows, total_height)。
 pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
     let is_group = im.cur.map(|c| c.conv_type == 2).unwrap_or(false);
     let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
+    let bubble_font = im_bubble_font();
+    let pad_x = im_bubble_pad_x();
+    let pad_y = im_bubble_pad_y();
+    let line_h = im_bubble_line_h();
+    let name_row_h = im_name_row_h();
     let mut rows: Vec<ImRow> = Vec::new();
     let mut y = 4.0f32;
     let mut prev_t = 0i64;
@@ -3680,14 +3758,14 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
                 } else {
                     let pieces = im_text_pieces(&m.text, im.emojis);
                     if pieces.iter().any(|p| matches!(p, ImTextPiece::Emoji { .. })) {
-                        let lines = im_mixed_layout(&pieces, IM_BUBBLE_FONT, (max_bw - IM_BUBBLE_PAD_X * 2.0).max(20.0));
+                        let lines = im_mixed_layout(&pieces, bubble_font, (max_bw - pad_x * 2.0).max(20.0));
                         let maxw = lines.iter().map(|l| l.w).fold(0.0f32, f32::max);
-                        let w = (maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw);
-                        (w, lines.len() as f32 * IM_BUBBLE_LINE_H + 22.0, lines.len())
+                        let w = (maxw + pad_x * 2.0).clamp(44.0, max_bw);
+                        (w, lines.len() as f32 * line_h + pad_y * 2.0, lines.len())
                     } else {
-                        let (lines, maxw) = im_wrap(&m.text, IM_BUBBLE_FONT, max_bw - IM_BUBBLE_PAD_X * 2.0);
-                        let w = (maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw);
-                        (w, lines as f32 * IM_BUBBLE_LINE_H + 22.0, lines)
+                        let (lines, maxw) = im_wrap(&m.text, bubble_font, max_bw - pad_x * 2.0);
+                        let w = (maxw + pad_x * 2.0).clamp(44.0, max_bw);
+                        (w, lines as f32 * line_h + pad_y * 2.0, lines)
                     }
                 }
             }
@@ -3701,8 +3779,8 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
             crate::feed::ImMsgKind::LiveCard => (im_card_w(), 180.0, 0),
             crate::feed::ImMsgKind::Emoji => (64.0, 64.0, 0),
             _ => {
-                let (lines, maxw) = im_wrap(if m.text.is_empty() { "[暂不支持的消息]" } else { &m.text }, IM_BUBBLE_FONT, max_bw - IM_BUBBLE_PAD_X * 2.0);
-                ((maxw + IM_BUBBLE_PAD_X * 2.0).clamp(44.0, max_bw), lines as f32 * IM_BUBBLE_LINE_H + 22.0, lines)
+                let (lines, maxw) = im_wrap(if m.text.is_empty() { "[暂不支持的消息]" } else { &m.text }, bubble_font, max_bw - pad_x * 2.0);
+                ((maxw + pad_x * 2.0).clamp(44.0, max_bw), lines as f32 * line_h + pad_y * 2.0, lines)
             }
         };
         let mut r = ImRow::default();
@@ -3711,10 +3789,10 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
         r.show_name = show_name;
         r.bubble_w = bw;
         r.bubble_h = bh;
-        let mut h = bh + if show_name { IM_NAME_ROW_H } else { 0.0 };
+        let mut h = bh + if show_name { name_row_h } else { 0.0 };
         if show_avatar && h < 40.0 { h = 40.0; }
         if !rows.is_empty() {
-            y += 12.0;
+            y += 12.0 * font_scale();
         }
         r.y = y;
         r.h = h;
@@ -3830,7 +3908,7 @@ fn im_panel_hit(im: &ImUi, chats: &[crate::feed::ChatEntry], px: f32, py: f32, p
         }
         let y0 = py + IM_LIST_TOP_OFF;
         if my >= y0 && my <= py + ph - 6.0 {
-            let raw = ((my - y0 + im.scroll.max(0.0)) / IM_ROW_H).floor() as usize;
+            let raw = ((my - y0 + im.scroll.max(0.0)) / im_list_row_h()).floor() as usize;
             let list = im_filtered_indices(chats, im.search);
             if raw < list.len() {
                 return UiHit::ImRow(list[raw]);
@@ -3957,7 +4035,7 @@ fn im_panel_hit(im: &ImUi, chats: &[crate::feed::ChatEntry], px: f32, py: f32, p
             if my < ry || my > ry + row.h {
                 continue;
             }
-            let by = ry + if row.show_name { IM_NAME_ROW_H } else { 0.0 };
+            let by = ry + if row.show_name { im_name_row_h() } else { 0.0 };
             let (bx0, bx1) = if m.is_self {
                 let r = px + pw - IM_CONTENT_R_PAD;
                 (r - row.bubble_w, r)
@@ -10451,7 +10529,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
                 return im_panel_hit(&model.im, model.im_chats, px, py, pw, ph, mx, my);
             }
             if model.panel_rows > 0 && my >= py + 57.0 && my <= py + ph - 6.0 {
-                let idx = ((my - (py + 57.0) + model.panel_scroll.max(0.0)) / 82.0).floor() as usize;
+                let idx = ((my - (py + 57.0) + model.panel_scroll.max(0.0)) / notice_row_h()).floor() as usize;
                 if idx < model.panel_rows {
                     return UiHit::PanelRow(idx);
                 }
@@ -12966,7 +13044,12 @@ impl Ui {
                 let live_edge_hover = model.live_room.open
                     && model.live_room.panel_open
                     && live_panel_resize_hit(cw, ch, mx, my);
-                let resize_cursor = edge_hover || model.comment_resizing || live_edge_hover || model.live_panel_resizing;
+                let side_edge_hover = model.side_panel != PANEL_NONE
+                    && !model.fullscreen
+                    && !model.live_room.open
+                    && !model.comments_open
+                    && side_panel_resize_hit(cw, ch, model.side_panel == PANEL_NOTIFY, mx, my);
+                let resize_cursor = edge_hover || model.comment_resizing || live_edge_hover || model.live_panel_resizing || side_edge_hover || model.side_panel_resizing;
                 let zoom_cursor = self.hit_zoom(hit, model, cw, ch, mx, my);
                 crate::render::set_zoom_cursor(zoom_cursor && !resize_cursor);
                 crate::render::set_hand_cursor(clickable && !resize_cursor && !zoom_cursor);
@@ -12985,7 +13068,7 @@ impl Ui {
                 self.hov_hit = UiHit::None;
                 crate::render::set_zoom_cursor(false);
                 crate::render::set_hand_cursor(false);
-                crate::render::set_resize_cursor(model.comment_resizing || model.live_panel_resizing);
+                crate::render::set_resize_cursor(model.comment_resizing || model.live_panel_resizing || model.side_panel_resizing);
             }
         }
         if redraw_cache || self.overlay_bmp.is_none() {
@@ -13473,6 +13556,62 @@ impl Ui {
             self.fill_rr(px - bw - 12.0, cy - bh * 0.5, bw, bh, 8.0, &solid(&self.ctx, 0.04, 0.05, 0.07, 0.90));
             self.fill_r(px - bw - 12.0, cy - bh * 0.5, bw, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
             self.text(&label, 12.5, 500, 1, 1, false, px - bw - 12.0, cy - bh * 0.5, bw, bh, &self.pal.text);
+        }
+    }
+
+    unsafe fn draw_side_panel_resize_handle(&self, model: &UiModel, cw: f32, ch: f32, notify: bool) {
+        let (px, py, pw, ph) = side_panel_rect(cw, ch, notify);
+        if px < -2.0 || px > cw + 2.0 {
+            return;
+        }
+        let hit = side_panel_resize_hit_rect(cw, ch, notify);
+        let hot = model
+            .mouse
+            .map(|(mx, my)| mx >= hit.0 && mx <= hit.0 + hit.2 && my >= hit.1 && my <= hit.1 + hit.3)
+            .unwrap_or(false);
+        let active = model.side_panel_resizing;
+        if active || hot {
+            let a = if active { 0.42 } else { 0.26 };
+            self.fill_r(px - 1.0, py, 2.0, ph, &solid(&self.ctx, 1.0, 1.0, 1.0, a));
+            self.fill_r(px - 1.0, py, 1.0, ph, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.30));
+        }
+        let cy = py + ph * 0.5;
+        let (gw, gh, alpha) = if active {
+            (4.0, 64.0, 0.90)
+        } else if hot {
+            (4.0, 56.0, 0.74)
+        } else {
+            (3.0, 40.0, 0.32)
+        };
+        self.fill_rr(
+            px - gw * 0.5 - 1.0,
+            cy - gh * 0.5 - 1.0,
+            gw + 2.0,
+            gh + 2.0,
+            (gw + 2.0) * 0.5,
+            &solid(&self.ctx, 0.0, 0.0, 0.0, if active || hot { 0.34 } else { 0.18 }),
+        );
+        self.fill_rr(
+            px - gw * 0.5,
+            cy - gh * 0.5,
+            gw,
+            gh,
+            gw * 0.5,
+            &solid(&self.ctx, 1.0, 1.0, 1.0, alpha),
+        );
+        if active || hot {
+            let dot_a = if active { 0.55 } else { 0.40 };
+            let dot = solid(&self.ctx, 0.08, 0.08, 0.10, dot_a);
+            for i in -1..=1 {
+                let dy = i as f32 * 7.0;
+                self.fill_circle(px, cy + dy, 0.9, &dot);
+            }
+        }
+        if active {
+            let label = format!("{:.0} px", pw);
+            self.fill_rr(px - 78.0, cy - 13.0, 64.0, 26.0, 8.0, &solid(&self.ctx, 0.04, 0.05, 0.07, 0.90));
+            self.fill_r(px - 78.0, cy - 13.0, 64.0, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+            self.text(&label, 12.0, 500, 1, 1, false, px - 78.0, cy - 13.0, 64.0, 26.0, &self.pal.text);
         }
     }
 
@@ -20297,6 +20436,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let (px, py, pw, ph) = side_panel_rect(cw, ch, notify);
         if !notify {
             self.draw_im_panel(model, cw, ch, px, py, pw, ph);
+            self.draw_side_panel_resize_handle(model, cw, ch, false);
             return;
         }
         self.fill_r(px, py, pw, ph, &self.pal.panel);
@@ -20330,7 +20470,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             self.text("立即登录", 14.0, 600, 1, 1, false, br.0, br.1, br.2, br.3, &self.pal.text);
         } else {
-            let rowh: f32 = if notify { 82.0 } else { 74.0 };
+            let s = font_scale();
+            let rowh = notice_row_h();
             let list_top = py + 57.0;
             let list_h = (ph - 57.0 - 6.0).max(1.0);
             let n = if notify { model.notices.len() } else { model.chats.len() };
@@ -20371,30 +20512,34 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         (c.name.as_str(), "", c.preview.as_str(), c.time, c.avatar.as_str())
                     };
                     let name_disp = if name.trim().is_empty() { "抖音用户" } else { name.trim() };
-                    let acx = px + 18.0 + 21.0;
+                    let acx = px + 39.0 * s;
                     let acy = y + rowh * 0.5;
-                    self.draw_avatar(avatar, name_disp, acx, acy, 21.0);
-                    let tx = px + 70.0;
-                    let tw = (pw - 70.0 - 14.0).max(80.0);
-                    let name_show = fit_text(name_disp, tw - 62.0, 14.0);
-                    self.text(&name_show, 14.0, 600, 0, 1, false, tx, y + 10.0, tw - 58.0, 22.0, &self.pal.text);
+                    self.draw_avatar(avatar, name_disp, acx, acy, 21.0 * s);
+                    let tx = px + 70.0 * s;
+                    let tw = (pw - 70.0 * s - 14.0 * s).max(80.0);
                     let rel = fmt_rel_time(ts, now);
-                    self.text(&rel, 11.5, 400, 2, 1, false, px + pw - 76.0, y + 10.0, 62.0, 22.0, &self.pal.weak);
+                    let time_w = 62.0 * s;
+                    let time_x = px + pw - 14.0 * s - time_w;
+                    let name_max = (time_x - 8.0 * s - tx).max(40.0 * s);
+                    let name_show = fit_text(name_disp, name_max, 14.0);
+                    self.text(&name_show, 14.0, 600, 0, 1, false, tx, y + 10.0 * s, name_max + 8.0 * s, 22.0 * s, &self.pal.text);
+                    self.text(&rel, 11.5, 400, 2, 1, false, time_x, y + 10.0 * s, time_w, 22.0 * s, &self.pal.weak);
                     if notify {
                         let line2 = if action.is_empty() { "互动消息".to_string() } else { action.to_string() };
-                        self.text(&line2, 13.0, 500, 0, 1, false, tx, y + 34.0, tw, 20.0, &self.pal.sub);
+                        self.text(&line2, 13.0, 500, 0, 1, false, tx, y + 34.0 * s, tw + 8.0, 20.0 * s, &self.pal.sub);
                         let body_show = fit_text(text.trim(), tw, 12.5);
-                        self.text(&body_show, 12.5, 400, 0, 1, false, tx, y + 55.0, tw, 20.0, &self.pal.weak);
+                        self.text(&body_show, 12.5, 400, 0, 1, false, tx, y + 55.0 * s, tw + 8.0, 20.0 * s, &self.pal.weak);
                     } else {
                         let prev_show = fit_text(text.trim(), tw, 13.0);
-                        self.text(&prev_show, 13.0, 400, 0, 1, false, tx, y + 35.0, tw, 20.0, &self.pal.weak);
+                        self.text(&prev_show, 13.0, 400, 0, 1, false, tx, y + 35.0 * s, tw + 8.0, 20.0 * s, &self.pal.weak);
                     }
-                    self.fill_r(tx, y + rowh - 1.0, pw - 70.0 - 14.0, 1.0, &self.pal.hairline);
+                    self.fill_r(tx, y + rowh - 1.0, (px + pw - 14.0 * s) - tx, 1.0, &self.pal.hairline);
                     y += rowh;
                 }
                 let _ = self.ctx.PopAxisAlignedClip();
             }
         }
+        self.draw_side_panel_resize_handle(model, cw, ch, true);
     }
 
 // ===================== U06 私信聊天：绘制 =====================
@@ -20507,13 +20652,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.text(m2, 12.5, 400, 1, 1, false, px + 20.0, py + 240.0, pw - 40.0, 20.0, &self.pal.weak);
             return;
         }
+        let s = font_scale();
+        let row_h = im_list_row_h();
         let clip = d2dc::D2D_RECT_F { left: px, top: list_top, right: px + pw, bottom: py + ph };
         let _ = self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
-        let max_scroll = (n as f32 * IM_ROW_H - list_h).max(0.0);
+        let max_scroll = (n as f32 * row_h - list_h).max(0.0);
         let scroll = model.panel_scroll.clamp(0.0, max_scroll);
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0);
-        let start = (scroll / IM_ROW_H).floor() as usize;
-        let mut y = list_top - scroll + start as f32 * IM_ROW_H;
+        let start = (scroll / row_h).floor() as usize;
+        let mut y = list_top - scroll + start as f32 * row_h;
         let gold = solid(&self.ctx, 0.96, 0.77, 0.32, 1.0);
         let gold_bg = solid(&self.ctx, 0.96, 0.77, 0.32, 0.14);
         let prev_col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.50);
@@ -20522,59 +20669,60 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 break;
             }
             let c = &model.chats[filtered[k]];
-            let row_rect = (px, y, pw, IM_ROW_H);
+            let row_rect = (px, y, pw, row_h);
             if hover(model.mouse, row_rect) {
-                self.fill_r(px, y, pw, IM_ROW_H, &self.pal.hover);
+                self.fill_r(px, y, pw, row_h, &self.pal.hover);
             }
             let nm = if c.name.trim().is_empty() { "抖音用户" } else { c.name.trim() };
-            self.draw_avatar(&c.avatar, nm, px + 20.0 + 31.0, y + IM_ROW_H * 0.5, 31.0);
-            let tx = px + 98.0;
-            let tright = px + pw - 20.0;
-            let tw = (tright - tx).max(60.0);
-            // 右上时间 / 免打扰
+            self.draw_avatar(&c.avatar, nm, px + 51.0 * s, y + row_h * 0.5, 31.0 * s);
+            let tx = px + 98.0 * s;
+            let tright = px + pw - 20.0 * s;
+            let tw = (tright - tx).max(60.0 * s);
             let ts_txt = im_time_list(c.time, now);
+            let mut name_right = tright;
             if !ts_txt.is_empty() {
-                let tw_time = est_text_w(&ts_txt, 13.0).max(34.0);
+                let tw_time = est_text_w(&ts_txt, 13.0).max(34.0 * s);
                 let time_x = tright - tw_time;
-                self.text(&ts_txt, 13.0, 400, 2, 1, false, time_x, y + 16.0, tw_time, 20.0, &self.pal.weak);
+                self.text(&ts_txt, 13.0, 400, 2, 1, false, time_x, y + 16.0 * s, tw_time, 20.0 * s, &self.pal.weak);
                 if c.muted {
-                    self.icon(&self.icons.bell_off, time_x - 22.0, y + 19.0, 16.0, &self.pal.weak, 1.4);
+                    self.icon(&self.icons.bell_off, time_x - 22.0 * s, y + 19.0 * s, 16.0 * s, &self.pal.weak, 1.4);
                 }
+                name_right = time_x - if c.muted { 22.0 * s } else { 0.0 } - 6.0 * s;
             }
-            // 名称 + 标签
-            let name_show = fit_text(nm, tw * 0.62, 17.0);
+            let ai_reserve = if c.is_ai { 56.0 * s } else { 0.0 };
+            let name_max = (name_right - tx - ai_reserve).max(40.0 * s);
+            let name_show = fit_text(nm, name_max, 17.0);
             let nw = est_text_w(&name_show, 17.0);
-            self.text(&name_show, 17.0, 600, 0, 1, false, tx, y + 11.0, nw + 8.0, 26.0, &self.pal.text);
-            let mut bx = tx + nw + 7.0;
-            if c.is_ai && bx + 48.0 < tright - 44.0 {
-                self.fill_rr(bx, y + 16.0, 44.0, 18.0, 5.0, &gold_bg);
-                self.text("AI分身", 10.5, 500, 1, 1, false, bx, y + 16.0, 44.0, 18.0, &gold);
-                bx += 50.0;
+            self.text(&name_show, 17.0, 600, 0, 1, false, tx, y + 11.0 * s, name_max + 8.0 * s, 26.0 * s, &self.pal.text);
+            if c.is_ai {
+                let bx = tx + nw + 7.0 * s;
+                let tag_w = 44.0 * s;
+                let tag_h = 18.0 * s;
+                self.fill_rr(bx, y + 16.0 * s, tag_w, tag_h, 5.0 * s, &gold_bg);
+                self.text("AI分身", 10.5, 500, 1, 1, false, bx, y + 16.0 * s, tag_w, tag_h, &gold);
             }
-            // 未读数：红底白字小圆点/胶囊，放在行右下（时间下方），与预览文字同一行并右对齐。
             let badge = if c.unread > 0 {
                 let label = if c.unread > 99 { "99+".to_string() } else { c.unread.to_string() };
-                let (bw, fs) = if label.len() >= 3 { (26.0, 8.6) } else if label.len() == 2 { (22.0, 9.6) } else { (16.0, 10.5) };
+                let (bw, fs) = if label.len() >= 3 { (26.0 * s, 8.6) } else if label.len() == 2 { (22.0 * s, 9.6) } else { (16.0 * s, 10.5) };
                 Some((label, bw, fs))
             } else {
                 None
             };
             if let Some((ref label, bw, fs)) = badge {
-                let bh = 16.0f32;
+                let bh = 16.0 * s;
                 let bx = tright - bw;
-                let by = y + 46.0;
+                let by = y + 46.0 * s;
                 self.fill_rr(bx, by, bw, bh, bh * 0.5, &self.pal.red);
                 self.text(label, fs, 600, 1, 1, false, bx, by, bw, bh, &self.pal.text);
             }
-            // 预览（给右侧未读角标预留宽度，避免文字重叠）
             let prev = c.preview.trim();
-            let prev_w = (tw - 4.0 - badge.as_ref().map(|(_, bw, _)| bw + 8.0).unwrap_or(0.0)).max(20.0);
+            let prev_w = (tw - 4.0 * s - badge.as_ref().map(|(_, bw, _)| bw + 8.0 * s).unwrap_or(0.0)).max(20.0 * s);
             let prev_show = fit_text(prev, prev_w, 15.0);
-            self.text(&prev_show, 15.0, 400, 0, 1, false, tx, y + 43.0, tw, 22.0, &prev_col);
-            self.fill_r(tx, y + IM_ROW_H - 1.0, (px + pw - 16.0) - tx, 1.0, &self.pal.hairline);
-            y += IM_ROW_H;
+            self.text(&prev_show, 15.0, 400, 0, 1, false, tx, y + 43.0 * s, tw + 4.0, 22.0 * s, &prev_col);
+            self.fill_r(tx, y + row_h - 1.0, (px + pw - 16.0 * s) - tx, 1.0, &self.pal.hairline);
+            y += row_h;
         }
-        self.draw_im_scrollbar(px, pw, list_top, list_h, n as f32 * IM_ROW_H, scroll, max_scroll);
+        self.draw_im_scrollbar(px, pw, list_top, list_h, n as f32 * row_h, scroll, max_scroll);
         let _ = self.ctx.PopAxisAlignedClip();
     }
 
@@ -20736,7 +20884,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             if !is_group && m.is_self && im_peer_has_read(im, m) {
                 last_self_row = Some(row);
             }
-            let by = ry + if row.show_name { IM_NAME_ROW_H } else { 0.0 };
+            let by = ry + if row.show_name { im_name_row_h() } else { 0.0 };
             if row.show_avatar {
                 if m.is_self {
                     let an = if model.auth_name.is_empty() { "我" } else { model.auth_name };
@@ -20754,7 +20902,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let max_nm_w = if is_owner { 230.0 } else { 270.0 };
                 let s = fit_text(nm, max_nm_w, 14.5);
                 let nw = est_text_w(&s, 14.5);
-                self.text(&s, 14.5, 500, 0, 1, false, px + IM_CONTENT_L, ry, max_nm_w + 4.0, IM_NAME_ROW_H - 2.0, &sender_col);
+                self.text(&s, 14.5, 500, 0, 1, false, px + IM_CONTENT_L, ry, max_nm_w + 4.0, im_name_row_h() - 2.0, &sender_col);
                 if is_owner {
                     let tx = px + IM_CONTENT_L + nw + 7.0;
                     self.fill_rr(tx, ry + 1.0, owner_tag_w, 20.0, 5.0, &owner_bg);
@@ -20791,21 +20939,33 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         vec![ImTextPiece::Text(t.to_string())]
                     };
                     if pieces.iter().any(|p| matches!(p, ImTextPiece::Emoji { .. })) {
-                        // 文本夹带表情：按行内 24px 表情图 + 文字分段绘制
                         let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
-                        let lines = im_mixed_layout(&pieces, IM_BUBBLE_FONT, (max_bw - IM_BUBBLE_PAD_X * 2.0).max(20.0));
+                        let bubble_font = im_bubble_font();
+                        let pad_x = im_bubble_pad_x();
+                        let pad_y = im_bubble_pad_y();
+                        let line_h = im_bubble_line_h();
+                        let inline_emoji = im_inline_emoji_sz(bubble_font);
+                        let lines = im_mixed_layout(&pieces, bubble_font, (max_bw - pad_x * 2.0).max(20.0));
                         for (li, line) in lines.iter().enumerate() {
-                            let ly = by + 11.0 + li as f32 * IM_BUBBLE_LINE_H;
+                            let ly = by + pad_y + li as f32 * line_h;
                             for seg in &line.segs {
                                 if let Some(s) = &seg.text {
-                                    self.text(s, IM_BUBBLE_FONT, 400, 0, 1, false, bx + IM_BUBBLE_PAD_X + seg.x, ly, seg.w + 10.0, IM_BUBBLE_LINE_H, &self.pal.text);
+                                    self.text(s, IM_BUBBLE_FONT, 400, 0, 1, false, bx + pad_x + seg.x, ly, seg.w + 10.0, line_h, &self.pal.text);
                                 } else if let Some(u) = &seg.emoji_url {
-                                    self.draw_emoji_img(u, bx + IM_BUBBLE_PAD_X + seg.x, ly + (IM_BUBBLE_LINE_H - IM_EMOJI_INLINE) * 0.5, IM_EMOJI_INLINE);
+                                    self.draw_emoji_img(u, bx + pad_x + seg.x, ly + (line_h - inline_emoji) * 0.5, inline_emoji);
                                 }
                             }
                         }
                     } else {
-                        self.text(t, IM_BUBBLE_FONT, 400, 0, 1, true, bx + IM_BUBBLE_PAD_X, by, (bw - IM_BUBBLE_PAD_X * 2.0 + 10.0).max(10.0), bh, &self.pal.text);
+                        let bubble_font = im_bubble_font();
+                        let pad_x = im_bubble_pad_x();
+                        let pad_y = im_bubble_pad_y();
+                        let line_h = im_bubble_line_h();
+                        let (lines, _) = im_wrap_lines(t, bubble_font, (bw - pad_x * 2.0).max(10.0));
+                        for (li, line) in lines.iter().enumerate() {
+                            let ly = by + pad_y + li as f32 * line_h;
+                            self.text(line, IM_BUBBLE_FONT, 400, 0, 1, false, bx + pad_x, ly, (bw - pad_x * 2.0 + 24.0).max(10.0), line_h, &self.pal.text);
+                        }
                     }
                 }
                 crate::feed::ImMsgKind::Image => {
@@ -25906,6 +26066,7 @@ mod live_room_chrome_tests {
 
     #[test]
     fn live_panel_width_auto_limits_and_persists() {
+        let _g = SIDE_PANEL_WIDTH_TEST_LOCK.lock().unwrap();
         let old = live_panel_width_setting();
         set_live_panel_width(0.0);
         // 自动模式：默认统一 380（与主评论区、私信列表一致）；仅极小窗口按窗口宽 40% 收敛。
@@ -25916,9 +26077,8 @@ mod live_room_chrome_tests {
         assert!((live_panel_w(2560.0) - 380.0).abs() < 0.01);
         assert!((live_panel_w(800.0) - 360.0).abs() < 0.01, "极小窗受最小视频区约束收敛");
         assert!(live_panel_w(960.0) <= 380.0 + 0.01);
-        // 私信列表默认 380，通知保持 424。
-        assert_eq!(MESSAGE_PANEL_W, 380.0);
-        assert_eq!(side_panel_width_for(1280.0, false), 380.0);
+        assert_eq!(MESSAGE_PANEL_W, 424.0);
+        assert_eq!(side_panel_width_for(1280.0, false), 424.0);
         assert_eq!(side_panel_width_for(1280.0, true), 424.0);
         // 侧栏展开时视频区右边界 = 窗口宽 - 侧栏宽（画面不再被盖住）
         for &cw in &[960.0f32, 1280.0, 1597.0, 2560.0] {
@@ -26491,6 +26651,55 @@ mod comment_layout_tests {
         set_comment_t(old_t);
         set_comment_width(old_w);
         set_immersive_layout(old_imm);
+    }
+
+    #[test]
+    fn side_panel_width_defaults_drag_and_adapts_to_window() {
+        let _g = SIDE_PANEL_WIDTH_TEST_LOCK.lock().unwrap();
+        let old_notify = side_panel_width_setting(true);
+        let old_message = side_panel_width_setting(false);
+        set_side_panel_width(true, 0.0);
+        set_side_panel_width(false, 0.0);
+        assert_eq!(SIDE_PANEL_W, 424.0);
+        assert_eq!(MESSAGE_PANEL_W, SIDE_PANEL_W, "私信与通知默认同宽");
+        assert_eq!(side_panel_width_setting(true), 424.0);
+        assert_eq!(side_panel_width_setting(false), 424.0);
+        assert_eq!(side_panel_width_for(1280.0, true), 424.0);
+        assert_eq!(side_panel_width_for(1280.0, false), 424.0);
+
+        let eff = set_side_panel_width_drag(1600.0, true, 999.0);
+        assert_eq!(eff, SIDE_PANEL_W_MAX);
+        assert_eq!(side_panel_width_setting(true), SIDE_PANEL_W_MAX);
+        assert_eq!(side_panel_width_setting(false), 424.0);
+        assert_eq!(side_panel_width_for(1600.0, true), SIDE_PANEL_W_MAX);
+        assert_eq!(side_panel_width_for(800.0, true), 416.0);
+        assert_eq!(side_panel_width_for(900.0, true), 516.0);
+
+        let eff = set_side_panel_width_drag(1280.0, false, 512.0);
+        assert_eq!(eff, 512.0);
+        assert_eq!(side_panel_width_setting(false), 512.0);
+        let (px, _py, pw, _ph) = side_panel_rect(1280.0, 800.0, false);
+        assert_eq!(pw, 512.0);
+        assert_eq!(px, 1280.0 - 512.0);
+        assert!(side_panel_resize_hit(1280.0, 800.0, false, px, 400.0));
+        assert!(side_panel_resize_hit(1280.0, 800.0, false, px - 5.0, 400.0));
+        assert!(!side_panel_resize_hit(1280.0, 800.0, false, px + 6.0, 400.0));
+
+        let eff = set_side_panel_width_drag(600.0, false, 500.0);
+        assert_eq!(eff, SIDE_PANEL_W_MIN);
+        set_side_panel_width(true, old_notify);
+        set_side_panel_width(false, old_message);
+    }
+
+    #[test]
+    fn im_and_notice_rows_scale_with_font_level() {
+        let base = with_font_scale(FONT_LEVEL_STANDARD, || (im_list_row_h(), notice_row_h()));
+        assert!((base.0 - IM_ROW_H * 1.15).abs() < 0.01);
+        assert!((base.1 - 82.0 * 1.15).abs() < 0.01);
+        let big = with_font_scale(FONT_LEVEL_MAX, || (im_list_row_h(), notice_row_h()));
+        assert!((big.0 - IM_ROW_H * 1.5).abs() < 0.01);
+        assert!((big.1 - 82.0 * 1.5).abs() < 0.01);
+        assert!(big.0 > base.0 && big.1 > base.1);
     }
 
     #[test]
@@ -28378,6 +28587,52 @@ mod im_read_receipt_tests {
         assert!((total_read - total_unread - 22.0).abs() < 0.01, "已读才在气泡下方预留回执行");
         assert!(!im_peer_has_read(&im_with(&msgs, Some(99)), &msgs[0]));
         assert!(im_peer_has_read(&im_with(&msgs, Some(100)), &msgs[0]));
+    }
+
+    #[test]
+    fn short_text_stays_one_line_and_long_text_scales_with_font_level() {
+        let mk = |text: &str| {
+            let mut m = crate::feed::ImMsg::default();
+            m.idx = 1;
+            m.sender_uid = 1;
+            m.kind = crate::feed::ImMsgKind::Text;
+            m.text = text.into();
+            m.time_ms = 1_700_000_000_000;
+            m
+        };
+        let short = [mk("sp法正那个也要")];
+        let long = [mk(&"测试文字排版自适应换行".repeat(3))];
+        with_font_scale(FONT_LEVEL_STANDARD, || {
+            let pw = 380.0;
+            let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
+            let font = IM_BUBBLE_FONT * font_scale();
+            let pad_x = IM_BUBBLE_PAD_X * font_scale();
+            let line_h = IM_BUBBLE_LINE_H * font_scale();
+            let (rows, _) = im_chat_rows(&im_with(&short, None), pw);
+            let row = rows.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+            let (n, maxw) = im_wrap("sp法正那个也要", font, max_bw - pad_x * 2.0);
+            assert_eq!(n, 1, "短消息在标准字号下应单行显示");
+            assert!((row.bubble_w - (maxw + pad_x * 2.0).clamp(44.0, max_bw)).abs() < 0.01);
+            assert!((row.bubble_h - (line_h + 22.0 * font_scale())).abs() < 0.01);
+
+            let (rows2, _) = im_chat_rows(&im_with(&long, None), pw);
+            let row2 = rows2.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+            let (n2, maxw2) = im_wrap(&long[0].text, font, max_bw - pad_x * 2.0);
+            assert!(n2 > 1);
+            assert!((row2.bubble_h - (n2 as f32 * line_h + 22.0 * font_scale())).abs() < 0.01);
+            assert!((row2.bubble_w - (maxw2 + pad_x * 2.0).clamp(44.0, max_bw)).abs() < 0.01);
+        });
+        let one = [mk("好")];
+        let h_std = with_font_scale(FONT_LEVEL_STANDARD, || {
+            let (rows, _) = im_chat_rows(&im_with(&one, None), 380.0);
+            rows.iter().find(|r| !r.is_time && !r.is_notice).unwrap().bubble_h
+        });
+        let h_big = with_font_scale(FONT_LEVEL_MAX, || {
+            let (rows, _) = im_chat_rows(&im_with(&one, None), 380.0);
+            rows.iter().find(|r| !r.is_time && !r.is_notice).unwrap().bubble_h
+        });
+        assert!(h_big > h_std);
+        assert!((h_big / h_std - 1.5 / 1.15).abs() < 0.01, "气泡高度应随字体档位等比自适应");
     }
 }
 

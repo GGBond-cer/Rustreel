@@ -118,6 +118,8 @@ pub struct Prefs {
     pub perf_hud_pos: Option<[f32; 2]>,
     /// 1.0.70 评论区面板宽度（逻辑像素，默认 360；运行时按窗口宽度自适应并限位 300..=640）
     pub comment_w: f32,
+    pub notify_w: f32,
+    pub message_w: f32,
     pub ui_size_level: u8,
     pub font_ui: u8,
     pub font_comment: u8,
@@ -198,6 +200,8 @@ impl Default for Prefs {
             danmaku_speed: crate::ui::DM_LEVEL_DEFAULT,
             perf_hud_pos: None,
             comment_w: crate::ui::COMMENT_W,
+            notify_w: crate::ui::SIDE_PANEL_W,
+            message_w: crate::ui::SIDE_PANEL_W,
             ui_size_level: crate::ui::UI_SIZE_DEFAULT,
             font_ui: 2,
             font_comment: 3,
@@ -275,6 +279,14 @@ pub fn load_from(dir: &Path) -> Prefs {
         p.comment_w = crate::ui::COMMENT_W;
     }
     p.comment_w = p.comment_w.clamp(crate::ui::COMMENT_W_MIN, crate::ui::COMMENT_W_MAX);
+    if !p.notify_w.is_finite() || p.notify_w <= 0.0 {
+        p.notify_w = crate::ui::SIDE_PANEL_W;
+    }
+    p.notify_w = p.notify_w.clamp(crate::ui::SIDE_PANEL_W_MIN, crate::ui::SIDE_PANEL_W_MAX);
+    if !p.message_w.is_finite() || p.message_w <= 0.0 {
+        p.message_w = crate::ui::SIDE_PANEL_W;
+    }
+    p.message_w = p.message_w.clamp(crate::ui::SIDE_PANEL_W_MIN, crate::ui::SIDE_PANEL_W_MAX);
     p.ui_size_level = p.ui_size_level.min(crate::ui::UI_SIZE_MAX);
     // 字体档统一为五档：0=特小 1=小 2=标准（中间档，默认） 3=大 4=特大。
     // 旧语义版本按等效视觉大小映射到新档位（保留原系数先归一到 ver3 的 0/1，再 +2）：
@@ -587,6 +599,28 @@ mod tests {
             fs::write(path_in(&dir), format!(r#"{{"comment_w":{}}}"#, raw)).unwrap();
             let p = load_from(&dir);
             assert_eq!(p.comment_w, expect);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn side_panel_width_defaults_and_clamped_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rust-dy-prefs-sidepanelw-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let base: Prefs = serde_json::from_str("{}").expect("empty prefs");
+        assert_eq!(base.notify_w, crate::ui::SIDE_PANEL_W);
+        assert_eq!(base.message_w, crate::ui::SIDE_PANEL_W);
+        assert_eq!(base.notify_w, 424.0);
+        assert_eq!(base.message_w, 424.0);
+        for (raw, en, em) in [
+            (r#"{"notify_w":999,"message_w":10}"#, 640.0f32, 280.0f32),
+            (r#"{"notify_w":512,"message_w":460}"#, 512.0, 460.0),
+            (r#"{"notify_w":0,"message_w":0}"#, 424.0, 424.0),
+        ] {
+            fs::write(path_in(&dir), raw).unwrap();
+            let p = load_from(&dir);
+            assert_eq!(p.notify_w, en);
+            assert_eq!(p.message_w, em);
         }
         let _ = fs::remove_dir_all(&dir);
     }

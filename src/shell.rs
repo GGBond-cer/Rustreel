@@ -8525,6 +8525,7 @@ struct Shell {
     comment_resize_drag: Option<f32>,
     /// 直播间右侧评论侧栏左缘拖拽拉伸状态（Some(鼠标相对侧栏左缘的偏移)）。
     live_panel_resize_drag: Option<f32>,
+    side_panel_resize_drag: Option<(bool, f32)>,
     /// 在途原生回复请求：(idx, aid, cid, cursor, was_guard_retry, rx)，并发多条互不覆盖。
     replies_rxs: Vec<(usize, String, String, u64, bool, Receiver<Result<CommentsPage, String>>)>,
     reply_http_tx: Sender<FeedCmd>,
@@ -29675,8 +29676,9 @@ unsafe fn submit_search(&mut self) {
                                 if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in {
                                     if self.im_view == 0 {
                                         let n = ui::im_filtered_indices(&self.chats, &self.im_search).len();
+                                        let row_h = ui::with_font_scale(self.font_ui_level, ui::im_list_row_h);
                                         let list_h = (ph - ui::IM_LIST_TOP_OFF - 6.0).max(1.0);
-                                        let max_scroll = (n as f32 * ui::IM_ROW_H - list_h).max(0.0);
+                                        let max_scroll = (n as f32 * row_h - list_h).max(0.0);
                                         self.panel_scroll_target =
                                             (self.panel_scroll_target.clamp(0.0, max_scroll) - (d as f32 / 120.0) * 60.0).clamp(0.0, max_scroll);
                                         self.ui_dirty = true;
@@ -29707,7 +29709,7 @@ unsafe fn submit_search(&mut self) {
                                     if is_group && (self.im_tab == 1 || self.im_tab == 2) {
                                         continue;
                                     }
-                                    let max_s = ui::im_chat_max_scroll(&self.im_ui(), pw, ph, is_group);
+                                    let max_s = ui::with_font_scale(self.font_ui_level, || ui::im_chat_max_scroll(&self.im_ui(), pw, ph, is_group));
                                     let before = self.im_scroll_target;
                                     self.im_scroll_target = (self.im_scroll_target.clamp(0.0, max_s) + (d as f32 / 120.0) * 64.0).clamp(0.0, max_s);
                                     if max_s - self.im_scroll_target < 90.0 && self.im_has_more && !self.im_loading_more && self.im_scroll_target > before + 0.5 {
@@ -29716,7 +29718,7 @@ unsafe fn submit_search(&mut self) {
                                     self.ui_dirty = true;
                                     continue;
                                 }
-                                let rowh: f32 = 82.0;
+                                let rowh = ui::with_font_scale(self.font_ui_level, ui::notice_row_h);
                                 let n = self.notices.len();
                                 let list_h = (ph - 57.0 - 6.0).max(1.0);
                                 let max_scroll = (n as f32 * rowh - list_h).max(0.0);
@@ -30037,6 +30039,32 @@ unsafe fn submit_search(&mut self) {
                                 self.suspend_for_browse();
                             }
                             self.log_ctl("\"ev\":\"browse_back\"");
+                            continue;
+                        }
+                    }
+                    if self.side_panel != ui::PANEL_NONE
+                        && !self.comments_open
+                        && !self.stage_full()
+                        && self.live_room.is_none()
+                        && !self.login_ui.modal
+                        && self.context_menu.is_none()
+                        && !self.overlay_open(Overlay::Report)
+                        && !self.overlay_open(Overlay::Share)
+                    {
+                        let notify = self.side_panel == ui::PANEL_NOTIFY;
+                        let fx = x as f32;
+                        let fy = y as f32;
+                        if ui::side_panel_resize_hit(cw, ch, notify, fx, fy) {
+                            let (px, _, _, _) = ui::side_panel_rect(cw, ch, notify);
+                            self.side_panel_resize_drag = Some((notify, (fx - px).clamp(-5.0, 5.0)));
+                            let _ = SetCapture(self.hwnd);
+                            self.ui_dirty = true;
+                            crate::logln!(
+                                "[sidepanel] resize start notify={} w={:.0} offset={:.1}",
+                                notify,
+                                ui::side_panel_width_for(cw, notify),
+                                self.side_panel_resize_drag.map(|d| d.1).unwrap_or(0.0)
+                            );
                             continue;
                         }
                     }
@@ -32057,6 +32085,12 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         continue;
                     }
+                    if let Some((notify, off)) = self.side_panel_resize_drag {
+                        let desired = cw - (x as f32 - off);
+                        let _ = ui::set_side_panel_width_drag(cw, notify, desired);
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 直播间侧栏左缘拖拽：实时调整宽度（[440k,760k] 且给视频区留够空间，到限位夹住）
                     if let Some(off) = self.live_panel_resize_drag {
                         let desired = cw - (x as f32 - off);
@@ -32222,6 +32256,15 @@ unsafe fn submit_search(&mut self) {
                         self.dm_slider_apply(cw, ch, i, x as f32);
                         self.save_prefs();
                         self.dm_setting_log(i);
+                        continue;
+                    }
+                    if let Some((notify, _)) = self.side_panel_resize_drag.take() {
+                        let _ = ReleaseCapture();
+                        self.ui_dirty = true;
+                        self.save_prefs();
+                        let w = ui::side_panel_width_for(cw, notify);
+                        crate::logln!("[sidepanel] resize done notify={} w={:.0}", notify, w);
+                        self.log_ctl(&format!("\"ev\":\"side_panel_resize\",\"notify\":{},\"w\":{:.0}", notify, w));
                         continue;
                     }
                     // 直播间侧栏拉伸结束，保存宽度偏好
@@ -34074,6 +34117,7 @@ unsafe fn submit_search(&mut self) {
             follow_live_scroll: self.follow_live_scroll,
             comment_tab: self.comment_tab,
             live_panel_resizing: self.live_panel_resize_drag.is_some(),
+            side_panel_resizing: self.side_panel_resize_drag.is_some(),
             comment_resizing: self.comment_resize_drag.is_some(),
             comment_sel: self.comment_sel.and_then(|s| {
                 let (a, b) = s.range();
@@ -34512,6 +34556,8 @@ unsafe fn submit_search(&mut self) {
             danmaku_speed: self.danmaku_speed,
             perf_hud_pos: self.hud.pos.map(|(x, y)| [x, y]),
             comment_w: crate::ui::comment_width_setting(),
+            notify_w: crate::ui::side_panel_width_setting(true),
+            message_w: crate::ui::side_panel_width_setting(false),
             ui_size_level: self.ui_size_level.min(ui::UI_SIZE_MAX),
             font_ui: ui::DEFAULT_FONT_LEVELS[0],
             font_comment: self.font_comment_level.min(ui::FONT_LEVEL_MAX),
@@ -38343,6 +38389,8 @@ pub fn cmd_shell(
         let prefs0 = crate::prefs::load_from(&opts.state_dir);
         // 1.0.70: 恢复上次保存的评论区宽度（窗口尺寸约束在 comment_width_for 中实时计算）。
         ui::set_comment_width(prefs0.comment_w);
+        ui::set_side_panel_width(true, prefs0.notify_w);
+        ui::set_side_panel_width(false, prefs0.message_w);
         ui::set_live_panel_width(prefs0.live_panel_w);
         let search_history0 = load_search_history();
         let (cmd_tx, msg_rx, im_net_tx, im_net_rx) = spawn_feed_worker(opts.state_dir.clone(), jar.clone());
@@ -38743,6 +38791,7 @@ pub fn cmd_shell(
             comments_scroll_target: 0.0,
             comment_resize_drag: None,
             live_panel_resize_drag: None,
+            side_panel_resize_drag: None,
             replies_rxs: Vec::new(),
             reply_http_tx,
             reply_native_verify_until: initial_reply_cd,
