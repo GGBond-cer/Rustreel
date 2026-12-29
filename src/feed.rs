@@ -1534,6 +1534,100 @@ pub struct FeedState {
     im_user_cache_loaded: bool,
 }
 
+fn append_danmaku_page(
+    list: &[Value],
+    seen_ids: &mut HashSet<String>,
+    seen_pairs: &mut HashSet<(u64, String)>,
+    out: &mut Vec<(u64, String)>,
+) {
+    for it in list {
+        let text = it.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let off_ms = it
+            .get("offset_time")
+            .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
+            .unwrap_or(0);
+        let id = it
+            .get("danmaku_id")
+            .and_then(|x| match x {
+                Value::String(s) => Some(s.clone()),
+                Value::Number(n) => Some(n.to_string()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        if !id.is_empty() {
+            if !seen_ids.insert(id) {
+                continue;
+            }
+        } else if !seen_pairs.insert((off_ms, text.clone())) {
+            continue;
+        }
+        out.push((off_ms, text.chars().take(80).collect()));
+    }
+}
+
+#[cfg(test)]
+mod danmaku_dedup_tests {
+    use super::*;
+
+    fn item(id: &str, off: u64, text: &str) -> Value {
+        let mut v = json!({"offset_time": off, "text": text});
+        if !id.is_empty() {
+            v["danmaku_id"] = json!(id);
+        }
+        v
+    }
+
+    #[test]
+    fn overlapping_pages_drop_repeated_id_and_keep_order() {
+        let (mut ids, mut pairs, mut out) = (HashSet::new(), HashSet::new(), Vec::new());
+        append_danmaku_page(
+            &[item("a", 1000, "你好"), item("b", 2000, "排队不要紧，保证品质和供货  不限时就行  哈哈哈")],
+            &mut ids,
+            &mut pairs,
+            &mut out,
+        );
+        append_danmaku_page(
+            &[item("b", 2000, "排队不要紧，保证品质和供货  不限时就行  哈哈哈"), item("c", 3000, "说的像人少你就会去一样")],
+            &mut ids,
+            &mut pairs,
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                (1000, "你好".to_string()),
+                (2000, "排队不要紧，保证品质和供货  不限时就行  哈哈哈".to_string()),
+                (3000, "说的像人少你就会去一样".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_id_falls_back_to_time_plus_text() {
+        let (mut ids, mut pairs, mut out) = (HashSet::new(), HashSet::new(), Vec::new());
+        append_danmaku_page(&[item("", 500, "同一条"), item("", 500, "同一条"), item("", 900, "同一条")], &mut ids, &mut pairs, &mut out);
+        assert_eq!(out, vec![(500, "同一条".to_string()), (900, "同一条".to_string())]);
+    }
+
+    #[test]
+    fn distinct_ids_same_text_are_kept_and_blank_skipped() {
+        let (mut ids, mut pairs, mut out) = (HashSet::new(), HashSet::new(), Vec::new());
+        append_danmaku_page(
+            &[item("x", 800, "哈哈哈"), item("y", 800, "哈哈哈"), item("z", 810, "   "), item("w", 820, &"长".repeat(100))],
+            &mut ids,
+            &mut pairs,
+            &mut out,
+        );
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0], (800, "哈哈哈".to_string()));
+        assert_eq!(out[1], (800, "哈哈哈".to_string()));
+        assert_eq!(out[2].1.chars().count(), 80);
+    }
+}
+
 impl FeedState {
     /// Login session cookies (without ttwid) replace the jar contents.
     pub fn set_login_cookie(&mut self, c: String) {
@@ -1718,6 +1812,8 @@ impl FeedState {
     /// Returns `(offset_ms, text)` pairs sorted by playback time. Empty list = video has no danmaku.
     pub fn fetch_danmaku_list(&mut self, aweme_id: &str) -> Result<Vec<(u64, String)>, String> {
         let mut out: Vec<(u64, String)> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut seen_pairs: HashSet<(u64, String)> = HashSet::new();
         let mut offset: u64 = 0;
         let mut last_err = String::new();
         for page in 0..8 {
@@ -1725,17 +1821,7 @@ impl FeedState {
             match self.get_json_signed("/aweme/v1/web/danmaku/list/", &extra, "https://www.douyin.com/") {
                 Ok(v) => {
                     let list = v.get("danmaku_list").and_then(|x| x.as_array()).cloned().unwrap_or_default();
-                    for it in &list {
-                        let text = it.get("text").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                        if text.is_empty() {
-                            continue;
-                        }
-                        let off_ms = it
-                            .get("offset_time")
-                            .and_then(|x| x.as_u64().or_else(|| x.as_f64().map(|f| f.max(0.0) as u64)))
-                            .unwrap_or(0);
-                        out.push((off_ms, text.chars().take(80).collect()));
-                    }
+                    append_danmaku_page(&list, &mut seen_ids, &mut seen_pairs, &mut out);
                     let more = v.get("has_more").and_then(|x| x.as_bool()).unwrap_or(false)
                         || v.get("has_more").and_then(|x| x.as_i64()).map(|n| n != 0).unwrap_or(false);
                     if list.is_empty() || !more {
