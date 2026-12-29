@@ -1,6 +1,6 @@
 //! D19 直播接口层（纯 Rust，不引 Python / WebView2 / mpegts.js）：
 //! 1) FLV 分档解析：`stream_url.live_core_sdk_data.pull_data.stream_data` 优先，老
-//!    `flv_pull_url{FULL_HD1,HD1,SD1,SD2}` 兜底，只保留 H.264，排序 origin→md；
+//!    `flv_pull_url{FULL_HD1,HD1,SD1,SD2}` 兜底，支持 H.264/H.265，排序 origin→md；
 //! 2) 关注列表解析：`/aweme/v1/web/user/following/list/` → `FollowUser` / `FollowingPage`，
 //!    在播用户的 `room_data`（JSON 字符串）可直接解析出可播放 item，免 reflow；
 //! 3) 抖音直播弹幕 WebSocket 客户端：协议移植自本地 dy-live 项目 `douyin_live/danmaku.py`
@@ -113,14 +113,46 @@ fn flv_key(key: &str) -> (String, String) {
     }
 }
 
-fn codec_is_h264(codec: &str) -> bool {
-    codec.is_empty() || matches!(codec, "h264" | "264" | "avc")
+fn codec_canon(raw: &str) -> Option<&'static str> {
+    let c = raw.trim().to_ascii_lowercase();
+    match c.as_str() {
+        "" | "h264" | "264" | "avc" | "avc1" => Some("h264"),
+        "h265" | "265" | "hevc" | "hvc1" | "bytevc1" | "bytevc" => Some("h265"),
+        _ => None,
+    }
+}
+
+fn resolve_codec(raw: &str, hint: &str) -> Option<&'static str> {
+    if !raw.trim().is_empty() {
+        return codec_canon(raw);
+    }
+    if !hint.trim().is_empty() {
+        return codec_canon(hint);
+    }
+    Some("h264")
+}
+
+fn parse_res(s: &str) -> (u32, u32) {
+    s.trim()
+        .split_once(['x', 'X'])
+        .map(|(a, b)| (a.trim().parse().unwrap_or(0), b.trim().parse().unwrap_or(0)))
+        .unwrap_or((0, 0))
+}
+
+struct QualityMeta {
+    key: String,
+    name: String,
+    codec: String,
+    width: u32,
+    height: u32,
+    fps: u32,
+    bitrate: u64,
 }
 
 /// 从房间对象（`/webcast/feed/` 房间、follow 关注的 `room_data`、reflow 的 `data.room`）
 /// 解析 FLV 分档列表。逻辑对齐 dy-live `api.py parse_stream()`：
 /// 新结构优先、`stream_data` 为 JSON 字符串或对象均可、`sdk_params` 也是 JSON 字符串；
-/// 只留 H.264（`VCodec` 为空视为未知放行）；新结构无可用档时退回老 `flv_pull_url`；
+/// 支持 H.264/H.265（`VCodec` 缺失时读 `options.qualities[].v_codec`，bytevc1 视为 H.265）；新结构无可用档时退回老 `flv_pull_url`；
 /// 仍没有则兜底 `hls_pull_url`（老 `parse_live_rooms` 的 hls 优先行为不再使用）。
 pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
     let stream = room.get("stream_url").cloned().unwrap_or(Value::Null);
@@ -134,16 +166,62 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
             Some(v @ Value::Object(_)) => Some(v.clone()),
             _ => None,
         };
-        let mut menu: Vec<(String, String)> = Vec::new();
+        let mut menu: Vec<QualityMeta> = Vec::new();
         if let Some(qs) = pull.pointer("/options/qualities").and_then(|v| v.as_array()) {
             for q in qs {
-                let k = q.get("sdk_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-                let n = q.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().chars().take(30).collect::<String>();
-                if !k.is_empty() && !n.is_empty() {
-                    menu.push((k, n));
+                let key = q.get("sdk_key").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+                let name = q.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().chars().take(30).collect::<String>();
+                if key.is_empty() || name.is_empty() {
+                    continue;
                 }
+                let (w, h) = parse_res(q.get("resolution").and_then(|x| x.as_str()).unwrap_or(""));
+                menu.push(QualityMeta {
+                    key,
+                    name,
+                    codec: q.get("v_codec").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase(),
+                    width: w,
+                    height: h,
+                    fps: val_u64(q.get("fps")) as u32,
+                    bitrate: val_u64(q.get("v_bit_rate")),
+                });
             }
         }
+        let meta_of = |key: &str| menu.iter().find(|m| m.key == key);
+        let mut add = |key: &str, raw_codec: &str, raw_url: &str, bitrate: u64, w: u32, h: u32, fps: u32, require_meta: bool, out: &mut Vec<LiveQuality>| {
+            let meta = meta_of(key);
+            let hint = meta.map(|m| m.codec.as_str()).unwrap_or("");
+            let Some(codec) = resolve_codec(raw_codec, hint) else { return };
+            let url = secure_url(raw_url);
+            if url.is_empty() {
+                return;
+            }
+            let bitrate = if bitrate > 0 { bitrate } else { meta.map(|m| m.bitrate).unwrap_or(0) };
+            let (w, h) = if w > 0 && h > 0 { (w, h) } else { meta.map(|m| (m.width, m.height)).unwrap_or((0, 0)) };
+            let fps = if fps > 0 { fps } else { meta.map(|m| m.fps).unwrap_or(0) };
+            if (require_meta && bitrate == 0 && h == 0) || seen.iter().any(|u| u == &url) || out.iter().any(|q| q.id == key && q.codec == codec) {
+                return;
+            }
+            seen.push(url.clone());
+            let mut name = meta
+                .map(|m| m.name.clone())
+                .or_else(|| tier_name(key).map(|s| s.to_string()))
+                .unwrap_or_else(|| key.to_string());
+            if h > 0 {
+                name.push_str(&format!(" {}P{}", w.min(h), if fps >= 50 { "60" } else { "" }));
+            } else if bitrate > 0 {
+                name.push_str(&format!(" {}M", ((bitrate as f64) / 1_000_000.0).round() as u64));
+            }
+            out.push(LiveQuality {
+                id: key.to_string(),
+                name,
+                url,
+                bitrate,
+                codec: codec.to_string(),
+                width: w,
+                height: h,
+                fps,
+            });
+        };
         if let Some(map) = parsed.as_ref().and_then(|v| v.get("data")).and_then(|v| v.as_object()) {
             for (key, entry) in map {
                 let main = entry.get("main").cloned().unwrap_or(Value::Null);
@@ -152,43 +230,41 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
                     .and_then(|x| x.as_str())
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
                     .unwrap_or(Value::Null);
-                let codec = params.get("VCodec").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
-                if !codec_is_h264(&codec) {
+                let raw_codec = params.get("VCodec").and_then(|x| x.as_str()).unwrap_or("");
+                let (w, h) = parse_res(params.get("resolution").and_then(|x| x.as_str()).unwrap_or(""));
+                add(
+                    key,
+                    raw_codec,
+                    main.get("flv").and_then(|x| x.as_str()).unwrap_or(""),
+                    val_u64(params.get("vbitrate")),
+                    w,
+                    h,
+                    val_u64(params.get("fps")) as u32,
+                    true,
+                    &mut out,
+                );
+            }
+        }
+        for arr_key in ["Flv", "Hls"] {
+            let Some(arr) = pull.get(arr_key).and_then(|v| v.as_array()) else { continue };
+            for it in arr {
+                let key = it
+                    .get("quality_name")
+                    .and_then(|x| x.as_str())
+                    .or_else(|| it.get("sdk_key").and_then(|x| x.as_str()))
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if key.is_empty() {
                     continue;
                 }
-                let url = secure_url(main.get("flv").and_then(|x| x.as_str()).unwrap_or(""));
-                let bitrate = val_u64(params.get("vbitrate"));
-                let (mut w, mut h) = (0u32, 0u32);
-                if let Some((a, b)) = params.get("resolution").and_then(|x| x.as_str()).and_then(|s| s.trim().split_once('x')) {
-                    w = a.trim().parse().unwrap_or(0);
-                    h = b.trim().parse().unwrap_or(0);
-                }
-                let fps = val_u64(params.get("fps")) as u32;
-                if url.is_empty() || (bitrate == 0 && h == 0) || seen.iter().any(|u| u == &url) {
-                    continue;
-                }
-                seen.push(url.clone());
-                let mut name = menu
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, n)| n.clone())
-                    .or_else(|| tier_name(key).map(|s| s.to_string()))
-                    .unwrap_or_else(|| key.clone());
-                if h > 0 {
-                    name.push_str(&format!(" {}P{}", w.min(h), if fps >= 50 { "60" } else { "" }));
-                } else if bitrate > 0 {
-                    name.push_str(&format!(" {}M", ((bitrate as f64) / 1_000_000.0).round() as u64));
-                }
-                out.push(LiveQuality {
-                    id: key.clone(),
-                    name,
-                    url,
-                    bitrate,
-                    codec: if codec.is_empty() { "h264".into() } else { codec },
-                    width: w,
-                    height: h,
-                    fps,
-                });
+                let params: Value = it
+                    .get("params")
+                    .and_then(|x| x.as_str())
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                    .unwrap_or(Value::Null);
+                let raw_codec = params.get("VCodec").and_then(|x| x.as_str()).unwrap_or("");
+                add(&key, raw_codec, it.get("url").and_then(|x| x.as_str()).unwrap_or(""), 0, 0, 0, 0, false, &mut out);
             }
         }
     }
@@ -207,10 +283,8 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
                     .and_then(|x| x.as_str())
                     .and_then(|s| serde_json::from_str::<Value>(s).ok())
                     .unwrap_or(Value::Null);
-                let codec = params.get("VCodec").and_then(|x| x.as_str()).unwrap_or("").trim().to_ascii_lowercase();
-                if !codec_is_h264(&codec) {
-                    continue;
-                }
+                let raw_codec = params.get("VCodec").and_then(|x| x.as_str()).unwrap_or("");
+                let Some(codec) = resolve_codec(raw_codec, "") else { continue };
                 seen.push(url.clone());
                 let (tier, label) = flv_key(key);
                 out.push(LiveQuality {
@@ -218,7 +292,7 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
                     name: label,
                     url,
                     bitrate: val_u64(params.get("vbitrate")),
-                    codec: if codec.is_empty() { "h264".into() } else { codec },
+                    codec: codec.to_string(),
                     width: 0,
                     height: 0,
                     fps: 0,
@@ -244,8 +318,111 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
         }
     }
 
-    out.sort_by_key(|q| TIER_ORDER.iter().position(|t| *t == q.id).unwrap_or(TIER_ORDER.len()));
+    out.sort_by_key(|q| {
+        (
+            TIER_ORDER.iter().position(|t| *t == q.id).unwrap_or(TIER_ORDER.len()),
+            if q.codec == "h265" { 0u8 } else { 1u8 },
+            std::cmp::Reverse(q.bitrate),
+        )
+    });
     out
+}
+
+pub fn hevc_main_hw_supported() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(probe_hevc_main_hw)
+}
+
+fn probe_hevc_main_hw() -> bool {
+    use windows::Win32::Graphics::Direct3D::{
+        D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
+    };
+    use windows::Win32::Graphics::Direct3D11::{
+        D3D11CreateDevice, ID3D11Device, ID3D11VideoDevice, D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+        D3D11_DECODER_PROFILE_HEVC_VLD_MAIN, D3D11_SDK_VERSION,
+    };
+    unsafe {
+        let mut dev_opt: Option<ID3D11Device> = None;
+        if D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            windows::Win32::Foundation::HMODULE(std::ptr::null_mut()),
+            D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+            Some(&[D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0]),
+            D3D11_SDK_VERSION,
+            Some(&mut dev_opt),
+            None,
+            None,
+        )
+        .is_err()
+        {
+            return false;
+        }
+        let Some(dev) = dev_opt else { return false };
+        let vd: Result<ID3D11VideoDevice, _> = windows::core::Interface::cast(&dev);
+        let Ok(vd) = vd else { return false };
+        let n = vd.GetVideoDecoderProfileCount();
+        (0..n).any(|i| matches!(vd.GetVideoDecoderProfile(i), Ok(g) if g == D3D11_DECODER_PROFILE_HEVC_VLD_MAIN))
+    }
+}
+
+pub fn filter_qualities_for_hw(qs: Vec<LiveQuality>, allow_hevc: bool) -> Vec<LiveQuality> {
+    if allow_hevc {
+        qs
+    } else {
+        qs.into_iter().filter(|q| q.codec != "h265").collect()
+    }
+}
+
+pub fn parse_live_qualities_for_hw(room: &Value, allow_hevc: bool) -> Vec<LiveQuality> {
+    filter_qualities_for_hw(parse_live_qualities(room), allow_hevc)
+}
+
+pub fn live_primary_tiers(qs: &[LiveQuality]) -> Vec<&LiveQuality> {
+    let mut out: Vec<&LiveQuality> = Vec::new();
+    for q in qs {
+        if !out.iter().any(|x| x.id == q.id) {
+            out.push(q);
+        }
+    }
+    out
+}
+
+pub fn live_alt_url(qs: &[LiveQuality], q: &LiveQuality) -> String {
+    if q.codec != "h265" {
+        return String::new();
+    }
+    qs.iter()
+        .find(|x| x.id == q.id && x.codec == "h264")
+        .map(|x| x.url.clone())
+        .unwrap_or_default()
+}
+
+pub struct LivePlan {
+    pub chosen: LiveQuality,
+    pub tiers: Vec<LiveQuality>,
+    pub backups: Vec<String>,
+    pub qualities: Vec<LiveQuality>,
+}
+
+pub fn live_plan(room: &Value, allow_hevc: bool) -> Option<LivePlan> {
+    let qualities = parse_live_qualities_for_hw(room, allow_hevc);
+    let chosen = pick_live_quality(&qualities, "")?.clone();
+    let tiers: Vec<LiveQuality> = live_primary_tiers(&qualities).into_iter().cloned().collect();
+    let mut backups: Vec<String> = Vec::new();
+    for q in &qualities {
+        if q.id == chosen.id && q.codec != chosen.codec {
+            push_backup(&q.url, &chosen.url, &mut backups);
+        }
+    }
+    for q in &qualities {
+        push_backup(&q.url, &chosen.url, &mut backups);
+    }
+    for t in &tiers {
+        let alt = live_alt_url(&qualities, t);
+        push_backup(&alt, &chosen.url, &mut backups);
+    }
+    Some(LivePlan { chosen, tiers, backups, qualities })
 }
 
 /// 选档：指定 wanted（档位 id 或展示名）优先；未指定时默认最高画质——按 TIER_ORDER
@@ -253,19 +430,36 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
 /// 注意：这里不再沿用 dy-live 的 8.5M 码率上限（那是 mpegts.js 的限制）；Rustreel 原生
 /// 播放管线直接拉最高档「原画」，保证进入直播间默认就是最高画质。
 pub fn pick_live_quality<'a>(qs: &'a [LiveQuality], wanted: &str) -> Option<&'a LiveQuality> {
+    let rank = |q: &LiveQuality| TIER_ORDER.iter().position(|t| *t == q.id).unwrap_or(TIER_ORDER.len());
+    let codec_rank = |q: &LiveQuality| if q.codec == "h265" { 0u8 } else { 1u8 };
     if !wanted.is_empty() {
-        if let Some(q) = qs.iter().find(|q| q.id == wanted || q.name == wanted) {
-            return Some(q);
+        let mut picked: Option<&LiveQuality> = None;
+        for q in qs.iter().filter(|q| q.id == wanted || q.name == wanted) {
+            picked = match picked {
+                None => Some(q),
+                Some(b) => {
+                    if codec_rank(q) < codec_rank(b) {
+                        Some(q)
+                    } else {
+                        Some(b)
+                    }
+                }
+            };
+        }
+        if picked.is_some() {
+            return picked;
         }
     }
-    let rank = |q: &LiveQuality| TIER_ORDER.iter().position(|t| *t == q.id).unwrap_or(TIER_ORDER.len());
     let mut best: Option<&LiveQuality> = None;
     for q in qs {
         best = match best {
             None => Some(q),
             Some(b) => {
                 let (rb, rq) = (rank(b), rank(q));
-                if rq < rb || (rq == rb && q.bitrate > b.bitrate) {
+                if rq < rb
+                    || (rq == rb
+                        && (codec_rank(q) < codec_rank(b) || (codec_rank(q) == codec_rank(b) && q.bitrate > b.bitrate)))
+                {
                     Some(q)
                 } else {
                     Some(b)
@@ -285,11 +479,16 @@ fn push_backup(u: &str, primary: &str, backups: &mut Vec<String>) {
 /// 用「房间基本信息 + 房间对象（含 stream_url）」拼出 shell 约定的扁平视频 item。
 /// 关注列表的 `room_data` 里 owner 没有昵称，所以昵称/头像/sec_uid/uid 由调用方传入。
 pub fn live_item_from_room(room: &Value, nickname: &str, avatar: &str, uid: &str, sec_uid: &str, room_id: &str) -> Option<Value> {
+    live_item_from_room_hw(room, nickname, avatar, uid, sec_uid, room_id, hevc_main_hw_supported())
+}
+
+pub fn live_item_from_room_hw(room: &Value, nickname: &str, avatar: &str, uid: &str, sec_uid: &str, room_id: &str, allow_hevc: bool) -> Option<Value> {
     if room_id.is_empty() {
         return None;
     }
-    let qualities = parse_live_qualities(room);
-    let chosen = pick_live_quality(&qualities, "")?;
+    let plan = live_plan(room, allow_hevc)?;
+    let LivePlan { chosen, tiers, backups, qualities } = plan;
+    let mut backups = backups;
     let owner_nick = room.pointer("/owner/nickname").and_then(|x| x.as_str()).unwrap_or("").trim();
     let author = if !nickname.is_empty() {
         nickname.trim().to_string()
@@ -311,10 +510,6 @@ pub fn live_item_from_room(room: &Value, nickname: &str, avatar: &str, uid: &str
         sec_uid.to_string()
     };
     let title = room.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-    let mut backups: Vec<String> = Vec::new();
-    for q in &qualities {
-        push_backup(&q.url, &chosen.url, &mut backups);
-    }
     // 老数据结构里的 HLS 备流（若存在）也保留为兜底，但不再作为主播放源。
     for key in ["SD1", "SD2", "HD1", "FULL_HD1"] {
         if let Some(hls) = room.pointer(&format!("/stream_url/hls_pull_url_map/{}", key)).and_then(|x| x.as_str()) {
@@ -358,9 +553,10 @@ pub fn live_item_from_room(room: &Value, nickname: &str, avatar: &str, uid: &str
         "live_quality_name": chosen.name.clone(),
         "live_online": online,
         // v1.0.72（U07d）：补 url 供播放页实时切换清晰度。
-        "live_tiers": qualities.iter().map(|q| json!({
+        "live_tiers": tiers.iter().map(|q| json!({
             "id": q.id, "name": q.name, "bitrate": q.bitrate,
             "width": q.width, "height": q.height, "fps": q.fps, "url": q.url,
+            "codec": q.codec, "alt": live_alt_url(&qualities, q),
         })).collect::<Vec<_>>(),
     }))
 }
@@ -1391,14 +1587,24 @@ mod tests {
             }
         });
         let qs = parse_live_qualities(&room);
-        assert_eq!(qs.len(), 2, "h265 must be dropped: {:?}", qs);
+        assert_eq!(qs.len(), 3, "h265 now kept alongside h264: {:?}", qs);
         assert_eq!(qs[0].id, "origin");
         assert_eq!(qs[0].name, "原画 1080P");
+        assert_eq!(qs[0].codec, "h264");
         assert!(qs[0].url.starts_with("https://"));
-        assert_eq!(qs[1].id, "ld");
-        assert_eq!(qs[1].name, "标清 360P60");
+        assert_eq!(qs[1].id, "hd");
+        assert_eq!(qs[1].name, "超清 720P");
+        assert_eq!(qs[1].codec, "h265");
+        assert_eq!(qs[2].id, "ld");
+        assert_eq!(qs[2].name, "标清 360P60");
         assert_eq!(pick_live_quality(&qs, "").unwrap().id, "origin");
+        assert_eq!(pick_live_quality(&qs, "hd").unwrap().codec, "h265");
         assert_eq!(pick_live_quality(&qs, "ld").unwrap().id, "ld");
+        let gated = filter_qualities_for_hw(qs.clone(), false);
+        assert_eq!(gated.len(), 2);
+        assert!(gated.iter().all(|q| q.codec == "h264"));
+        assert_eq!(gated.iter().map(|q| q.id.as_str()).collect::<Vec<_>>(), vec!["origin", "ld"]);
+        assert_eq!(filter_qualities_for_hw(qs.clone(), true).len(), 3);
 
         let old = json!({
             "stream_url": {
@@ -1410,6 +1616,122 @@ mod tests {
         let ids: Vec<&str> = qs2.iter().map(|q| q.id.as_str()).collect();
         assert_eq!(ids, vec!["uhd", "hd", "ld", "md"]);
         assert_eq!(qs2[0].name, "蓝光");
+    }
+
+    #[test]
+    fn bytevc1_options_mark_codec_and_merge_arrays() {
+        let room = json!({
+            "stream_url": {
+                "live_core_sdk_data": {
+                    "pull_data": {
+                        "options": {"qualities": [
+                            {"sdk_key": "origin", "name": "原画", "v_codec": "bytevc1"},
+                            {"sdk_key": "uhd", "name": "蓝光", "v_codec": "bytevc1", "resolution": "1920x1080", "fps": 60, "v_bit_rate": 8800256},
+                            {"sdk_key": "sd", "name": "高清", "v_codec": "264", "resolution": "1280x720", "fps": 30, "v_bit_rate": 3000000}
+                        ]},
+                        "stream_data": serde_json::to_string(&json!({
+                            "data": {
+                                "origin": {"main": {"flv": "https://pull.example.com/origin.flv", "sdk_params": "{\"vbitrate\":6000000,\"resolution\":\"1920x1080\",\"fps\":30}"}},
+                                "sd": {"main": {"flv": "https://pull.example.com/sd.flv", "sdk_params": "{\"vbitrate\":3000000,\"resolution\":\"1280x720\",\"fps\":30}"}}
+                            }
+                        })).unwrap(),
+                        "Flv": [
+                            {"url": "https://pull.example.com/uhd.flv", "quality_name": "uhd", "params": "{\"VCodec\":\"h265\"}"},
+                            {"url": "https://pull.example.com/origin.flv", "quality_name": "origin", "params": "{\"VCodec\":\"h265\"}"}
+                        ],
+                        "Hls": [
+                            {"url": "https://pull.example.com/uhd_hls.m3u8", "quality_name": "uhd", "params": "{\"VCodec\":\"h265\"}"}
+                        ]
+                    }
+                }
+            }
+        });
+        let qs = parse_live_qualities(&room);
+        let ids: Vec<&str> = qs.iter().map(|q| q.id.as_str()).collect();
+        assert_eq!(ids, vec!["origin", "uhd", "sd"], "{:?}", qs);
+        assert_eq!(qs[0].codec, "h265");
+        assert_eq!(qs[0].name, "原画 1080P");
+        assert_eq!(qs[1].url, "https://pull.example.com/uhd.flv");
+        assert_eq!(qs[1].codec, "h265");
+        assert_eq!((qs[1].width, qs[1].height, qs[1].fps, qs[1].bitrate), (1920, 1080, 60, 8800256));
+        assert_eq!(qs[1].name, "蓝光 1080P60");
+        assert_eq!(qs[2].codec, "h264");
+        assert_eq!(qs[2].name, "高清 720P");
+        assert_eq!(parse_live_qualities(&room).iter().filter(|q| q.url.contains("uhd_hls")).count(), 0);
+    }
+
+    #[test]
+    fn hevc_gating_prefers_hevc_and_falls_back_to_same_tier_h264() {
+        let room = json!({
+            "stream_url": {
+                "live_core_sdk_data": {
+                    "pull_data": {
+                        "stream_data": serde_json::to_string(&json!({
+                            "data": {
+                                "uhd": {"main": {"flv": "https://pull.example.com/uhd_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":6000000,\"resolution\":\"1920x1080\",\"fps\":30}"}},
+                                "md": {"main": {"flv": "https://pull.example.com/md_h264.flv", "sdk_params": "{\"VCodec\":\"h264\",\"vbitrate\":800000,\"resolution\":\"640x360\",\"fps\":15}"}}
+                            }
+                        })).unwrap(),
+                        "Flv": [
+                            {"url": "https://pull.example.com/uhd_h264.flv", "quality_name": "uhd", "params": "{\"VCodec\":\"h264\"}"}
+                        ]
+                    }
+                }
+            }
+        });
+        let plan = live_plan(&room, true).expect("plan");
+        assert_eq!(plan.chosen.id, "uhd");
+        assert_eq!(plan.chosen.codec, "h265");
+        assert_eq!(plan.tiers.iter().map(|q| (q.id.as_str(), q.codec.as_str())).collect::<Vec<_>>(), vec![("uhd", "h265"), ("md", "h264")]);
+        assert_eq!(plan.backups[0], "https://pull.example.com/uhd_h264.flv");
+        assert_eq!(plan.qualities.len(), 3);
+        let item = live_item_from_room_hw(&room, "主播", "", "", "", "77001", true).expect("item");
+        assert_eq!(item["play_url"], "https://pull.example.com/uhd_h265.flv");
+        assert_eq!(item["live_quality"], "uhd");
+        assert_eq!(item["live_tiers"][0]["codec"], "h265");
+        assert_eq!(item["live_tiers"][0]["alt"], "https://pull.example.com/uhd_h264.flv");
+        assert_eq!(item["live_tiers"][1]["codec"], "h264");
+
+        let gated = live_plan(&room, false).expect("gated plan");
+        assert_eq!(gated.qualities.len(), 2);
+        assert!(gated.qualities.iter().all(|q| q.codec == "h264"));
+        assert_eq!(gated.chosen.id, "uhd");
+        assert_eq!(gated.chosen.codec, "h264");
+        assert_eq!(gated.chosen.url, "https://pull.example.com/uhd_h264.flv");
+        assert_eq!(gated.tiers.iter().map(|q| (q.id.as_str(), q.codec.as_str())).collect::<Vec<_>>(), vec![("uhd", "h264"), ("md", "h264")]);
+        assert_eq!(live_alt_url(&gated.qualities, &gated.tiers[0]), "");
+        let item2 = live_item_from_room_hw(&room, "主播", "", "", "", "77001", false).expect("gated item");
+        assert_eq!(item2["play_url"], "https://pull.example.com/uhd_h264.flv");
+        assert!(item2["live_tiers"].as_array().unwrap().iter().all(|t| t["codec"] == "h264" && t["alt"] == ""));
+    }
+
+    #[test]
+    fn bytevc1_only_room_gates_to_h264_or_keeps_hevc() {
+        let room = json!({
+            "stream_url": {
+                "live_core_sdk_data": {
+                    "pull_data": {
+                        "options": {"qualities": [
+                            {"sdk_key": "uhd", "name": "蓝光", "v_codec": "bytevc1", "resolution": "1080x1920", "fps": 30, "v_bit_rate": 8800000},
+                            {"sdk_key": "md", "name": "流畅", "v_codec": "bytevc1", "resolution": "360x640", "fps": 15, "v_bit_rate": 800000}
+                        ]},
+                        "stream_data": serde_json::to_string(&json!({
+                            "data": {
+                                "uhd": {"main": {"flv": "https://pull.example.com/uhd_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":6000000,\"resolution\":\"1080x1920\",\"fps\":30}"}},
+                                "md": {"main": {"flv": "https://pull.example.com/md_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":800000,\"resolution\":\"360x640\",\"fps\":15}"}}
+                            }
+                        })).unwrap()
+                    }
+                }
+            }
+        });
+        let plan = live_plan(&room, true).expect("hevc plan");
+        assert_eq!(plan.tiers.len(), 2);
+        assert!(plan.tiers.iter().all(|q| q.codec == "h265"));
+        assert_eq!(plan.chosen.name, "蓝光 1080P");
+        let gated = live_plan(&room, false);
+        assert!(gated.is_none());
+        assert!(live_item_from_room_hw(&room, "主播", "", "", "", "77002", false).is_none());
     }
 
     #[test]

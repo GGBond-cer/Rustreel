@@ -6934,6 +6934,10 @@ fn live_badge_of(d: &Value) -> String {
 /// Convert one live room object (`/webcast/feed/` or `/webcast/web/feed/follow/`) into the
 /// normalized live `aweme` shape consumed by `VideoItem::from_value`.
 pub fn live_room_to_item(d: &Value) -> Option<Value> {
+    live_room_to_item_hw(d, crate::live::hevc_main_hw_supported())
+}
+
+pub fn live_room_to_item_hw(d: &Value, allow_hevc: bool) -> Option<Value> {
     let id = d.get("id_str").and_then(|x| x.as_str()).or_else(|| d.get("id").and_then(|x| x.as_str())).unwrap_or("").to_string();
     let id = if id.is_empty() { flex_id(d.get("id").unwrap_or(&Value::Null)) } else { id };
     if id.is_empty() {
@@ -6946,20 +6950,17 @@ pub fn live_room_to_item(d: &Value) -> Option<Value> {
         .unwrap_or("").to_string();
     let sec = d.pointer("/owner/sec_uid").and_then(|x| x.as_str()).unwrap_or("").to_string();
     let uid = d.pointer("/owner/id_str").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    // D19：分档解析统一走 live::parse_live_qualities —— live_core_sdk_data.pull_data 新结构优先
-    // （只留 H.264，按 origin→md 排序），新结构缺失时退回老 flv_pull_url / hls_pull_url。
-    let qualities = crate::live::parse_live_qualities(d);
-    let chosen = crate::live::pick_live_quality(&qualities, "")?;
+    // D19：分档解析统一走 live::live_plan —— live_core_sdk_data.pull_data 新结构优先
+    // （H.264/H.265，按 origin→md 排序），新结构缺失时退回老 flv_pull_url / hls_pull_url。
+    let plan = crate::live::live_plan(d, allow_hevc)?;
+    let crate::live::LivePlan { chosen, tiers, backups: plan_backups, qualities } = plan;
     let primary = chosen.url.clone();
-    let mut backups: Vec<String> = Vec::new();
+    let mut backups = plan_backups;
     let push_backup = |s: String, backups: &mut Vec<String>| {
         if !s.is_empty() && s != primary && !backups.contains(&s) && backups.len() < 8 {
             backups.push(s);
         }
     };
-    for q in &qualities {
-        push_backup(q.url.clone(), &mut backups);
-    }
     for key in ["SD1", "SD2", "HD1", "FULL_HD1"] {
         let hls = live_url_from_str(d, &format!("/stream_url/hls_pull_url_map/{}", key));
         push_backup(hls, &mut backups);
@@ -7002,9 +7003,10 @@ pub fn live_room_to_item(d: &Value) -> Option<Value> {
         "live_quality_name": chosen.name.clone(),
         "live_online": d.get("user_count").and_then(|x| x.as_u64()).unwrap_or(0),
         // v1.0.72（U07d）：带 url 供播放页就地切清晰度（start_color_* 之外的字段保持原样）。
-        "live_tiers": qualities.iter().map(|q| json!({
+        "live_tiers": tiers.iter().map(|q| json!({
             "id": q.id, "name": q.name, "bitrate": q.bitrate,
             "width": q.width, "height": q.height, "fps": q.fps, "url": q.url,
+            "codec": q.codec, "alt": crate::live::live_alt_url(&qualities, q),
         })).collect::<Vec<_>>()
     }))
 }
@@ -7241,9 +7243,17 @@ pub fn cmd_livequal(_pos: &[String], kv: &std::collections::HashMap<String, Stri
             i, q.id, q.name, q.codec, q.width, q.height, q.fps, q.bitrate, q.url.starts_with("https://"), q.url.len()
         );
     }
+    let hw_ok = crate::live::hevc_main_hw_supported();
+    let gated = crate::live::parse_live_qualities_for_hw(&room, hw_ok);
+    println!(
+        "[livequal] hevc_hw={} gated_qualities={} gated_ids={:?}",
+        hw_ok,
+        gated.len(),
+        gated.iter().map(|q| format!("{}:{}", q.id, q.codec)).collect::<Vec<_>>()
+    );
     let wanted = kv.get("--wanted").map(|s| s.as_str()).unwrap_or("");
-    let pick = crate::live::pick_live_quality(&qs, wanted);
-    println!("[livequal] picked={:?}", pick.map(|q| (q.id.clone(), q.name.clone())));
+    let pick = crate::live::pick_live_quality(&gated, wanted);
+    println!("[livequal] picked={:?}", pick.map(|q| (q.id.clone(), q.name.clone(), q.codec.clone())));
     Ok(())
 }
 
@@ -8310,11 +8320,56 @@ mod tests {
         assert_eq!(rooms.len(), 1);
         assert_eq!(rooms[0]["aweme_id"], "live_73001");
         assert_eq!(rooms[0]["author"], "主播A");
-        // D19：主源改为 FLV 分档（live_core_sdk_data 优先，老 flv_pull_url 兜底，只留 H.264），HLS 退为备流。
+        // D19：主源改为 FLV 分档（live_core_sdk_data 优先，老 flv_pull_url 兜底，支持 H.264/H.265），HLS 退为备流。
         assert_eq!(rooms[0]["play_url"], "https://pull.douyincdn.com/live/sd.flv");
         assert_eq!(rooms[0]["live_quality"], "ld");
         assert_eq!(rooms[0]["play_backup_urls"][0], "https://pull.douyincdn.com/live/index.m3u8");
         assert!(rooms[0]["desc"].as_str().unwrap_or("").contains("一起看夜景"));
+    }
+
+    #[test]
+    fn bytevc1_room_maps_to_hevc_tiers_and_falls_back_when_gated() {
+        let v = json!({
+            "data": [{
+                "is_ad": false,
+                "data": {
+                    "id_str": "73002", "title": "游戏直播",
+                    "owner": { "nickname": "主播B", "id_str": "u2", "sec_uid": "sec2" },
+                    "user_count": 4321,
+                    "stream_url": {
+                        "live_core_sdk_data": { "pull_data": {
+                            "options": {"qualities": [
+                                {"sdk_key": "origin", "name": "原画", "v_codec": "bytevc1", "resolution": "1080x1920", "fps": 60, "v_bit_rate": 9000000},
+                                {"sdk_key": "uhd", "name": "蓝光", "v_codec": "bytevc1", "resolution": "1080x1920", "fps": 30, "v_bit_rate": 8800256},
+                                {"sdk_key": "md", "name": "流畅", "v_codec": "bytevc1", "resolution": "360x640", "fps": 15, "v_bit_rate": 800000}
+                            ]},
+                            "stream_data": serde_json::to_string(&json!({ "data": {
+                                "origin": {"main": {"flv": "https://pull-q26.douyincdn.com/third/stream-1.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":6000000,\"resolution\":\"1080x1920\",\"fps\":59}"}},
+                                "uhd": {"main": {"flv": "https://pull-q26.douyincdn.com/third/stream-1_uhd5.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":6000000,\"resolution\":\"1080x1920\",\"fps\":30}"}},
+                                "md": {"main": {"flv": "https://pull-q26-admin.douyincdn.com/third/stream-1_md.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":800000,\"resolution\":\"360x640\",\"fps\":15}"}}
+                            } })).unwrap(),
+                            "Flv": [
+                                {"url": "https://pull-q26.douyincdn.com/third/stream-1_uhd5.flv", "quality_name": "uhd", "params": "{\"VCodec\":\"h265\"}"}
+                            ]
+                        } }
+                    }
+                }
+            }]
+        });
+        let room = &v["data"][0]["data"];
+        let item = live_room_to_item_hw(room, true).expect("hevc item");
+        assert_eq!(item["play_url"], "https://pull-q26.douyincdn.com/third/stream-1.flv");
+        assert_eq!(item["live_quality"], "origin");
+        assert_eq!(item["live_tiers"][0]["codec"], "h265");
+        assert_eq!(item["live_tiers"][1]["id"], "uhd");
+        assert_eq!(item["live_tiers"][1]["codec"], "h265");
+        assert_eq!(item["live_tiers"].as_array().unwrap().len(), 3);
+        assert!(item["play_backup_urls"].as_array().unwrap().iter().any(|u| u == "https://pull-q26.douyincdn.com/third/stream-1_uhd5.flv"));
+        let gated = live_room_to_item_hw(room, false);
+        assert!(gated.is_none());
+        let rooms = parse_live_rooms(&v);
+        assert_eq!(rooms.len(), 1);
+        assert!(!rooms[0]["play_url"].as_str().unwrap_or("").is_empty());
     }
 
     #[test]

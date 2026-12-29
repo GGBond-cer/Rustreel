@@ -1239,7 +1239,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                 st = Some(s);
                             }
                             let room = st.as_mut().unwrap().fetch_live_room_detail(&room_id)?;
-                            feed::live_room_to_item(&room).ok_or_else(|| "直播间暂无可用 H.264 流".to_string())
+                            feed::live_room_to_item(&room).ok_or_else(|| "直播间暂无可用视频流".to_string())
                         })();
                         let _ = reply.send(r);
                     }
@@ -2890,6 +2890,8 @@ struct LiveTier {
     id: String,
     name: String,
     url: String,
+    codec: String,
+    alt: String,
 }
 
 /// v1.0.72 U04：评论里已插入的 @ 好友（start/end 为 comment_input 的字符下标，区间含 `@昵称`）。
@@ -3201,7 +3203,9 @@ impl VideoItem {
                             let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let name = t.get("name").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            if url.is_empty() || name.is_empty() { None } else { Some(LiveTier { id, name, url }) }
+                            let codec = t.get("codec").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            let alt = t.get("alt").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if url.is_empty() || name.is_empty() { None } else { Some(LiveTier { id, name, url, codec, alt }) }
                         })
                         .collect()
                 })
@@ -3233,6 +3237,41 @@ impl VideoItem {
                 out.push(p);
             }
         };
+        if self.is_live {
+            if !self.default_play_url.is_empty() {
+                add(Pick { url: self.default_play_url.clone(), label: "直播流".into(), gear: "live_primary".into(), expect_short: 0 }, &mut out);
+            }
+            let cur_tier = self
+                .live_tiers
+                .iter()
+                .position(|t| !self.default_play_url.is_empty() && t.url == self.default_play_url)
+                .or_else(|| {
+                    if self.live_quality_id.is_empty() {
+                        None
+                    } else {
+                        self.live_tiers.iter().position(|t| t.id == self.live_quality_id)
+                    }
+                });
+            if let Some(ci) = cur_tier {
+                let t = &self.live_tiers[ci];
+                if self.default_play_url.is_empty() {
+                    add(Pick { url: t.url.clone(), label: "直播流".into(), gear: "live_primary".into(), expect_short: 0 }, &mut out);
+                }
+                if !t.alt.is_empty() {
+                    add(Pick { url: t.alt.clone(), label: "直播 H.264 同档".into(), gear: "live_alt".into(), expect_short: 0 }, &mut out);
+                }
+                for (k, tj) in self.live_tiers.iter().enumerate().skip(ci + 1) {
+                    add(Pick { url: tj.url.clone(), label: "直播备用档".into(), gear: format!("live_tier_{}", k), expect_short: 0 }, &mut out);
+                    if !tj.alt.is_empty() {
+                        add(Pick { url: tj.alt.clone(), label: "直播 H.264 备用档".into(), gear: format!("live_alt_{}", k), expect_short: 0 }, &mut out);
+                    }
+                }
+            }
+            for (k, u) in self.backup_urls.iter().enumerate() {
+                add(Pick { url: u.clone(), label: "直播备用".into(), gear: format!("live_backup_{}", k), expect_short: 0 }, &mut out);
+            }
+            return out;
+        }
         let mut h265: Vec<&Gear> = self
             .gears
             .iter()
@@ -3635,6 +3674,7 @@ struct OpenReq {
     kind: OpenKind,
     candidates: Vec<CandReq>,
     resume_us: i64,
+    hedged: bool,
 }
 
 struct OpenFrame {
@@ -5214,7 +5254,7 @@ unsafe fn open_one_candidate(
                 "[switch] open failed idx={} quality={} gear={} src={} ms={:.0} err={}",
                 idx, cand.label, cand.gear, cand.source, ms, e
             ));
-            if is_403_msg(&e) && cand.gear != "persistent" && cand.gear != "default" && !cand.gear.starts_with("ratio") {
+            if is_403_msg(&e) && cand.gear != "persistent" && cand.gear != "default" && !cand.gear.starts_with("ratio") && !cand.gear.starts_with("live") {
                 logs.push(format!(
                     "[quality] signed url 403 idx={} quality={} gear={}",
                     idx, cand.label, cand.gear
@@ -5437,7 +5477,8 @@ unsafe fn run_open_req(
     // v1.0.46：Hedged 并行打开：候选 0 立即开始，随后按 500/900/1200/1500ms 梯次启动
     // 后续候选，谁先成功就用谁；单条 CDN 卡死（实测 HEVC 可卡 12s）不再阻塞首帧。
     // 健康时 HEVC 仍优先；失败时最快 720p/ratio 候选约 2s 内接管，而不是串行等到 20s。
-    if matches!(req.kind, OpenKind::Switch | OpenKind::Prefetch | OpenKind::Refresh)
+    if req.hedged
+        && matches!(req.kind, OpenKind::Switch | OpenKind::Prefetch | OpenKind::Refresh)
         && req.candidates.len() >= 2
     {
         // 进入 race 的候选共享此取消标志：胜出/超时/被取代时立即置位，
@@ -5547,14 +5588,14 @@ unsafe fn run_open_req(
         start_idx = max_cands;
     }
 
-    for cand in req.candidates.iter().skip(start_idx) {
+    for (ci, cand) in req.candidates.iter().enumerate().skip(start_idx) {
         if superseded() {
             logs.push(format!("[race] canceled superseded idx={} id={} (fallback)", req.idx, req.id));
             return canceled(logs);
         }
         let timeout_ms = if start_idx > 0 {
             M5_FALLBACK_TIMEOUT_MS
-        } else if req.candidates.len() == 1 {
+        } else if req.candidates.len() == 1 || ci == 0 {
             2500
         } else {
             M5_RACE_TIMEOUT_MS
@@ -5694,6 +5735,7 @@ mod open_worker_guard_tests {
                 expect_short: 0,
             }],
             resume_us: 0,
+            hedged: true,
         };
         let big_id1 = 9_000_000_201u64;
         let big_id2 = 9_000_000_202u64;
@@ -6649,6 +6691,9 @@ fn live_multi_urls_from(tiers: &[LiveTier], start_idx: usize) -> Vec<String> {
     for t in &tiers[start..] {
         if !t.url.is_empty() && !out.contains(&t.url) {
             out.push(t.url.clone());
+        }
+        if !t.alt.is_empty() && !out.contains(&t.alt) {
+            out.push(t.alt.clone());
         }
     }
     out
@@ -12207,6 +12252,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 "persistent"
             } else if p.gear == "default" {
                 "default"
+            } else if p.gear.starts_with("live") {
+                "live"
             } else {
                 "signed_gear"
             };
@@ -12842,6 +12889,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             kind: OpenKind::Switch,
             candidates,
             resume_us,
+            hedged: !v.is_live,
         };
         self.pending_switch = Some(PendingSwitch {
             id: req_id,
@@ -12930,6 +12978,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                             }
                             Self::drop_resp(resp);
                             let candidates = self.candidates_for(&self.videos[pend.idx]);
+                            let hedged = !self.videos.get(pend.idx).map(|v| v.is_live).unwrap_or(false);
                             self.open_seq += 1;
                             let new_id = self.open_seq;
                             let req = OpenReq {
@@ -12939,6 +12988,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                                 kind: OpenKind::Switch,
                                 candidates,
                                 resume_us: pend.resume_us,
+                                hedged,
                             };
                             // P0-C：改派专用 open 必须换新票据，否则新请求的响应会被当成旧票丢弃。
                             let mut pend = pend;
@@ -15739,6 +15789,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             kind: OpenKind::Quality,
             candidates,
             resume_us,
+            hedged: !v.is_live,
         };
         self.pending_switch = Some(PendingSwitch {
             id: self.open_seq,
@@ -16012,6 +16063,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             };
             self.open_seq += 1;
             let n_cands = cands.len();
+            let hedged = !self.videos.get(t).map(|v| v.is_live).unwrap_or(false);
             let req = OpenReq {
                 id: self.open_seq,
                 idx: t,
@@ -16019,6 +16071,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 kind: OpenKind::Prefetch,
                 candidates: cands,
                 resume_us: 0,
+                hedged,
             };
             self.pref_inflight[slot] = Some((t, aid.clone(), self.open_seq));
             self.pref_started[slot] = Some(Instant::now());
@@ -16149,6 +16202,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             return;
         }
         self.open_seq += 1;
+        let hedged = !self.videos.get(idx).map(|v| v.is_live).unwrap_or(false);
         let req = OpenReq {
             id: self.open_seq,
             idx,
@@ -16156,6 +16210,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             kind: OpenKind::Refresh,
             candidates: cands,
             resume_us,
+            hedged,
         };
         self.pending_switch = Some(PendingSwitch {
             id: self.open_seq,
@@ -19658,6 +19713,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             kind: OpenKind::Prefetch,
             candidates: cands,
             resume_us: 0,
+            hedged: !v.is_live,
         };
         self.pref_inflight[slot] = Some((pool, aid.clone(), id));
         self.pref_started[slot] = Some(Instant::now());
@@ -20055,6 +20111,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             kind: OpenKind::Switch,
             candidates,
             resume_us: 0,
+            hedged: !v.is_live,
         };
         let retry_used = self.author_detail_return.as_ref().map(|r| r.retry_used).unwrap_or(false);
         self.pending_switch = Some(PendingSwitch {
@@ -25477,8 +25534,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.play_error = None;
         self.begin_switch(cur, "live_quality");
         self.ui_dirty = true;
-        crate::logln!("[live] quality switch tier={} id={} name_len={} tiers={}", tier_idx, t.id, t.name.chars().count(), tiers.len());
-        self.log_ctl(&format!("\"ev\":\"live_quality\",\"idx\":{},\"name_len\":{},\"tiers\":{}", tier_idx, t.name.chars().count(), tiers.len()));
+        crate::logln!("[live] quality switch tier={} id={} codec={} name_len={} tiers={}", tier_idx, t.id, t.codec, t.name.chars().count(), tiers.len());
+        self.log_ctl(&format!("\"ev\":\"live_quality\",\"idx\":{},\"codec\":\"{}\",\"name_len\":{},\"tiers\":{}", tier_idx, t.codec, t.name.chars().count(), tiers.len()));
     }
 
     /// D19：离开直播间 → 停弹幕线程、停止直播流（交给 reaper 释放）、回到关注页（保留列表与滚动位置）。
@@ -26588,7 +26645,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             lm.enqueue(pi);
                         }
                     } else {
-                        Self::live_multi_pane_fail(lm, pi, "直播间暂无可用 H.264 流".into(), layout);
+                        Self::live_multi_pane_fail(lm, pi, "直播间暂无可用视频流".into(), layout);
                     }
                 }
                 Err(e) => {
@@ -41495,5 +41552,104 @@ mod open_cancel_first_frame_tests {
             }
         }
         assert_eq!(any, None, "brief underrun <1.5s with real progress must not trigger");
+    }
+}
+
+#[cfg(test)]
+mod live_h265_tests {
+    use super::*;
+
+    fn hevc_live_item() -> VideoItem {
+        VideoItem::from_value(&serde_json::json!({
+            "aweme_id": "live_77001",
+            "live_room": true,
+            "play_url": "https://x/uhd_h265.flv",
+            "live_quality": "uhd",
+            "live_quality_id": "uhd",
+            "live_quality_name": "蓝光 1080P",
+            "play_backup_urls": ["https://x/sd_h265.flv", "https://x/hls.m3u8", "https://x/uhd_h264.flv"],
+            "live_tiers": [
+                {"id": "origin", "name": "原画 1080P60", "url": "https://x/origin_h265.flv", "codec": "h265", "alt": ""},
+                {"id": "uhd", "name": "蓝光 1080P", "url": "https://x/uhd_h265.flv", "codec": "h265", "alt": "https://x/uhd_h264.flv"},
+                {"id": "hd", "name": "超清 720P", "url": "https://x/hd_h265.flv", "codec": "h265", "alt": ""},
+                {"id": "sd", "name": "高清 540P", "url": "https://x/sd_h265.flv", "codec": "h265", "alt": "https://x/sd_h264.flv"},
+                {"id": "md", "name": "流畅 360P", "url": "https://x/md_h264.flv", "codec": "h264", "alt": ""}
+            ]
+        }))
+        .expect("live item")
+    }
+
+    #[test]
+    fn live_candidates_prefer_current_tier_hevc_then_same_tier_h264_then_lower_tiers() {
+        let v = hevc_live_item();
+        let picks = v.pick_candidates();
+        let urls: Vec<&str> = picks.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            vec![
+                "https://x/uhd_h265.flv",
+                "https://x/uhd_h264.flv",
+                "https://x/hd_h265.flv",
+                "https://x/sd_h265.flv",
+                "https://x/sd_h264.flv",
+                "https://x/md_h264.flv",
+                "https://x/hls.m3u8"
+            ]
+        );
+        assert_eq!(picks[0].gear, "live_primary");
+        assert_eq!(picks[1].gear, "live_alt");
+        assert!(picks.iter().all(|p| p.gear.starts_with("live")));
+
+        let urls_multi = live_multi_urls_from(&v.live_tiers, 1);
+        assert_eq!(
+            urls_multi,
+            vec![
+                "https://x/uhd_h265.flv",
+                "https://x/uhd_h264.flv",
+                "https://x/hd_h265.flv",
+                "https://x/sd_h265.flv",
+                "https://x/sd_h264.flv",
+                "https://x/md_h264.flv"
+            ]
+        );
+
+        let mut switched = v.clone();
+        switched.default_play_url = "https://x/sd_h265.flv".into();
+        switched.live_quality_id = "sd".into();
+        let switched_urls: Vec<String> = switched.pick_candidates().into_iter().map(|p| p.url).collect();
+        assert_eq!(
+            switched_urls,
+            vec![
+                "https://x/sd_h265.flv",
+                "https://x/sd_h264.flv",
+                "https://x/md_h264.flv",
+                "https://x/hls.m3u8",
+                "https://x/uhd_h264.flv"
+            ]
+        );
+    }
+
+    #[test]
+    fn live_h264_room_candidates_unchanged() {
+        let v = VideoItem::from_value(&serde_json::json!({
+            "aweme_id": "live_77002",
+            "live_room": true,
+            "play_url": "https://x/hd.flv",
+            "live_quality": "hd",
+            "live_quality_id": "hd",
+            "live_quality_name": "超清 720P",
+            "play_backup_urls": ["https://x/ld.flv", "https://x/hls.m3u8"],
+            "live_tiers": [
+                {"id": "hd", "name": "超清 720P", "url": "https://x/hd.flv"},
+                {"id": "ld", "name": "标清 480P", "url": "https://x/ld.flv"},
+                {"id": "md", "name": "流畅 360P", "url": "https://x/md.flv"}
+            ]
+        }))
+        .expect("h264 live item");
+        assert_eq!(v.live_tiers[0].codec, "");
+        assert_eq!(v.live_tiers[0].alt, "");
+        let urls: Vec<String> = v.pick_candidates().into_iter().map(|p| p.url).collect();
+        assert_eq!(urls, vec!["https://x/hd.flv", "https://x/ld.flv", "https://x/md.flv", "https://x/hls.m3u8"]);
+        assert_eq!(live_multi_urls_from(&v.live_tiers, 0), vec!["https://x/hd.flv", "https://x/ld.flv", "https://x/md.flv"]);
     }
 }
