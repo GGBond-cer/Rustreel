@@ -755,6 +755,7 @@ pub struct UiModel<'a> {
     pub nav_sel: usize,
     pub nav_hover: Option<usize>,
     pub mouse: Option<(f32, f32)>,
+    pub scroll_drag: Option<ScrollBarId>,
     pub comments_open: bool,
     pub comments: &'a [CommentUi],
     pub comment_total: u64,
@@ -1480,16 +1481,25 @@ pub enum UiHit {
 // ------------------------------------------------------------------ layout geometry
 
 pub fn stage_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool) -> (f32, f32, f32, f32) {
+    stage_rect_for_dock(cw, ch, fullscreen, comments_open, side_dock())
+}
+
+fn stage_rect_for_dock(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, dock: f32) -> (f32, f32, f32, f32) {
     let ct = if comments_open { comment_t().clamp(0.0, 1.0) } else { 0.0 };
-    let cw_eff = comment_width_for(cw) * ct + side_dock();
+    let cw_eff = comment_width_for(cw) * ct + dock;
     if fullscreen {
         let w = (cw - cw_eff).max(1.0);
         (0.0, 0.0, w, ch.max(1.0))
     } else {
-        // Legacy (搜索完成页/精选页/我的页) stage: right of the left nav, below the top bar.
         let nav_w = nav_width_for(cw);
         let th = top_h_for(cw);
-        let gutter = if compact_chrome(cw) { 12.0 } else { STAGE_RIGHT_GUTTER * (1.0 - ct) };
+        let gutter = if dock > 0.0 {
+            0.0
+        } else if compact_chrome(cw) {
+            12.0
+        } else {
+            STAGE_RIGHT_GUTTER * (1.0 - ct)
+        };
         let w = (cw - nav_w - cw_eff - gutter).max(1.0);
         let h = (ch - th - BOTTOM_MARGIN).max(1.0);
         (nav_w, th, w, h)
@@ -4929,148 +4939,119 @@ pub struct RailLayout {
     pub show_listen: bool,
 }
 
-fn rail_compact_positions(
-    more_y: f32,
-    min_cy: f32,
-    avail: f32,
+pub const RAIL_ITEM_PITCH: f32 = 80.0;
+pub const RAIL_BOTTOM_PAD: f32 = 38.0;
+const RAIL_TOP_PAD: f32 = 12.0;
+
+fn rail_smaller_scale(level: u8) -> f32 {
+    if level > 0 {
+        rail_item_scale_factor(level - 1)
+    } else {
+        (rail_item_scale_factor(level) * 0.85).max(0.45)
+    }
+}
+
+fn rail_fixed_layout(
+    cx: f32,
+    sy: f32,
+    sb: f32,
+    rail_level: u8,
     has_comment: bool,
-    imode: bool,
-) -> (f32, f32, Option<f32>, Option<f32>, Option<f32>, Option<f32>, f32) {
-    let core = if has_comment { 4usize } else { 3usize };
-    let max_items = ((avail / 54.0).floor() as usize + 1).max(core);
-    let opt_total = if imode { 2 } else { 3 };
-    let extra = max_items.saturating_sub(core).min(opt_total);
-    let show_collect = extra >= 1;
-    let show_share = extra >= 2;
-    let show_listen = !imode && extra >= 3;
-    let n = core + extra;
-    let step = if n > 1 { ((more_y - min_cy) / (n - 1) as f32).max(1.0) } else { 0.0 };
-    let top = more_y - step * (n - 1) as f32;
-    let mut y = top;
-    let avatar = y;
-    y += step;
-    let like = y;
-    y += step;
-    let comment = if has_comment { let c = y; y += step; Some(c) } else { None };
-    let collect = if show_collect { let c = y; y += step; Some(c) } else { None };
-    let share = if show_share { let s = y; y += step; Some(s) } else { None };
-    let listen = if show_listen { let l = y; y += step; Some(l) } else { None };
-    (avatar, like, comment, collect, share, listen, more_y)
+    has_listen: bool,
+) -> RailLayout {
+    let build = |rs: f32, show_collect: bool, show_share: bool, show_listen: bool, show_comment: bool| -> RailLayout {
+        let pitch = RAIL_ITEM_PITCH * rs;
+        let more_y = sb - RAIL_BOTTOM_PAD * rs;
+        let mut y = more_y;
+        let more = (cx, y);
+        let mut listen = more;
+        let mut share = more;
+        let mut collect = more;
+        let mut comment = more;
+        if has_listen && show_listen {
+            y -= pitch;
+            listen = (cx, y);
+        }
+        if show_share {
+            y -= pitch;
+            share = (cx, y);
+        }
+        if show_collect {
+            y -= pitch;
+            collect = (cx, y);
+        }
+        let comment_slot = if has_comment && show_comment {
+            y -= pitch;
+            comment = (cx, y);
+            Some(comment)
+        } else {
+            None
+        };
+        y -= pitch;
+        let like = (cx, y);
+        y -= pitch;
+        let avatar = (cx, y);
+        RailLayout {
+            avatar,
+            like,
+            comment: comment_slot,
+            collect,
+            share,
+            listen,
+            more,
+            scale: rs,
+            show_collect,
+            show_share,
+            show_listen: has_listen && show_listen,
+        }
+    };
+    let fits = |r: &RailLayout| r.avatar.1 - 23.0 * r.scale >= sy + RAIL_TOP_PAD;
+    let candidates = [
+        (true, true, has_listen, true),
+        (true, true, false, true),
+        (true, false, false, true),
+        (false, false, false, true),
+    ];
+    for &(c, s, l, cm) in candidates.iter() {
+        let r = build(rail_item_scale_factor(rail_level), c, s, l, cm);
+        if fits(&r) {
+            return r;
+        }
+    }
+    let small = rail_smaller_scale(rail_level);
+    for &(c, s, l, cm) in candidates.iter() {
+        let r = build(small, c, s, l, cm);
+        if fits(&r) {
+            return r;
+        }
+    }
+    let r = build(small, false, false, false, false);
+    if fits(&r) {
+        return r;
+    }
+    r
 }
 
 pub fn rail_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, rail_level: u8) -> RailLayout {
-    let rs = rail_item_scale_factor(rail_level);
     let (sx, sy, sw, sh) = stage_rect_layout(cw, ch, fullscreen, comments_open);
-    let cx = (sx + sw - 46.0).max(sx + 46.0);
-    let bh = ctrl_h_for(cw);
-    let sb = sy + sh - bh - 0.4;
-    let h_eff = (sb - sy).max(1.0);
-    let k = (h_eff / 910.0).clamp(0.72, 1.12);
-    if compact_chrome(cw) {
-        let rs0 = rail_item_scale_factor(rail_level.saturating_sub(1));
-        let ccx = sx + sw - 56.0;
-        let mut crs = rs0.min(0.9);
-        for _ in 0..6 {
-            let my = sb - 16.0 * crs;
-            let top = sy + 12.0 + 23.0 * crs;
-            let stp = ((my - top).max(120.0)) / 6.0;
-            crs = rs0.min(stp / 65.0).max(0.28);
-        }
-        let my = sb - 16.0 * crs;
-        let top = sy + 12.0 + 23.0 * crs;
-        let stp = ((my - top) / 6.0).max(1.0);
-        let yy = |i: usize| top + stp * i as f32;
-        return RailLayout {
-            avatar: (ccx, yy(0)), like: (ccx, yy(1)), comment: Some((ccx, yy(2))),
-            collect: (ccx, yy(3)), share: (ccx, yy(4)), listen: (ccx, yy(5)),
-            more: (ccx, yy(6)), scale: crs,
-            show_collect: true, show_share: true, show_listen: true,
-        };
-    }
-    let more_y = sb - 38.0 * k * rs;
-    let min_cy = sy + 34.0 + 23.0 * rs;
-    let span_top = (more_y - (sb - 515.0 * k * rs)).max(1.0);
-    let avail = (more_y - min_cy).max(90.0);
-    let fit = (avail / span_top).clamp(0.42, 1.0);
-    let min_fit = (50.0 / (75.0 * k * rs)).clamp(0.35, 1.0);
-    if fit < min_fit {
-        let (ay, ly, cy, cly, sy2, lsy, my) = rail_compact_positions(more_y, min_cy, avail, true, false);
-        return RailLayout {
-            avatar: (cx, ay), like: (cx, ly), comment: cy.map(|y| (cx, y)),
-            collect: (cx, cly.unwrap_or(cx)), share: (cx, sy2.unwrap_or(cx)), listen: (cx, lsy.unwrap_or(cx)),
-            more: (cx, my), scale: rs,
-            show_collect: cly.is_some(), show_share: sy2.is_some(), show_listen: lsy.is_some(),
-        };
-    }
-    let y_at = |off: f32| more_y - (off - 38.0) * k * rs * fit;
-    RailLayout {
-        avatar: (cx, y_at(515.0)), like: (cx, y_at(440.0)), comment: Some((cx, y_at(359.0))),
-        collect: (cx, y_at(274.0)), share: (cx, y_at(192.0)), listen: (cx, y_at(111.0)),
-        more: (cx, y_at(38.0)), scale: rs,
-        show_collect: true, show_share: true, show_listen: true,
-    }
+    let cx = if compact_chrome(cw) {
+        (sx + sw - 56.0).max(sx + 46.0)
+    } else {
+        (sx + sw - 46.0).max(sx + 46.0)
+    };
+    let sb = sy + sh - ctrl_h_for(cw) - 0.4;
+    rail_fixed_layout(cx, sy, sb, rail_level, true, true)
 }
 
-/// 图文作品播放页右 rail（D17）。
-/// 1.1.12：与视频播放页统一尺寸（头像 23 / 图标 30 / 计数 16，按舞台高度 k 与 rail 档位 rs 等比缩放，
-/// 矮窗口自动压缩间距）；仅因图文页没有「听抖音」，整列相对视频页少占一格、逐项下移一档，
-/// 保持与视频页相同的项间距，避免多出空洞。
 pub fn image_rail_layout(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, rail_level: u8) -> RailLayout {
-    let rs = rail_item_scale_factor(rail_level);
     let (sx, sy, sw, sh) = stage_rect_layout(cw, ch, fullscreen, comments_open);
-    let cx = (sx + sw - 46.0).max(sx + 46.0);
-    let bh = ctrl_h_for(cw);
-    let sb = sy + sh - bh - 0.4;
-    let h_eff = (sb - sy).max(1.0);
-    let k = (h_eff / 910.0).clamp(0.72, 1.12);
-    if compact_chrome(cw) {
-        let rs0 = rail_item_scale_factor(rail_level.saturating_sub(1));
-        let ccx = sx + sw - 56.0;
-        let mut crs = rs0.min(0.9);
-        for _ in 0..6 {
-            let my = sb - 16.0 * crs;
-            let top = sy + 12.0 + 23.0 * crs;
-            let stp = ((my - top).max(100.0)) / 5.0;
-            crs = rs0.min(stp / 65.0).max(0.28);
-        }
-        let my = sb - 16.0 * crs;
-        let top = sy + 12.0 + 23.0 * crs;
-        let stp = ((my - top) / 5.0).max(1.0);
-        let yy = |i: usize| top + stp * i as f32;
-        return RailLayout {
-            avatar: (ccx, yy(0)), like: (ccx, yy(1)), comment: Some((ccx, yy(2))),
-            collect: (ccx, yy(3)), share: (ccx, yy(4)), listen: (ccx, yy(5)),
-            more: (ccx, yy(5)), scale: crs,
-            show_collect: true, show_share: true, show_listen: false,
-        };
-    }
-    let more_y = sb - 38.0 * k * rs;
-    let min_cy = sy + 34.0 + 23.0 * rs;
-    let span_top = (more_y - (sb - 440.0 * k * rs)).max(1.0);
-    let avail = (more_y - min_cy).max(90.0);
-    let fit = (avail / span_top).clamp(0.42, 1.0);
-    let min_fit = (50.0 / (81.0 * k * rs)).clamp(0.35, 1.0);
-    if fit < min_fit {
-        let (ay, ly, cy, cly, sy2, _lsy, my) = rail_compact_positions(more_y, min_cy, avail, true, true);
-        return RailLayout {
-            avatar: (cx, ay), like: (cx, ly), comment: cy.map(|y| (cx, y)),
-            collect: (cx, cly.unwrap_or(cx)), share: (cx, sy2.unwrap_or(cx)), listen: (cx, my),
-            more: (cx, my), scale: rs,
-            show_collect: cly.is_some(), show_share: sy2.is_some(), show_listen: false,
-        };
-    }
-    let y_at = |off: f32| more_y - (off - 38.0) * k * rs * fit;
-    RailLayout {
-        avatar: (cx, y_at(440.0)),
-        like: (cx, y_at(359.0)),
-        comment: Some((cx, y_at(274.0))),
-        collect: (cx, y_at(192.0)),
-        share: (cx, y_at(111.0)),
-        listen: (cx, y_at(0.0)), // 图文页无「听抖音」，仅占位
-        more: (cx, y_at(38.0)),
-        scale: rs,
-        show_collect: true, show_share: true, show_listen: false,
-    }
+    let cx = if compact_chrome(cw) {
+        (sx + sw - 56.0).max(sx + 46.0)
+    } else {
+        (sx + sw - 46.0).max(sx + 46.0)
+    };
+    let sb = sy + sh - ctrl_h_for(cw) - 0.4;
+    rail_fixed_layout(cx, sy, sb, rail_level, true, false)
 }
 
 /// 右侧 rail 关注加号徽标的圆心与半径（绘制、hover、点击共用同一几何，且保证下缘不侵入点赞热区槽位）。
@@ -5643,52 +5624,9 @@ pub fn follow_live_ctrl_layout(cw: f32, ch: f32, theater: bool) -> FollowLiveCtr
 
 pub fn follow_rail_layout(cw: f32, ch: f32, theater: bool, rail_level: u8) -> RailLayout {
     let (px, py, pw, ph) = follow_player_rect(cw, ch, theater);
-    let rs = rail_item_scale_factor(rail_level);
     let cx = (px + pw - 46.0).max(px + 46.0);
     let sb = py + ph - FOLLOW_CTRL_BAR_H - 0.4;
-    let h_eff = (sb - py).max(1.0);
-    let k = (h_eff / 910.0).clamp(0.72, 1.12);
-    if compact_chrome(cw) {
-        let rs0 = rail_item_scale_factor(rail_level.saturating_sub(1));
-        let mut crs = rs0.min(0.9);
-        for _ in 0..6 {
-            let my = sb - 16.0 * crs;
-            let top = py + 12.0 + 23.0 * crs;
-            let stp = ((my - top).max(120.0)) / 5.0;
-            crs = rs0.min(stp / 65.0).max(0.28);
-        }
-        let my = sb - 16.0 * crs;
-        let top = py + 12.0 + 23.0 * crs;
-        let stp = ((my - top) / 5.0).max(1.0);
-        let yy = |i: usize| top + stp * i as f32;
-        return RailLayout {
-            avatar: (cx, yy(0)), like: (cx, yy(1)), comment: Some((cx, yy(2))),
-            collect: (cx, yy(3)), share: (cx, yy(4)), listen: (cx, yy(5)), more: (cx, yy(5)), scale: crs,
-            show_collect: true, show_share: true, show_listen: false,
-        };
-    }
-    let more_y = sb - 38.0 * k * rs;
-    let min_cy = py + 34.0 + 23.0 * rs;
-    let span_top = (more_y - (sb - 515.0 * k * rs)).max(1.0);
-    let avail = (more_y - min_cy).max(90.0);
-    let fit = (avail / span_top).clamp(0.42, 1.0);
-    let min_fit = (50.0 / (75.0 * k * rs)).clamp(0.35, 1.0);
-    if fit < min_fit {
-        let top = py + 12.0 + 23.0 * rs;
-        let step = ((more_y - top) / 5.0).max(1.0);
-        let yy = |i: usize| top + step * i as f32;
-        return RailLayout {
-            avatar: (cx, yy(0)), like: (cx, yy(1)), comment: Some((cx, yy(2))),
-            collect: (cx, yy(3)), share: (cx, yy(4)), listen: (cx, yy(5)), more: (cx, yy(5)), scale: rs,
-            show_collect: true, show_share: true, show_listen: false,
-        };
-    }
-    let y_at = |off: f32| more_y - (off - 38.0) * k * rs * fit;
-    RailLayout {
-        avatar: (cx, y_at(515.0)), like: (cx, y_at(440.0)), comment: Some((cx, y_at(359.0))),
-        collect: (cx, y_at(274.0)), share: (cx, y_at(192.0)), listen: (cx, more_y), more: (cx, y_at(38.0)),
-        scale: rs, show_collect: true, show_share: true, show_listen: false,
-    }
+    rail_fixed_layout(cx, py, sb, rail_level, true, false)
 }
 
 pub fn follow_rail_rect(cw: f32, ch: f32, theater: bool, rail_level: u8, i: u8) -> (f32, f32, f32, f32) {
@@ -9503,23 +9441,159 @@ pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String],
     }
 }
 
-/// 滚动条滑块矩形（返回 None 表示内容无需滚动）。
-pub fn browse_scroll_thumb(cw: f32, ch: f32, page: u8, scroll: f32, max_scroll: f32) -> Option<(f32, f32, f32, f32)> {
+pub const SCROLLBAR_MIN_THUMB: f32 = 28.0;
+pub const SCROLLBAR_HIT_HALF_W: f32 = 7.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ScrollBarId {
+    Comments,
+    AuthorWorks,
+    Browse,
+    SearchUsers,
+    SearchLive,
+    SearchHome,
+    FollowLive,
+    Mine,
+    Settings,
+    UpdNotes,
+    ImList,
+    ImChat,
+    ImSetting,
+    ImEmoji,
+}
+
+impl ScrollBarId {
+    pub fn index(self) -> usize { self as usize }
+}
+
+pub const SCROLLBAR_ID_COUNT: usize = 14;
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScrollBarGeom {
+    pub id: ScrollBarId,
+    pub cx: f32,
+    pub w: f32,
+    pub track_y: f32,
+    pub track_h: f32,
+    pub thumb_y: f32,
+    pub thumb_h: f32,
+    pub max_scroll: f32,
+}
+
+impl ScrollBarGeom {
+    pub fn new(
+        id: ScrollBarId,
+        cx: f32,
+        w: f32,
+        track_y: f32,
+        track_h: f32,
+        view_h: f32,
+        total_h: f32,
+        scroll: f32,
+        max_scroll: f32,
+    ) -> Self {
+        let track_h = track_h.max(1.0);
+        let min_h = SCROLLBAR_MIN_THUMB.min(track_h);
+        let ratio = (view_h / total_h.max(1.0)).clamp(0.0, 1.0);
+        let thumb_h = (track_h * ratio).clamp(min_h, track_h);
+        let max_scroll = max_scroll.max(0.0);
+        let mut g = Self { id, cx, w, track_y, track_h, thumb_y: track_y, thumb_h, max_scroll };
+        g.thumb_y = g.thumb_top_for_scroll(scroll);
+        g
+    }
+
+    pub fn thumb_top_for_scroll(&self, scroll: f32) -> f32 {
+        let span = (self.track_h - self.thumb_h).max(1.0);
+        let frac = if self.max_scroll > 0.001 { (scroll / self.max_scroll).clamp(0.0, 1.0) } else { 0.0 };
+        self.track_y + span * frac
+    }
+
+    pub fn scroll_at_thumb_top(&self, top: f32) -> f32 {
+        let span = (self.track_h - self.thumb_h).max(1.0);
+        let t = ((top - self.track_y) / span).clamp(0.0, 1.0);
+        t * self.max_scroll
+    }
+
+    pub fn scroll_from_mouse(&self, my: f32, grab: f32) -> f32 {
+        self.scroll_at_thumb_top(my - grab)
+    }
+
+    pub fn hit(&self, mx: f32, my: f32) -> Option<bool> {
+        if (mx - self.cx).abs() > SCROLLBAR_HIT_HALF_W { return None; }
+        if my < self.track_y || my > self.track_y + self.track_h { return None; }
+        Some(my >= self.thumb_y && my <= self.thumb_y + self.thumb_h)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ScrollRegEntry {
+    g: ScrollBarGeom,
+    seq: u64,
+}
+
+thread_local! {
+    static SCROLLBAR_REG: RefCell<[Option<ScrollRegEntry>; SCROLLBAR_ID_COUNT]> = RefCell::new([None; SCROLLBAR_ID_COUNT]);
+    static SCROLLBAR_SEQ: Cell<u64> = const { Cell::new(0) };
+}
+
+pub fn scrollbars_begin_frame() {
+    SCROLLBAR_REG.with(|r| {
+        let mut arr = r.borrow_mut();
+        for slot in arr.iter_mut() {
+            *slot = None;
+        }
+    });
+}
+
+pub fn scrollbar_register(g: ScrollBarGeom) {
+    SCROLLBAR_SEQ.with(|s| {
+        let seq = s.get().wrapping_add(1);
+        s.set(seq);
+        SCROLLBAR_REG.with(|r| {
+            r.borrow_mut()[g.id.index()] = Some(ScrollRegEntry { g, seq });
+        });
+    });
+}
+
+pub fn scrollbar_geom(id: ScrollBarId) -> Option<ScrollBarGeom> {
+    SCROLLBAR_REG.with(|r| r.borrow()[id.index()].map(|e| e.g))
+}
+
+pub fn scrollbar_at(mx: f32, my: f32) -> Option<ScrollBarGeom> {
+    SCROLLBAR_REG.with(|r| {
+        let arr = r.borrow();
+        let mut best: Option<ScrollRegEntry> = None;
+        for e in arr.iter().flatten() {
+            if e.g.hit(mx, my).is_none() { continue; }
+            if best.map(|b| e.seq > b.seq).unwrap_or(true) {
+                best = Some(*e);
+            }
+        }
+        best.map(|b| b.g)
+    })
+}
+
+pub fn browse_scroll_geom(cw: f32, ch: f32, page: u8, scroll: f32, max_scroll: f32) -> Option<ScrollBarGeom> {
     if max_scroll <= 1.0 { return None; }
     let top = match page {
         BROWSE_PICKS => picks_top(),
         BROWSE_LIVE => live_plaza_top_for(cw),
         _ => TOP_H + 92.0,
     };
-    let (_x0, x1) = if page == BROWSE_PICKS || page == BROWSE_LIVE { (nav_width_for(cw) + 8.0, cw - 8.0) } else { (8.0, cw - 8.0) };
     let track_y = top;
     let track_b = ch - 10.0;
     let track_h = (track_b - track_y).max(40.0);
-    let view_h = track_h.min(track_h * track_h / (track_h + max_scroll));
-    let thumb_h = view_h.clamp(32.0, track_h);
-    let t = (scroll / max_scroll).clamp(0.0, 1.0);
-    let y = track_y + (track_h - thumb_h) * t;
-    Some((x1 - 6.0, y, 4.0, thumb_h))
+    Some(ScrollBarGeom::new(
+        ScrollBarId::Browse,
+        cw - 7.0,
+        4.0,
+        track_y,
+        track_h,
+        track_h,
+        track_h + max_scroll,
+        scroll,
+        max_scroll,
+    ))
 }
 
 /// Build comment hit context from the live UI model (shared by hover/cursor and drawing).
@@ -11945,6 +12019,7 @@ pub struct Ui {
     panel_cache_fp: u64,
     /// 缓存里烘入的悬停状态（0 = 无面板内悬停）；滑动动画期间不比较该项，避免鼠标高亮导致逐帧重建。
     panel_cache_mouse_fp: u64,
+    panel_scrollbar: Option<ScrollBarGeom>,
     panel_input_geom: Option<InputFieldGeom>,
     // Full-window premultiplied-alpha dynamic UI layer rendered offscreen and blended by D3D11.
     comp_tex: Option<ID3D11Texture2D>,
@@ -12078,6 +12153,7 @@ impl Ui {
             panel_cache_valid: false,
             panel_cache_fp: 0,
             panel_cache_mouse_fp: 0,
+            panel_scrollbar: None,
             panel_input_geom: None,
             comp_tex: None,
             comp_srv: None,
@@ -12854,6 +12930,7 @@ impl Ui {
         model.comment_tab.hash(&mut h);
         model.comment_total.hash(&mut h);
         model.comments_scroll.to_bits().hash(&mut h);
+        model.scroll_drag.map(|id| id as u8).hash(&mut h);
         model.comments_loading_more.hash(&mut h);
         opt_str(&mut h, model.comment_error);
         model.comment_input.hash(&mut h);
@@ -13072,6 +13149,7 @@ impl Ui {
             }
         }
         if redraw_cache || self.overlay_bmp.is_none() {
+            scrollbars_begin_frame();
             let _pt = std::time::Instant::now();
             let full = model.fullscreen;
             // 评论面板离屏缓存：仅主播放器、评论/相关推荐 Tab、输入框未聚焦（IME 需原位绘制）时启用。
@@ -13098,6 +13176,7 @@ impl Ui {
                         self.panel_cache_fp = content_fp;
                         // 动画期间抑制悬停绘制时，缓存内容等价于「鼠标不在面板内」。
                         self.panel_cache_mouse_fp = if suppress_hover { 0 } else { hover_fp };
+                        self.panel_scrollbar = scrollbar_geom(ScrollBarId::Comments);
                     } else {
                         self.panel_cache_valid = false;
                     }
@@ -13113,6 +13192,9 @@ impl Ui {
                 let _ = self.ctx.SetTextAntialiasMode(d2d::D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
                 self.draw_body(model, cw, ch, true, panel_cache_used);
                 if panel_cache_used {
+                    if let Some(g) = self.panel_scrollbar {
+                        scrollbar_register(g);
+                    }
                     if let Some(bmp1) = &self.panel_bmp {
                         if let Ok(bmp) = bmp1.cast::<d2d::ID2D1Bitmap>() {
                             let (px, py, pw, ph) = comment_panel_rect(cw, ch, full);
@@ -15764,13 +15846,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
         if count > FOLLOW_LIVE_VISIBLE {
             let max_s = follow_live_max_scroll(count).max(1.0);
-            let track_x = x + w - 6.5;
             let track_y = y + 10.0;
             let track_h = (h - 20.0).max(20.0);
-            let thumb_h = (track_h * vis as f32 / count as f32).max(22.0);
-            let thumb_y = track_y + (track_h - thumb_h) * (scroll / max_s).clamp(0.0, 1.0);
-            self.fill_rr(track_x, track_y, 3.0, track_h, 1.5, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.08));
-            self.fill_rr(track_x, thumb_y, 3.0, thumb_h, 1.5, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.32));
+            let g = ScrollBarGeom::new(ScrollBarId::FollowLive, x + w - 5.0, 3.0, track_y, track_h, vis as f32, count as f32, scroll, max_s);
+            self.draw_scrollbar(model, g, true, 0.32);
         }
         let _ = self.ctx.PopAxisAlignedClip();
     }
@@ -17056,7 +17135,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let count = items.len();
         let (x, y, w, h) = ctx_menu_rect_n(cw, ch, pos, count);
         self.fill_rr(x + 1.0, y + 3.0, w, h, 10.0, &self.pal.black_a);
-        self.fill_rr(x, y, w, h, 10.0, &self.pal.panel);
+        self.fill_rr(x, y, w, h, 10.0, &solid(&self.ctx, 0.1451, 0.1490, 0.1961, 0.82));
         let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.08);
         let rr = d2d::D2D1_ROUNDED_RECT {
             rect: d2dc::D2D_RECT_F { left: x + 0.5, top: y + 0.5, right: x + w - 0.5, bottom: y + h - 0.5 },
@@ -17089,7 +17168,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _fg_c = font_scope(model.font_comment_level);
         let (x, y, w, h) = comment_sel_menu_rect(cw, ch, pos);
         self.fill_rr(x + 1.0, y + 3.0, w, h, 9.0, &self.pal.black_a);
-        self.fill_rr(x, y, w, h, 9.0, &self.pal.panel);
+        self.fill_rr(x, y, w, h, 9.0, &solid(&self.ctx, 0.1451, 0.1490, 0.1961, 0.82));
         let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10);
         let rr = d2d::D2D1_ROUNDED_RECT {
             rect: d2dc::D2D_RECT_F { left: x + 0.5, top: y + 0.5, right: x + w - 0.5, bottom: y + h - 0.5 },
@@ -17107,7 +17186,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     unsafe fn draw_input_menu(&self, model: &UiModel, cw: f32, ch: f32, pos: (f32, f32)) {
         let (x, y, w, h) = input_menu_rect(cw, ch, pos);
         self.fill_rr(x + 1.0, y + 3.0, w, h, 9.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.56));
-        self.fill_rr(x, y, w, h, 9.0, &solid(&self.ctx, 0.125, 0.133, 0.153, 0.985));
+        self.fill_rr(x, y, w, h, 9.0, &solid(&self.ctx, 0.125, 0.133, 0.153, 0.84));
         let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.12);
         let rr = d2d::D2D1_ROUNDED_RECT {
             rect: d2dc::D2D_RECT_F { left: x + 0.5, top: y + 0.5, right: x + w - 0.5, bottom: y + h - 0.5 },
@@ -17443,7 +17522,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             let _ = self.ctx.PopAxisAlignedClip();
             let max_s = search_users_max_scroll(cw, ch, chips, n);
-            self.draw_simple_vscroll(cw, ch, top, model.search_users_scroll, max_s);
+            self.draw_simple_vscroll(model, cw, ch, top, model.search_users_scroll, max_s, ScrollBarId::SearchUsers);
             if model.search_home.is_none() && model.search_tab <= 1 {
                 self.draw_search_filter_dropdown(model, cw, ch);
             }
@@ -17545,8 +17624,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 }
             }
             let _ = self.ctx.PopAxisAlignedClip();
-            if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_SEARCH, model.browse_scroll, m.scroll_h) {
-                self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
+            if let Some(g) = browse_scroll_geom(cw, ch, BROWSE_SEARCH, model.browse_scroll, m.scroll_h) {
+                self.draw_scrollbar(model, g, false, 0.28);
             }
             self.draw_search_filter_dropdown(model, cw, ch);
         }
@@ -17557,13 +17636,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
     }
 
-    unsafe fn draw_simple_vscroll(&self, cw: f32, ch: f32, top: f32, scroll: f32, max_s: f32) {
+    unsafe fn draw_simple_vscroll(&self, model: &UiModel, cw: f32, ch: f32, top: f32, scroll: f32, max_s: f32, id: ScrollBarId) {
         if max_s <= 1.0 { return; }
+        let track_y = top + 6.0;
         let track_h = (ch - top - 12.0).max(10.0);
-        let ratio = (track_h / (track_h + max_s)).clamp(0.08, 1.0);
-        let thumb_h = (track_h * ratio).max(28.0);
-        let y = top + 6.0 + (track_h - thumb_h) * (scroll / max_s).clamp(0.0, 1.0);
-        self.fill_rr(cw - 8.0, y, 4.0, thumb_h, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.24));
+        let g = ScrollBarGeom::new(id, cw - 6.0, 4.0, track_y, track_h, track_h, track_h + max_s, scroll, max_s);
+        self.draw_scrollbar(model, g, false, 0.24);
     }
 
     unsafe fn draw_live_badges(&self, x: f32, y: f32, w: f32, h: f32, online: u64, k: f32) {
@@ -17662,7 +17740,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
-        self.draw_simple_vscroll(cw, ch, m.top, model.search_live_scroll, m.scroll_h);
+        self.draw_simple_vscroll(model, cw, ch, m.top, model.search_live_scroll, m.scroll_h, ScrollBarId::SearchLive);
     }
 
     unsafe fn draw_search_user_home(&self, model: &UiModel, cw: f32, ch: f32) {
@@ -17737,7 +17815,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
         }
         let _ = self.ctx.PopAxisAlignedClip();
-        self.draw_simple_vscroll(cw, ch, g.top, h.scroll, search_home_work_max_scroll(cw, ch, n));
+        self.draw_simple_vscroll(model, cw, ch, g.top, h.scroll, search_home_work_max_scroll(cw, ch, n), ScrollBarId::SearchHome);
 
         // ---- 返回搜索结果按钮 ----
         let br = search_home_back_rect(cw, ch);
@@ -17976,8 +18054,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.PopAxisAlignedClip();
         // 滚动条
         let max_s = picks_scroll_max(cw, ch, n);
-        if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_PICKS, model.browse_scroll, max_s) {
-            self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
+        if let Some(g) = browse_scroll_geom(cw, ch, BROWSE_PICKS, model.browse_scroll, max_s) {
+            self.draw_scrollbar(model, g, false, 0.28);
         }
     }
 
@@ -18306,8 +18384,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.PopAxisAlignedClip();
         // 滚动条
         let max_s = live_plaza_scroll_max(cw, ch, ngrid);
-        if let Some((tx, ty, tw, th)) = browse_scroll_thumb(cw, ch, BROWSE_LIVE, sc, max_s) {
-            self.fill_rr(tx, ty, tw, th, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.28));
+        if let Some(g) = browse_scroll_geom(cw, ch, BROWSE_LIVE, sc, max_s) {
+            self.draw_scrollbar(model, g, false, 0.28);
         }
     }
 
@@ -18715,11 +18793,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let content_h = if model.mine_view_list { mine_list_content_height(count) } else { mine_grid_content_height(cw, ch, count) };
         if count > 0 && model.mine_subtab == 1 && content_h > vh {
             let max_s = (content_h - vh).max(1.0);
-            let track_x = sx + sw - 7.0;
-            let thumb_h = (vh * vh / content_h).clamp(24.0, vh);
-            let thumb_y = vy + (vh - thumb_h) * (scroll / max_s);
-            self.fill_rr(track_x, vy + 4.0, 2.5, vh - 8.0, 1.25, &self.pal.hairline);
-            self.fill_rr(track_x, thumb_y, 2.5, thumb_h, 1.25, &self.pal.weak);
+            let g = ScrollBarGeom::new(ScrollBarId::Mine, sx + sw - 7.0, 4.0, vy + 4.0, (vh - 8.0).max(1.0), vh, content_h, scroll, max_s);
+            self.draw_scrollbar(model, g, true, 0.34);
         }
 
         // 批量操作底栏
@@ -20003,11 +20078,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
 
         // 6) 滚动条
         if lay.max_scroll > 0.5 {
-            let track_x = mx + mw - 12.0;
-            let thumb_h = (bh * bh / (bh + lay.max_scroll)).clamp(36.0, bh);
-            let t = (scroll / lay.max_scroll).clamp(0.0, 1.0);
-            let ty = by + (bh - thumb_h) * t;
-            self.fill_rr(track_x, ty, 6.0, thumb_h, 3.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
+            let g = ScrollBarGeom::new(ScrollBarId::Settings, mx + mw - 9.0, 5.0, by, bh, bh, bh + lay.max_scroll, scroll, lay.max_scroll);
+            self.draw_scrollbar(model, g, false, 0.22);
         }
 
         // 6.5) 音量均衡 Tooltip：悬停整行（含 i 图标与开关）时在行下方弹出说明气泡
@@ -20153,14 +20225,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let avail = (nh - 96.0).max(60.0);
                 let total_h = settings_update_notes_text_h(&body_clean, nw - 52.0);
                 if total_h > avail + 2.0 {
-                    let track_x = nx + nw - 14.0;
                     let track_y = ny + 68.0;
                     let track_h = nh - 80.0;
-                    self.fill_rr(track_x, track_y, 4.0, track_h, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
-                    let thumb_h = (track_h * avail / total_h).clamp(24.0, track_h);
                     let max_scroll = (total_h - avail).max(1.0);
-                    let t = (s.update.notes_scroll / max_scroll).clamp(0.0, 1.0);
-                    self.fill_rr(track_x, track_y + (track_h - thumb_h) * t, 4.0, thumb_h, 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.22));
+                    let g = ScrollBarGeom::new(ScrollBarId::UpdNotes, nx + nw - 12.0, 4.0, track_y, track_h, avail, total_h, s.update.notes_scroll, max_scroll);
+                    self.draw_scrollbar(model, g, true, 0.22);
                 }
             }
             let _ = self.ctx.PopAxisAlignedClip();
@@ -20451,11 +20520,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.icon(&self.icons.close, cr.0 + 8.0, cr.1 + 8.0, 16.0, &self.pal.sub, 1.5);
         self.fill_r(px, py + 55.0, pw, 1.0, &self.pal.hairline);
 
-        let ccx = px + pw * 0.5;
-        let ccy = py + 172.0;
-        self.fill_circle(ccx, ccy, 28.0, &self.pal.pill);
-        let g = if notify { &self.icons.bell } else { &self.icons.chat };
-        self.icon(g, ccx - 13.0, ccy - 13.0, 26.0, &self.pal.sub, 1.6);
         if !model.logged_in {
             let msg = if notify { "登录后查看通知" } else { "登录后查看消息" };
             self.text(msg, 15.0, 500, 1, 1, false, px + 20.0, py + 214.0, pw - 40.0, 24.0, &self.pal.text);
@@ -20559,15 +20623,32 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.icon(&self.icons.popout, r.0 + 8.0, r.1 + 8.0, 18.0, &self.pal.sub, 1.5);
     }
 
-    unsafe fn draw_im_scrollbar(&self, px: f32, pw: f32, vy: f32, vh: f32, total: f32, offset: f32, max_scroll: f32) {
+    unsafe fn draw_scrollbar(&self, model: &UiModel, g: ScrollBarGeom, draw_track: bool, base_alpha: f32) {
+        scrollbar_register(g);
+        let cache_pass = PANEL_CACHE_PASS.with(|c| c.get());
+        let dragging = model.scroll_drag == Some(g.id);
+        let hovered = if cache_pass {
+            false
+        } else {
+            model.mouse.map(|(mx, my)| g.hit(mx, my).is_some()).unwrap_or(false)
+        };
+        let hot = dragging || hovered;
+        if draw_track {
+            let ta = if hot { 0.14 } else { 0.07 };
+            self.fill_rr(g.cx - 1.5, g.track_y, 3.0, g.track_h, 1.5, &solid(&self.ctx, 1.0, 1.0, 1.0, ta));
+        }
+        let w = if hot { g.w + 2.0 } else { g.w };
+        let a = if dragging { 0.86 } else if hovered { 0.66 } else { base_alpha };
+        let b = solid(&self.ctx, 1.0, 1.0, 1.0, a);
+        self.fill_rr(g.cx - w * 0.5, g.thumb_y, w, g.thumb_h, w * 0.5, &b);
+    }
+
+    unsafe fn draw_im_scrollbar(&self, model: &UiModel, id: ScrollBarId, px: f32, pw: f32, vy: f32, vh: f32, total: f32, offset: f32, max_scroll: f32) {
         if max_scroll <= 0.5 || total <= vh {
             return;
         }
-        let thumb_h = (vh * vh / total).clamp(24.0, vh - 8.0);
-        let frac = (offset / max_scroll).clamp(0.0, 1.0);
-        let ty = vy + 4.0 + (vh - thumb_h - 8.0) * frac;
-        let sb = solid(&self.ctx, 1.0, 1.0, 1.0, 0.16);
-        self.fill_rr(px + pw - 5.0, ty, 3.0, thumb_h, 1.5, &sb);
+        let g = ScrollBarGeom::new(id, px + pw - 6.0, 4.0, vy + 4.0, (vh - 8.0).max(1.0), vh, total, offset, max_scroll);
+        self.draw_scrollbar(model, g, false, 0.34);
     }
 
     unsafe fn draw_im_panel(&self, model: &UiModel, cw: f32, ch: f32, px: f32, py: f32, pw: f32, ph: f32) {
@@ -20722,7 +20803,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.fill_r(tx, y + row_h - 1.0, (px + pw - 16.0 * s) - tx, 1.0, &self.pal.hairline);
             y += row_h;
         }
-        self.draw_im_scrollbar(px, pw, list_top, list_h, n as f32 * row_h, scroll, max_scroll);
+self.draw_im_scrollbar(model, ScrollBarId::ImList, px, pw, list_top, list_h, n as f32 * row_h, scroll, max_scroll);
         let _ = self.ctx.PopAxisAlignedClip();
     }
 
@@ -21055,7 +21136,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.text("上滑加载更早消息", 11.0, 400, 1, 1, false, vx, vy + 6.0, vw, 18.0, &self.pal.weak);
         }
         let _ = self.ctx.PopAxisAlignedClip();
-        self.draw_im_scrollbar(px, pw, vy, vh, total, offset, max_scroll);
+        self.draw_im_scrollbar(model, ScrollBarId::ImChat, px, pw, vy, vh, total, offset, max_scroll);
     }
 
     unsafe fn draw_im_switch(&self, x: f32, y: f32, on: bool, on_b: &d2d::ID2D1SolidColorBrush, off_b: &d2d::ID2D1SolidColorBrush) {
@@ -21164,7 +21245,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.text("退出群聊", 15.0, 500, 0, 1, false, x + 44.0, y, r.2 - 64.0, r.3, &self.pal.red);
         }
         let _ = self.ctx.PopAxisAlignedClip();
-        self.draw_im_scrollbar(px, pw, top, vh, total, scroll, max_scroll);
+        self.draw_im_scrollbar(model, ScrollBarId::ImSetting, px, pw, top, vh, total, scroll, max_scroll);
     }
 
     unsafe fn draw_im_input(&self, model: &UiModel, px: f32, py: f32, pw: f32, ph: f32) {
@@ -21293,16 +21374,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.PopAxisAlignedClip();
 
         if max_scroll > 0.0 && n > 0 {
-            let track_x = p.0 + p.2 - 7.0;
             let track_y = p.1 + 10.0;
             let track_h = (p.3 - 20.0 - IM_EMOJI_FOOTER_H).max(10.0);
-            let track = solid(&self.ctx, 1.0, 1.0, 1.0, 0.06);
-            self.fill_rr(track_x, track_y, 3.0, track_h, 1.5, &track);
             let total = total_rows as f32 * IM_EMOJI_CELL_H + IM_EMOJI_PAD_Y;
-            let thumb_h = (gh * gh / total.max(1.0)).clamp(34.0, track_h);
-            let thumb_y = track_y + scroll / max_scroll * (track_h - thumb_h);
-            let thumb = solid(&self.ctx, 1.0, 1.0, 1.0, 0.34);
-            self.fill_rr(track_x, thumb_y, 3.0, thumb_h, 1.5, &thumb);
+            let g = ScrollBarGeom::new(ScrollBarId::ImEmoji, p.0 + p.2 - 6.0, 4.0, track_y, track_h, gh, total, scroll, max_scroll);
+            self.draw_scrollbar(model, g, true, 0.34);
         }
 
         // 底部说明栏：左侧固定标题，右侧显示当前悬停表情名。
@@ -22585,13 +22661,21 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 let _ = self.ctx.PopAxisAlignedClip();
                 let _ = self.ctx.PopAxisAlignedClip();
                 // grid scrollbar
-                if total_h > view_h {
-                    let max_s = total_h - view_h;
-                    let track_x = px + pw - 6.0;
-                    let thumb_h = (view_h * view_h / total_h).max(24.0);
-                    let thumb_y = grid_top + (view_h - thumb_h) * (scroll / max_s).clamp(0.0, 1.0);
-                    self.fill_rr(track_x, grid_top + 4.0, 3.0, (list_bottom - grid_top - 8.0).max(1.0), 1.5, &self.pal.hairline);
-                    self.fill_rr(track_x, thumb_y, 3.0, thumb_h, 1.5, &self.pal.weak);
+                let sb_view = (ph - COMMENT_HEADER).max(1.0);
+                let max_s = total_h - sb_view;
+                if max_s > 0.5 {
+                    let g = ScrollBarGeom::new(
+                        ScrollBarId::AuthorWorks,
+                        px + pw - 7.0,
+                        4.0,
+                        grid_top + 4.0,
+                        (list_bottom - grid_top - 8.0).max(1.0),
+                        sb_view,
+                        total_h,
+                        scroll,
+                        max_s,
+                    );
+                    self.draw_scrollbar(model, g, true, 0.36);
                 }
                 // P1-3：合集胶囊展开面板（覆盖子页签与网格上部；命中优先于网格）
                 if !is_rel_tab && model.author_collection_open {
@@ -23018,11 +23102,18 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 if lay.total_h > (list_bottom - rows_top) {
                     let vh2 = (list_bottom - rows_top).max(1.0);
                     let max_s = lay.total_h - vh2;
-                    let track_x = px + pw - 6.0;
-                    let thumb_h = (vh2 * vh2 / lay.total_h).max(24.0);
-                    let thumb_y = rows_top + (vh2 - thumb_h) * (scroll / max_s).clamp(0.0, 1.0);
-                    self.fill_rr(track_x, rows_top + 4.0, 3.0, vh2 - 8.0, 1.5, &self.pal.hairline);
-                    self.fill_rr(track_x, thumb_y, 3.0, thumb_h, 1.5, &self.pal.weak);
+                    let g = ScrollBarGeom::new(
+                        ScrollBarId::Comments,
+                        px + pw - 7.0,
+                        4.0,
+                        rows_top + 4.0,
+                        (vh2 - 8.0).max(1.0),
+                        vh2,
+                        lay.total_h,
+                        scroll,
+                        max_s,
+                    );
+                    self.draw_scrollbar(model, g, true, 0.40);
                 }
                 // 评论排序下拉面板：浮在列表之上，需在列表绘制之后绘制；不透明底避免透出评论文字。
                 if model.comment_sort_menu_open {
@@ -25994,6 +26085,9 @@ mod live_room_chrome_tests {
                     let acts = rail_action_rects(&rail, false);
                     let mut prev_bottom = f32::MIN;
                     for (hit, r) in acts {
+                        if r.2 < 1.0 || r.3 < 1.0 {
+                            continue;
+                        }
                         assert!(r.2 >= 36.0 && r.3 >= 8.0, "bad hit rect for {hit:?}: {r:?}");
                         assert!(r.0 >= px && r.0 + r.2 <= px + pw + 0.01, "hit rect escapes player horizontally: {hit:?} {r:?} px={px} pw={pw}");
                         assert!(r.1 >= prev_bottom - 0.01, "rail hit slots overlap: {hit:?} {r:?} prev_bottom={prev_bottom}");
@@ -26001,6 +26095,9 @@ mod live_room_chrome_tests {
                     }
                     for i in 0..=6u8 {
                         let r = follow_rail_rect(cw, ch, theater, level, i);
+                        if (1..=5).contains(&i) && r.2 < 1.0 {
+                            continue;
+                        }
                         assert!(r.2 > 0.0 && r.3 > 0.0, "missing follow rail rect {i}");
                     }
                 }
@@ -26687,6 +26784,22 @@ mod comment_layout_tests {
 
         let eff = set_side_panel_width_drag(600.0, false, 500.0);
         assert_eq!(eff, SIDE_PANEL_W_MIN);
+        for &cw in &[960.0f32, 1280.0, 1600.0, 2048.0] {
+            for notify in [false, true] {
+                let (px, _py, pw, _ph) = side_panel_rect(cw, 900.0, notify);
+                let (sx, sy, sw, sh) = stage_rect_for_dock(cw, 900.0, false, false, pw);
+                assert!((px - (cw - pw)).abs() < 0.01);
+                assert!((sx + sw - px).abs() < 0.01, "侧栏展开时舞台应贴齐侧栏左缘，不保留中间空隙 cw={cw}");
+                assert!((sy - top_h_for(cw)).abs() < 0.01);
+                assert!(sw > 0.0 && sh > 0.0);
+            }
+        }
+        let (sx, _sy, sw, _sh) = stage_rect_for_dock(1280.0, 800.0, false, false, 0.0);
+        assert!((sx + sw - (1280.0 - STAGE_RIGHT_GUTTER)).abs() < 0.01);
+        let (px, _py, pw, _ph) = side_panel_rect(1280.0, 800.0, false);
+        let (sx2, _sy2, sw2, _sh2) = stage_rect_for_dock(1280.0, 800.0, false, false, pw);
+        assert!((sx2 + sw2 - px).abs() < 0.01);
+        assert!((sw2 - (1280.0 - sx2 - pw)).abs() < 0.01);
         set_side_panel_width(true, old_notify);
         set_side_panel_width(false, old_message);
     }
@@ -26798,6 +26911,62 @@ mod comment_layout_tests {
     }
 
     #[test]
+    fn rail_items_keep_fixed_pitch_bottom_anchor_and_compact_fallback() {
+        let old = immersive_layout_ctx();
+        set_immersive_layout(false);
+        for (cw, ch) in [(960.0f32, 600.0f32), (1200.0, 750.0), (1920.0, 1080.0), (2560.0, 1440.0), (3840.0, 2160.0)] {
+            for level in 0..3u8 {
+                let r = rail_layout(cw, ch, false, false, level);
+                let rs = r.scale;
+                let pitch = RAIL_ITEM_PITCH * rs;
+                let mut ys = vec![r.avatar.1, r.like.1];
+                if let Some(c) = r.comment {
+                    ys.push(c.1);
+                }
+                if r.show_collect {
+                    ys.push(r.collect.1);
+                }
+                if r.show_share {
+                    ys.push(r.share.1);
+                }
+                if r.show_listen {
+                    ys.push(r.listen.1);
+                }
+                ys.push(r.more.1);
+                for pair in ys.windows(2) {
+                    assert!(
+                        (pair[1] - pair[0] - pitch).abs() < 0.01,
+                        "fixed pitch violated cw={cw} ch={ch} level={level} pair={pair:?} pitch={pitch}"
+                    );
+                }
+                let (_, sy, _, sh) = stage_rect_layout(cw, ch, false, false);
+                let sb = sy + sh - ctrl_h_for(cw) - 0.4;
+                assert!(
+                    (r.more.1 - (sb - RAIL_BOTTOM_PAD * rs)).abs() < 0.01,
+                    "rail must stay bottom anchored cw={cw} ch={ch} level={level}"
+                );
+                assert!(r.avatar.1 - 23.0 * rs >= sy + RAIL_TOP_PAD - 0.01, "rail top clipped cw={cw} ch={ch} level={level}");
+            }
+        }
+        let small = rail_layout(960.0, 600.0, false, false, 1);
+        assert_eq!(small.scale, 1.0);
+        assert!(small.show_collect && small.show_share && !small.show_listen && small.comment.is_some());
+        let full = rail_layout(1920.0, 1080.0, false, false, 1);
+        assert!(full.show_collect && full.show_share && full.show_listen && full.comment.is_some());
+        let r750 = rail_layout(1920.0, 750.0, false, false, 1);
+        let r2160 = rail_layout(3840.0, 2160.0, false, false, 1);
+        assert!(((r750.avatar.1 - r750.more.1) - (r2160.avatar.1 - r2160.more.1)).abs() < 0.01);
+        assert!(r2160.avatar.1 > r750.avatar.1);
+        let tight = rail_layout(960.0, 400.0, false, false, 1);
+        assert!(tight.scale < 1.0);
+        assert!(!tight.show_collect && !tight.show_share && !tight.show_listen && tight.comment.is_some());
+        let im = image_rail_layout(1920.0, 1080.0, false, false, 1);
+        assert!(!im.show_listen && im.show_collect && im.show_share);
+        assert!((im.like.1 - im.avatar.1 - RAIL_ITEM_PITCH).abs() < 0.01);
+        set_immersive_layout(old);
+    }
+
+    #[test]
     fn rail_action_rects_never_overlap_across_levels_and_heights() {
         let rects_overlap = |a: (f32, f32, f32, f32), b: (f32, f32, f32, f32)| {
             a.0 < b.0 + b.2 - 0.01 && b.0 < a.0 + a.2 - 0.01 && a.1 < b.1 + b.3 - 0.01 && b.1 < a.1 + a.3 - 0.01
@@ -26813,6 +26982,9 @@ mod comment_layout_tests {
                         };
                         let zones = rail_action_rects(&r, imode);
                         for i in 0..5 {
+                            if zones[i].1.2 < 1.0 || zones[i].1.3 < 1.0 {
+                                continue;
+                            }
                             assert!(zones[i].1.2 > 10.0 && zones[i].1.3 > 8.0);
                             for j in i + 1..5 {
                                 assert!(!rects_overlap(zones[i].1, zones[j].1),
@@ -29141,5 +29313,60 @@ mod picks_layout_tests {
             let footer_bottom = content_bottom - max_s + 4.0 + 24.0;
             assert!(footer_bottom <= ch - 16.0 + 0.01, "footer_bottom={footer_bottom} ch={ch}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scrollbar_drag_tests {
+    use super::*;
+
+    #[test]
+    fn thumb_has_min_grab_height_and_maps_scroll_proportionally() {
+        let g = ScrollBarGeom::new(ScrollBarId::Comments, 100.0, 4.0, 60.0, 700.0, 700.0, 50000.0, 0.0, 49300.0);
+        assert!(g.thumb_h >= SCROLLBAR_MIN_THUMB - 0.001);
+        assert!((g.thumb_y - 60.0).abs() < 0.01);
+        let mid = g.scroll_at_thumb_top(g.thumb_top_for_scroll(12345.0));
+        assert!((mid - 12345.0).abs() < 0.5);
+        let mapped = g.scroll_from_mouse(g.thumb_top_for_scroll(24650.0) + 5.0, 5.0);
+        assert!((mapped - 24650.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn drag_reaches_both_ends_and_follows_track_ratio() {
+        let g = ScrollBarGeom::new(ScrollBarId::AuthorWorks, 100.0, 4.0, 60.0, 700.0, 700.0, 40000.0, 100.0, 39300.0);
+        assert_eq!(g.scroll_from_mouse(g.track_y - 200.0, 0.0), 0.0);
+        assert!((g.scroll_from_mouse(g.track_y + g.track_h + 200.0, g.thumb_h) - g.max_scroll).abs() < 0.01);
+        let grab = g.thumb_h * 0.5;
+        let mid = g.thumb_top_for_scroll(g.max_scroll * 0.5);
+        let v0 = g.scroll_from_mouse(mid, 0.0);
+        let v1 = g.scroll_from_mouse(mid + 40.0, 0.0);
+        assert!(v1 > v0);
+        let want = 40.0 / (g.track_h - g.thumb_h) * g.max_scroll;
+        assert!((v1 - v0 - want).abs() < 0.5);
+        let gv = g.scroll_from_mouse(mid + 40.0, grab);
+        let want_g = (mid + 40.0 - grab - g.track_y) / (g.track_h - g.thumb_h) * g.max_scroll;
+        assert!((gv - want_g).abs() < 0.5);
+    }
+
+    #[test]
+    fn hit_test_covers_thumb_track_and_expanded_width() {
+        let g = ScrollBarGeom::new(ScrollBarId::Comments, 500.0, 4.0, 80.0, 600.0, 600.0, 4000.0, 0.0, 3400.0);
+        assert_eq!(g.hit(500.0, g.thumb_y + 2.0), Some(true));
+        assert_eq!(g.hit(507.0, g.thumb_y + 2.0), Some(true));
+        assert_eq!(g.hit(507.5, g.thumb_y + 2.0), None);
+        assert_eq!(g.hit(500.0, g.track_y + g.track_h - 1.0), Some(false));
+        assert_eq!(g.hit(500.0, g.track_y - 1.0), None);
+        assert_eq!(g.hit(480.0, g.thumb_y), None);
+    }
+
+    #[test]
+    fn scrollbar_registry_tracks_geometry_and_clears_between_frames() {
+        let g = ScrollBarGeom::new(ScrollBarId::Comments, 500.0, 4.0, 80.0, 600.0, 600.0, 4000.0, 200.0, 3400.0);
+        scrollbars_begin_frame();
+        scrollbar_register(g);
+        assert_eq!(scrollbar_at(500.0, g.thumb_y + 1.0).map(|x| x.id), Some(ScrollBarId::Comments));
+        assert!(scrollbar_at(10.0, 10.0).is_none());
+        scrollbars_begin_frame();
+        assert!(scrollbar_geom(ScrollBarId::Comments).is_none());
     }
 }

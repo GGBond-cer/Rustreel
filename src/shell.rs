@@ -8092,6 +8092,12 @@ struct SearchTabSnapshot {
     scroll_target: f32,
 }
 
+#[derive(Clone, Copy)]
+struct ScrollDrag {
+    id: ui::ScrollBarId,
+    grab: f32,
+}
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -8628,6 +8634,7 @@ struct Shell {
     live_chat_follow: bool,
     /// 拖动评论区滚动条时，指针相对滑块顶部的抓取偏移（像素）。
     live_chat_scroll_drag: Option<f32>,
+    scroll_drag: Option<ScrollDrag>,
     /// 直播间评论区左键长按/拖拽选字 + 右键复制
     live_sel: Option<LiveChatSel>,
     live_sel_drag: bool,
@@ -19314,6 +19321,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     }
 
     fn follow_live_hover_open(&self) -> bool {
+        if self.scroll_drag.map(|d| d.id) == Some(ui::ScrollBarId::FollowLive) {
+            return true;
+        }
         // D19：关注页 / 直播间为整页接管形态，不弹「关注直播」浮层。
         if self.follow_page.open || self.live_room.is_some() {
             return false;
@@ -25113,6 +25123,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.live_chat_scroll = 0.0; self.live_chat_scroll_target = 0.0;
         self.live_chat_follow = true;
         self.live_chat_scroll_drag = None;
+        self.scroll_drag = None;
         self.blur(ui::InputFieldId::FollowSearch);
         let room_id = room_id.trim().trim_start_matches("live_").to_string();
         let item = fallback_item.or_else(|| self.follow_live_items.get(live_idx).cloned());
@@ -29072,6 +29083,180 @@ unsafe fn submit_search(&mut self) {
             },
         }
     }
+    fn scrollbar_allowed(&self, id: ui::ScrollBarId) -> bool {
+        if self.comment_image_view.is_some() {
+            return false;
+        }
+        if self.settings_open && !self.stage_full() {
+            if self.upd_notes_open {
+                return id == ui::ScrollBarId::UpdNotes;
+            }
+            return id == ui::ScrollBarId::Settings;
+        }
+        if self.login_ui.modal || self.overlay_open(Overlay::AccountMenu) || self.help_open {
+            return false;
+        }
+        if self.context_menu.is_some()
+            || self.overlay_open(Overlay::Share)
+            || self.overlay_open(Overlay::Report)
+            || self.overlay_open(Overlay::LiveShare)
+        {
+            return false;
+        }
+        if self.live_room.is_some() || self.live_multi.is_some() {
+            return false;
+        }
+        if self.comments_open {
+            if self.comment_anim.is_active() {
+                return false;
+            }
+            return matches!(id, ui::ScrollBarId::Comments | ui::ScrollBarId::AuthorWorks);
+        }
+        if self.side_panel != ui::PANEL_NONE {
+            if matches!(id, ui::ScrollBarId::ImList | ui::ScrollBarId::ImChat | ui::ScrollBarId::ImSetting | ui::ScrollBarId::ImEmoji) {
+                return true;
+            }
+            return id == ui::ScrollBarId::FollowLive && self.follow_live_hover_open();
+        }
+        match id {
+            ui::ScrollBarId::FollowLive => self.follow_live_hover_open(),
+            ui::ScrollBarId::Browse | ui::ScrollBarId::SearchUsers | ui::ScrollBarId::SearchLive | ui::ScrollBarId::SearchHome => {
+                let bp = self.browse_page_visible();
+                if bp == ui::BROWSE_NONE {
+                    return false;
+                }
+                if bp == ui::BROWSE_SEARCH {
+                    if self.search_user_home.is_some() {
+                        return id == ui::ScrollBarId::SearchHome;
+                    }
+                    return match self.search_tab {
+                        2 => id == ui::ScrollBarId::SearchUsers,
+                        3 => id == ui::ScrollBarId::SearchLive,
+                        _ => id == ui::ScrollBarId::Browse,
+                    };
+                }
+                id == ui::ScrollBarId::Browse
+            }
+            ui::ScrollBarId::Mine => self.mine.open,
+            _ => false,
+        }
+    }
+
+    unsafe fn scrollbar_press(&mut self, fx: f32, fy: f32) -> bool {
+        let Some(g) = ui::scrollbar_at(fx, fy) else { return false; };
+        if !self.scrollbar_allowed(g.id) {
+            return false;
+        }
+        let Some(on_thumb) = g.hit(fx, fy) else { return false; };
+        self.last_activity = Instant::now();
+        if on_thumb {
+            let grab = (fy - g.thumb_y).clamp(0.0, g.thumb_h);
+            self.scroll_drag = Some(ScrollDrag { id: g.id, grab });
+            let _ = SetCapture(self.hwnd);
+            self.ui_dirty = true;
+        } else {
+            let cur = g.scroll_at_thumb_top(g.thumb_y);
+            let page = (g.track_h * 0.9).max(40.0);
+            let v = if fy < g.thumb_y { cur - page } else { cur + page };
+            self.apply_scrollbar_value(g.id, &g, v);
+        }
+        true
+    }
+
+    fn apply_scrollbar_value(&mut self, id: ui::ScrollBarId, g: &ui::ScrollBarGeom, value: f32) {
+        let v = value.clamp(0.0, g.max_scroll.max(0.0));
+        match id {
+            ui::ScrollBarId::Comments => {
+                self.comments_scroll = v;
+                self.comments_scroll_target = v;
+                if g.max_scroll - v <= 12.0 && self.comments_has_more && !self.comments_loading && !self.comments_loading_more {
+                    self.request_more_comments();
+                }
+            }
+            ui::ScrollBarId::AuthorWorks => {
+                self.author_works_scroll = v;
+                self.author_works_scroll_target = v;
+                if g.max_scroll - v <= 24.0 {
+                    self.author_panel_load_more();
+                }
+            }
+            ui::ScrollBarId::Browse => {
+                self.browse_scroll = v;
+                self.browse_scroll_target = v;
+                if g.max_scroll - v <= 280.0 {
+                    self.request_feed_more(false);
+                }
+            }
+            ui::ScrollBarId::SearchUsers => {
+                self.search_users_scroll = v;
+                self.search_users_scroll_target = v;
+                if g.max_scroll - v <= 260.0 && self.search_users_has_more && !self.search_users_loading {
+                    self.ensure_user_search(true);
+                }
+            }
+            ui::ScrollBarId::SearchLive => {
+                self.search_live_scroll = v;
+                self.search_live_scroll_target = v;
+                if g.max_scroll - v <= 260.0 && self.search_live_has_more && !self.search_live_loading {
+                    self.ensure_live_search(true);
+                }
+            }
+            ui::ScrollBarId::SearchHome => {
+                let before = self.search_user_home.as_ref().map(|h| h.scroll_target).unwrap_or(0.0);
+                let sec = self.search_user_home.as_ref().map(|h| h.sec_uid.clone());
+                if let Some(h) = self.search_user_home.as_mut() {
+                    h.scroll = v;
+                    h.scroll_target = v;
+                }
+                if let Some(sec) = sec {
+                    if (v - before).abs() > 0.01 && g.max_scroll - v <= 260.0 && self.author_works_has_more && !self.author_works_loading {
+                        let cur = self.author_works_cursor;
+                        self.request_author_works_page(sec, cur, true);
+                    }
+                }
+            }
+            ui::ScrollBarId::FollowLive => {
+                self.follow_live_scroll = v;
+                self.follow_live_scroll_target = v;
+            }
+            ui::ScrollBarId::Mine => {
+                self.mine.scroll = v;
+                self.mine.scroll_target = v;
+                if v >= g.max_scroll - 1.0 && self.mine.has_more && !self.mine.loading_more && !self.mine.loading {
+                    self.request_mine_page(self.mine.cursor);
+                }
+            }
+            ui::ScrollBarId::Settings => {
+                self.settings_scroll = v;
+                self.settings_scroll_target = v;
+            }
+            ui::ScrollBarId::UpdNotes => {
+                self.upd_notes_scroll = v;
+                self.upd_notes_scroll_target = v;
+            }
+            ui::ScrollBarId::ImList => {
+                self.panel_scroll = v;
+                self.panel_scroll_target = v;
+            }
+            ui::ScrollBarId::ImChat => {
+                self.im_scroll = (g.max_scroll - v).clamp(0.0, g.max_scroll);
+                self.im_scroll_target = self.im_scroll;
+                if v <= 90.0 && self.im_has_more && !self.im_loading_more {
+                    self.request_im_more();
+                }
+            }
+            ui::ScrollBarId::ImSetting => {
+                self.im_setting_scroll = v;
+                self.im_setting_scroll_target = v;
+            }
+            ui::ScrollBarId::ImEmoji => {
+                self.im_emoji_scroll = v;
+                self.im_emoji_scroll_target = v;
+            }
+        }
+        self.ui_dirty = true;
+    }
+
     unsafe fn handle_input(&mut self) {
         let (cw, ch) = self.logical_size();
         ui::set_immersive_layout(self.immersive_layout());
@@ -29756,7 +29941,7 @@ unsafe fn submit_search(&mut self) {
                                 }
                                 // v1.0.72 U08：搜索「用户」页签滚动用户列表，接近底部自动加载下一页
                                 if bp == ui::BROWSE_SEARCH && self.search_tab == 2 {
-                                    let max_s = ui::search_users_max_scroll(cw, ch, &self.search_chips, self.search_users.len());
+                                    let max_s = ui::with_font_scale(self.font_ui_level, || ui::search_users_max_scroll(cw, ch, &self.search_chips, self.search_users.len()));
                                     let before = self.search_users_scroll_target;
                                     self.search_users_scroll_target = (self.search_users_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85)
                                         .clamp(0.0, max_s);
@@ -29920,6 +30105,12 @@ unsafe fn submit_search(&mut self) {
                         _ => {}
                     }
                     // 1.0.61：设置中心模态弹窗接管全部点击（遮罩/内容/确认弹窗），不穿透到业务层。
+                    if self.scroll_drag.take().is_some() {
+                        let _ = ReleaseCapture();
+                    }
+                    if self.scrollbar_press(fx, fy) {
+                        continue;
+                    }
                     if self.settings_open && !self.stage_full() && !self.login_ui.modal && !self.help_open {
                         let hit = self.hit_here(cw, ch, x as f32, y as f32);
                         self.handle_settings_hit(hit);
@@ -32049,6 +32240,14 @@ unsafe fn submit_search(&mut self) {
                     let now = Instant::now();
                     self.mouse = Some((x as f32, y as f32));
                     self.last_activity = now;
+                    if let Some(drag) = self.scroll_drag {
+                        if let Some(g) = ui::scrollbar_geom(drag.id) {
+                            let v = g.scroll_from_mouse(y as f32, drag.grab);
+                            self.apply_scrollbar_value(drag.id, &g, v);
+                        }
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 多屏音量胶囊悬停触发/保持：鼠标移动即同步悬停展开状态（拖动音量条时 sync 内部跳过）
                     if self.live_multi.is_some() {
                         self.live_multi_sync_volume_hover(cw, ch);
@@ -32233,6 +32432,16 @@ unsafe fn submit_search(&mut self) {
                     self.ui_dirty = true;
                 }
                 MouseEv::LUp(x, y) => {
+                    if let Some(drag) = self.scroll_drag.take() {
+                        let _ = ReleaseCapture();
+                        if let Some(g) = ui::scrollbar_geom(drag.id) {
+                            let v = g.scroll_from_mouse(y as f32, drag.grab);
+                            self.apply_scrollbar_value(drag.id, &g, v);
+                            self.log_ctl(&format!("\"ev\":\"scrollbar_drag\",\"area\":{},\"scroll\":{:.1}", drag.id as u8, v));
+                        }
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     // 统一输入编辑：松开左键结束拖选；未拖动（单击）时 caret 停在点击处、无选区。
                     if self.edit.dragging {
                         if let Some(field) = self.active_focus() {
@@ -32377,6 +32586,9 @@ unsafe fn submit_search(&mut self) {
                 MouseEv::DblClick(x, y) => {
                     self.last_activity = Instant::now();
                     if self.comment_image_view.is_some() {
+                        continue;
+                    }
+                    if self.scrollbar_press(x as f32, y as f32) {
                         continue;
                     }
                     if self.perf_hud_on && !self.overlay_open(Overlay::Share) && self.context_menu.is_none() {
@@ -33918,6 +34130,7 @@ unsafe fn submit_search(&mut self) {
             nav_sel: self.nav_sel,
             nav_hover: self.nav_hover,
             mouse: self.mouse,
+            scroll_drag: self.scroll_drag.map(|d| d.id),
             comments_open: comments_vis,
             comments: &self.comments,
             comment_total: self.comment_total,
@@ -38845,6 +39058,7 @@ pub fn cmd_shell(
         live_chat_scroll_target: 0.0,
         live_chat_follow: true,
         live_chat_scroll_drag: None,
+        scroll_drag: None,
         live_sel: None,
         live_sel_drag: false,
         live_sel_hold_at: None,
