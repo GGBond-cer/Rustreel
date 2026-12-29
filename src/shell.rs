@@ -13915,6 +13915,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.ui_dirty = true;
             return;
         }
+        if self.reply_profile_ok() {
+            let _ = self.start_comment_hidden_page_prewarm();
+        }
         self.dispatch_reply_task(&cid);
     }
 
@@ -14510,36 +14513,56 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             return;
         }
         let has_expandable_replies = self.comments.iter().any(|c| c.reply_total > 0 || !c.replies.is_empty() || c.expanded);
-        let settled_idle = self.comments_open
-            && !self.comment_anim.is_active()
-            && has_expandable_replies
-            && self.last_activity.elapsed() >= Duration::from_millis(1200);
-        if settled_idle && self.reply_page_fetch.is_none() && self.reply_pf_prewarm_due.is_none() {
+        let settled = self.comments_open && !self.comment_anim.is_active() && has_expandable_replies;
+        if !settled {
+            if self.reply_page_fetch.is_none() {
+                self.reply_pf_prewarm_due = None;
+            }
+            return;
+        }
+        if self.reply_page_fetch.is_none() && self.reply_pf_prewarm_due.is_none() {
             let can_try = !self.hidden_page_in_create_cooldown()
                 && self.reply_pf_prewarm_tried_at.map(|t| t.elapsed() >= Duration::from_secs(3)).unwrap_or(true);
             if can_try && crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
-                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(120));
+                self.reply_pf_prewarm_due = Some(Instant::now() + Duration::from_millis(250));
             }
         }
         if let Some(due) = self.reply_pf_prewarm_due {
             if Instant::now() >= due {
                 self.reply_pf_prewarm_due = None;
-                if settled_idle && self.reply_page_fetch.is_none() {
+                if settled && self.reply_page_fetch.is_none() {
                     self.reply_pf_prewarm_tried_at = Some(Instant::now());
-                    if self.login_ui.web.is_none() && self.guard_refresh.is_none() && !self.login_ui.modal && self.follow_verify.is_none() {
-                        match self.open_hidden_page() {
-                            Ok(()) => {
-                                self.hidden_page_comment_mode = true;
-                                self.reply_pf_prefetch_aid = None;
-                                self.reply_bg_warm = None;
-                                crate::logln!("[hidden-page] prewarmed unified hidden page for comments");
-                            }
-                            Err(e) => {
-                                crate::logln!("[hidden-page] prewarm open deferred/failed: {}", e.chars().take(120).collect::<String>());
-                            }
-                        }
-                    }
+                    self.start_comment_hidden_page_prewarm();
                 }
+            }
+        }
+    }
+
+    fn start_comment_hidden_page_prewarm(&mut self) -> bool {
+        if self.reply_page_fetch.is_some()
+            || self.login_ui.web.is_some()
+            || self.login_ui.modal
+            || self.guard_refresh.is_some()
+            || self.follow_verify.is_some()
+            || !self.hidden_page_can_reopen()
+            || self.hidden_page_in_create_cooldown()
+        {
+            return false;
+        }
+        if !crate::weblogin::profile_dir(&self.opts.state_dir).exists() {
+            return false;
+        }
+        match self.open_hidden_page() {
+            Ok(()) => {
+                self.hidden_page_comment_mode = true;
+                self.reply_pf_prefetch_aid = None;
+                self.reply_bg_warm = None;
+                crate::logln!("[hidden-page] prewarmed unified hidden page for comments");
+                true
+            }
+            Err(e) => {
+                crate::logln!("[hidden-page] prewarm open deferred/failed: {}", e.chars().take(120).collect::<String>());
+                false
             }
         }
     }
