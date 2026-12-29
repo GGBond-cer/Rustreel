@@ -80,7 +80,6 @@ cargo build --release --offline
 
 可执行文件输出到 `target\release\Rustreel.exe`。
 
-> 签名相关盐值不随仓库分发，均由构建期环境变量注入（未设置时为空串占位，签名将不匹配平台）。
 
 ### FFmpeg 运行库（必需）
 
