@@ -6845,6 +6845,7 @@ fn live_url_from_str(v: &Value, ptr: &str) -> String {
 #[derive(Clone, Debug)]
 pub struct FollowLiveEntry {
     pub room_id: String,
+    pub web_rid: String,
     pub nickname: String,
     pub avatar: String,
     pub badge: String,
@@ -6938,6 +6939,10 @@ pub fn live_room_to_item(d: &Value) -> Option<Value> {
 }
 
 pub fn live_room_to_item_hw(d: &Value, allow_hevc: bool) -> Option<Value> {
+    live_room_to_item_hw_with_alt(d, None, allow_hevc)
+}
+
+fn live_room_to_item_hw_with_alt(d: &Value, alt_stream: Option<&Value>, allow_hevc: bool) -> Option<Value> {
     let id = d.get("id_str").and_then(|x| x.as_str()).or_else(|| d.get("id").and_then(|x| x.as_str())).unwrap_or("").to_string();
     let id = if id.is_empty() { flex_id(d.get("id").unwrap_or(&Value::Null)) } else { id };
     if id.is_empty() {
@@ -6952,7 +6957,7 @@ pub fn live_room_to_item_hw(d: &Value, allow_hevc: bool) -> Option<Value> {
     let uid = d.pointer("/owner/id_str").and_then(|x| x.as_str()).unwrap_or("").to_string();
     // D19：分档解析统一走 live::live_plan —— live_core_sdk_data.pull_data 新结构优先
     // （H.264/H.265，按 origin→md 排序），新结构缺失时退回老 flv_pull_url / hls_pull_url。
-    let plan = crate::live::live_plan(d, allow_hevc)?;
+    let plan = crate::live::live_plan_with_alt(d, alt_stream, allow_hevc)?;
     let crate::live::LivePlan { chosen, tiers, backups: plan_backups, qualities } = plan;
     let primary = chosen.url.clone();
     let mut backups = plan_backups;
@@ -7013,12 +7018,19 @@ pub fn live_room_to_item_hw(d: &Value, allow_hevc: bool) -> Option<Value> {
 
 /// Parse followed-live response from `/webcast/web/feed/follow/` (`data.data[].room`).
 pub fn parse_follow_live(v: &Value) -> Vec<FollowLiveEntry> {
+    parse_follow_live_hw(v, crate::live::hevc_main_hw_supported())
+}
+
+pub fn parse_follow_live_hw(v: &Value, allow_hevc: bool) -> Vec<FollowLiveEntry> {
     let mut out = Vec::new();
     let Some(list) = v.pointer("/data/data").and_then(|x| x.as_array()) else { return out };
     for wrap in list {
         let d = wrap.get("room").unwrap_or(wrap);
-        let Some(item) = live_room_to_item(d) else { continue };
+        let alt_stream = wrap.get("additional_stream_url").filter(|x| x.is_object());
+        let Some(mut item) = live_room_to_item_hw_with_alt(d, alt_stream, allow_hevc) else { continue };
         let room_id = item.get("aweme_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let web_rid = wrap.get("web_rid").map(flex_id).unwrap_or_default().trim().to_string();
+        item["live_web_rid"] = json!(web_rid);
         let nickname = d.pointer("/owner/nickname").and_then(|x| x.as_str()).unwrap_or("抖音主播").to_string();
         let avatar = d.pointer("/owner/avatar_thumb/url_list/0").and_then(|x| x.as_str())
             .or_else(|| d.pointer("/cover/url_list/0").and_then(|x| x.as_str()))
@@ -7028,7 +7040,7 @@ pub fn parse_follow_live(v: &Value) -> Vec<FollowLiveEntry> {
         if out.iter().any(|e: &FollowLiveEntry| e.room_id == room_id) {
             continue;
         }
-        out.push(FollowLiveEntry { room_id, nickname, avatar, badge, title, item });
+        out.push(FollowLiveEntry { room_id, web_rid, nickname, avatar, badge, title, item });
     }
     out
 }
@@ -8370,6 +8382,87 @@ mod tests {
         let rooms = parse_live_rooms(&v);
         assert_eq!(rooms.len(), 1);
         assert!(!rooms[0]["play_url"].as_str().unwrap_or("").is_empty());
+    }
+
+    #[test]
+    fn follow_live_outer_additional_stream_uses_hevc_with_h264_fallback() {
+        let h264_stream = json!({
+            "live_core_sdk_data": {
+                "pull_data": {
+                    "options": {"qualities": [
+                        {"sdk_key": "uhd", "name": "蓝光", "v_codec": "264", "resolution": "1920x1080", "fps": 30, "v_bit_rate": 7000000},
+                        {"sdk_key": "hd", "name": "超清", "v_codec": "264", "resolution": "1280x720", "fps": 30, "v_bit_rate": 4000000}
+                    ]},
+                    "stream_data": serde_json::to_string(&json!({
+                        "data": {
+                            "uhd": {"main": {"flv": "https://pull.example.com/uhd_h264.flv", "sdk_params": "{\"VCodec\":\"h264\",\"vbitrate\":7000000,\"resolution\":\"1920x1080\",\"fps\":30}"}},
+                            "hd": {"main": {"flv": "https://pull.example.com/hd_h264.flv", "sdk_params": "{\"VCodec\":\"h264\",\"vbitrate\":4000000,\"resolution\":\"1280x720\",\"fps\":30}"}}
+                        }
+                    })).unwrap()
+                }
+            }
+        });
+        let h265_stream = json!({
+            "live_core_sdk_data": {
+                "pull_data": {
+                    "options": {"qualities": [
+                        {"sdk_key": "uhd", "name": "蓝光", "v_codec": "bytevc1", "resolution": "1920x1080", "fps": 60, "v_bit_rate": 8800000},
+                        {"sdk_key": "hd", "name": "超清", "v_codec": "bytevc1", "resolution": "1280x720", "fps": 60, "v_bit_rate": 6600000}
+                    ]},
+                    "stream_data": serde_json::to_string(&json!({
+                        "data": {
+                            "uhd": {"main": {"flv": "https://pull.example.com/uhd_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":8800000,\"resolution\":\"1920x1080\",\"fps\":60}"}},
+                            "hd": {"main": {"flv": "https://pull.example.com/hd_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":6600000,\"resolution\":\"1280x720\",\"fps\":60}"}}
+                        }
+                    })).unwrap()
+                }
+            }
+        });
+        let v = json!({
+            "data": {
+                "data": [
+                    {
+                        "web_rid": "53407117422",
+                        "room": {
+                            "id_str": "77101", "title": "H265测试",
+                            "owner": {"nickname": "主播H", "id_str": "u1", "sec_uid": "s1"},
+                            "user_count": 123,
+                            "stream_url": h264_stream.clone()
+                        },
+                        "additional_stream_url": h265_stream
+                    },
+                    {
+                        "web_rid": "458897981613",
+                        "room": {
+                            "id_str": "77102", "title": "H264测试",
+                            "owner": {"nickname": "主播A", "id_str": "u2", "sec_uid": "s2"},
+                            "user_count": 45,
+                            "stream_url": h264_stream
+                        }
+                    }
+                ]
+            }
+        });
+        let entries = parse_follow_live_hw(&v, true);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].web_rid, "53407117422");
+        assert_eq!(entries[0].item["live_web_rid"], "53407117422");
+        assert_eq!(entries[0].item["play_url"], "https://pull.example.com/uhd_h265.flv");
+        assert_eq!(entries[0].item["live_quality_id"], "uhd");
+        let tiers = entries[0].item["live_tiers"].as_array().unwrap();
+        assert_eq!(tiers[0]["id"], "uhd");
+        assert_eq!(tiers[0]["codec"], "h265");
+        assert_eq!(tiers[0]["alt"], "https://pull.example.com/uhd_h264.flv");
+        assert!(tiers.iter().any(|t| t["id"] == "hd" && t["codec"] == "h265" && t["alt"] == "https://pull.example.com/hd_h264.flv"));
+        assert_eq!(entries[1].web_rid, "458897981613");
+        assert_eq!(entries[1].item["play_url"], "https://pull.example.com/uhd_h264.flv");
+        assert!(entries[1].item["live_tiers"].as_array().unwrap().iter().all(|t| t["codec"] == "h264" && t["alt"] == ""));
+        let gated = parse_follow_live_hw(&v, false);
+        assert_eq!(gated.len(), 2);
+        assert_eq!(gated[0].web_rid, "53407117422");
+        assert_eq!(gated[0].item["play_url"], "https://pull.example.com/uhd_h264.flv");
+        assert!(gated[0].item["live_tiers"].as_array().unwrap().iter().all(|t| t["codec"] == "h264" && t["alt"] == ""));
+        assert!(gated[0].item["play_backup_urls"].as_array().unwrap().iter().all(|u| !u.as_str().unwrap_or("").contains("h265")));
     }
 
     #[test]

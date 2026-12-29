@@ -156,6 +156,10 @@ struct QualityMeta {
 /// 仍没有则兜底 `hls_pull_url`（老 `parse_live_rooms` 的 hls 优先行为不再使用）。
 pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
     let stream = room.get("stream_url").cloned().unwrap_or(Value::Null);
+    parse_stream_qualities(&stream)
+}
+
+fn parse_stream_qualities(stream: &Value) -> Vec<LiveQuality> {
     let mut out: Vec<LiveQuality> = Vec::new();
     let mut seen: Vec<String> = Vec::new();
 
@@ -318,6 +322,11 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
         }
     }
 
+    sort_live_qualities(&mut out);
+    out
+}
+
+fn sort_live_qualities(out: &mut [LiveQuality]) {
     out.sort_by_key(|q| {
         (
             TIER_ORDER.iter().position(|t| *t == q.id).unwrap_or(TIER_ORDER.len()),
@@ -325,7 +334,23 @@ pub fn parse_live_qualities(room: &Value) -> Vec<LiveQuality> {
             std::cmp::Reverse(q.bitrate),
         )
     });
-    out
+}
+
+pub fn parse_live_qualities_with_alt(room: &Value, alt_stream: Option<&Value>) -> Vec<LiveQuality> {
+    let mut qs = parse_live_qualities(room);
+    if let Some(alt) = alt_stream {
+        for q in parse_stream_qualities(alt) {
+            if q.codec != "h265" {
+                continue;
+            }
+            if qs.iter().any(|x| x.url == q.url || (x.id == q.id && x.codec == q.codec)) {
+                continue;
+            }
+            qs.push(q);
+        }
+        sort_live_qualities(&mut qs);
+    }
+    qs
 }
 
 pub fn hevc_main_hw_supported() -> bool {
@@ -378,6 +403,10 @@ pub fn parse_live_qualities_for_hw(room: &Value, allow_hevc: bool) -> Vec<LiveQu
     filter_qualities_for_hw(parse_live_qualities(room), allow_hevc)
 }
 
+pub fn parse_live_qualities_for_hw_with_alt(room: &Value, alt_stream: Option<&Value>, allow_hevc: bool) -> Vec<LiveQuality> {
+    filter_qualities_for_hw(parse_live_qualities_with_alt(room, alt_stream), allow_hevc)
+}
+
 pub fn live_primary_tiers(qs: &[LiveQuality]) -> Vec<&LiveQuality> {
     let mut out: Vec<&LiveQuality> = Vec::new();
     for q in qs {
@@ -406,7 +435,11 @@ pub struct LivePlan {
 }
 
 pub fn live_plan(room: &Value, allow_hevc: bool) -> Option<LivePlan> {
-    let qualities = parse_live_qualities_for_hw(room, allow_hevc);
+    live_plan_with_alt(room, None, allow_hevc)
+}
+
+pub fn live_plan_with_alt(room: &Value, alt_stream: Option<&Value>, allow_hevc: bool) -> Option<LivePlan> {
+    let qualities = parse_live_qualities_for_hw_with_alt(room, alt_stream, allow_hevc);
     let chosen = pick_live_quality(&qualities, "")?.clone();
     let tiers: Vec<LiveQuality> = live_primary_tiers(&qualities).into_iter().cloned().collect();
     let mut backups: Vec<String> = Vec::new();
@@ -1658,6 +1691,64 @@ mod tests {
         assert_eq!(qs[2].codec, "h264");
         assert_eq!(qs[2].name, "高清 720P");
         assert_eq!(parse_live_qualities(&room).iter().filter(|q| q.url.contains("uhd_hls")).count(), 0);
+    }
+
+    #[test]
+    fn alt_hevc_stream_prefers_hevc_and_keeps_primary_h264_fallback() {
+        let room = json!({
+            "stream_url": {
+                "live_core_sdk_data": {
+                    "pull_data": {
+                        "options": {"qualities": [
+                            {"sdk_key": "uhd", "name": "蓝光", "v_codec": "264", "resolution": "1920x1080", "fps": 30, "v_bit_rate": 7000000},
+                            {"sdk_key": "hd", "name": "超清", "v_codec": "264", "resolution": "1280x720", "fps": 30, "v_bit_rate": 4000000}
+                        ]},
+                        "stream_data": serde_json::to_string(&json!({
+                            "data": {
+                                "uhd": {"main": {"flv": "https://pull.example.com/uhd_h264.flv", "sdk_params": "{\"VCodec\":\"h264\",\"vbitrate\":7000000,\"resolution\":\"1920x1080\",\"fps\":30}"}},
+                                "hd": {"main": {"flv": "https://pull.example.com/hd_h264.flv", "sdk_params": "{\"VCodec\":\"h264\",\"vbitrate\":4000000,\"resolution\":\"1280x720\",\"fps\":30}"}}
+                            }
+                        })).unwrap()
+                    }
+                }
+            }
+        });
+        let alt = json!({
+            "live_core_sdk_data": {
+                "pull_data": {
+                    "options": {"qualities": [
+                        {"sdk_key": "uhd", "name": "蓝光", "v_codec": "bytevc1", "resolution": "1920x1080", "fps": 60, "v_bit_rate": 8800000},
+                        {"sdk_key": "hd", "name": "超清", "v_codec": "bytevc1", "resolution": "1280x720", "fps": 60, "v_bit_rate": 6600000}
+                    ]},
+                    "stream_data": serde_json::to_string(&json!({
+                        "data": {
+                            "uhd": {"main": {"flv": "https://pull.example.com/uhd_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":8800000,\"resolution\":\"1920x1080\",\"fps\":60}"}},
+                            "hd": {"main": {"flv": "https://pull.example.com/hd_h265.flv", "sdk_params": "{\"VCodec\":\"h265\",\"vbitrate\":6600000,\"resolution\":\"1280x720\",\"fps\":60}"}}
+                        }
+                    })).unwrap()
+                }
+            }
+        });
+        let plan = live_plan_with_alt(&room, Some(&alt), true).expect("plan");
+        assert_eq!(plan.chosen.id, "uhd");
+        assert_eq!(plan.chosen.codec, "h265");
+        assert_eq!(plan.chosen.url, "https://pull.example.com/uhd_h265.flv");
+        let tiers: Vec<(String, String, String)> = plan.tiers.iter().map(|q| (q.id.clone(), q.codec.clone(), live_alt_url(&plan.qualities, q))).collect();
+        assert_eq!(
+            tiers,
+            vec![
+                ("uhd".into(), "h265".into(), "https://pull.example.com/uhd_h264.flv".into()),
+                ("hd".into(), "h265".into(), "https://pull.example.com/hd_h264.flv".into()),
+            ]
+        );
+        assert_eq!(plan.backups[0], "https://pull.example.com/uhd_h264.flv");
+        let gated = live_plan_with_alt(&room, Some(&alt), false).expect("gated");
+        assert_eq!(gated.chosen.url, "https://pull.example.com/uhd_h264.flv");
+        assert_eq!(gated.tiers.len(), 2);
+        assert!(gated.tiers.iter().all(|q| q.codec == "h264" && live_alt_url(&gated.qualities, q).is_empty()));
+        let unchanged = live_plan_with_alt(&room, None, true).expect("unchanged");
+        assert_eq!(unchanged.chosen.url, "https://pull.example.com/uhd_h264.flv");
+        assert!(unchanged.tiers.iter().all(|q| q.codec == "h264"));
     }
 
     #[test]
