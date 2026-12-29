@@ -56,8 +56,8 @@ pub fn deband_params(level: u8) -> (f32, f32, f32, f32) {
     }
 }
 
-/// 字体档位当前语义版本。
-pub const FONT_LEVEL_VER_CURRENT: u8 = 2;
+/// 字体档位当前语义版本（v4：五档 特小/小/标准/大/特大，标准为中间第 3 档）。
+pub const FONT_LEVEL_VER_CURRENT: u8 = 4;
 
 /// 旧版 prefs.json 没有 font_level_ver：serde 缺省时按 0 处理以触发一次换算。
 fn legacy_font_level_ver() -> u8 {
@@ -118,7 +118,7 @@ pub struct Prefs {
     pub perf_hud_pos: Option<[f32; 2]>,
     /// 1.0.70 评论区面板宽度（逻辑像素，默认 360；运行时按窗口宽度自适应并限位 300..=640）
     pub comment_w: f32,
-    /// v1.0.89 字体大小档位（0=小 1=标准（默认） 2=更大），独立调节
+    pub ui_size_level: u8,
     pub font_ui: u8,
     pub font_comment: u8,
     pub font_nav: u8,
@@ -198,13 +198,14 @@ impl Default for Prefs {
             danmaku_speed: crate::ui::DM_LEVEL_DEFAULT,
             perf_hud_pos: None,
             comment_w: crate::ui::COMMENT_W,
-            font_ui: 1,
-            font_comment: 1,
-            font_nav: 1,
-            font_danmaku: 1,
-            font_detail: 1,
+            ui_size_level: crate::ui::UI_SIZE_DEFAULT,
+            font_ui: 2,
+            font_comment: 3,
+            font_nav: 2,
+            font_danmaku: 3,
+            font_detail: 2,
             font_level_ver: FONT_LEVEL_VER_CURRENT,
-            // 字体大小默认收成一行入口（点开才展开 5 类文字 × 3 档 + 评论头像 / 操作栏尺寸）
+            // 字体大小默认收成一行入口（点开才展开 5 类文字 × 5 档 + 评论头像 / 操作栏尺寸）
             font_group_collapsed: true,
             comment_avatar_level: 1,
             rail_item_level: 1,
@@ -274,21 +275,33 @@ pub fn load_from(dir: &Path) -> Prefs {
         p.comment_w = crate::ui::COMMENT_W;
     }
     p.comment_w = p.comment_w.clamp(crate::ui::COMMENT_W_MIN, crate::ui::COMMENT_W_MAX);
-    p.font_ui = p.font_ui.min(2);
-    p.font_comment = p.font_comment.min(2);
-    p.font_nav = p.font_nav.min(2);
-    p.font_danmaku = p.font_danmaku.min(2);
-    p.font_detail = p.font_detail.min(2);
-    // 旧档位（小/大/更大）换算为新档位（小/标准/更大）：旧大→新小，旧更大→新标准，
-    // 旧小已移除并并入新小；新增的「更大」档位不自动选中，保持原视觉大小/档位映射。
-    if p.font_level_ver < FONT_LEVEL_VER_CURRENT {
-        p.font_ui = p.font_ui.saturating_sub(1);
-        p.font_comment = p.font_comment.saturating_sub(1);
-        p.font_nav = p.font_nav.saturating_sub(1);
-        p.font_danmaku = p.font_danmaku.saturating_sub(1);
-        p.font_detail = p.font_detail.saturating_sub(1);
+    p.ui_size_level = p.ui_size_level.min(crate::ui::UI_SIZE_MAX);
+    // 字体档统一为五档：0=特小 1=小 2=标准（中间档，默认） 3=大 4=特大。
+    // 旧语义版本按等效视觉大小映射到新档位（保留原系数先归一到 ver3 的 0/1，再 +2）：
+    //   ver<2 原始 0/1/2（1.0/1.15/1.32）→ 2/2/3；ver2（1.15/1.32/1.50）→ 2/3/4；ver3（1.15/1.32）→ 2/3。
+    let font_ver = p.font_level_ver;
+    let map_font_level = |v: u8, ver: u8| -> u8 {
+        match ver {
+            0 | 1 => (v.min(2).saturating_sub(1)).min(1) + crate::ui::FONT_LEVEL_STANDARD,
+            2 => v.min(2) + crate::ui::FONT_LEVEL_STANDARD,
+            3 => v.min(1) + crate::ui::FONT_LEVEL_STANDARD,
+            _ => v.min(crate::ui::FONT_LEVEL_MAX),
+        }
+    };
+    if font_ver < FONT_LEVEL_VER_CURRENT {
+        p.font_ui = map_font_level(p.font_ui, font_ver);
+        p.font_comment = map_font_level(p.font_comment, font_ver);
+        p.font_nav = map_font_level(p.font_nav, font_ver);
+        p.font_danmaku = map_font_level(p.font_danmaku, font_ver);
+        p.font_detail = map_font_level(p.font_detail, font_ver);
         p.font_level_ver = FONT_LEVEL_VER_CURRENT;
     }
+    // 五档上限（2=标准）；旧版本/损坏文件里的越界值一律钳到 0..=4。
+    p.font_ui = p.font_ui.min(crate::ui::FONT_LEVEL_MAX);
+    p.font_comment = p.font_comment.min(crate::ui::FONT_LEVEL_MAX);
+    p.font_nav = p.font_nav.min(crate::ui::FONT_LEVEL_MAX);
+    p.font_danmaku = p.font_danmaku.min(crate::ui::FONT_LEVEL_MAX);
+    p.font_detail = p.font_detail.min(crate::ui::FONT_LEVEL_MAX);
     p.comment_avatar_level = p.comment_avatar_level.min(2);
     p.rail_item_level = p.rail_item_level.min(2);
     p.live_chat_font = p.live_chat_font.min(1);
@@ -387,7 +400,7 @@ mod tests {
         assert!(p.auto_next);
         assert!(p.danmaku_on);
         assert_eq!(p.perf_hud_pos, None);
-        assert_eq!((p.font_ui, p.font_comment, p.font_nav, p.font_danmaku, p.font_detail), (1, 1, 1, 1, 1));
+        assert_eq!((p.font_ui, p.font_comment, p.font_nav, p.font_danmaku, p.font_detail), (2, 3, 2, 3, 2));
         assert_eq!((p.font_group_collapsed, p.comment_avatar_level, p.rail_item_level), (true, 1, 1));
         assert!(!p.reply_hint_seen);
         assert_eq!(p.download_quality, DEFAULT_DOWNLOAD_QUALITY);
@@ -451,8 +464,9 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         save_to(&dir, &p);
         let back = load_from(&dir);
-        assert_eq!((back.font_ui, back.font_comment), (2, 0));
-        assert_eq!((back.font_nav, back.font_danmaku, back.font_detail), (2, 2, 2));
+        // ver2 三档（1.15/1.32/1.50）→ 五档 标准(2)/大(3)/特大(4)，越界钳到 2 再映射。
+        assert_eq!((back.font_ui, back.font_comment), (4, 2));
+        assert_eq!((back.font_nav, back.font_danmaku, back.font_detail), (4, 4, 4));
         assert_eq!((back.comment_avatar_level, back.rail_item_level), (2, 2));
         assert!(back.reply_hint_seen);
         let _ = fs::remove_dir_all(&dir);
@@ -460,7 +474,7 @@ mod tests {
 
     #[test]
     fn legacy_font_levels_migrate_once_to_new_scale() {
-        // 旧版配置（无 font_level_ver）：旧 2=更大→新 1=标准，旧 1=大→新 0=小，旧 0=小→新 0=小。
+        // 无 font_level_ver 的最老三档（1.0/1.15/1.32）：按 ver3 归一后落入五档 标准(2)/标准(2)/大(3)。
         let legacy: Prefs = serde_json::from_str(
             r#"{"font_ui":2,"font_comment":1,"font_nav":0,"font_danmaku":2,"font_detail":1}"#,
         )
@@ -473,19 +487,32 @@ mod tests {
         let migrated = load_from(&dir);
         assert_eq!(
             (migrated.font_ui, migrated.font_comment, migrated.font_nav, migrated.font_danmaku, migrated.font_detail),
-            (1, 0, 0, 1, 0)
+            (3, 2, 2, 3, 2)
         );
         assert_eq!(migrated.font_level_ver, FONT_LEVEL_VER_CURRENT);
-        // 写回新版本后再读不重复换算；此后新档位 2（更大）保持原值。
+        // ver3 两档（标准 1.15 / 更大 1.32）→ 五档 标准(2) / 大(3)。
+        let v3: Prefs = serde_json::from_str(
+            r#"{"font_ui":1,"font_comment":0,"font_nav":1,"font_danmaku":0,"font_detail":1,"font_level_ver":3}"#,
+        )
+        .unwrap();
+        save_to(&dir, &v3);
+        let m3 = load_from(&dir);
+        assert_eq!(
+            (m3.font_ui, m3.font_comment, m3.font_nav, m3.font_danmaku, m3.font_detail),
+            (3, 2, 3, 2, 3)
+        );
+        assert_eq!(m3.font_level_ver, FONT_LEVEL_VER_CURRENT);
+        // 写回新版本后再读不重复换算；越界值（9）无条件钳到 4=特大。
         let mut again = migrated.clone();
-        again.font_ui = 2;
+        again.font_ui = 9;
         save_to(&dir, &again);
         let reloaded = load_from(&dir);
-        assert_eq!(reloaded.font_ui, 2);
-        assert_eq!((reloaded.font_comment, reloaded.font_nav, reloaded.font_danmaku, reloaded.font_detail), (0, 0, 1, 0));
-        // 全新默认：五类均为 1=「标准」，版本为当前值。
+        assert_eq!(reloaded.font_ui, 4);
+        assert_eq!((reloaded.font_comment, reloaded.font_nav, reloaded.font_danmaku, reloaded.font_detail), (2, 2, 3, 2));
+        // 全新默认：界面/导航/详情为 2=「标准」（中间档），评论/弹幕为 3=「大」；版本为当前值；头像/操作栏仍为 1=100%。
         let fresh = Prefs::default();
-        assert_eq!((fresh.font_ui, fresh.font_comment, fresh.font_nav, fresh.font_danmaku, fresh.font_detail), (1, 1, 1, 1, 1));
+        assert_eq!((fresh.font_ui, fresh.font_comment, fresh.font_nav, fresh.font_danmaku, fresh.font_detail), (2, 3, 2, 3, 2));
+        assert_eq!((fresh.comment_avatar_level, fresh.rail_item_level), (1, 1));
         assert_eq!(fresh.font_level_ver, FONT_LEVEL_VER_CURRENT);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -555,6 +582,7 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let base: Prefs = serde_json::from_str("{}").expect("empty prefs");
         assert_eq!(base.comment_w, crate::ui::COMMENT_W);
+        assert_eq!(base.comment_w, 380.0, "评论区默认宽度 380");
         for (raw, expect) in [(999.0f32, 640.0f32), (10.0, 300.0), (512.0, 512.0)] {
             fs::write(path_in(&dir), format!(r#"{{"comment_w":{}}}"#, raw)).unwrap();
             let p = load_from(&dir);

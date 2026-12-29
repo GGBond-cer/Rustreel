@@ -1152,28 +1152,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_GETMINMAXINFO => {
             let mmi = &mut *(lparam.0 as *mut MINMAXINFO);
-            let sc = crate::ui::ui_scale();
-            if MINI_MODE.load(Ordering::Acquire) {
-                mmi.ptMinTrackSize.x = (300.0 * sc) as i32;
-                mmi.ptMinTrackSize.y = (480.0 * sc) as i32;
-            } else {
-                mmi.ptMinTrackSize.x = (960.0 * sc) as i32;
-                mmi.ptMinTrackSize.y = (600.0 * sc) as i32;
-            }
-            // Frameless maximize must stay inside the monitor work area (taskbar visible).
+            let mini = MINI_MODE.load(Ordering::Acquire);
             let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFO {
                 cbSize: std::mem::size_of::<MONITORINFO>() as u32,
                 ..Default::default()
             };
+            let mut work_w = 0.0f32;
+            let mut work_h = 0.0f32;
             if GetMonitorInfoW(mon, &mut mi).as_bool() {
                 let w = &mi.rcWork;
                 let m = &mi.rcMonitor;
+                work_w = (w.right - w.left) as f32;
+                work_h = (w.bottom - w.top) as f32;
                 mmi.ptMaxPosition.x = w.left - m.left;
                 mmi.ptMaxPosition.y = w.top - m.top;
                 mmi.ptMaxSize.x = w.right - w.left;
                 mmi.ptMaxSize.y = w.bottom - w.top;
             }
+            let dpi = unsafe { GetDpiForWindow(hwnd) };
+            let dpi_scale = if dpi == 0 { 1.0 } else { dpi as f32 / 96.0 };
+            let (min_w, min_h) = crate::ui::min_track_size_for(dpi_scale, work_w, work_h, mini);
+            mmi.ptMinTrackSize.x = min_w;
+            mmi.ptMinTrackSize.y = min_h;
             LRESULT(0)
         }
         WM_SIZE => {

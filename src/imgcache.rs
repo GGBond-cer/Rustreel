@@ -704,28 +704,23 @@ pub fn decode_qr_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     res
 }
 
-/// Decode the embedded Rustreel wordmark PNG（`icons/rustreel-wordmark-transparent.png`，
-/// 1472×382 透明底白字定版）to premultiplied BGRA, max side 960（2x 屏上显示也足够）。
+/// Decode the embedded Rustreel wordmark PNG (`icons/rustreel-wordmark-modern.png`,
+/// 2381×537 透明底白字定版) to premultiplied BGRA, max side 960（2x 屏上显示也足够）。
 /// 供启动页与设置页「关于」使用。
 ///
 /// WIC 要求当前线程已初始化 COM；UI 主线程从未 CoInitialize（且 WebView2 依赖 STA），
 /// 所以这里放到一次性的 MTA worker 线程里解码（只在首次使用时发生一次）。
 pub fn decode_wordmark_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
-    let p = std::env::temp_dir().join(format!("rustreel-wordmark-{}.png", std::process::id()));
-    fs::write(&p, bytes).map_err(|e| format!("wordmark tmp {}", e))?;
-    let p2 = p.clone();
-    let res = std::thread::scope(|sc| {
+    std::thread::scope(|sc| {
         sc.spawn(move || unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let r = wic_decode_file_impl(&p2, 960);
+            let r = wic_decode_bytes_impl(bytes, 960);
             CoUninitialize();
             r
         })
         .join()
         .unwrap_or_else(|_| Err("wordmark decode thread panicked".into()))
-    });
-    let _ = fs::remove_file(&p);
-    res
+    })
 }
 
 /// Covers are shown up to ~900px wide (精选 hero card); avatars keep their native ~100px size.
@@ -751,14 +746,11 @@ fn cache_path_comment(dir: &PathBuf, url: &str) -> PathBuf {
     dir.join(format!("C{}.bgra", fnv(&format!("v2:{}", url))))
 }
 
-unsafe fn wic_decode_file_impl(path: &std::path::Path, maxd: u32) -> Result<(u32, u32, Vec<u8>), String> {
-    let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-        .map_err(|e| format!("WIC factory {}", e))?;
-    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let dec = factory
-        .CreateDecoderFromFilename(PCWSTR(wide.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)
-        .map_err(|e| format!("WIC decoder {}", e))?;
-    let frame = dec.GetFrame(0).map_err(|e| format!("WIC frame {}", e))?;
+unsafe fn wic_decode_source_impl(
+    factory: &IWICImagingFactory,
+    frame: &IWICBitmapSource,
+    maxd: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
     let mut w0 = 0u32;
     let mut h0 = 0u32;
     frame.GetSize(&mut w0, &mut h0).map_err(|e| e.to_string())?;
@@ -775,7 +767,7 @@ unsafe fn wic_decode_file_impl(path: &std::path::Path, maxd: u32) -> Result<(u32
     if (w, h) != (w0, h0) {
         let scaler = factory.CreateBitmapScaler().map_err(|e| format!("WIC scaler {}", e))?;
         scaler
-            .Initialize(&frame, w, h, WICBitmapInterpolationModeFant)
+            .Initialize(frame, w, h, WICBitmapInterpolationModeFant)
             .map_err(|e| format!("WIC scale init {}", e))?;
         conv.Initialize(
             &scaler,
@@ -788,7 +780,7 @@ unsafe fn wic_decode_file_impl(path: &std::path::Path, maxd: u32) -> Result<(u32
         .map_err(|e| format!("WIC conv init {}", e))?;
     } else {
         conv.Initialize(
-            &frame,
+            frame,
             &GUID_WICPixelFormat32bppPBGRA,
             WICBitmapDitherTypeNone,
             None::<&IWICPalette>,
@@ -802,6 +794,31 @@ unsafe fn wic_decode_file_impl(path: &std::path::Path, maxd: u32) -> Result<(u32
     conv.CopyPixels(std::ptr::null(), stride, &mut px)
         .map_err(|e| format!("WIC copy {}", e))?;
     Ok((w, h, px))
+}
+
+unsafe fn wic_decode_bytes_impl(bytes: &[u8], maxd: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| format!("WIC factory {}", e))?;
+    let stream = factory.CreateStream().map_err(|e| format!("WIC stream {}", e))?;
+    stream
+        .InitializeFromMemory(bytes)
+        .map_err(|e| format!("WIC stream init {}", e))?;
+    let dec = factory
+        .CreateDecoderFromStream(&*stream, std::ptr::null(), WICDecodeMetadataCacheOnLoad)
+        .map_err(|e| format!("WIC decoder {}", e))?;
+    let frame = dec.GetFrame(0).map_err(|e| format!("WIC frame {}", e))?;
+    wic_decode_source_impl(&factory, &frame, maxd)
+}
+
+unsafe fn wic_decode_file_impl(path: &std::path::Path, maxd: u32) -> Result<(u32, u32, Vec<u8>), String> {
+    let factory: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
+        .map_err(|e| format!("WIC factory {}", e))?;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let dec = factory
+        .CreateDecoderFromFilename(PCWSTR(wide.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnLoad)
+        .map_err(|e| format!("WIC decoder {}", e))?;
+    let frame = dec.GetFrame(0).map_err(|e| format!("WIC frame {}", e))?;
+    wic_decode_source_impl(&factory, &frame, maxd)
 }
 
 fn prune(dir: &PathBuf) {

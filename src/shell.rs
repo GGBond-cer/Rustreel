@@ -8398,7 +8398,7 @@ struct Shell {
     hud: ui::PerfHudUi,
     /// 拖动性能监测小窗时的抓取偏移（鼠标 - 小窗左上角），松手后清空
     perf_hud_drag: Option<(f32, f32)>,
-    /// v1.0.89：字体大小档位（0=小 1=标准 2=更大），独立调节
+    ui_size_level: u8,
     font_ui_level: u8,
     font_comment_level: u8,
     font_nav_level: u8,
@@ -19214,7 +19214,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let count = self.follow_live.len().max(1);
         let r = ui::follow_live_panel_rect(cw, ch, count, layout);
         let in_panel = mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
-        let Some(nav) = ui::nav_item_rect_in(layout, 3) else { return in_panel };
+        let Some(nav) = ui::nav_item_rect_in_cw(layout, cw, 3) else { return in_panel };
         let in_bridge = mx >= nav.0 + nav.2 - 2.0 && mx < r.0 && my >= nav.1 && my <= nav.1 + nav.3;
         in_panel || in_bridge
     }
@@ -20163,6 +20163,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             live_room_open: self.live_room.is_some(),
             live_panel_open: self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false),
             live_followed: live_followed_now,
+            live_nickname: self.live_room.as_ref().map(|l| l.nickname.as_str()).unwrap_or(""),
             live_share_open: self.overlay_open(Overlay::LiveShare),
             live_qual_pill: self.live_room.as_ref().and_then(|lr| {
                 let v = self.current.and_then(|i| self.videos.get(i))?;
@@ -20170,7 +20171,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     return None;
                 }
                 let quality = if !v.live_quality_name.is_empty() { v.live_quality_name.clone() } else { "直播原画".to_string() };
-                Some(ui::live_quality_rect_ex(cw, ch, &quality, lr.panel_open))
+                Some(ui::with_font_scale(self.font_ui_level, || {
+                    ui::live_quality_rect_ex(cw, ch, &quality, lr.panel_open)
+                }))
             }),
             live_quality_count: self
                 .current
@@ -20185,7 +20188,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 .live_room
                 .as_ref()
                 .filter(|_| self.current.and_then(|i| self.videos.get(i)).map(|v| v.is_live).unwrap_or(false))
-                .map(|_| ui::live_follow_pill_rect_ex(cw, live_followed_now)),
+                .map(|lr| ui::with_font_scale(self.font_ui_level, || ui::live_follow_pill_rect_ex(cw, lr.nickname.as_str(), live_followed_now))),
             search_users_len: self.search_users.len(),
             search_users_scroll: self.search_users_scroll,
             search_tab: self.search_tab,
@@ -20224,7 +20227,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     fn set_side_dock_geom(&self) {
         let (cw, _) = self.logical_size();
         let shown = self.side_panel != ui::PANEL_NONE && !self.comments_open && !self.stage_full() && self.live_room.is_none();
-        ui::set_side_dock(if shown { ui::side_panel_width_for(cw) } else { 0.0 });
+        ui::set_side_dock(if shown { ui::side_panel_width_for(cw, self.side_panel == ui::PANEL_NOTIFY) } else { 0.0 });
     }
 
     /// 1.0.36：沉浸式布局只用于二级视频详情页（browse_detail）；主推荐页恢复左侧导航 + 居中置顶搜索栏。
@@ -22263,7 +22266,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             .filter(|c| !(hide && c.enter))
             .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
             .collect();
-        ui::live_chat_sel_at(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, mx, my)
+        ui::with_font_scale(self.font_ui_level, || {
+            ui::live_chat_sel_at(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, mx, my)
+        })
     }
 
     fn live_chat_sel_pos_clamped_now(&self, cw: f32, ch: f32, idx: usize, mx: f32, my: f32) -> Option<usize> {
@@ -22275,7 +22280,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             .filter(|c| !(hide && c.enter))
             .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
             .collect();
-        ui::live_chat_sel_pos_clamped(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, idx, mx, my)
+        ui::with_font_scale(self.font_ui_level, || {
+            ui::live_chat_sel_pos_clamped(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, idx, mx, my)
+        })
     }
 
     fn toggle_comments_action(&mut self, via: &str) {
@@ -26671,7 +26678,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             .filter(|c| !(hide_enter && c.enter))
             .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
             .collect();
-        Some(ui::live_chat_scroll_geom(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow))
+        Some(ui::with_font_scale(self.font_ui_level, || {
+            ui::live_chat_scroll_geom(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow)
+        }))
     }
 
     /// 设置评论区滚动位置（内容顶部偏移 y0）：贴底判定带 0.5px 容差，到底即恢复跟随最新消息。
@@ -26720,7 +26729,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.live_chat_follow || (self.live_hide_enter && old.enter) {
             return;
         }
-        let h = ui::live_chat_msg_height(cw, ch, &old.user, &old.text, self.live_chat_font);
+        let h = ui::with_font_scale(self.font_ui_level, || {
+            ui::live_chat_msg_height(cw, ch, &old.user, &old.text, self.live_chat_font)
+        });
         self.live_chat_scroll = (self.live_chat_scroll - h).max(0.0);
         self.live_chat_scroll_target = (self.live_chat_scroll_target - h).max(0.0);
         self.ui_dirty = true;
@@ -29532,7 +29543,7 @@ unsafe fn submit_search(&mut self) {
                     }
                     if self.follow_page.open {
                         if let Some((mx, my)) = self.mouse {
-                            let col = ui::follow_col_rect(ch);
+                            let col = ui::follow_col_rect(cw, ch);
                             if mx >= col.0 && mx <= col.0 + col.2 && my >= col.1 {
                                 let n_live = self.follow_page_live_indices().len();
                                 let n_users = self.follow_page_user_indices().len();
@@ -29562,7 +29573,7 @@ unsafe fn submit_search(&mut self) {
                     }
                     if self.side_panel != ui::PANEL_NONE && !self.comments_open {
                         if let Some((mx, my)) = self.mouse {
-                            let (px, py, pw, ph) = ui::side_panel_rect(cw, ch);
+                            let (px, py, pw, ph) = ui::side_panel_rect(cw, ch, self.side_panel == ui::PANEL_NOTIFY);
                             if mx >= px && mx <= px + pw && my >= py && my <= py + ph {
                                 if self.side_panel == ui::PANEL_MESSAGES && self.login_ui.logged_in {
                                     if self.im_view == 0 {
@@ -30441,7 +30452,7 @@ unsafe fn submit_search(&mut self) {
                             if let Some((disp_title, declaration, collection, aweme_id)) = info {
                                 let expanded_now = self.title_expanded;
                                 let sdy = self.current_slide_dy();
-                                let hit_toggle = ui::with_font_scale(self.font_detail_level.min(2), || {
+                                let hit_toggle = ui::with_font_scale(self.font_detail_level.min(ui::FONT_LEVEL_MAX), || {
                                     ui::detail_toggle_at(
                                         cw, ch, full, self.comments_vis(), imm, &disp_title, &declaration, &collection, imode,
                                         expanded_now, sdy, x as f32, y as f32,
@@ -30468,7 +30479,7 @@ unsafe fn submit_search(&mut self) {
                         if let Some((disp_title, declaration, collection)) = kw_info {
                             let imode = self.image_view.is_some();
                             let expanded_now = self.title_expanded;
-                            let kw = ui::with_font_scale(self.font_detail_level.min(2), || {
+                            let kw = ui::with_font_scale(self.font_detail_level.min(ui::FONT_LEVEL_MAX), || {
                                 ui::detail_keyword_at(cw, ch, full, false, imm, &disp_title, &declaration, &collection, imode, expanded_now, x as f32, y as f32)
                             });
                             if let Some(term) = kw {
@@ -32035,7 +32046,7 @@ unsafe fn submit_search(&mut self) {
                         // 导航 hover 仅在左导航实际可见时生效（统一走 nav_layout_now 判据）：
                         // 搜索页抽屉关闭 / 沉浸详情页抽屉关闭时左边缘是空白区，不再误触「关注」悬停。
                         let layout = self.nav_layout_now();
-                        let nh = ui::nav_hit_at(layout, x as f32, y as f32);
+                        let nh = ui::nav_hit_at_cw(layout, cw, x as f32, y as f32);
                         if nh != self.nav_hover {
                             self.nav_hover = nh;
                             self.ui_dirty = true;
@@ -33800,11 +33811,11 @@ unsafe fn submit_search(&mut self) {
                 .as_ref()
                 .filter(|(_, t)| t.elapsed() < Duration::from_millis(3200))
                 .map(|(s, _)| s.as_str()),
-            font_ui_level: self.font_ui_level.min(2),
-            font_comment_level: self.font_comment_level.min(2),
-            font_nav_level: self.font_nav_level.min(2),
-            font_danmaku_level: self.font_danmaku_level.min(2),
-            font_detail_level: self.font_detail_level.min(2),
+            font_ui_level: self.font_ui_level.min(ui::FONT_LEVEL_MAX),
+            font_comment_level: self.font_comment_level.min(ui::FONT_LEVEL_MAX),
+            font_nav_level: self.font_nav_level.min(ui::FONT_LEVEL_MAX),
+            font_danmaku_level: self.font_danmaku_level.min(ui::FONT_LEVEL_MAX),
+            font_detail_level: self.font_detail_level.min(ui::FONT_LEVEL_MAX),
             comment_avatar_level: self.comment_avatar_level.min(2),
             rail_item_level: self.rail_item_level.min(2),
             reply_hint_alpha: self.reply_hint_alpha_now(),
@@ -33871,11 +33882,12 @@ unsafe fn submit_search(&mut self) {
                 target_opts: &self.settings_target_opts,
                 interp_out_text: &self.settings_interp_out,
                 version: env!("CARGO_PKG_VERSION"),
-                font_ui: self.font_ui_level.min(2),
-                font_comment: self.font_comment_level.min(2),
-                font_nav: self.font_nav_level.min(2),
-                font_danmaku: self.font_danmaku_level.min(2),
-                font_detail: self.font_detail_level.min(2),
+                ui_size: self.ui_size_level.min(ui::UI_SIZE_MAX),
+                font_ui: self.font_ui_level.min(ui::FONT_LEVEL_MAX),
+                font_comment: self.font_comment_level.min(ui::FONT_LEVEL_MAX),
+                font_nav: self.font_nav_level.min(ui::FONT_LEVEL_MAX),
+                font_danmaku: self.font_danmaku_level.min(ui::FONT_LEVEL_MAX),
+                font_detail: self.font_detail_level.min(ui::FONT_LEVEL_MAX),
                 font_group_collapsed: self.font_group_collapsed,
                 comment_avatar: self.comment_avatar_level.min(2),
                 rail_item: self.rail_item_level.min(2),
@@ -34392,11 +34404,12 @@ unsafe fn submit_search(&mut self) {
             danmaku_speed: self.danmaku_speed,
             perf_hud_pos: self.hud.pos.map(|(x, y)| [x, y]),
             comment_w: crate::ui::comment_width_setting(),
-            font_ui: self.font_ui_level.min(2),
-            font_comment: self.font_comment_level.min(2),
-            font_nav: self.font_nav_level.min(2),
-            font_danmaku: self.font_danmaku_level.min(2),
-            font_detail: self.font_detail_level.min(2),
+            ui_size_level: self.ui_size_level.min(ui::UI_SIZE_MAX),
+            font_ui: ui::DEFAULT_FONT_LEVELS[0],
+            font_comment: self.font_comment_level.min(ui::FONT_LEVEL_MAX),
+            font_nav: self.font_nav_level.min(ui::FONT_LEVEL_MAX),
+            font_danmaku: self.font_danmaku_level.min(ui::FONT_LEVEL_MAX),
+            font_detail: self.font_detail_level.min(ui::FONT_LEVEL_MAX),
             font_level_ver: crate::prefs::FONT_LEVEL_VER_CURRENT,
             font_group_collapsed: self.font_group_collapsed,
             comment_avatar_level: self.comment_avatar_level.min(2),
@@ -34762,11 +34775,12 @@ unsafe fn submit_search(&mut self) {
             target_opts: &self.settings_target_opts,
             interp_out_text: &self.settings_interp_out,
             version: env!("CARGO_PKG_VERSION"),
-            font_ui: self.font_ui_level.min(2),
-            font_comment: self.font_comment_level.min(2),
-            font_nav: self.font_nav_level.min(2),
-            font_danmaku: self.font_danmaku_level.min(2),
-            font_detail: self.font_detail_level.min(2),
+            ui_size: self.ui_size_level.min(ui::UI_SIZE_MAX),
+            font_ui: self.font_ui_level.min(ui::FONT_LEVEL_MAX),
+            font_comment: self.font_comment_level.min(ui::FONT_LEVEL_MAX),
+            font_nav: self.font_nav_level.min(ui::FONT_LEVEL_MAX),
+            font_danmaku: self.font_danmaku_level.min(ui::FONT_LEVEL_MAX),
+            font_detail: self.font_detail_level.min(ui::FONT_LEVEL_MAX),
             font_group_collapsed: self.font_group_collapsed,
             comment_avatar: self.comment_avatar_level.min(2),
             rail_item: self.rail_item_level.min(2),
@@ -35468,35 +35482,17 @@ unsafe fn submit_search(&mut self) {
     }
 
     fn settings_button_action(&mut self, id: u8) {
-        // v1.0.89：字体大小分段按钮（界面 / 评论 / 导航栏 / 弹幕 / 视频详情 × 小 / 标准 / 更大）
-        if id >= ui::ST_BTN_FONT_BASE && id < ui::ST_BTN_FONT_BASE + 15 {
-            let k = id - ui::ST_BTN_FONT_BASE;
-            let cat = (k / 3).min(4);
-            let level = (k % 3).min(2);
-            match cat {
-                0 => self.font_ui_level = level,
-                1 => self.font_comment_level = level,
-                2 => self.font_nav_level = level,
-                3 => self.font_danmaku_level = level,
-                _ => self.font_detail_level = level,
-            }
+        if id >= ui::ST_BTN_UI_SIZE_BASE && id < ui::ST_BTN_UI_SIZE_BASE + 5 {
+            let level = (id - ui::ST_BTN_UI_SIZE_BASE).min(ui::UI_SIZE_MAX);
+            self.ui_size_level = level;
+            self.update_responsive_scale(true);
             self.save_prefs();
             self.ui_dirty = true;
             self.toast_msg(&format!(
-                "{}：{}",
-                ui::ST_FONT_ROWS[cat as usize].0,
-                ui::FONT_LEVEL_LABELS[level as usize]
+                "界面大小：{}（整窗缩放，系统 DPI 只叠加一次）",
+                ui::UI_SIZE_LABELS[level as usize]
             ));
-            self.log_ctl(&format!("\"ev\":\"font_size\",\"cat\":{},\"level\":{}", cat, level));
-            return;
-        }
-        if id == ui::ST_BTN_FONT_TOGGLE {
-            self.font_group_collapsed = !self.font_group_collapsed;
-            self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
-            self.save_prefs();
-            self.ui_dirty = true;
-            self.toast_msg(if self.font_group_collapsed { "已收起「字体大小」设置组" } else { "已展开「字体大小」设置组" });
-            self.log_ctl(&format!("\"ev\":\"font_group_collapse\",\"collapsed\":{}", self.font_group_collapsed));
+            self.log_ctl(&format!("\"ev\":\"ui_size\",\"level\":{}", level));
             return;
         }
         if id >= ui::ST_BTN_CAVATAR_BASE && id < ui::ST_BTN_CAVATAR_BASE + 3 {
@@ -36516,17 +36512,16 @@ unsafe fn submit_search(&mut self) {
         }
     }
 
-    /// 1.0.13: 按窗口尺寸自适应缩放整套 UI（以 1280×720 为设计基准）。
-    /// 大/全屏按比例放大，小/中窗口按比例缩小，避免固定像素 UI 在小窗口显得臃肿。
-    /// 4K 大窗（物理宽 >2560）上限放开到系统 DPI base；2K 及以下维持 1.0.15 的 1.0 上限。
-    /// `force_log`: 强制打印一次结果（启动 / DPI 变更），便于诊断日志核对。
+    /// 1.0.13/1.1.22: 按窗口逻辑尺寸显示 UI：以 1920×1080 为 1.0 基准，缩放系数 =
+    /// clamp(窗口逻辑宽 / 1920, 1.0, 1.1)，再叠加系统 DPI 基准（高 DPI 先除 base 得逻辑宽，
     fn update_responsive_scale(&mut self, force_log: bool) {
         let (w, h) = render::client_size(self.hwnd);
         if w == 0 || h == 0 {
             return;
         }
         let base = self.base_ui_scale.max(0.5);
-        let (s, factor) = Self::responsive_ui_scale_for(w, h, base);
+        let user_factor = ui::ui_size_factor(self.ui_size_level);
+        let (s, factor) = Self::responsive_ui_scale_for(w, h, base, user_factor);
         let changed = (s - ui::ui_scale()).abs() > 0.002;
         if changed {
             ui::set_ui_scale(s);
@@ -36535,7 +36530,7 @@ unsafe fn submit_search(&mut self) {
         if changed || force_log || phys_changed {
             self.last_resp_phys = (w, h);
             crate::logln!(
-                "[display] responsive ui_scale={:.2} base={:.2} factor={:.2} logical={:.0}x{:.0} phys={}x{}",
+                "[display] ui_scale={:.2} dpi_base={:.2} ui_size={:.2} logical={:.0}x{:.0} phys={}x{}",
                 s, base, factor, w as f32 / s, h as f32 / s, w, h
             );
         }
@@ -36556,24 +36551,12 @@ unsafe fn submit_search(&mut self) {
         }
     }
 
-    /// 响应式 UI 缩放纯函数（便于单测）：
-    /// - 1.0.13：以 1280×720 为设计基准，小窗等比缩小（factor 保留）；
-    /// - 物理宽 ≤2560（2K/1080p）：上限 1.0，结果逐值保持不变；
-    /// - 物理宽 >2560（4K 大窗）：上限随窗口宽度从 2560 的 1.0 线性升到 3840 的 2.0
-    ///   （`ramp = 1 + (w - 2560) / 1280`），再取 min(base, ramp) 且不低于 1.0，
-    ///   最后 `s = clamp(base * factor, 0.5, cap)`。
-    ///   这样 2560→2600→3200→3840 没有硬跳变，且 4K@150%/200% 的 cap 正好等于 base：
-    ///   4K@150% → 1.50（逻辑 2560 宽），4K@200% → 2.00（逻辑 1920 宽）；
-    ///   4K@100% base=1.0 时不强制放大（已知缺口，不自行加兜底）。
-    fn responsive_ui_scale_for(w: u32, h: u32, base: f32) -> (f32, f32) {
+    fn responsive_ui_scale_for(w: u32, h: u32, base: f32, ui_factor: f32) -> (f32, f32) {
+        let _ = (w, h);
         let base = base.max(0.5);
-        let dip_w = w as f32 / base;
-        let dip_h = h as f32 / base;
-        let factor = (dip_w / 1280.0).min(dip_h / 720.0).clamp(0.60, 1.0);
-        // 平滑上限：≤2560 恒为 1.0（旧公式）；2560→3840 线性升到 2.0；上限再受系统 base 限制。
-        let ramp = 1.0 + (w as f32 - 2560.0) / 1280.0;
-        let cap = ramp.min(base).max(1.0);
-        ((base * factor).clamp(0.5, cap), factor)
+        let factor = ui_factor.clamp(0.5, 2.0);
+        let s = (base * factor).clamp(0.5, 4.0);
+        (s, factor)
     }
 
     unsafe fn handle_resize(&mut self) {
@@ -38474,11 +38457,12 @@ pub fn cmd_shell(
                 ..Default::default()
             },
             perf_hud_drag: None,
-            font_ui_level: prefs0.font_ui.min(2),
-            font_comment_level: prefs0.font_comment.min(2),
-            font_nav_level: prefs0.font_nav.min(2),
-            font_danmaku_level: prefs0.font_danmaku.min(2),
-            font_detail_level: prefs0.font_detail.min(2),
+            ui_size_level: prefs0.ui_size_level.min(ui::UI_SIZE_MAX),
+            font_ui_level: ui::DEFAULT_FONT_LEVELS[0],
+            font_comment_level: ui::DEFAULT_FONT_LEVELS[1],
+            font_nav_level: ui::DEFAULT_FONT_LEVELS[2],
+            font_danmaku_level: ui::DEFAULT_FONT_LEVELS[3],
+            font_detail_level: ui::DEFAULT_FONT_LEVELS[4],
             font_group_collapsed: prefs0.font_group_collapsed,
             comment_avatar_level: prefs0.comment_avatar_level.min(2),
             rail_item_level: prefs0.rail_item_level.min(2),
@@ -39840,98 +39824,46 @@ mod danmaku_popup_click_tests {
 mod responsive_ui_scale_tests {
     use super::*;
 
-    fn legacy_scale(w: u32, h: u32, base: f32) -> f32 {
-        let base = base.max(0.5);
-        let dip_w = w as f32 / base;
-        let dip_h = h as f32 / base;
-        let factor = (dip_w / 1280.0).min(dip_h / 720.0).clamp(0.60, 1.0);
-        (base * factor).clamp(0.5, 1.0)
+    #[test]
+    fn scale_baseline_is_user_ui_size_not_window_width() {
+        let (s, f) = Shell::responsive_ui_scale_for(1920, 1080, 1.0, 1.0);
+        assert!((s - 1.0).abs() < 1e-6 && (f - 1.0).abs() < 1e-6, "s={s} f={f}");
+        let (s2, f2) = Shell::responsive_ui_scale_for(1920, 600, 1.0, 1.0);
+        assert!((s2 - 1.0).abs() < 1e-6 && (f2 - 1.0).abs() < 1e-6);
     }
 
     #[test]
-    fn widths_up_to_2560_match_legacy_formula_value_for_value() {
-        // 2K 及以下维持 1.0.15 既有公式，逐值一致（含系统缩放 150%/200% 被钳到 1.0）。
-        for &(w, h) in &[
-            (960u32, 600u32), (1000, 600), (1280, 720), (1580, 910),
-            (1920, 1032), (1920, 1080), (2560, 1392), (2560, 1440), (2560, 1600),
-        ] {
-            for &base in &[0.5f32, 1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
-                let got = Shell::responsive_ui_scale_for(w, h, base).0;
-                let want = legacy_scale(w, h, base);
-                assert!((got - want).abs() < 1e-6, "w={w} h={h} base={base}: got={got} want={want}");
+    fn resize_never_changes_ui_scale_only_user_size_does() {
+        let factors = [0.90f32, 1.00, 1.10, 1.25, 1.50];
+        for &(w, h) in &[(960u32, 600u32), (1280, 720), (1600, 900), (1920, 1080), (2048, 1152), (2560, 1440), (3184, 1784), (3840, 2160)] {
+            for &uf in &factors {
+                let (s, f) = Shell::responsive_ui_scale_for(w, h, 1.0, uf);
+                assert!((f - uf).abs() < 1e-6, "w={w}x{h}: f={f} uf={uf}");
+                assert!((s - uf).abs() < 1e-6, "w={w}x{h}: s={s} uf={uf}");
             }
         }
-        assert!((Shell::responsive_ui_scale_for(2560, 1440, 1.0).0 - 1.0).abs() < 1e-6);
-        assert!((Shell::responsive_ui_scale_for(2560, 1440, 1.5).0 - 1.0).abs() < 1e-6);
-        assert!((Shell::responsive_ui_scale_for(1920, 1032, 2.0).0 - 1.0).abs() < 1e-6);
+        for w in [960u32, 1280, 1600, 1920, 2048, 2560, 3184, 3840] {
+            let a = Shell::responsive_ui_scale_for(w, 720, 1.0, 1.10).0;
+            assert!((a - 1.10).abs() < 1e-6, "resize 不应改变 ui_scale: w={w} s={a}");
+        }
+        let _ = ui::UI_SIZE_DEFAULT;
     }
 
     #[test]
-    fn widths_above_2560_follow_system_scale_without_forced_enlarge() {
-        // 4K@100%：不强制放大（已知缺口，故意保留 s=1.0）。
-        let (s100, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.0);
-        assert!((s100 - 1.0).abs() < 1e-6);
-        assert!((3840.0 / s100 - 3840.0).abs() < 0.5);
-        // 4K@150%：跟随系统 base=1.5，逻辑宽 2560。
-        let (s150, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.5);
-        assert!((s150 - 1.5).abs() < 1e-6);
-        assert!((3840.0 / s150 - 2560.0).abs() < 0.5);
-        assert!((2088.0 / s150 - 1392.0).abs() < 0.5);
-        // 4K@200%：跟随系统 base=2.0，逻辑宽 1920。
-        let (s200, _) = Shell::responsive_ui_scale_for(3840, 2088, 2.0);
-        assert!((s200 - 2.0).abs() < 1e-6);
-        assert!((3840.0 / s200 - 1920.0).abs() < 0.5);
-        assert!((2088.0 / s200 - 1044.0).abs() < 0.5);
-        // 125% / 175% 同样按系统 base 生效。
-        let (s125, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.25);
-        assert!((s125 - 1.25).abs() < 1e-6);
-        let (s175, _) = Shell::responsive_ui_scale_for(3840, 2088, 1.75);
-        assert!((s175 - 1.75).abs() < 1e-6);
-        // 极宽 5120@100% 也不自行兜底放大；base=2.0 时按 2.0。
-        assert!((Shell::responsive_ui_scale_for(5120, 1440, 1.0).0 - 1.0).abs() < 1e-6);
-        assert!((Shell::responsive_ui_scale_for(5120, 1440, 2.0).0 - 2.0).abs() < 1e-6);
-    }
-
-    #[test]
-    fn widths_above_2560_keep_small_window_factor_shrink() {
-        // 宽而矮的大窗仍保留 DIP 尺寸缩小 factor：3840×1120@200% 的 DIP 高 560，
-        // factor=560/720=0.7778，base*factor=2.0*0.7778=1.5556 < cap=2.0。
-        let (s, factor) = Shell::responsive_ui_scale_for(3840, 1120, 2.0);
-        assert!((factor - 560.0 / 720.0).abs() < 1e-4, "factor={factor}");
-        assert!((s - 2.0 * 560.0 / 720.0).abs() < 1e-4, "s={s}");
-    }
-
-    #[test]
-    fn width_cap_transitions_smoothly_from_2560_to_3840() {
-        // 上限从 2560 的 1.0 线性升到 3840 的 2.0，再受 base 限制：
-        // 2560/2600/3200/3840 在 base=1.25 下应为 1.00/1.03125/1.25/1.25。
-        let got125: Vec<f32> = [2560u32, 2600, 3200, 3840]
-            .iter()
-            .map(|&w| Shell::responsive_ui_scale_for(w, 1440, 1.25).0)
-            .collect();
-        let want125 = [1.0f32, 1.03125, 1.25, 1.25];
-        for (g, w) in got125.iter().zip(want125) {
-            assert!((g - w).abs() < 1e-5, "base=1.25 got={got125:?} want={want125:?}");
+    fn high_dpi_stacks_once_and_user_size_multiplies_linearly() {
+        for &base in &[1.0f32, 1.25, 1.5, 1.75, 2.0] {
+            for &uf in &[0.90f32, 1.0, 1.10, 1.25, 1.50] {
+                let (s, f) = Shell::responsive_ui_scale_for(3840, 2160, base, uf);
+                let want = (base * uf).clamp(0.5, 4.0);
+                assert!((f - uf).abs() < 1e-5, "base={base} uf={uf} f={f}");
+                assert!((s - want).abs() < 1e-5, "base={base} uf={uf} s={s} want={want}");
+                let (_s2, f2) = Shell::responsive_ui_scale_for(1280, 720, base, uf);
+                assert!((f2 - uf).abs() < 1e-5, "窗口尺寸不应影响用户档位");
+            }
         }
-        // base=1.5 下应为 1.00/1.03125/1.50/1.50；3840 时 cap 正好等于 base。
-        let got150: Vec<f32> = [2560u32, 2600, 3200, 3840]
-            .iter()
-            .map(|&w| Shell::responsive_ui_scale_for(w, 1440, 1.5).0)
-            .collect();
-        let want150 = [1.0f32, 1.03125, 1.5, 1.5];
-        for (g, w) in got150.iter().zip(want150) {
-            assert!((g - w).abs() < 1e-5, "base=1.5 got={got150:?} want={want150:?}");
-        }
-        // 跨过 2560 门槛不跳变：2561 只比 2560 多 1/1280。
-        for &base in &[1.25f32, 1.5] {
-            let s0 = Shell::responsive_ui_scale_for(2560, 1440, base).0;
-            let s1 = Shell::responsive_ui_scale_for(2561, 1440, base).0;
-            assert!((s1 - s0 - 1.0 / 1280.0).abs() < 1e-5, "base={base} s0={s0} s1={s1}");
-        }
-        // 4K@200% 结果保持不变（cap = base = 2.0）。
-        assert!((Shell::responsive_ui_scale_for(3840, 2088, 2.0).0 - 2.0).abs() < 1e-6);
+        let (s60, _) = Shell::responsive_ui_scale_for(0, 0, 1.6, 0.70);
+        assert!((s60 - 1.12).abs() < 1e-5, "s60={s60}");
     }
-
     #[test]
     fn picks_autofill_triggers_when_first_page_does_not_fill_viewport() {
         // 逻辑 1920×1044（4K@200% 或不缩放 1080p 高）：12 条首屏滚不到 280px 阈值，必须自动补页。
