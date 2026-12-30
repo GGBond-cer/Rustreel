@@ -558,10 +558,40 @@ mod tests {
     fn full_p256_material_matches_python_reference_vector() {
         // 由独立 Python 实现（纯大整数 P-256 + hashlib hmac/sha256 + 手工 DER/PEM）生成，
         // 校验 PEM 解析、公钥推导、ECDH、HKDF 与 HMAC+JSON 的整条链路。
+        fn tlv(tag: u8, v: &[u8]) -> Vec<u8> {
+            let mut out = vec![tag];
+            if v.len() < 128 {
+                out.push(v.len() as u8);
+            } else {
+                out.push(0x81);
+                out.push(v.len() as u8);
+            }
+            out.extend_from_slice(v);
+            out
+        }
+        let scalar: [u8; 32] = [
+            0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x81,
+            0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8, 0x09,
+            0x1a, 0x2b, 0x3c, 0x4d, 0x5e, 0x6f, 0x70, 0x81,
+            0x92, 0xa3, 0xb4, 0xc5, 0xd6, 0xe7, 0xf8, 0x09,
+        ];
+        let mut ec = Vec::new();
+        ec.extend(tlv(0x02, &[1]));
+        ec.extend(tlv(0x04, &scalar));
+        ec.extend(tlv(0xa0, &[0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]));
+        let ec = tlv(0x30, &ec);
+        let mut pk = Vec::new();
+        pk.extend(tlv(0x02, &[0]));
+        pk.extend(tlv(0x30, &[0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07]));
+        pk.extend(tlv(0x04, &ec));
+        let private_key = format!(
+            "-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",
+            base64::engine::general_purpose::STANDARD.encode(tlv(0x30, &pk))
+        );
         let m = GuardMaterial {
             ticket: "demo-ticket".into(),
             ts_sign: "demo-ts-sign".into(),
-            private_key: "-----BEGIN PRIVATE KEY-----\nMIGTAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBHkwdwIBAQQgGis8TV5vcIGSo7TF1uf4CRorPE1eb3CBkqO0xdbn+AmgCgYIKoZIzj0DAQehRANCAAS1oQS2yq36Fab7nrOTkjcoTUBOnZSGtwZBFFehbxLoShi769l+UlhnB1RCvVMOpNKe562HOoKmLoBL48CONMnW\n-----END PRIVATE KEY-----".into(),
+            private_key,
             server_cert: "-----BEGIN CERTIFICATE-----\nMHIwa6ADAgECAgEBMAAwADAAMAAwWTATBgcqhkjOPQIBBggqhkjOPQMBBwNCAAS9Ypg13v1csPVHC3yONBR7K6pvL9thzlePJxySG59I94phHMxKdi6Mtb9Aud6KjXb4DUWmubcbdX5gNMKr5ZsjMAADAQA=\n-----END CERTIFICATE-----".into(),
         };
         let signer = GuardSigner::from_material(&m).unwrap();
