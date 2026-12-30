@@ -350,4 +350,10 @@ mod tests {
         let target = first_line.split_whitespace().nth(1).unwrap_or("");
         assert_eq!(target, format!("/probe?{}", expected_query), "wire request line must equal signed query");
     }
+
+    #[test]
+    fn salt_matches_public_default() {
+        assert_eq!(SALT.len(), 32);
+        assert_eq!(SALT, "A96D855A08C0A9707F8BEF0D9A527E4E");
+    }
 }

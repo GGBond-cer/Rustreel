@@ -1,12 +1,8 @@
 fn main() {
     println!("cargo:rerun-if-changed=icons/rustreel.ico");
     for (env_key, out_key, default_value) in [
-        ("RUSTREEL_WEBSIGN_SALT", "RUSTREEL_WEBSIGN_SALT_EFFECTIVE", "
-A96D855A08C0A9707F8BEF0D9A527E4E
-"),
-        ("RUSTREEL_FEED_SALT", "RUSTREEL_FEED_SALT_EFFECTIVE", "
-dhzx
-"),
+        ("RUSTREEL_WEBSIGN_SALT", "RUSTREEL_WEBSIGN_SALT_EFFECTIVE", "A96D855A08C0A9707F8BEF0D9A527E4E"),
+        ("RUSTREEL_FEED_SALT", "RUSTREEL_FEED_SALT_EFFECTIVE", "dhzx"),
     ] {
         println!("cargo:rerun-if-env-changed={env_key}");
         let v = std::env::var(env_key).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default_value.to_string());

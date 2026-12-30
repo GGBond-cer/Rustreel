@@ -8366,6 +8366,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn salt_matches_public_default() {
+        assert_eq!(SALT.len(), 4);
+        assert_eq!(SALT, "dhzx");
+    }
+
+    #[test]
     fn sm3_known_vector() {
         let d = sm3(b"abc");
         let hex: String = d.iter().map(|b| format!("{:02x}", b)).collect();

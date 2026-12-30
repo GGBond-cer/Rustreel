@@ -73,14 +73,12 @@
 环境：Windows 11、Rust 工具链、WebView2 Runtime。
 
 ```powershell
-$env:RUSTREEL_WEBSIGN_SALT = "<自行配置>"
-$env:RUSTREEL_FEED_SALT    = "<自行配置>"
 cargo build --release --offline
 ```
 
-可执行文件输出到 `target\release\Rustreel.exe`。
+可执行文件输出到 `target\release\Rustreel.exe`。依赖已缓存在本机时可直接离线构建；全新环境需先联网执行 `cargo fetch`。
 
-> 签名相关盐值不随仓库分发，均由构建期环境变量注入（未设置时为空串占位，签名将不匹配平台）。
+> 签名用的 websign / feed 盐值默认值已内置在 `build.rs`，随源码公开，任何人都能从源码或构建产物中提取，不要在其中放私密信息。需要替换时可通过环境变量 `RUSTREEL_WEBSIGN_SALT` / `RUSTREEL_FEED_SALT` 覆盖（设为空串时回退到内置默认值）。
 
 ### FFmpeg 运行库（必需）
 
