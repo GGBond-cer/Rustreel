@@ -921,6 +921,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                     FeedCmd::FetchMore => {
                         let source_key = current_source.key();
                         let page_gen = current_gen;
+                        let fetch_t0 = std::time::Instant::now();
                         // Cold-start: always fetch a fresh recommend page from the network. The old
                         // disk cache preload replayed yesterday's clips before the new page arrived,
                         // which showed up as duplicate/repeated videos on every launch.
@@ -971,7 +972,7 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                     out.push(p);
                                 }
                             }
-                            crate::logln!("[feed] page ok idx={} raw={} playable={} ads_skipped={} fields={:?} has_more={}", idx, list.len(), out.len(), ads_skipped, skip_fields, has_more);
+                            crate::logln!("[feed] page ok idx={} raw={} playable={} ads_skipped={} fields={:?} has_more={} ms={:.0}", idx, list.len(), out.len(), ads_skipped, skip_fields, has_more, fetch_t0.elapsed().as_secs_f64() * 1000.0);
                             Ok((out, idx, ads_skipped, skip_fields, has_more))
                         })();
                         match r {
@@ -7340,6 +7341,10 @@ fn feed_more_gate_decision(force: bool, fetching: bool, feed_has_more: bool, is_
     FeedMoreGate::Proceed
 }
 
+fn picks_request_index(need_head_refresh: bool, next_idx: u64) -> u64 {
+    if need_head_refresh { 1 } else { next_idx.max(1) }
+}
+
 /// 非 Proceed 分支立即给调用方的返回值；Proceed 返回 None 表示继续发送请求。
 fn feed_more_gate_accept(gate: FeedMoreGate) -> Option<bool> {
     match gate {
@@ -8111,6 +8116,16 @@ mod feed_more_request_tests {
         assert!(fetching, "successful send keeps fetching=true");
         assert!(matches!(rx_ok.try_recv(), Ok(FeedCmd::FetchMore)));
     }
+
+    #[test]
+    fn picks_request_index_refreshes_head_or_continues_next_page() {
+        assert_eq!(picks_request_index(false, 0), 1);
+        assert_eq!(picks_request_index(false, 1), 1);
+        assert_eq!(picks_request_index(false, 2), 2);
+        assert_eq!(picks_request_index(false, 3), 3);
+        assert_eq!(picks_request_index(true, 2), 1);
+        assert_eq!(picks_request_index(true, 5), 1);
+    }
 }
 
 /// 停滞看门狗状态机：Idle→Watching→Retrying→(Recovering→Watching | Backoff→Retrying)→GaveUp。
@@ -8248,6 +8263,21 @@ struct SearchTabSnapshot {
     scroll_target: f32,
 }
 
+#[derive(Clone)]
+struct PicksSnapshot {
+    videos: Vec<VideoItem>,
+    seen: HashSet<String>,
+    has_more: bool,
+    scroll: f32,
+    scroll_target: f32,
+    next_idx: u64,
+}
+
+const PICKS_CACHE_MAX_AGE_S: u64 = 24 * 3600;
+const PICKS_PREFETCH_FRESH_S: u64 = 600;
+const PICKS_MEM_CACHE_TAGS: usize = 16;
+const PICKS_PREFETCH_DELAY_MS: u64 = 300;
+
 #[derive(Clone, Copy)]
 struct ScrollDrag {
     id: ui::ScrollBarId,
@@ -8326,6 +8356,7 @@ struct Shell {
     /// 精选自动补页连续失败次数：达到 PICKS_AUTOFILL_MAX_FAILURES 后停自动重试；
     /// 成功拉到一页、滚轮手动触发成功或切分类/切源时清零。
     picks_autofill_failures: u32,
+    picks_switch_started: Option<(i64, Instant)>,
     feed_log: Vec<String>,
     login_ui: LoginUi,
     /// Shared cookie jar (Set-Cookie 续期) shared by feed/comment workers and UI.
@@ -8464,6 +8495,14 @@ struct Shell {
     browse_scroll: f32,
     /// 推荐 / 浏览页滚轮平滑目标（`browse_scroll` 每帧向它指数逼近，收敛即停）。
     browse_scroll_target: f32,
+    picks_page_rx: Option<(u64, i64, u64, Instant, Receiver<Result<feed::PicksPageData, String>>)>,
+    picks_prefetch_rx: Option<(i64, Instant, Receiver<Result<feed::PicksPageData, String>>)>,
+    picks_prefetch_due: Option<Instant>,
+    picks_mem_cache: HashMap<i64, PicksSnapshot>,
+    picks_mem_lru: VecDeque<i64>,
+    picks_next_idx: u64,
+    picks_refreshing_bg: bool,
+    picks_need_head_refresh: bool,
     browse_single: bool,
     /// 直播广场（「直播」tab = BROWSE_LIVE）：顶部频道 tab / 「更多直播」子标签（0=全部）。
     live_chan: usize,
@@ -11383,6 +11422,17 @@ fn note_video_presented(&mut self, now: Instant) {
                         refresh_index, new_count, self.videos.len(), self.current, filtered_recent
                     );
                     self.log_feed(&msg);
+                    if matches!(self.feed_source, feed::FeedSource::Picks(_)) && refresh_index == 1 {
+                        if let Some((tag, t0)) = self.picks_switch_started {
+                            if !self.videos.is_empty() {
+                                self.picks_switch_started = None;
+                                self.log_ctl(&format!(
+                                    "\"ev\":\"picks_first_content\",\"tag\":{},\"ms\":{:.1},\"n\":{}",
+                                    tag, t0.elapsed().as_secs_f64() * 1000.0, self.videos.len()
+                                ));
+                            }
+                        }
+                    }
                     if new_count == 0 {
                         self.empty_feed_pages = self.empty_feed_pages.saturating_add(1);
                         // 精选页：返回空页或整页都是已见条目时立刻进入结束态，滚动到底显示「没有更多了」，
@@ -11521,6 +11571,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.request_search_page(force);
             return self.fetching;
         }
+        if matches!(self.feed_source, feed::FeedSource::Picks(_)) {
+            return self.request_picks_page(force);
+        }
         let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
         let is_picks = matches!(self.feed_source, feed::FeedSource::Picks(_));
         let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, is_picks, cooldown_active);
@@ -11530,6 +11583,446 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.fetching = true;
         self.fetch_cooldown = None;
         try_send_feed_more_cmd(&self.cmd_tx, &mut self.fetching)
+    }
+
+    fn request_picks_page(&mut self, force: bool) -> bool {
+        let tag = match &self.feed_source {
+            feed::FeedSource::Picks(t) => *t,
+            _ => return false,
+        };
+        let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
+        let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, true, cooldown_active);
+        if let Some(ret) = feed_more_gate_accept(gate) {
+            return ret;
+        }
+        let idx = picks_request_index(self.picks_need_head_refresh, self.picks_next_idx);
+        let gen = self.feed_gen;
+        if idx == 1 {
+            if matches!(self.picks_prefetch_rx.as_ref(), Some((t, _, _)) if *t == tag) {
+                if let Some((_t, started, rx)) = self.picks_prefetch_rx.take() {
+                    self.fetching = true;
+                    self.fetch_cooldown = None;
+                    self.picks_refreshing_bg = !self.videos.is_empty();
+                    self.picks_page_rx = Some((gen, tag, 1, started, rx));
+                    self.log_feed("picks attach in-flight prefetch");
+                    self.ui_dirty = true;
+                    return true;
+                }
+            }
+        }
+        match self.dispatch_picks_fetch(tag, idx) {
+            Some(rx) => {
+                self.fetching = true;
+                self.fetch_cooldown = None;
+                self.picks_refreshing_bg = !self.videos.is_empty() && (idx == 1 || force);
+                self.picks_page_rx = Some((gen, tag, idx, Instant::now(), rx));
+                crate::logln!("[picks] dispatch tag={} idx={} gen={} cached={}", tag, idx, gen, self.videos.len());
+                self.ui_dirty = true;
+                true
+            }
+            None => {
+                self.fetching = false;
+                self.feed_error = Some("精选加载失败，请重试".into());
+                self.ui_dirty = true;
+                false
+            }
+        }
+    }
+
+    fn dispatch_picks_fetch(&self, tag: i64, refresh_index: u64) -> Option<Receiver<Result<feed::PicksPageData, String>>> {
+        let (tx, rx) = mpsc::channel();
+        let state_dir = self.opts.state_dir.clone();
+        let jar = self.jar.clone();
+        let uid = self.login_ui.user_uid.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("picks-fetch-{}", refresh_index))
+            .spawn(move || {
+                let r: Result<feed::PicksPageData, String> = (|| {
+                    let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                    if !uid.trim().is_empty() {
+                        s.set_login_uid(uid.clone());
+                    }
+                    s.fetch_picks_page(tag, refresh_index)
+                })();
+                let _ = tx.send(r);
+            });
+        match spawned {
+            Ok(_) => Some(rx),
+            Err(e) => {
+                crate::logln!("[picks] fetch thread spawn failed: {}", e);
+                None
+            }
+        }
+    }
+
+    fn resync_picks_interactions(&mut self) {
+        for i in 0..self.videos.len() {
+            let v = self.videos[i].clone();
+            self.sync_video_interaction_from_feed(&v);
+            if v.followed {
+                let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                self.followed.insert(fk);
+            }
+        }
+    }
+
+    fn insert_picks_snapshot(&mut self, tag: i64, snap: PicksSnapshot) {
+        if !self.picks_mem_cache.contains_key(&tag) {
+            self.picks_mem_lru.push_back(tag);
+            while self.picks_mem_lru.len() > PICKS_MEM_CACHE_TAGS {
+                if let Some(old) = self.picks_mem_lru.pop_front() {
+                    self.picks_mem_cache.remove(&old);
+                }
+            }
+        }
+        self.picks_mem_cache.insert(tag, snap);
+    }
+
+    fn save_picks_snapshot(&mut self, tag: i64) {
+        if self.videos.is_empty() {
+            return;
+        }
+        let next_idx = if self.picks_need_head_refresh { 1 } else { self.picks_next_idx.max(2) };
+        let snap = PicksSnapshot {
+            videos: self.videos.clone(),
+            seen: self.seen.clone(),
+            has_more: self.feed_has_more,
+            scroll: self.browse_scroll,
+            scroll_target: self.browse_scroll_target,
+            next_idx,
+        };
+        let n = snap.videos.len();
+        self.insert_picks_snapshot(tag, snap);
+        crate::logln!("[picks] snapshot saved tag={} n={} next_idx={}", tag, n, next_idx);
+    }
+
+    fn seed_picks_cache(&mut self, tag: i64) {
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        let t0 = Instant::now();
+        if let Some(snap) = self.picks_mem_cache.remove(&tag) {
+            self.picks_mem_lru.retain(|t| *t != tag);
+            self.videos = snap.videos;
+            self.seen = snap.seen;
+            self.feed_has_more = snap.has_more;
+            self.browse_scroll = snap.scroll;
+            self.browse_scroll_target = snap.scroll_target;
+            if snap.next_idx <= 2 {
+                self.picks_next_idx = 2;
+                self.picks_need_head_refresh = true;
+            } else {
+                self.picks_next_idx = snap.next_idx;
+                self.picks_need_head_refresh = false;
+            }
+            self.resync_picks_interactions();
+            crate::logln!("[picks] seed from mem tag={} n={} next_idx={} head_refresh={} ms={:.2}", tag, self.videos.len(), self.picks_next_idx, self.picks_need_head_refresh as u8, t0.elapsed().as_secs_f64() * 1000.0);
+            self.log_picks_first_content(tag, "mem");
+            return;
+        }
+        if let Some((vals, has_more, age)) = feed::load_picks_cache(&self.opts.state_dir, tag, logged_in, PICKS_CACHE_MAX_AGE_S) {
+            let mut vids: Vec<VideoItem> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for val in &vals {
+                if let Some(v) = VideoItem::from_value(val) {
+                    if seen.insert(v.aweme_id.clone()) {
+                        self.sync_video_interaction_from_feed(&v);
+                        if v.followed {
+                            let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                            self.followed.insert(fk);
+                        }
+                        vids.push(v);
+                    }
+                }
+            }
+            if !vids.is_empty() {
+                let n = vids.len();
+                self.videos = vids;
+                self.seen = seen;
+                self.feed_has_more = has_more;
+                self.picks_next_idx = 2;
+                self.picks_need_head_refresh = true;
+                crate::logln!("[picks] seed from disk tag={} n={} age_s={} ms={:.2}", tag, n, age, t0.elapsed().as_secs_f64() * 1000.0);
+                self.log_picks_first_content(tag, "disk");
+                return;
+            }
+        }
+        crate::logln!("[picks] cache miss tag={} logged_in={} ms={:.2}", tag, logged_in as u8, t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn log_picks_first_content(&mut self, tag: i64, src_kind: &str) {
+        if let Some((t_tag, t0)) = self.picks_switch_started {
+            if t_tag == tag && !self.videos.is_empty() {
+                self.picks_switch_started = None;
+                self.log_ctl(&format!(
+                    "\"ev\":\"picks_first_content\",\"tag\":{},\"src\":\"{}\",\"ms\":{:.1},\"n\":{}",
+                    tag, src_kind, t0.elapsed().as_secs_f64() * 1000.0, self.videos.len()
+                ));
+            }
+        }
+    }
+
+    fn poll_picks_page(&mut self) {
+        enum PicksPoll {
+            Empty,
+            Gone,
+            Done(u64, i64, u64, Instant, Result<feed::PicksPageData, String>),
+        }
+        let poll = match self.picks_page_rx.as_ref() {
+            None => PicksPoll::Empty,
+            Some((gen, tag, idx, started, rx)) => match rx.try_recv() {
+                Ok(r) => PicksPoll::Done(*gen, *tag, *idx, *started, r),
+                Err(mpsc::TryRecvError::Empty) => PicksPoll::Empty,
+                Err(mpsc::TryRecvError::Disconnected) => PicksPoll::Gone,
+            },
+        };
+        match poll {
+            PicksPoll::Empty => {}
+            PicksPoll::Gone => {
+                self.picks_page_rx = None;
+                self.fetching = false;
+                self.picks_refreshing_bg = false;
+                self.feed_error = Some("精选加载失败，请重试".into());
+                self.ui_dirty = true;
+            }
+            PicksPoll::Done(gen, tag, idx, started, r) => {
+                self.picks_page_rx = None;
+                let cur_tag = match &self.feed_source {
+                    feed::FeedSource::Picks(t) => Some(*t),
+                    _ => None,
+                };
+                if gen != self.feed_gen || cur_tag != Some(tag) {
+                    crate::logln!("[picks] stale page ignored tag={} idx={} gen={} cur_gen={}", tag, idx, gen, self.feed_gen);
+                    return;
+                }
+                self.fetching = false;
+                self.picks_refreshing_bg = false;
+                match r {
+                    Ok(page) => {
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        self.apply_picks_page_result(tag, idx, page, ms);
+                    }
+                    Err(e) => self.handle_picks_page_error(e),
+                }
+            }
+        }
+    }
+
+    fn apply_picks_page_result(&mut self, tag: i64, refresh_index: u64, page: feed::PicksPageData, req_ms: f64) {
+        self.feed_has_more = page.has_more;
+        if self.picks_autofill_failures > 0 {
+            let was = self.picks_autofill_failures;
+            self.picks_autofill_failures = 0;
+            self.log_feed(&format!("picks autofill failures reset after page ok (was={})", was));
+        }
+        self.feed_pages_ok += 1;
+        self.ads_skipped_total += page.ads_skipped;
+        for (f, n) in &page.skip_fields {
+            if let Some(e) = self.skip_fields_total.iter_mut().find(|(k, _)| k == f) {
+                e.1 += *n;
+            } else {
+                self.skip_fields_total.push((f.clone(), *n));
+            }
+        }
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        let mut fresh_n = 0usize;
+        let had_old = !self.videos.is_empty();
+        if refresh_index == 1 {
+            let mut fresh: Vec<VideoItem> = Vec::new();
+            let mut fresh_seen: HashSet<String> = HashSet::new();
+            for val in &page.videos {
+                if let Some(v) = VideoItem::from_value(val) {
+                    if fresh_seen.insert(v.aweme_id.clone()) {
+                        self.sync_video_interaction_from_feed(&v);
+                        if v.followed {
+                            let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                            self.followed.insert(fk);
+                        }
+                        fresh.push(v);
+                    }
+                }
+            }
+            fresh_n = fresh.len();
+            if fresh_n > 0 {
+                if had_old {
+                    for v in &self.videos {
+                        if fresh_seen.contains(&v.aweme_id) {
+                            self.duplicates_skipped += 1;
+                        }
+                    }
+                }
+                self.videos = fresh;
+                self.seen = fresh_seen;
+                self.picks_next_idx = 2;
+                self.picks_need_head_refresh = false;
+                self.empty_feed_pages = 0;
+                self.feed_error = None;
+                self.fetch_cooldown = None;
+                feed::save_picks_cache(&self.opts.state_dir, tag, logged_in, page.has_more, &page.videos);
+                self.log_picks_first_content(tag, "net");
+            } else {
+                self.picks_need_head_refresh = false;
+                self.apply_picks_empty_page();
+            }
+            self.log_feed(&format!(
+                "picks page idx=1 fresh={} total={} has_more={} replaced={} req_ms={:.0}",
+                fresh_n, self.videos.len(), self.feed_has_more, had_old as u8, req_ms
+            ));
+        } else {
+            self.picks_need_head_refresh = false;
+            for val in &page.videos {
+                if let Some(v) = VideoItem::from_value(val) {
+                    if self.seen.insert(v.aweme_id.clone()) {
+                        self.sync_video_interaction_from_feed(&v);
+                        if v.followed {
+                            let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                            self.followed.insert(fk);
+                        }
+                        self.videos.push(v);
+                        fresh_n += 1;
+                    } else {
+                        self.duplicates_skipped += 1;
+                    }
+                }
+            }
+            if fresh_n == 0 {
+                self.apply_picks_empty_page();
+            } else {
+                self.empty_feed_pages = 0;
+                self.feed_error = None;
+                self.fetch_cooldown = None;
+                self.picks_next_idx = refresh_index + 1;
+            }
+            self.log_feed(&format!(
+                "picks page idx={} ok new={} total={} has_more={} req_ms={:.0}",
+                refresh_index, fresh_n, self.videos.len(), self.feed_has_more, req_ms
+            ));
+        }
+        self.ui_dirty = true;
+    }
+
+    fn apply_picks_empty_page(&mut self) {
+        self.empty_feed_pages = self.empty_feed_pages.saturating_add(1);
+        if self.feed_has_more {
+            self.feed_has_more = false;
+            self.log_feed(&format!(
+                "picks page empty/no new items (streak={}) -> autofill end state",
+                self.empty_feed_pages
+            ));
+        }
+        self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1200));
+        if self.pending_advance && !self.videos.is_empty() {
+            self.pending_advance = false;
+            self.ui_dirty = true;
+        }
+    }
+
+    fn handle_picks_page_error(&mut self, e: String) {
+        self.feed_errors += 1;
+        let trunc: String = e.chars().take(180).collect();
+        self.log_feed(&format!("ERROR (picks) {}", trunc));
+        let prev = self.picks_autofill_failures;
+        self.picks_autofill_failures = prev.saturating_add(1);
+        if prev < PICKS_AUTOFILL_MAX_FAILURES && self.picks_autofill_failures >= PICKS_AUTOFILL_MAX_FAILURES {
+            self.log_feed(&format!(
+                "picks autofill retry capped after {} consecutive failures (manual wheel / tab switch still recovers)",
+                self.picks_autofill_failures
+            ));
+        }
+        if is_session_expired_err(&e) {
+            self.mark_session_expired("feed");
+        }
+        self.feed_error = Some(e.clone());
+        self.toast = Some((format!("加载失败：{}", e.chars().take(40).collect::<String>()), Instant::now()));
+        self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1500));
+        self.ui_dirty = true;
+    }
+
+    fn schedule_picks_prefetch(&mut self, delay_ms: u64) {
+        self.picks_prefetch_due = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+
+    fn poll_picks_prefetch(&mut self) {
+        enum PrefetchPoll {
+            Empty,
+            Gone,
+            Done(i64, Instant, Result<feed::PicksPageData, String>),
+        }
+        let poll = match self.picks_prefetch_rx.as_ref() {
+            None => PrefetchPoll::Empty,
+            Some((tag, started, rx)) => match rx.try_recv() {
+                Ok(r) => PrefetchPoll::Done(*tag, *started, r),
+                Err(mpsc::TryRecvError::Empty) => PrefetchPoll::Empty,
+                Err(mpsc::TryRecvError::Disconnected) => PrefetchPoll::Gone,
+            },
+        };
+        match poll {
+            PrefetchPoll::Empty => {}
+            PrefetchPoll::Gone => self.picks_prefetch_rx = None,
+            PrefetchPoll::Done(tag, started, r) => {
+                self.picks_prefetch_rx = None;
+                match r {
+                    Ok(page) => self.apply_picks_prefetch(tag, page, started),
+                    Err(e) => crate::logln!("[picks] prefetch failed tag={} err={}", tag, e.chars().take(160).collect::<String>()),
+                }
+            }
+        }
+        let Some(due) = self.picks_prefetch_due else { return };
+        let now = Instant::now();
+        if now < due {
+            return;
+        }
+        if self.picks_prefetch_rx.is_some() || self.picks_page_rx.is_some() || matches!(self.feed_source, feed::FeedSource::Picks(_)) {
+            self.picks_prefetch_due = None;
+            return;
+        }
+        self.picks_prefetch_due = None;
+        if self.picks_mem_cache.contains_key(&0) {
+            return;
+        }
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        if let Some(age) = feed::picks_cache_age(&self.opts.state_dir, 0, logged_in) {
+            if age <= PICKS_PREFETCH_FRESH_S {
+                return;
+            }
+        }
+        if let Some(rx) = self.dispatch_picks_fetch(0, 1) {
+            self.picks_prefetch_rx = Some((0, Instant::now(), rx));
+            crate::logln!("[picks] prefetch dispatched tag=0");
+        }
+    }
+
+    fn apply_picks_prefetch(&mut self, tag: i64, page: feed::PicksPageData, started: Instant) {
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        let mut n = 0usize;
+        if !page.videos.is_empty() {
+            feed::save_picks_cache(&self.opts.state_dir, tag, logged_in, page.has_more, &page.videos);
+            if !self.picks_mem_cache.contains_key(&tag) {
+                let mut vids: Vec<VideoItem> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for val in &page.videos {
+                    if let Some(v) = VideoItem::from_value(val) {
+                        if seen.insert(v.aweme_id.clone()) {
+                            vids.push(v);
+                        }
+                    }
+                }
+                n = vids.len();
+                if !vids.is_empty() {
+                    self.insert_picks_snapshot(tag, PicksSnapshot {
+                        videos: vids,
+                        seen,
+                        has_more: page.has_more,
+                        scroll: 0.0,
+                        scroll_target: 0.0,
+                        next_idx: 2,
+                    });
+                }
+            }
+        }
+        self.log_ctl(&format!(
+            "\"ev\":\"picks_prefetch\",\"tag\":{},\"n\":{},\"has_more\":{},\"ms\":{:.0}",
+            tag, n, page.has_more as u8, ms
+        ));
     }
 
     /// 搜索分页请求（首页/加载更多统一入口）：走独立 search-feed-worker，带代次 gen 防跨词串数据。
@@ -17583,6 +18076,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.reset_write_channel_state();
         self.liked.clear();
         self.followed.clear();
+        self.picks_mem_cache.clear();
+        self.picks_mem_lru.clear();
+        self.picks_prefetch_rx = None;
+        self.picks_prefetch_due = None;
+        self.picks_need_head_refresh = false;
+        if !_bootstrap {
+            self.schedule_picks_prefetch(300);
+        }
         // 登录后推荐流的 SetSource + FetchMore 统一由紧随其后的 switch_feed_source(src, "login_refresh")
         // 权威发出一次，这里不再重复发送（避免双 SetSource 导致 worker source_idx 二次归零拉两次首页）。
         self.history_report_for_current();
@@ -18028,6 +18529,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.followed.clear();
         self.liked.clear();
         self.collected.clear();
+        self.picks_mem_cache.clear();
+        self.picks_mem_lru.clear();
+        self.picks_prefetch_rx = None;
+        self.picks_prefetch_due = None;
+        self.picks_page_rx = None;
+        self.picks_refreshing_bg = false;
+        self.picks_need_head_refresh = false;
+        self.picks_prefetch_due = None;
         self.notices.clear();
         self.chats.clear();
         // 私信会话/聊天记录/用户资料缓存属于登录账号数据，退出即删（表情列表是公开数据，保留）。
@@ -20770,6 +21279,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.open_login_modal();
             return;
         }
+        if let feed::FeedSource::Picks(tag) = &source {
+            self.picks_switch_started = Some((*tag, Instant::now()));
+        }
         let kind = match &source {
             feed::FeedSource::Recommend => "recommend",
             feed::FeedSource::Picks(_) => "picks",
@@ -20806,6 +21318,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         // 图文播放页切走（回推荐/搜索/精选等）时先停背景音乐与图文状态（D17）。
         self.stop_image_post();
+        let same_picks = matches!((&self.feed_source, &source), (feed::FeedSource::Picks(a), feed::FeedSource::Picks(b)) if a == b);
+        let leaving_picks_tag = match &self.feed_source {
+            feed::FeedSource::Picks(t) => Some(*t),
+            _ => None,
+        };
+        if let Some(old_tag) = leaving_picks_tag {
+            if !same_picks && !self.videos.is_empty() {
+                self.save_picks_snapshot(old_tag);
+            }
+        }
         self.feed_source = source.clone();
         if !matches!(source, feed::FeedSource::Search(_, _)) {
             self.search_tab_cache.clear();
@@ -20887,6 +21409,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.picks_autofill_failures = 0;
         self.feed_has_more = true;
         self.fetching = false;
+        self.picks_page_rx = None;
+        self.picks_refreshing_bg = false;
         self.feed_error = None;
         self.fetch_cooldown = None;
         self.side_panel = ui::PANEL_NONE;
@@ -20919,9 +21443,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.suspend_for_browse();
             // 立即清空旧 videos：切到搜索页第一帧网格即 n==0，立刻显示「正在搜索…」，
             // 绝不把上一页推荐/精选残留卡片当搜索结果先画出来（图5根因）。
-            self.videos.clear();
-            self.seen.clear();
-            self.startup_cache_ids.clear();
+            let keep_picks_grid = same_picks && !self.videos.is_empty();
+            if !keep_picks_grid {
+                self.videos.clear();
+                self.seen.clear();
+                self.startup_cache_ids.clear();
+            }
             self.current = None;
             self.pending_switch = None;
             self.coalesced_switch = None;
@@ -20931,6 +21458,20 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend {
             self.seed_startup_cache();
         }
+        if let feed::FeedSource::Picks(tag) = &source {
+            if same_picks && !self.videos.is_empty() {
+                self.picks_next_idx = 1;
+                self.picks_need_head_refresh = false;
+                crate::logln!("[picks] nav refresh keep grid tag={} n={}", tag, self.videos.len());
+                self.log_picks_first_content(*tag, "keep");
+            } else {
+                self.picks_next_idx = 1;
+                self.picks_need_head_refresh = false;
+                self.seed_picks_cache(*tag);
+            }
+        } else {
+            self.picks_need_head_refresh = false;
+        }
         self.issue_feed_source_reset_commands();
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"source\",\"kind\":\"{}\",\"reason\":\"{}\"", kind, reason));
@@ -20939,6 +21480,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 切源统一发送一次 SetSource（带递增分页代次）与一次强制 FetchMore。
     /// 登录成功等非切源路径不得自行另发 SetSource/FetchMore，避免双发与 worker source_idx 重复归零。
     fn issue_feed_source_reset_commands(&mut self) {
+        if matches!(self.feed_source, feed::FeedSource::Picks(_)) {
+            self.feed_gen = self.feed_gen.wrapping_add(1);
+            self.picks_page_rx = None;
+            self.request_feed_more(true);
+            return;
+        }
         send_feed_set_source_cmd(&self.cmd_tx, self.feed_source.clone(), &mut self.feed_gen);
         self.request_feed_more(true);
     }
@@ -34681,7 +35228,7 @@ unsafe fn submit_search(&mut self) {
             browse_cards: &browse_cards,
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
-            browse_loading: self.fetching
+            browse_loading: (self.fetching && !self.picks_refreshing_bg)
                 || (self.videos.is_empty()
                     && self.feed_error.is_none()
                     && !self.search_empty_done
@@ -37525,6 +38072,8 @@ unsafe fn submit_search(&mut self) {
             self.poll_search_suggest();
             self.poll_search_page();
             self.poll_search_prefetch();
+            self.poll_picks_page();
+            self.poll_picks_prefetch();
             self.auto_fill_search_grid();
             self.auto_fill_picks_grid();
             self.sync_interp_live_bypass();
@@ -39017,6 +39566,7 @@ pub fn cmd_shell(
             recent_seen_saved_at: None,
             empty_feed_pages: 0,
             picks_autofill_failures: 0,
+            picks_switch_started: None,
             feed_log: Vec::new(),
             login_ui: LoginUi::default(),
             jar,
@@ -39133,6 +39683,14 @@ pub fn cmd_shell(
             author_detail_return: None,
             browse_scroll: 0.0,
             browse_scroll_target: 0.0,
+            picks_page_rx: None,
+            picks_prefetch_rx: None,
+            picks_prefetch_due: None,
+            picks_mem_cache: HashMap::new(),
+            picks_mem_lru: VecDeque::new(),
+            picks_next_idx: 1,
+            picks_refreshing_bg: false,
+            picks_need_head_refresh: false,
             browse_single: false,
             live_chan: 0,
             live_sub: 0,
@@ -39833,6 +40391,7 @@ pub fn cmd_shell(
         }
         // initial guest feed page
         shell.request_feed_more(true);
+        shell.schedule_picks_prefetch(PICKS_PREFETCH_DELAY_MS);
         let run_res = shell.run();
         let elapsed = shell.t_start.elapsed().as_secs_f64();
         let sv = shell.stats_value();

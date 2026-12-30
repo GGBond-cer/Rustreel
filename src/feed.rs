@@ -715,6 +715,101 @@ pub fn save_feed_cache(state: &Path, logged_in: bool, new_videos: &[Value]) {
     }
 }
 
+const PICKS_CACHE_MAX_TAGS: usize = 20;
+const PICKS_CACHE_MAX_ITEMS: usize = 40;
+
+fn picks_cache_path(state: &Path) -> std::path::PathBuf {
+    state.join("picks_cache.json")
+}
+
+fn read_picks_cache_doc(state: &Path) -> Option<Value> {
+    let s = fs::read_to_string(picks_cache_path(state)).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+fn picks_cache_entry_age(entry: &Value, logged_in: bool) -> Option<u64> {
+    if entry.get("logged_in")?.as_bool()? != logged_in {
+        return None;
+    }
+    let saved = entry.get("saved_unix")?.as_i64()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    Some(if now >= saved { (now - saved) as u64 } else { 0 })
+}
+
+pub fn load_picks_cache(state: &Path, tag: i64, logged_in: bool, max_age_s: u64) -> Option<(Vec<Value>, bool, u64)> {
+    let doc = read_picks_cache_doc(state)?;
+    let entry = doc.get("tags")?.get(tag.to_string())?;
+    let age = picks_cache_entry_age(entry, logged_in)?;
+    if age > max_age_s {
+        return None;
+    }
+    let arr = entry.get("videos")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let has_more = entry.get("has_more").and_then(|x| x.as_bool()).unwrap_or(true);
+    Some((arr.clone(), has_more, age))
+}
+
+pub fn picks_cache_age(state: &Path, tag: i64, logged_in: bool) -> Option<u64> {
+    let doc = read_picks_cache_doc(state)?;
+    let entry = doc.get("tags")?.get(tag.to_string())?;
+    let age = picks_cache_entry_age(entry, logged_in)?;
+    let arr = entry.get("videos")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    Some(age)
+}
+
+pub fn save_picks_cache(state: &Path, tag: i64, logged_in: bool, has_more: bool, videos: &[Value]) {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let mut kept: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for v in videos {
+        if kept.len() >= PICKS_CACHE_MAX_ITEMS {
+            break;
+        }
+        let aid = v.get("aweme_id").and_then(|x| x.as_str()).map(|s| s.to_string())
+            .or_else(|| v.get("aweme_id").map(|x| x.to_string()))
+            .unwrap_or_default();
+        if aid.is_empty() || !seen.insert(aid) {
+            continue;
+        }
+        kept.push(v.clone());
+    }
+    if kept.is_empty() {
+        return;
+    }
+    let mut tags = read_picks_cache_doc(state)
+        .and_then(|d| d.get("tags").cloned())
+        .and_then(|t| t.as_object().cloned())
+        .unwrap_or_default();
+    tags.insert(
+        tag.to_string(),
+        json!({"saved_unix": now, "logged_in": logged_in, "has_more": has_more, "videos": kept}),
+    );
+    if tags.len() > PICKS_CACHE_MAX_TAGS {
+        let mut by_age: Vec<(String, i64)> = tags
+            .iter()
+            .map(|(k, v)| (k.clone(), v.get("saved_unix").and_then(|x| x.as_i64()).unwrap_or(0)))
+            .collect();
+        by_age.sort_by_key(|(_, s)| *s);
+        for (k, _) in by_age.into_iter().take(tags.len() - PICKS_CACHE_MAX_TAGS) {
+            tags.remove(&k);
+        }
+    }
+    let _ = fs::create_dir_all(state);
+    let doc = json!({"tags": Value::Object(tags)});
+    if let Ok(txt) = serde_json::to_string(&doc) {
+        let path = picks_cache_path(state);
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, txt).is_ok() && fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
 fn read_device(state: &Path) -> Option<String> {
     let p = state.join("device.json");
     let s = fs::read_to_string(&p).ok()?;
@@ -1035,6 +1130,15 @@ pub struct SearchPageData {
     pub has_more: bool,
     pub guide_words: Vec<String>,
     pub related_words: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PicksPageData {
+    pub videos: Vec<Value>,
+    pub has_more: bool,
+    pub raw_count: usize,
+    pub ads_skipped: u32,
+    pub skip_fields: Vec<(String, u32)>,
 }
 
 struct RawSearchOut {
@@ -4133,6 +4237,45 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
             guide_words: out.guide_words,
             related_words: out.related_words,
         })
+    }
+
+    pub fn fetch_picks_page(&mut self, tag: i64, refresh_index: u64) -> Result<PicksPageData, String> {
+        let t0 = std::time::Instant::now();
+        let page = self.fetch_source(&FeedSource::Picks(tag), refresh_index, 0)?;
+        let raw_count = page.items.len();
+        let list = page.items;
+        let mut videos: Vec<Value> = Vec::new();
+        let mut ads_skipped = 0u32;
+        let mut skip_fields: Vec<(String, u32)> = Vec::new();
+        for a in &list {
+            let aid = a
+                .get("aweme_id")
+                .map(|x| x.as_str().map(|s| s.to_string()).unwrap_or_else(|| x.to_string()))
+                .unwrap_or_default();
+            if let Some(reason) = skip_reason(a) {
+                ads_skipped += 1;
+                if let Some(e) = skip_fields.iter_mut().find(|(f, _)| f == reason) {
+                    e.1 += 1;
+                } else {
+                    skip_fields.push((reason.to_string(), 1));
+                }
+                crate::logln!("[picks] skip_ad aweme_id={} reason={} is_ads={} promotion={} live={} images={}", aid, reason,
+                    a.get("is_ads").and_then(|x| x.as_bool()).unwrap_or(false),
+                    a.get("promotion_info").map(|x| !x.is_null()).unwrap_or(false),
+                    a.get("cell_room").map(|x| !x.is_null()).unwrap_or(false),
+                    a.get("images").and_then(|x| x.as_array()).map(|x| !x.is_empty()).unwrap_or(false));
+                continue;
+            }
+            if let Some(p) = parse_aweme(a) {
+                videos.push(p);
+            }
+        }
+        crate::logln!(
+            "[picks] page ok tag={} idx={} raw={} playable={} ads_skipped={} fields={:?} has_more={} ms={:.0}",
+            tag, refresh_index, raw_count, videos.len(), ads_skipped, skip_fields, page.has_more,
+            t0.elapsed().as_secs_f64() * 1000.0
+        );
+        Ok(PicksPageData { videos, has_more: page.has_more, raw_count, ads_skipped, skip_fields })
     }
 
     /// "我的" page sources (login required): 0 = 作品, 1 = 喜欢, 2 = 收藏, 3 = 观看历史.
@@ -8754,6 +8897,37 @@ mod im_cache_tests {
         let again = load_im_chats_cache(&dir, "u1").expect("v4 cache hit");
         assert_eq!(again[0].unread, 2);
         assert_eq!(again[1].local_cleared, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picks_cache_roundtrip_filters_login_state_and_dedupes() {
+        let dir = std::env::temp_dir().join(format!("rustdy_picks_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vids = vec![
+            json!({"aweme_id": "a1", "desc": "first"}),
+            json!({"aweme_id": "a2", "desc": "second"}),
+            json!({"aweme_id": "a1", "desc": "dup"}),
+            json!({"desc": "no id"}),
+        ];
+        save_picks_cache(&dir, 0, true, true, &vids);
+        let (got, has_more, age) = load_picks_cache(&dir, 0, true, 60).expect("logged-in hit");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["aweme_id"], "a1");
+        assert_eq!(got[1]["aweme_id"], "a2");
+        assert!(has_more);
+        assert!(age <= 60);
+        assert!(picks_cache_age(&dir, 0, true).is_some());
+        assert!(load_picks_cache(&dir, 0, false, 60).is_none(), "login state mismatch must miss");
+        assert!(picks_cache_age(&dir, 0, false).is_none());
+        assert!(load_picks_cache(&dir, 100000, true, 60).is_none(), "unknown tag must miss");
+        save_picks_cache(&dir, 100000, true, false, &vids[..1]);
+        let (got_tag, more_tag, _) = load_picks_cache(&dir, 100000, true, 60).expect("second tag hit");
+        assert_eq!(got_tag.len(), 1);
+        assert!(!more_tag);
+        assert_eq!(load_picks_cache(&dir, 0, true, 60).expect("first tag kept").0.len(), 2);
+        save_picks_cache(&dir, 200000, true, true, &[]);
+        assert!(load_picks_cache(&dir, 200000, true, 60).is_none(), "empty save must not create entry");
         let _ = fs::remove_dir_all(&dir);
     }
 }
