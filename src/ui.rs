@@ -8753,12 +8753,25 @@ pub fn browse_content_rect(cw: f32, ch: f32, page: u8) -> (f32, f32, f32, f32) {
 }
 
 /// 页面内左右留白后的内容宽度：picks / 直播广场左对齐侧栏+22；search 居中、最大 1536。
+pub const PICKS_PAGE_PAD: f32 = 28.0;
+pub const PICKS_GAP: f32 = 20.0;
+pub const PICKS_SMALL_TEXT_H: f32 = 54.0;
+pub const PICKS_SMALL_TITLE_SIZE: f32 = 14.5;
+pub const PICKS_SMALL_TAG_SIZE: f32 = 13.5;
+pub const PICKS_SMALL_META_SIZE: f32 = 12.0;
+pub const PICKS_HERO_TITLE_SIZE: f32 = 17.0;
+pub const PICKS_HERO_TAG_SIZE: f32 = 16.0;
+pub const PICKS_HERO_META_SIZE: f32 = 12.5;
+pub const PICKS_HERO_LINE_H: f32 = 24.0;
+pub const PICKS_HERO_META_H: f32 = 18.0;
+pub const PICKS_HERO_BADGE_RESERVE: f32 = 38.0;
+
 fn browse_inner(cw: f32, page: u8) -> ((f32, f32), (f32, f32)) {
-    // 返回 ((x, w), (page_left, page_right))
     if page == BROWSE_PICKS || page == BROWSE_LIVE {
         let nw = nav_width_for(cw);
-        let left = nw + 22.0;
-        let right = (cw - 22.0).max(left + 120.0);
+        let pad = if page == BROWSE_PICKS { PICKS_PAGE_PAD } else { 22.0 };
+        let left = nw + pad;
+        let right = (cw - pad).max(left + 120.0);
         ((left, right - left), (nw, cw))
     } else {
         let (x, w) = search_multi_inner(cw);
@@ -9268,20 +9281,20 @@ pub struct PicksCardRect {
 pub const PICKS_END_FOOTER_H: f32 = 36.0;
 
 /// 精选页混合信息流：左大卡（3/5 宽）+ 右 2×2 + 底部一排 5 卡 + 后续 5 列网格。
-pub fn picks_top() -> f32 { TOP_H + 48.0 }
+pub fn picks_top() -> f32 { TOP_H + 64.0 }
 
 pub fn picks_card_rects(cw: f32, n: usize) -> Vec<PicksCardRect> {
     let mut out = Vec::new();
     if n == 0 { return out; }
     let ((x0, inner), _) = browse_inner(cw, BROWSE_PICKS);
-    let gap = 16.0;
+    let gap = PICKS_GAP;
     let col_w = ((inner - gap * 4.0) / 5.0).max(110.0);
     let y0 = picks_top();
     let hero_w = col_w * 3.0 + gap * 2.0;
     let right_x = x0 + hero_w + gap;
     let right_w = (x0 + inner) - right_x;
     let r_w = ((right_w - gap) / 2.0).max(90.0);
-    let r_text_h = 66.0;
+    let r_text_h = PICKS_SMALL_TEXT_H;
     // 大卡固定 2:1；右侧 2×2 每行高度解方程对齐大卡总高：
     // 2*(r_thumb_h + r_text_h) + gap = hero_h → r_thumb_h = (hero_h - gap)/2 - r_text_h。
     let hero_h = hero_w * 0.50;
@@ -9299,7 +9312,7 @@ pub fn picks_card_rects(cw: f32, n: usize) -> Vec<PicksCardRect> {
     }
     // 下方 5 列小卡封面按列宽固定 9:16，去掉旧 72..200 高度上限，随列宽等比变化。
     let b_thumb_h = col_w * 9.0 / 16.0;
-    let b_h = b_thumb_h + 66.0;
+    let b_h = b_thumb_h + PICKS_SMALL_TEXT_H;
     let b_y = y0 + hero_h + gap;
     for k in 0..5usize {
         let idx = 5 + k;
@@ -10970,6 +10983,7 @@ struct Palette {
     black_a: d2d::ID2D1SolidColorBrush,     // rgba(0,0,0,0.45)
     shadow: d2d::ID2D1SolidColorBrush,      // rgba(0,0,0,0.82) 亮色画面文字投影
     scrim: d2d::ID2D1LinearGradientBrush,
+    picks_scrim: d2d::ID2D1LinearGradientBrush,
 }
 
 #[derive(Clone, Copy)]
@@ -12175,6 +12189,17 @@ impl Ui {
         let scrim = rt
             .CreateLinearGradientBrush(&gprops, None, &coll)
             .map_err(|e| format!("CreateLinearGradientBrush: {}", e))?;
+        let picks_stops = [
+            d2dc::D2D1_GRADIENT_STOP { position: 0.0, color: d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 } },
+            d2dc::D2D1_GRADIENT_STOP { position: 0.5, color: d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.42 } },
+            d2dc::D2D1_GRADIENT_STOP { position: 1.0, color: d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.86 } },
+        ];
+        let picks_coll = rt
+            .CreateGradientStopCollection(&picks_stops, d2d::D2D1_GAMMA_2_2, d2d::D2D1_EXTEND_MODE_CLAMP)
+            .map_err(|e| format!("CreateGradientStopCollection(picks): {}", e))?;
+        let picks_scrim = rt
+            .CreateLinearGradientBrush(&gprops, None, &picks_coll)
+            .map_err(|e| format!("CreateLinearGradientBrush(picks): {}", e))?;
         let pal = Palette {
             bg0: solid(&ctx, 0.0863, 0.0941, 0.1373, 1.0),
             pill: solid(&ctx, 0.1725, 0.1804, 0.2196, 1.0),
@@ -12193,6 +12218,7 @@ impl Ui {
             black_a: solid(&ctx, 0.0, 0.0, 0.0, 0.45),
             shadow: solid(&ctx, 0.0, 0.0, 0.0, 0.82),
             scrim,
+            picks_scrim,
         };
         let icons = Icons::new(&ctx);
         Ok(Ui {
@@ -17420,6 +17446,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.text("返回列表", 13.0, 500, 0, 1, false, r.0 + 32.0, r.1, r.2 - 38.0, r.3, &self.pal.text);
     }
 
+    unsafe fn picks_duration_badge(&self, x: f32, y: f32, w: f32, h: f32, dur_ms: i64) {
+        if w < 80.0 || h < 50.0 { return; }
+        let dur_s = (dur_ms / 1000).max(0) as f64;
+        let ds = fmt_time(dur_s);
+        let dw = est_text_w(&ds, 11.5) + 12.0;
+        self.fill_rr(x + w - dw - 7.0, y + h - 25.0, dw, 18.0, 4.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.62));
+        self.text(&ds, 11.5, 500, 1, 1, false, x + w - dw - 7.0, y + h - 25.0, dw, 18.0, &self.pal.text);
+    }
+
     unsafe fn browse_thumb_badges(&self, x: f32, y: f32, w: f32, h: f32, digg: u64, dur_ms: i64) {
         if w < 80.0 || h < 50.0 { return; }
         let dur_s = (dur_ms / 1000).max(0) as f64;
@@ -18067,6 +18102,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
         }
     }
+    unsafe fn draw_picks_title(&self, layout: &PicksTitleLayout, x: f32, y: f32, body_size: f32, tag_size: f32, line_h: f32, body_weight: i32) {
+        for (i, line) in layout.lines.iter().enumerate() {
+            let ly = y + i as f32 * line_h;
+            for sp in &line.spans {
+                let (size, weight, brush, dy) = if sp.tag {
+                    (tag_size, 400, &self.pal.text, 0.5)
+                } else {
+                    (body_size, body_weight, &self.pal.text, 0.0)
+                };
+                self.text(&sp.text, size, weight, 0, 1, false, x + sp.x, ly + dy, sp.w + 1.0, line_h, brush);
+            }
+        }
+    }
     unsafe fn draw_browse_picks(&self, model: &UiModel, cw: f32, ch: f32) {
         let nw = nav_width_for(cw);
         let page_bg = solid(&self.ctx, 0.063, 0.071, 0.102, 1.0); // #10121a
@@ -18114,7 +18162,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     } else {
                         self.fill_rr(r.x, y, r.w, r.thumb_h, 8.0, &sk);
                         self.fill_rr(r.x, y + r.thumb_h + 8.0, r.w * 0.9, 12.0, 4.0, &sk2);
-                        self.fill_rr(r.x, y + r.thumb_h + 26.0, r.w * 0.55, 10.0, 4.0, &sk2);
+                        self.fill_rr(r.x, y + r.thumb_h + 30.0, r.w * 0.55, 10.0, 4.0, &sk2);
                     }
                 }
             } else {
@@ -18140,10 +18188,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         &d2dc::D2D_RECT_F { left: r.x, top: y, right: r.x + r.w, bottom: y + r.thumb_h },
                         d2d::D2D1_ANTIALIAS_MODE_ALIASED,
                     );
-                    self.pal.scrim.SetStartPoint(d2dc::D2D_POINT_2F { x: r.x, y: (y + r.thumb_h - 200.0).max(y) });
-                    self.pal.scrim.SetEndPoint(d2dc::D2D_POINT_2F { x: r.x, y: y + r.thumb_h });
-                    let gr = d2dc::D2D_RECT_F { left: r.x, top: (y + r.thumb_h - 200.0).max(y), right: r.x + r.w, bottom: y + r.thumb_h };
-                    let _ = self.ctx.FillRectangle(&gr, &self.pal.scrim);
+                    self.pal.picks_scrim.SetStartPoint(d2dc::D2D_POINT_2F { x: r.x, y: (y + r.thumb_h - 230.0).max(y) });
+                    self.pal.picks_scrim.SetEndPoint(d2dc::D2D_POINT_2F { x: r.x, y: y + r.thumb_h });
+                    let gr = d2dc::D2D_RECT_F { left: r.x, top: (y + r.thumb_h - 230.0).max(y), right: r.x + r.w, bottom: y + r.thumb_h };
+                    let _ = self.ctx.FillRectangle(&gr, &self.pal.picks_scrim);
                     if hot {
                         self.fill_r(r.x, y, r.w, r.thumb_h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.04));
                         let pcx = r.x + r.w * 0.5;
@@ -18151,17 +18199,17 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         self.fill_circle(pcx, pcy, 30.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.45));
                         self.icon(&self.icons.play, pcx - 12.0, pcy - 13.0, 24.0, &self.pal.text, 1.8);
                     }
-                    // 底部信息：作者 · 时间 / 两行标题
-                    let meta = format!("@{} · {}", c.author, c.meta);
-                    let meta = fit_text(&meta, r.w - 40.0, 14.5);
-                    self.text(&meta, 14.5, 500, 0, 1, false, r.x + 20.0, y + r.thumb_h - 132.0, r.w - 40.0, 22.0, &self.pal.text);
-                    let title = fit_title_two(&c.title, 19.0, r.w - 48.0);
-                    self.text(&title, 19.0, 600, 0, 0, true, r.x + 20.0, y + r.thumb_h - 106.0, r.w - 40.0, 52.0, &self.pal.text);
-                    // 真实信息角标：点赞数与真实时长（仅展示元数据，不绘制假进度条/假时间/暂停或装饰控件）。
-                    self.browse_thumb_badges(r.x, y, r.w, r.thumb_h, c.digg, c.duration_ms);
+                    let parts = picks_title_parts(&c.title);
+                    let layout = picks_title_layout_core(&parts, r.w - 40.0, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, 2, 600, |s, eff, weight| self.measure_text_w(s, eff / font_scale().max(0.01), weight));
+                    let title_h = layout.lines.len() as f32 * PICKS_HERO_LINE_H;
+                    let title_y = y + r.thumb_h - PICKS_HERO_BADGE_RESERVE - title_h;
+                    let meta_y = title_y - 6.0 - PICKS_HERO_META_H;
+                    let meta = fit_text(&format!("@{} · {}", c.author, c.meta), r.w - 40.0, PICKS_HERO_META_SIZE);
+                    self.text(&meta, PICKS_HERO_META_SIZE, 400, 0, 1, false, r.x + 20.0, meta_y, r.w - 40.0, PICKS_HERO_META_H, &self.pal.sub);
+                    self.draw_picks_title(&layout, r.x + 20.0, title_y, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, PICKS_HERO_LINE_H, 600);
+                    self.picks_duration_badge(r.x, y, r.w, r.thumb_h, c.duration_ms);
                     let _ = self.ctx.PopAxisAlignedClip();
                 } else {
-                    // 普通卡片：封面 + 标题 + 作者
                     self.fill_rr(r.x, y, r.w, r.thumb_h, 8.0, &self.pal.input);
                     let _ = self.draw_image_cover(&c.cover, r.x, y, r.w, r.thumb_h);
                     if hot {
@@ -18171,12 +18219,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         self.fill_circle(pcx, pcy, 24.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.42));
                         self.icon(&self.icons.play, pcx - 10.0, pcy - 11.0, 20.0, &self.pal.text, 1.8);
                     }
-                    self.browse_thumb_badges(r.x, y, r.w, r.thumb_h, c.digg, c.duration_ms);
-                    let title = fit_title_two(&c.title, 14.5, r.w);
-                    self.text(&title, 14.5, 500, 0, 0, true, r.x, y + r.thumb_h + 7.0, r.w, 42.0, &self.pal.text);
-                    let meta = format!("@{} · {}", c.author, c.meta);
-                    let meta = fit_text(&meta, r.w, 12.5);
-                    self.text(&meta, 12.5, 400, 0, 1, false, r.x, y + r.h - 20.0, r.w, 18.0, &self.pal.sub);
+                    self.picks_duration_badge(r.x, y, r.w, r.thumb_h, c.duration_ms);
+                    let parts = picks_title_parts(&c.title);
+                    let layout = picks_title_layout_core(&parts, r.w, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 1, 500, |s, eff, weight| self.measure_text_w(s, eff / font_scale().max(0.01), weight));
+                    self.draw_picks_title(&layout, r.x, y + r.thumb_h + 7.0, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 22.0, 500);
+                    let meta = fit_text(&format!("@{} · {}", c.author, c.meta), r.w, PICKS_SMALL_META_SIZE);
+                    self.text(&meta, PICKS_SMALL_META_SIZE, 400, 0, 1, false, r.x, y + r.thumb_h + 32.0, r.w, 16.0, &self.pal.sub);
                 }
             }
             if model.browse_loading && n > 0 {
@@ -24824,30 +24872,215 @@ fn fit_text(s: &str, max_w: f32, size: f32) -> String {
     out
 }
 
-/// 两行标题截断：最多占 `max_w * 2` 宽度，溢出时末尾加省略号（交给 DWrite 自动换行）。
-fn fit_title_two(s: &str, size: f32, max_w: f32) -> String {
-    let limit = (max_w * 2.0).max(size);
-    let mut acc = 0.0f32;
-    let mut out = String::new();
-    let mut full = true;
-    for ch in s.chars() {
-        if ch == '\n' || ch == '\r' || ch == '\t' {
-            if !out.ends_with(' ') { out.push(' '); }
-            acc += size * 0.3;
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PicksTitleParts {
+    pub body: String,
+    pub tags: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PicksTitleSpan {
+    pub text: String,
+    pub tag: bool,
+    pub x: f32,
+    pub w: f32,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PicksTitleLine {
+    pub spans: Vec<PicksTitleSpan>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PicksTitleLayout {
+    pub lines: Vec<PicksTitleLine>,
+    pub tags_shown: usize,
+    pub tags_total: usize,
+    pub body_truncated: bool,
+}
+
+fn picks_char_w_eff(c: char, eff_size: f32) -> f32 {
+    if c == ' ' {
+        eff_size * 0.35
+    } else if c == '@' {
+        eff_size
+    } else if c.is_ascii() {
+        eff_size * 0.64
+    } else {
+        eff_size
+    }
+}
+
+fn picks_text_w_eff(s: &str, eff_size: f32) -> f32 {
+    s.chars().map(|c| picks_char_w_eff(c, eff_size)).sum()
+}
+
+pub fn picks_title_parts(desc: &str) -> PicksTitleParts {
+    let chars: Vec<char> = desc
+        .chars()
+        .map(|c| if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c })
+        .collect();
+    let mut body = String::new();
+    let mut tags = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let c = chars[i];
+        let hash = c == '#' || c == '＃';
+        let prev_ok = i == 0 || {
+            let p = chars[i - 1];
+            !(p.is_ascii_alphanumeric() || p == '_')
+        };
+        if hash && prev_ok {
+            let mut j = i + 1;
+            while j < chars.len() && !detail_is_kw_delim(chars[j]) {
+                j += 1;
+            }
+            if j > i + 1 {
+                tags.push(chars[i..j].iter().collect::<String>());
+                i = j;
+                continue;
+            }
+        }
+        body.push(c);
+        i += 1;
+    }
+    let mut norm = String::new();
+    let mut prev_space = true;
+    for ch in body.chars() {
+        if ch == ' ' {
+            if !prev_space {
+                norm.push(' ');
+                prev_space = true;
+            }
+        } else {
+            norm.push(ch);
+            prev_space = false;
+        }
+    }
+    PicksTitleParts { body: norm.trim().to_string(), tags }
+}
+
+pub fn picks_title_layout(parts: &PicksTitleParts, max_w: f32, body_size: f32, tag_size: f32, max_lines: usize) -> PicksTitleLayout {
+    picks_title_layout_core(parts, max_w, body_size, tag_size, max_lines, 500, |s, eff, _| picks_text_w_eff(s, eff))
+}
+
+fn picks_title_layout_core<F: Fn(&str, f32, i32) -> f32>(
+    parts: &PicksTitleParts,
+    max_w: f32,
+    body_size: f32,
+    tag_size: f32,
+    max_lines: usize,
+    body_weight: i32,
+    measure: F,
+) -> PicksTitleLayout {
+    let mut out = PicksTitleLayout { tags_total: parts.tags.len(), ..Default::default() };
+    if max_w <= 1.0 || max_lines == 0 {
+        return out;
+    }
+    let bs = body_size * font_scale();
+    let ts = tag_size * font_scale();
+    let mut body_lines: Vec<String> = Vec::new();
+    if !parts.body.is_empty() {
+        let mut cur = String::new();
+        let mut cur_w = 0.0f32;
+        let chars: Vec<char> = parts.body.chars().collect();
+        let mut idx = 0usize;
+        while idx < chars.len() {
+            let ch = chars[idx];
+            let cw = picks_char_w_eff(ch, bs);
+            if cur_w + cw > max_w && !cur.is_empty() {
+                if body_lines.len() + 1 >= max_lines {
+                    let ell_w = bs;
+                    while !cur.is_empty() && cur_w + ell_w > max_w {
+                        if let Some(last) = cur.pop() {
+                            cur_w -= picks_char_w_eff(last, bs);
+                        }
+                    }
+                    cur.push('…');
+                    body_lines.push(std::mem::take(&mut cur));
+                    out.body_truncated = true;
+                    break;
+                }
+                body_lines.push(std::mem::take(&mut cur));
+                cur_w = 0.0;
+                if ch == ' ' {
+                    idx += 1;
+                    continue;
+                }
+            }
+            if ch == ' ' && cur.is_empty() && !body_lines.is_empty() {
+                idx += 1;
+                continue;
+            }
+            cur.push(ch);
+            cur_w += cw;
+            idx += 1;
+        }
+        if !cur.is_empty() {
+            body_lines.push(cur);
+        }
+    }
+    for line in &body_lines {
+        let mut text = line.clone();
+        let mut w = measure(&text, bs, body_weight);
+        if w > max_w + 0.01 {
+            while !text.is_empty() {
+                let cand = format!("{}…", text);
+                if measure(&cand, bs, body_weight) <= max_w + 0.01 {
+                    text = cand;
+                    break;
+                }
+                text.pop();
+            }
+            w = measure(&text, bs, body_weight);
+            out.body_truncated = true;
+        }
+        out.lines.push(PicksTitleLine { spans: vec![PicksTitleSpan { text, tag: false, x: 0.0, w }] });
+    }
+    if out.body_truncated || parts.tags.is_empty() {
+        return out;
+    }
+    let gap = ts * 0.5;
+    let ell_tag_w = measure("…", ts, 400);
+    let mut cur_line = out.lines.len().saturating_sub(1);
+    let mut shown = 0usize;
+    for (ti, tag) in parts.tags.iter().enumerate() {
+        let tw = measure(tag, ts, 400);
+        let reserve = if ti + 1 < parts.tags.len() { ell_tag_w } else { 0.0 };
+        let existing_end = out.lines.get(cur_line).and_then(|l| l.spans.last()).map(|s| (s.x + s.w, s.tag));
+        let (base_x, extra) = match existing_end {
+            Some((end, _)) => (end, gap),
+            None => (0.0, 0.0),
+        };
+        if base_x + extra + tw + reserve <= max_w + 0.01 {
+            if out.lines.len() <= cur_line {
+                out.lines.push(PicksTitleLine { spans: Vec::new() });
+            }
+            out.lines[cur_line].spans.push(PicksTitleSpan { text: tag.clone(), tag: true, x: base_x + extra, w: tw });
+            shown += 1;
             continue;
         }
-        let w = if ch.is_ascii() { size * 0.56 } else { size };
-        let ell = if acc + w > limit - size * 0.8 { size } else { 0.0 };
-        if acc + w + ell > limit {
-            full = false;
-            break;
+        if cur_line + 1 < max_lines && tw + reserve <= max_w + 0.01 {
+            cur_line += 1;
+            if out.lines.len() <= cur_line {
+                out.lines.push(PicksTitleLine { spans: Vec::new() });
+            }
+            out.lines[cur_line].spans.push(PicksTitleSpan { text: tag.clone(), tag: true, x: 0.0, w: tw });
+            shown += 1;
+            continue;
         }
-        out.push(ch);
-        acc += w;
+        break;
     }
-    if !full {
-        while out.ends_with(' ') { out.pop(); }
-        out.push('…');
+    out.tags_shown = shown;
+    if shown > 0 && shown < parts.tags.len() {
+        if let Some(line) = out.lines.iter_mut().rev().find(|l| l.spans.iter().any(|s| s.tag)) {
+            if let Some(last) = line.spans.iter_mut().rev().find(|s| s.tag) {
+                if last.x + last.w + ell_tag_w <= max_w + 0.01 {
+                    last.text.push('…');
+                    last.w += ell_tag_w;
+                }
+            }
+        }
     }
     out
 }
@@ -29497,6 +29730,168 @@ mod picks_layout_tests {
             let footer_bottom = content_bottom - max_s + 4.0 + 24.0;
             assert!(footer_bottom <= ch - 16.0 + 0.01, "footer_bottom={footer_bottom} ch={ch}");
         }
+    }
+
+    #[test]
+    fn picks_spacing_and_tab_gap_use_raised_step() {
+        assert_eq!(PICKS_GAP, 20.0);
+        assert_eq!(PICKS_PAGE_PAD, 28.0);
+        let tab_bottom = TOP_H + 8.0 + 36.0;
+        assert!((picks_top() - tab_bottom - 20.0).abs() < 1e-4);
+        for &cw in &[1200.0f32, 1920.0, 2560.0] {
+            let rects = picks_card_rects(cw, 12);
+            let ((x0, inner), _) = browse_inner(cw, BROWSE_PICKS);
+            assert!((x0 - (nav_width_for(cw) + PICKS_PAGE_PAD)).abs() < 1e-4);
+            assert!((x0 + inner - (cw - PICKS_PAGE_PAD)).abs() < 1e-3);
+            let hero = &rects[0];
+            let r0 = &rects[1];
+            let r1 = &rects[2];
+            let b0 = &rects[5];
+            let b1 = &rects[6];
+            assert!((r0.y - hero.y).abs() < 1e-4);
+            assert!((r0.x - (hero.x + hero.w + PICKS_GAP)).abs() < 1e-3);
+            assert!((r1.x - (r0.x + r0.w + PICKS_GAP)).abs() < 1e-3);
+            assert!((rects[3].y - (r0.y + r0.h + PICKS_GAP)).abs() < 1e-3);
+            assert!((b0.y - (hero.y + hero.h + PICKS_GAP)).abs() < 1e-3);
+            assert!((b1.x - (b0.x + b0.w + PICKS_GAP)).abs() < 1e-3);
+            assert!((rects[10].y - (b0.y + b0.h + PICKS_GAP)).abs() < 1e-3);
+            assert!((hero.w - (b0.w * 3.0 + PICKS_GAP * 2.0)).abs() < 1e-3);
+            assert!((r0.h - (r0.thumb_h + PICKS_SMALL_TEXT_H)).abs() < 1e-4);
+            assert!((b0.h - (b0.thumb_h + PICKS_SMALL_TEXT_H)).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn picks_title_parts_extracts_tags_and_keeps_body_clean() {
+        let p = picks_title_parts("42岁老詹生日快乐🎂 “谢谢你” #詹姆斯42岁生日快乐#詹姆斯生日快乐");
+        assert_eq!(p.body, "42岁老詹生日快乐🎂 “谢谢你”");
+        assert_eq!(p.tags, vec!["#詹姆斯42岁生日快乐", "#詹姆斯生日快乐"]);
+        let p2 = picks_title_parts("第一行\n第二行  #话题  #另一个  @朋友");
+        assert_eq!(p2.body, "第一行 第二行 @朋友");
+        assert_eq!(p2.tags, vec!["#话题", "#另一个"]);
+        let p3 = picks_title_parts("学习 C# 编程 #CSharp");
+        assert_eq!(p3.body, "学习 C# 编程");
+        assert_eq!(p3.tags, vec!["#CSharp"]);
+        let p4 = picks_title_parts("没有标签的普通标题");
+        assert_eq!(p4.body, "没有标签的普通标题");
+        assert!(p4.tags.is_empty());
+    }
+
+    #[test]
+    fn picks_title_layout_gives_body_priority_and_drops_tags_first() {
+        let parts = picks_title_parts("这是一段非常长的视频标题正文用来测试单行省略和标签优先隐藏 #标签甲 #标签乙 #标签丙");
+        let narrow = picks_title_layout(&parts, 150.0, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 1);
+        assert_eq!(narrow.lines.len(), 1);
+        assert!(narrow.body_truncated);
+        assert_eq!(narrow.tags_shown, 0);
+        assert_eq!(narrow.tags_total, 3);
+        assert!(narrow.lines[0].spans.iter().all(|s| !s.tag));
+        assert!(narrow.lines[0].spans[0].text.ends_with('…'));
+        let short_parts = picks_title_parts("短标题 #标签甲 #标签乙 #标签丙");
+        let body_only = picks_title_layout(&short_parts, 50.0, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 1);
+        assert!(!body_only.body_truncated);
+        assert_eq!(body_only.lines.len(), 1);
+        assert_eq!(body_only.tags_shown, 0);
+        assert_eq!(body_only.lines[0].spans.len(), 1);
+        let partial = picks_title_layout(&short_parts, 120.0, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 1);
+        assert!(!partial.body_truncated);
+        assert_eq!(partial.tags_shown, 1);
+        assert!(partial.lines[0].spans.iter().any(|s| s.tag && s.text.ends_with('…')));
+        let wide = picks_title_layout(&short_parts, 900.0, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 1);
+        assert!(!wide.body_truncated);
+        assert_eq!(wide.lines.len(), 1);
+        assert_eq!(wide.tags_shown, 3);
+        assert_eq!(wide.lines[0].spans[0].text, "短标题");
+        assert!(wide.lines[0].spans[1..].iter().all(|s| s.tag));
+    }
+
+    #[test]
+    fn picks_title_layout_hero_two_lines_hides_tags_before_body() {
+        let long = picks_title_parts("这是一个特别长的标题正文，它应该占满两行并在第二行末尾省略，然后所有标签都应该被隐藏掉 #标签一 #标签二");
+        let hero = picks_title_layout(&long, 300.0, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, 2);
+        assert_eq!(hero.lines.len(), 2);
+        assert!(hero.body_truncated);
+        assert_eq!(hero.tags_shown, 0);
+        assert!(hero.lines.iter().all(|l| l.spans.iter().all(|s| !s.tag)));
+        let body_two = picks_title_parts("一二三四五六七八九十一二三四五六七八九十 #标签甲 #标签乙");
+        let fill = picks_title_layout(&body_two, 200.0, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, 2);
+        assert_eq!(fill.lines.len(), 2);
+        assert!(!fill.body_truncated);
+        assert_eq!(fill.tags_shown, 0);
+        let tagged = picks_title_parts("标题正文 #标签一 #标签二 #标签三 #标签四 #标签五 #标签六 #标签七 #标签八 #标签九 #标签十");
+        let wide = picks_title_layout(&tagged, 900.0, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, 2);
+        assert!(!wide.body_truncated);
+        assert_eq!(wide.lines.len(), 1);
+        assert_eq!(wide.tags_shown, 10);
+        let narrow = picks_title_layout(&tagged, 260.0, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, 2);
+        assert_eq!(narrow.lines.len(), 2);
+        assert!(!narrow.body_truncated);
+        assert!(narrow.tags_shown > 0 && narrow.tags_shown < 10);
+        let budget = 260.0 + PICKS_HERO_TAG_SIZE + 0.01;
+        assert!(narrow.lines.iter().all(|l| l.spans.iter().all(|s| s.x + s.w <= budget)));
+    }
+
+    #[test]
+    fn picks_text_block_heights_fit_title_and_meta() {
+        assert!(PICKS_SMALL_TEXT_H >= 7.0 + 22.0 + 3.0 + 16.0 + 4.0);
+        assert!(PICKS_HERO_BADGE_RESERVE >= 25.0 + 8.0);
+        assert!(PICKS_HERO_TITLE_SIZE < 19.0);
+        assert!(PICKS_SMALL_TAG_SIZE < PICKS_SMALL_TITLE_SIZE);
+        assert!(PICKS_HERO_TAG_SIZE < PICKS_HERO_TITLE_SIZE);
+        assert!((PICKS_SMALL_TITLE_SIZE - PICKS_SMALL_TAG_SIZE - 1.0).abs() < 1e-4);
+        assert!((PICKS_HERO_TITLE_SIZE - PICKS_HERO_TAG_SIZE - 1.0).abs() < 1e-4);
+        assert!(PICKS_HERO_META_SIZE < PICKS_HERO_TITLE_SIZE);
+    }
+
+    #[test]
+    fn picks_layout_numeric_evidence() {
+        with_font_scale(2, || {
+            for &(label, cw, ch) in &[("small", 1200.0f32, 750.0f32), ("1080p", 1920.0, 1080.0), ("2k", 2560.0, 1440.0)] {
+                let rects = picks_card_rects(cw, 12);
+                let hero = &rects[0];
+                let r0 = &rects[1];
+                let b0 = &rects[5];
+                let ((x0, inner), _) = browse_inner(cw, BROWSE_PICKS);
+                println!(
+                    "[picks-geom] {label} cw={cw:.0} x0={x0:.1} inner={inner:.1} right_margin={:.1} gap={PICKS_GAP:.1} tab_gap={:.1} col_w={:.1} hero={:.1}x{:.1} right_card={:.1}x{:.1} right_thumb_h={:.1} small_card={:.1}x{:.1} small_thumb_h={:.1} y0={:.1}",
+                    cw - (x0 + inner),
+                    picks_top() - (TOP_H + 8.0 + 36.0),
+                    b0.w,
+                    hero.w,
+                    hero.thumb_h,
+                    r0.w,
+                    r0.h,
+                    r0.thumb_h,
+                    b0.w,
+                    b0.h,
+                    b0.thumb_h,
+                    picks_top()
+                );
+                for &(kind, card_w, body_fs, tag_fs, max_lines) in &[
+                    ("hero", hero.w - 40.0, PICKS_HERO_TITLE_SIZE, PICKS_HERO_TAG_SIZE, 2usize),
+                    ("small", b0.w, PICKS_SMALL_TITLE_SIZE, PICKS_SMALL_TAG_SIZE, 1usize),
+                ] {
+                    for &(case, text) in &[
+                        ("hero_tagged", "今天谁值日！黑板没擦！ @纽约街区 New York Block #RUDE #韩舞 #hearts2hearts #日常 #抖音潮流舞蹈大赛"),
+                        ("hero_two_lines", "太喜欢这些姐了💕来个半曲！ @抖音小助手 #恋爱的条件 #loveoptions #抖音潮流舞蹈大赛 #舞蹈 #bestie"),
+                        ("long_body", "我想告诉你有关vivo X500 Pro Max的一切 #vivo #x500promax"),
+                        ("partial_tags", "怎么不算kpop人年末舞台呢 #mrtaxi #少女时代"),
+                    ] {
+                        let parts = picks_title_parts(text);
+                        let lay = picks_title_layout(&parts, card_w, body_fs, tag_fs, max_lines);
+                        let shown: Vec<&str> = lay.lines.iter().flat_map(|l| l.spans.iter()).filter(|s| s.tag).map(|s| s.text.as_str()).collect();
+                        println!(
+                            "[picks-title] {label} {kind} w={card_w:.1} {case} lines={} body_truncated={} tags={}/{} shown={:?}",
+                            lay.lines.len(),
+                            lay.body_truncated,
+                            lay.tags_shown,
+                            lay.tags_total,
+                            shown
+                        );
+                    }
+                }
+            }
+        });
     }
 }
 

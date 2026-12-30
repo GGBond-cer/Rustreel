@@ -1913,6 +1913,17 @@ pub struct Renderer {
     gpu_driver: String,
 }
 
+fn stage_fit_rect(fw: i32, fh: i32, sx: f32, sy: f32, sw: f32, sh: f32, rail_safe: f32) -> (f32, f32, f32, f32) {
+    let vw = fw.max(1) as f32;
+    let vh = fh.max(1) as f32;
+    let land = fh <= fw;
+    let avail_w = if land { (sw - rail_safe).max(64.0) } else { sw };
+    let sc = (avail_w / vw).min(sh / vh);
+    let dw = vw * sc;
+    let dh = vh * sc;
+    (sx + (avail_w - dw) * 0.5, sy + (sh - dh) * 0.5, dw, dh)
+}
+
 impl Renderer {
     pub unsafe fn new(
         device_raw: *mut c_void,
@@ -3261,18 +3272,14 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             use_scissor = true;
             scale = cov;
         } else {
-            let land = fh <= fw;
-            let avail_w = if land { (sw - rail_safe).max(64.0) } else { sw };
-            let sc = (avail_w / vw).min(sh / vh);
-            let dw = vw * sc;
-            let dh = vh * sc;
-            fg_x = sx + (avail_w - dw) * 0.5;
-            fg_y = sy + (sh - dh) * 0.5;
-            fg_w = dw;
-            fg_h = dh;
-            fg_vp = D3D11_VIEWPORT { TopLeftX: fg_x, TopLeftY: fg_y, Width: dw, Height: dh, MinDepth: 0.0, MaxDepth: 1.0 };
+            let (rx, ry, rw, rh) = stage_fit_rect(fw, fh, sx, sy, sw, sh, rail_safe);
+            fg_x = rx;
+            fg_y = ry;
+            fg_w = rw;
+            fg_h = rh;
+            fg_vp = D3D11_VIEWPORT { TopLeftX: fg_x, TopLeftY: fg_y, Width: fg_w, Height: fg_h, MinDepth: 0.0, MaxDepth: 1.0 };
             use_scissor = false;
-            scale = sc;
+            scale = (rw / vw).min(rh / vh);
         }
         let cas_active = cas_effective_for_scale(fw, fh, scale, self.cas_level);
         self.note_cas(cas_active, fw, fh, scale);
@@ -3706,18 +3713,14 @@ impl Renderer {
             use_scissor = true;
             scale = cov;
         } else {
-            let land = fh <= fw;
-            let avail_w = if land { (sw - rail_safe).max(64.0) } else { sw };
-            let sc = (avail_w / vw).min(sh / vh);
-            let dw = vw * sc;
-            let dh = vh * sc;
-            fg_x = sx + (avail_w - dw) * 0.5;
-            fg_y = sy + (sh - dh) * 0.5;
-            fg_w = dw;
-            fg_h = dh;
-            fg_vp = D3D11_VIEWPORT { TopLeftX: fg_x, TopLeftY: fg_y, Width: dw, Height: dh, MinDepth: 0.0, MaxDepth: 1.0 };
+            let (rx, ry, rw, rh) = stage_fit_rect(fw, fh, sx, sy, sw, sh, rail_safe);
+            fg_x = rx;
+            fg_y = ry;
+            fg_w = rw;
+            fg_h = rh;
+            fg_vp = D3D11_VIEWPORT { TopLeftX: fg_x, TopLeftY: fg_y, Width: fg_w, Height: fg_h, MinDepth: 0.0, MaxDepth: 1.0 };
             use_scissor = false;
-            scale = sc;
+            scale = (rw / vw).min(rh / vh);
         }
         let cas_active = cas_effective_for_scale(fw, fh, scale, self.cas_level);
         self.note_cas(cas_active, fw, fh, scale);
@@ -4099,6 +4102,41 @@ mod fsr_policy_tests {
         assert!((f32::from_bits(pad[0]) - 0.75).abs() < 1e-6, "viewport 比例不随纹理 padding 变化");
         assert!((f32::from_bits(pad[5]) - 1.0 / 1088.0).abs() < 1e-9, "采样归一化用实际纹理高度");
         assert!((f32::from_bits(pad[13]) - 4.0 / 1088.0).abs() < 1e-9);
+    }
+}
+
+#[cfg(test)]
+mod stage_fit_tests {
+    use super::stage_fit_rect;
+
+    #[test]
+    fn live_sources_fit_inside_stage_preserving_ratio() {
+        let (x, y, w, h) = stage_fit_rect(1920, 1080, 100.0, 50.0, 1600.0, 900.0, 0.0);
+        assert!((x - 100.0).abs() < 0.01);
+        assert!((y - 50.0).abs() < 0.01);
+        assert!((w - 1600.0).abs() < 0.01);
+        assert!((h - 900.0).abs() < 0.01);
+
+        let (x, y, w, h) = stage_fit_rect(1080, 1920, 100.0, 50.0, 1600.0, 900.0, 0.0);
+        assert!((h - 900.0).abs() < 0.01);
+        assert!((w - 506.25).abs() < 0.01);
+        assert!((x - (100.0 + (1600.0 - 506.25) * 0.5)).abs() < 0.01);
+        assert!((y - 50.0).abs() < 0.01);
+
+        let (x, y, w, h) = stage_fit_rect(1920, 1080, 0.0, 0.0, 500.0, 900.0, 0.0);
+        assert!((w - 500.0).abs() < 0.01);
+        assert!((h - 281.25).abs() < 0.01);
+        assert!((x - 0.0).abs() < 0.01);
+        assert!((y - (900.0 - 281.25) * 0.5).abs() < 0.01);
+
+        let (_, _, w, h) = stage_fit_rect(1440, 1080, 0.0, 0.0, 1600.0, 900.0, 0.0);
+        assert!((w / h - 4.0 / 3.0).abs() < 1e-4);
+        assert!(w <= 1600.0 + 0.01);
+        assert!(h <= 900.0 + 0.01);
+
+        let (_, _, w, h) = stage_fit_rect(1920, 1080, 0.0, 0.0, 1600.0, 900.0, 100.0);
+        assert!((w - 1500.0).abs() < 0.01);
+        assert!((h - 843.75).abs() < 0.01);
     }
 }
 

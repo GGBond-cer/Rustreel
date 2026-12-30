@@ -8165,6 +8165,31 @@ mod feed_gen_and_login_refresh_tests {
 }
 
 #[cfg(test)]
+mod feed_page_isolation_tests {
+    #[test]
+    fn follow_and_recommend_switch_clear_queue_and_restore_isolated_snapshots() {
+        let src = include_str!("shell.rs");
+        let s0 = src
+            .find("\nunsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) {")
+            .expect("switch_feed_source exists");
+        let s1 = src[s0..]
+            .find("\n    fn issue_feed_source_reset_commands(")
+            .map(|d| s0 + d)
+            .expect("issue_feed_source_reset_commands exists");
+        let body = &src[s0..s1];
+        assert!(body.contains("self.recommend_page_snapshot = Some(self.capture_feed_page_snapshot());"));
+        assert!(body.contains("self.following_page_snapshot = Some(self.capture_feed_page_snapshot());"));
+        assert!(body.contains("if matches!(source, feed::FeedSource::Following) {"));
+        assert!(body.contains("self.videos.clear();"));
+        assert!(body.contains("self.current = None;"));
+        assert!(body.contains("self.free_held();"));
+        assert!(body.contains("self.restore_feed_page_snapshot(snap)"));
+        assert!(body.contains("self.begin_switch(idx, \"recommend_restore\")"));
+        assert!(body.contains("self.discard_main_session(reason);"));
+    }
+}
+
+#[cfg(test)]
 mod feed_more_request_tests {
     use super::*;
 
@@ -8377,6 +8402,14 @@ struct LiveSnapshot {
     has_more: bool,
     next_cursor: i64,
     fetched_at: Instant,
+}
+
+#[derive(Clone)]
+struct FeedPageSnapshot {
+    videos: Vec<VideoItem>,
+    seen: HashSet<String>,
+    has_more: bool,
+    current_aweme: Option<String>,
 }
 
 const LIVE_CACHE_MAX_AGE_S: u64 = 24 * 3600;
@@ -9425,6 +9458,9 @@ struct Shell {
     share_qr: Option<crate::qr::QrCode>,
     mine: MineState,
     follow_page: FollowPageState,
+    recommend_page_snapshot: Option<FeedPageSnapshot>,
+    following_page_snapshot: Option<FeedPageSnapshot>,
+    follow_resume_idx: Option<usize>,
     live_room: Option<LiveRoomState>,
     live_return: Option<LiveReturnCtx>,
     /// 测试版：直播间多屏同看（2/3/4 屏）。Some 时窗口由多屏页面独占。
@@ -11440,6 +11476,61 @@ fn note_video_presented(&mut self, now: Instant) {
         self.drop_reopen_kept("free_held");
     }
 
+    unsafe fn discard_main_session(&mut self, reason: &str) {
+        self.clear_pref_ready();
+        self.pref_inflight = [None, None];
+        self.pref_started = [None, None];
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+        self.slide = None;
+        self.slide_prev_is_old = false;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.free_held();
+        let mut reap_frames: Vec<Vp> = Vec::new();
+        if let Some(old) = self.slide_prev_held.take() {
+            if !old.snap && !old.frm.is_null() {
+                reap_frames.push(old.frm);
+            } else if old.snap && !old.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D = windows::core::Interface::from_raw(old.data0 as *mut std::ffi::c_void);
+                drop(t);
+            }
+        }
+        while let Some(qf) = self.vq.pop_front() {
+            reap_frames.push(qf.frm);
+        }
+        self.clear_demux_queues();
+        let old_sess = self.s.take();
+        let old_demux = self.demux.take();
+        if !reap_frames.is_empty() || old_sess.is_some() || old_demux.is_some() {
+            let job = ReapJob { frames: reap_frames, sess: old_sess, demux: old_demux, barrier: None, delay_ms: 0 };
+            let sent = match REAP_TX.get() {
+                Some(tx) => tx.lock().ok().and_then(|g| g.send(job).ok()),
+                None => None,
+            };
+            if sent.is_none() {
+                crate::logln!("[feed] reaper unavailable on session discard reason={}", reason);
+            }
+        }
+        if let Some(a) = &self.audio {
+            a.set_paused(true);
+            a.reset();
+        }
+        self.paused = true;
+        self.ended = false;
+        self.last_master = None;
+        self.last_presented_pts_us = None;
+        self.none_since = None;
+        if let Some(rr) = self.rend.as_mut() {
+            rr.invalidate_bg();
+            rr.clear_black();
+        }
+        self.ui_dirty = true;
+        crate::logln!("[feed] main session discarded reason={}", reason);
+    }
+
     unsafe fn drop_queue(&mut self) {
         self.clear_demux_queues();
         self.decode_wait_since = None;
@@ -11800,6 +11891,24 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             }
         }
         self.picks_mem_cache.insert(tag, snap);
+    }
+
+    fn capture_feed_page_snapshot(&self) -> FeedPageSnapshot {
+        FeedPageSnapshot {
+            videos: self.videos.clone(),
+            seen: self.seen.clone(),
+            has_more: self.feed_has_more,
+            current_aweme: self.current.and_then(|i| self.videos.get(i)).map(|v| v.aweme_id.clone()),
+        }
+    }
+
+    fn restore_feed_page_snapshot(&mut self, snap: FeedPageSnapshot) -> Option<usize> {
+        self.videos.clear();
+        self.seen.clear();
+        self.videos = snap.videos;
+        self.seen = snap.seen;
+        self.feed_has_more = snap.has_more;
+        snap.current_aweme.and_then(|id| self.videos.iter().position(|v| v.aweme_id == id))
     }
 
     fn save_picks_snapshot(&mut self, tag: i64) {
@@ -18638,6 +18747,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.followed.clear();
         self.picks_mem_cache.clear();
         self.picks_mem_lru.clear();
+        self.recommend_page_snapshot = None;
+        self.following_page_snapshot = None;
+        self.follow_resume_idx = None;
         self.picks_prefetch_rx = None;
         self.picks_prefetch_due = None;
         self.picks_need_head_refresh = false;
@@ -19097,6 +19209,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.collected.clear();
         self.picks_mem_cache.clear();
         self.picks_mem_lru.clear();
+        self.recommend_page_snapshot = None;
+        self.following_page_snapshot = None;
+        self.follow_resume_idx = None;
         self.picks_prefetch_rx = None;
         self.picks_prefetch_due = None;
         self.picks_page_rx = None;
@@ -20686,10 +20801,16 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.plaza_preview.is_some() && self.browse_page_visible() == ui::BROWSE_LIVE
     }
 
-    /// 直播画面是否走「9:16 居中裁切 + 模糊边」路径（关注页非全屏预览 或 直播广场悬停预览）。
-    /// 关注页直播预览的 theater 全窗模式要求画面完整并尽量铺满，走正常等比适配 + 模糊底。
     fn live_cover_crop(&self) -> bool {
-        (self.follow_live_preview_active() && !self.follow_page.theater) || self.plaza_preview_active()
+        false
+    }
+
+    fn stage_rail_safe(&self) -> f32 {
+        if self.live_room.is_some() || self.follow_live_preview_active() || self.plaza_preview_active() {
+            0.0
+        } else {
+            ui::RAIL_SAFE * ui::ui_scale()
+        }
     }
 
     /// 生效音量：悬停预览期间强制静音（0），不修改用户的 muted/volume 偏好。
@@ -21921,6 +22042,22 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if matches!(self.feed_source, feed::FeedSource::Live) && !self.videos.is_empty() {
             self.save_live_snapshot();
         }
+        let was_following = matches!(self.feed_source, feed::FeedSource::Following);
+        if was_recommend && matches!(source, feed::FeedSource::Following) && !self.videos.is_empty() {
+            let n = self.videos.len();
+            self.recommend_page_snapshot = Some(self.capture_feed_page_snapshot());
+            crate::logln!("[feed] recommend snapshot saved n={}", n);
+        }
+        if was_following && !matches!(source, feed::FeedSource::Following) && !self.videos.is_empty() {
+            let n = self.videos.len();
+            self.following_page_snapshot = Some(self.capture_feed_page_snapshot());
+            crate::logln!("[feed] following snapshot saved n={}", n);
+        }
+        let leave_follow_session = was_following && !matches!(source, feed::FeedSource::Following);
+        let enter_follow_from_recommend = was_recommend && matches!(source, feed::FeedSource::Following);
+        if leave_follow_session || enter_follow_from_recommend {
+            self.discard_main_session(reason);
+        }
         self.feed_source = source.clone();
         if !matches!(source, feed::FeedSource::Search(_, _)) {
             self.search_tab_cache.clear();
@@ -21946,49 +22083,66 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             _ => self.pick_tab,
         };
         self.reset_on_next_page = true;
+        let restore_recommend = matches!(source, feed::FeedSource::Recommend) && self.recommend_page_snapshot.is_some();
         if matches!(source, feed::FeedSource::Recommend) {
-            let plan = recommend_switch_plan(was_recommend, reason);
-            let nav_refresh = plan.nav_refresh;
-            if was_recommend && !nav_refresh {
-                self.reset_on_next_page = plan.reset_on_next_page;
-                // 从「我的」等页面回到推荐（队列保留、同一 feed）：恢复离开时被自动暂停的播放。
-                if resume_after_leave {
-                    self.resume_main_playback("return_recommend");
-                }
-            } else {
-                if nav_refresh && self.current.is_some() {
-                    self.history_leave_current();
-                }
+            if restore_recommend {
                 self.clear_pref_ready();
                 self.pref_inflight = [None, None];
                 self.pref_started = [None, None];
                 self.pending_switch = None;
                 self.coalesced_switch = None;
                 self.pending_advance = false;
-                self.comments_open = false;
-                self.blur(ui::InputFieldId::Comment);
-                self.comment_input.clear();
-                self.comments.clear();
-                self.comments_for = None;
-                self.comments_error = None;
-                self.comments_available = true;
-                self.videos.clear();
-                self.seen.clear();
-                self.startup_cache_ids.clear();
-                self.current = None;
-                if nav_refresh {
-                    self.reset_on_next_page = false;
-                    self.ended = false;
-                    self.eof_time = None;
-                    self.eof_pending = false;
-                    self.play_error = None;
-                    self.play_error_skip = false;
-                    self.loading_since = None;
-                    if let Some(a) = &self.audio {
-                        a.set_paused(true);
+                self.reset_on_next_page = false;
+                self.ended = false;
+                self.eof_time = None;
+                self.eof_pending = false;
+                self.play_error = None;
+                self.play_error_skip = false;
+                self.loading_since = None;
+            } else {
+                let plan = recommend_switch_plan(was_recommend, reason);
+                let nav_refresh = plan.nav_refresh;
+                if was_recommend && !nav_refresh {
+                    self.reset_on_next_page = plan.reset_on_next_page;
+                    // 从「我的」等页面回到推荐（队列保留、同一 feed）：恢复离开时被自动暂停的播放。
+                    if resume_after_leave {
+                        self.resume_main_playback("return_recommend");
                     }
-                    self.paused = true;
-                    self.log_feed("nav_refresh -> queue cleared, fetching fresh recommend page");
+                } else {
+                    if nav_refresh && self.current.is_some() {
+                        self.history_leave_current();
+                    }
+                    self.clear_pref_ready();
+                    self.pref_inflight = [None, None];
+                    self.pref_started = [None, None];
+                    self.pending_switch = None;
+                    self.coalesced_switch = None;
+                    self.pending_advance = false;
+                    self.comments_open = false;
+                    self.blur(ui::InputFieldId::Comment);
+                    self.comment_input.clear();
+                    self.comments.clear();
+                    self.comments_for = None;
+                    self.comments_error = None;
+                    self.comments_available = true;
+                    self.videos.clear();
+                    self.seen.clear();
+                    self.startup_cache_ids.clear();
+                    self.current = None;
+                    if nav_refresh {
+                        self.reset_on_next_page = false;
+                        self.ended = false;
+                        self.eof_time = None;
+                        self.eof_pending = false;
+                        self.play_error = None;
+                        self.play_error_skip = false;
+                        self.loading_since = None;
+                        if let Some(a) = &self.audio {
+                            a.set_paused(true);
+                        }
+                        self.paused = true;
+                        self.log_feed("nav_refresh -> queue cleared, fetching fresh recommend page");
+                    }
                 }
             }
         }
@@ -22051,7 +22205,56 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.pending_advance = false;
             self.reset_on_next_page = false;
         }
-        if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend {
+        let mut resume_recommend_idx: Option<usize> = None;
+        if restore_recommend {
+            if let Some(snap) = self.recommend_page_snapshot.take() {
+                resume_recommend_idx = self.restore_feed_page_snapshot(snap);
+                self.current = None;
+                self.comments_open = false;
+                self.comment_input.clear();
+                self.comments.clear();
+                self.comments_for = None;
+                self.comments_error = None;
+                self.comments_available = true;
+                self.pending_advance = false;
+                self.reset_on_next_page = false;
+                self.free_held();
+                if let Some(rr) = self.rend.as_mut() {
+                    rr.invalidate_bg();
+                    rr.clear_black();
+                }
+                crate::logln!("[feed] recommend snapshot restored n={} resume_idx={:?}", self.videos.len(), resume_recommend_idx);
+            }
+        }
+        if matches!(source, feed::FeedSource::Following) {
+            self.videos.clear();
+            self.seen.clear();
+            self.startup_cache_ids.clear();
+            self.current = None;
+            self.comments_open = false;
+            self.comment_input.clear();
+            self.comments.clear();
+            self.comments_for = None;
+            self.comments_error = None;
+            self.comments_available = true;
+            self.pending_advance = false;
+            self.reset_on_next_page = false;
+            self.follow_resume_idx = None;
+            self.free_held();
+            if let Some(rr) = self.rend.as_mut() {
+                rr.invalidate_bg();
+                rr.clear_black();
+            }
+            if let Some(snap) = self.following_page_snapshot.take() {
+                let resume = self.restore_feed_page_snapshot(snap);
+                self.reset_on_next_page = false;
+                self.follow_resume_idx = resume;
+                crate::logln!("[feed] following snapshot restored n={} resume_idx={:?}", self.videos.len(), resume);
+            } else {
+                crate::logln!("[feed] following queue cleared for target page");
+            }
+        }
+        if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend && !restore_recommend {
             self.seed_startup_cache();
         }
         if let feed::FeedSource::Picks(tag) = &source {
@@ -22085,6 +22288,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.live_seed_age_s = None;
         }
         self.issue_feed_source_reset_commands();
+        if let Some(idx) = resume_recommend_idx {
+            if idx < self.videos.len() {
+                self.begin_switch(idx, "recommend_restore");
+                self.paused = false;
+                if let Some(a) = &self.audio {
+                    a.set_paused(false);
+                }
+                crate::logln!("[feed] recommend restore autoplay idx={} n={}", idx, self.videos.len());
+            }
+        }
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"source\",\"kind\":\"{}\",\"reason\":\"{}\"", kind, reason));
     }
@@ -26272,9 +26485,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             && !self.videos.is_empty()
         {
             let first = self
-                .follow_page_card_positions()
-                .first()
-                .copied()
+                .follow_resume_idx
+                .take()
+                .filter(|i| *i < self.videos.len())
+                .or_else(|| self.follow_page_card_positions().first().copied())
                 .or_else(|| self.videos.iter().position(|v| !v.is_live));
             if let Some(idx) = first {
                 self.begin_switch(idx, "follow_auto");
@@ -36103,8 +36317,7 @@ unsafe fn submit_search(&mut self) {
         let (params, _, _) = color_params(h.cs, h.cr, h.fh);
         let (hm, hw, hf) = hdr_meta_for(h.cs, h.cr, h.trc, h.prim);
         let live_crop = self.live_cover_crop();
-        // 直播间没有右侧操作栏，舞台收缩后画面应在整个舞台内居中铺满，不再预留 RAIL_SAFE 的空白带。
-        let rail_safe = if self.live_room.is_some() { 0.0 } else { ui::RAIL_SAFE * ui::ui_scale() };
+        let rail_safe = self.stage_rail_safe();
         if let Some(rr) = self.rend.as_mut() {
             rr.set_hdr_meta(hm, hw, hf);
             if let Err(e) = rr.draw_stage(h.data0, h.slice, h.fw, h.fh, h.tex_w, h.tex_h, &params, sx, sy, sw, sh, rail_safe, true, live_crop) {
@@ -38337,7 +38550,7 @@ unsafe fn submit_search(&mut self) {
                 }
                 if !interp_owns_present {
                     let live_crop = self.live_cover_crop();
-                    let rail_safe = if self.live_room.is_some() { 0.0 } else { ui::RAIL_SAFE * ui::ui_scale() };
+                    let rail_safe = self.stage_rail_safe();
                     if let Some(rr) = self.rend.as_mut() {
                         // v1.0.39：非插帧路径同样先等 waitable 帧延迟对象，避免在途帧被覆盖。
                         rr.wait_frame_latency(2);
@@ -41067,6 +41280,9 @@ pub fn cmd_shell(
             share_qr: None,
             mine: MineState::default(),
             follow_page: FollowPageState::default(),
+            recommend_page_snapshot: None,
+            following_page_snapshot: None,
+            follow_resume_idx: None,
             live_room: None,
             live_return: None,
             live_multi: None,
