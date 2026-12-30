@@ -4718,6 +4718,7 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
             "following_count": u.get("following_count").and_then(|x| x.as_u64()).unwrap_or(0),
             "total_favorited": u.get("total_favorited").and_then(|x| x.as_u64()).unwrap_or(0),
             "aweme_count": u.get("aweme_count").and_then(|x| x.as_u64()).unwrap_or(0),
+            "follow_status": u.get("follow_status").and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| b as i64))).unwrap_or(0),
             "sec_uid": sec,
         }))
     }
@@ -4807,6 +4808,7 @@ pub fn parse_live_search_items(v: &Value, offset: i64) -> LiveSearchPage {
                     "live_room_id": rid,
                     "live_online": online,
                     "live_tiers": [],
+                    "follow_status": crate::live::room_follow_status(&room),
                 })
             });
             if item.is_object() {
@@ -4933,6 +4935,9 @@ fn user_room_item(u: &Value) -> Option<Value> {
         item["aweme_id"] = json!(format!("live_{}", rid));
         if online > 0 {
             item["live_online"] = json!(online);
+        }
+        if let Some(fs) = u.get("follow_status").and_then(|x| x.as_i64().or_else(|| x.as_bool().map(|b| b as i64))) {
+            item["follow_status"] = json!(fs);
         }
     }
     Some(item)
@@ -7250,6 +7255,7 @@ fn live_room_to_item_hw_with_alt(d: &Value, alt_stream: Option<&Value>, allow_he
         "live_quality_id": chosen.id.clone(),
         "live_quality_name": chosen.name.clone(),
         "live_online": d.get("user_count").and_then(|x| x.as_u64()).unwrap_or(0),
+        "follow_status": crate::live::room_follow_status(d),
         // v1.0.72（U07d）：带 url 供播放页就地切清晰度（start_color_* 之外的字段保持原样）。
         "live_tiers": tiers.iter().map(|q| json!({
             "id": q.id, "name": q.name, "bitrate": q.bitrate,
@@ -7271,6 +7277,7 @@ pub fn parse_follow_live_hw(v: &Value, allow_hevc: bool) -> Vec<FollowLiveEntry>
         let d = wrap.get("room").unwrap_or(wrap);
         let alt_stream = wrap.get("additional_stream_url").filter(|x| x.is_object());
         let Some(mut item) = live_room_to_item_hw_with_alt(d, alt_stream, allow_hevc) else { continue };
+        item["follow_status"] = json!(1);
         let room_id = item.get("aweme_id").and_then(|x| x.as_str()).unwrap_or("").to_string();
         let web_rid = wrap.get("web_rid").map(flex_id).unwrap_or_default().trim().to_string();
         item["live_web_rid"] = json!(web_rid);
@@ -8583,6 +8590,29 @@ mod tests {
     }
 
     #[test]
+    fn live_room_follow_status_comes_from_owner_follow_info() {
+        let room = json!({
+            "id_str": "73003", "title": "已关注主播",
+            "owner": { "nickname": "主播C", "id_str": "u3", "sec_uid": "sec3", "follow_info": { "follow_status": 1 } },
+            "stream_url": { "flv_pull_url": { "SD1": "http://pull.douyincdn.com/live/followed.flv" } }
+        });
+        let item = live_room_to_item(&room).expect("item");
+        assert_eq!(item["follow_status"], 1);
+        let unfollowed = json!({
+            "id_str": "73004", "title": "未关注主播",
+            "owner": { "nickname": "主播D", "id_str": "u4", "sec_uid": "sec4", "follow_info": { "follow_status": 0 } },
+            "stream_url": { "flv_pull_url": { "SD1": "http://pull.douyincdn.com/live/other.flv" } }
+        });
+        assert_eq!(live_room_to_item(&unfollowed).expect("item")["follow_status"], 0);
+        let unknown = json!({
+            "id_str": "73005", "title": "缺关注态主播",
+            "owner": { "nickname": "主播E", "id_str": "u5", "sec_uid": "sec5" },
+            "stream_url": { "flv_pull_url": { "SD1": "http://pull.douyincdn.com/live/unknown.flv" } }
+        });
+        assert!(live_room_to_item(&unknown).expect("item")["follow_status"].is_null());
+    }
+
+    #[test]
     fn bytevc1_room_maps_to_hevc_tiers_and_falls_back_when_gated() {
         let v = json!({
             "data": [{
@@ -8692,6 +8722,8 @@ mod tests {
         assert_eq!(entries[0].item["live_web_rid"], "53407117422");
         assert_eq!(entries[0].item["play_url"], "https://pull.example.com/uhd_h265.flv");
         assert_eq!(entries[0].item["live_quality_id"], "uhd");
+        assert_eq!(entries[0].item["follow_status"], 1);
+        assert_eq!(entries[1].item["follow_status"], 1);
         let tiers = entries[0].item["live_tiers"].as_array().unwrap();
         assert_eq!(tiers[0]["id"], "uhd");
         assert_eq!(tiers[0]["codec"], "h265");

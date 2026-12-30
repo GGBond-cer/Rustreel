@@ -323,36 +323,6 @@ void cs_flow_smooth(uint3 id : SV_DispatchThreadID)
     outMV[id.xy] = float2(xs[4], ys[4]);
 }
 
-// ---------------------------------------------------------------- 可分离 5-tap 盒式平滑（v1.1.2）
-// 光流逐像素 argmin + 抛物线亚像素在 0.1~0.3 全分辨率像素尺度上逐像素抖动；
-// bilinear warp 用这种场采样，每个输出像素的采样坐标都在小幅乱跳 → 合成帧带
-// 高频"纹理抖动/噪点"（实测 warp 后 Laplacian 方差 42~47，真实帧 10）。
-// 对光流场做 5x5 盒式平滑后 lapvar 回到 8~12（≈真实帧），warp 误差同step还略降。
-// 方向由 p2.x 指定：1=水平，0=垂直；调用方按「水平→垂直」两趟 dispatch。
-// 注：曾试过用 texLA 亮度做双边权重避免跨运动边界混合，但真实视频人脸/衣物
-// 纹理的亮度差远超 σ，平滑几乎被关掉（mid Laplacian 比 0.78~1.44 → 1.9~2.5），
-// 合成回归仅改善 0.07pp，已回退为纯 5-tap 盒式平均。
-[numthreads(8, 8, 1)]
-void cs_flow_blur(uint3 id : SV_DispatchThreadID)
-{
-    uint w, h;
-    outMV.GetDimensions(w, h);
-    if (id.x >= w || id.y >= h) return;
-    uint sw, sh;
-    texCand.GetDimensions(sw, sh);
-    int2 lim = int2((int)sw - 1, (int)sh - 1);
-    int2 c = clamp(int2(id.xy), int2(0, 0), lim);
-    bool horiz = p2.x > 0.5;
-    float2 acc = float2(0.0, 0.0);
-    [unroll] for (int i = -2; i <= 2; ++i)
-    {
-        int2 q = horiz ? int2(c.x + i, c.y) : int2(c.x, c.y + i);
-        q = clamp(q, int2(0, 0), lim);
-        acc += texCand.Load(int3(q, 0));
-    }
-    outMV[id.xy] = acc * 0.2;
-}
-
 // ---------------------------------------------------------------- 显式遮挡 mask（双向流升级）
 // 输入：texFP = A->B 前向流（t2），texBP = B->A 后向流（t3）。
 // 输出 RG 两通道：R=A->B 遮挡置信度，G=B->A 遮挡置信度（0=一致，1=遮挡）。

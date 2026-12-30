@@ -1240,7 +1240,11 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                 st = Some(s);
                             }
                             let room = st.as_mut().unwrap().fetch_live_room_detail(&room_id)?;
-                            feed::live_room_to_item(&room).ok_or_else(|| "直播间暂无可用视频流".to_string())
+                            let mut item = feed::live_room_to_item(&room).ok_or_else(|| "直播间暂无可用视频流".to_string())?;
+                            if let Some(o) = item.as_object_mut() {
+                                o.remove("follow_status");
+                            }
+                            Ok(item)
                         })();
                         let _ = reply.send(r);
                     }
@@ -3066,6 +3070,7 @@ struct VideoItem {
     liked: bool,
     collected: bool,
     followed: bool,
+    follow_known: bool,
     /// 1:1 复刻：作者置顶作品标记 + 作者粉丝/获赞统计（用于 TA 的作品头部与角标）。
     is_top: bool,
     author_fans: u64,
@@ -3215,6 +3220,7 @@ impl VideoItem {
                 || v.get("digg_status").and_then(|x| x.as_i64()).unwrap_or(0) != 0,
             collected: v.get("collect_status").and_then(|x| x.as_i64()).unwrap_or(0) != 0,
             followed: v.get("follow_status").and_then(|x| x.as_i64()).unwrap_or(0) != 0,
+            follow_known: v.get("follow_status").map(|x| !x.is_null()).unwrap_or(false),
             is_top: v.get("is_top").and_then(|x| x.as_i64()).unwrap_or(0) != 0,
             author_fans: v.get("author_follower_count").and_then(|x| x.as_u64()).unwrap_or(0),
             author_likes: v.get("author_total_favorited").and_then(|x| x.as_u64()).unwrap_or(0),
@@ -6137,6 +6143,60 @@ struct LiveChatLine {
     text: String,
     /// true = 「昵称 来了」进场消息（可在侧栏底部开关一键屏蔽）
     enter: bool,
+    lottery: bool,
+}
+
+fn live_chat_lottery_key(text: &str) -> Option<String> {
+    let s: String = text
+        .chars()
+        .map(|c| {
+            if ('\u{FF01}'..='\u{FF5E}').contains(&c) {
+                char::from_u32(c as u32 - 0xFEE0).unwrap_or(c)
+            } else {
+                c
+            }
+        })
+        .flat_map(|c| c.to_lowercase())
+        .filter(|c| c.is_alphanumeric())
+        .collect();
+    let n = s.chars().count();
+    if (1..=48).contains(&n) { Some(s) } else { None }
+}
+
+fn live_chat_lottery_explicit(text: &str) -> bool {
+    text.trim().contains("口令")
+}
+
+fn live_chat_lottery_burst(recent: &VecDeque<(Instant, String, String)>, key: &str, now: Instant) -> bool {
+    let len = key.chars().count();
+    let long_window = Duration::from_secs(120);
+    let short_window = Duration::from_secs(30);
+    let mut long_n = 0usize;
+    let mut short_n = 0usize;
+    let mut long_users = std::collections::HashSet::new();
+    let mut short_users = std::collections::HashSet::new();
+    for (t, k, u) in recent.iter().rev() {
+        if k != key {
+            continue;
+        }
+        let age = now.saturating_duration_since(*t);
+        if age <= long_window {
+            long_n += 1;
+            long_users.insert(u.as_str());
+        }
+        if age <= short_window {
+            short_n += 1;
+            short_users.insert(u.as_str());
+        }
+    }
+    if len >= 6 && long_n >= 2 && long_users.len() >= 2 {
+        return true;
+    }
+    short_n >= 3 && short_users.len() >= 2
+}
+
+fn live_chat_hidden(c: &LiveChatLine, hide_enter: bool, hide_lottery: bool) -> bool {
+    (hide_enter && c.enter) || (hide_lottery && c.lottery)
 }
 
 /// D19：直播间全宽沉浸页状态（弹幕 WS 子线程 + 在线观众榜单 + 输入/面板）。
@@ -6169,6 +6229,40 @@ fn hotkey_modifier_guard_unit() {
     assert!(!hotkey_swallowed_by_modifiers(render::VK_ESCAPE, true, false)); // Esc still handled
 }
 
+#[test]
+fn live_lottery_password_detect_and_hide_unit() {
+    assert_eq!(live_chat_lottery_key(" ６６６！🔥 ").as_deref(), Some("666"));
+    assert_eq!(live_chat_lottery_key("口令是：上二楼").as_deref(), Some("口令是上二楼"));
+    assert!(live_chat_lottery_explicit("抽奖口令：发送“666”参与"));
+    assert!(live_chat_lottery_explicit("口令：想要"));
+    assert!(!live_chat_lottery_explicit("主播晚上好"));
+    let now = Instant::now();
+    let mut recent: VecDeque<(Instant, String, String)> = VecDeque::new();
+    let long_key = live_chat_lottery_key("羊年限量礼盒 1号链接领券立减534").unwrap();
+    recent.push_back((now, long_key.clone(), "a".into()));
+    assert!(!live_chat_lottery_burst(&recent, &long_key, now));
+    recent.push_back((now, long_key.clone(), "b".into()));
+    assert!(live_chat_lottery_burst(&recent, &long_key, now), "长口令两名不同用户重复即识别");
+    let mut recent_short: VecDeque<(Instant, String, String)> = VecDeque::new();
+    for (i, u) in ["a", "b"].iter().enumerate() {
+        recent_short.push_back((now, "666".into(), (*u).into()));
+        assert!(!live_chat_lottery_burst(&recent_short, "666", now), "i={i}");
+    }
+    recent_short.push_back((now, "666".into(), "c".into()));
+    assert!(live_chat_lottery_burst(&recent_short, "666", now));
+    let mut old_short: VecDeque<(Instant, String, String)> = VecDeque::new();
+    old_short.push_back((now - Duration::from_secs(45), "666".into(), "a".into()));
+    old_short.push_back((now, "666".into(), "b".into()));
+    old_short.push_back((now, "666".into(), "c".into()));
+    assert!(!live_chat_lottery_burst(&old_short, "666", now), "短口令超过 30 秒窗口不误判");
+    let old = LiveChatLine { user: "a".into(), text: "666".into(), enter: false, lottery: true };
+    let enter = LiveChatLine { user: "b".into(), text: "来了".into(), enter: true, lottery: false };
+    assert!(live_chat_hidden(&old, false, true));
+    assert!(!live_chat_hidden(&old, true, false));
+    assert!(live_chat_hidden(&enter, true, false));
+    assert!(!live_chat_hidden(&enter, false, true));
+}
+
 struct LiveRoomState {
     /// 在 follow_live / follow_live_items 中的序号
     idx: usize,
@@ -6197,8 +6291,8 @@ struct LiveRoomState {
     chat_rx: Option<Receiver<Result<Value, String>>>,
     panel_open: bool,
     panel_tab: u8,
-    /// 右下「礼」礼物特效开关（仅界面状态，对齐官方控制行）
-    gift_fx: bool,
+    lottery_recent: VecDeque<(Instant, String, String)>,
+    lottery_phrases: Vec<String>,
     input: String,
     input_sel_all: bool,
     /// v1.0.85 U07e：直播间分享面板二维码（与视频分享面板同款本地 QR）
@@ -6210,6 +6304,7 @@ struct LiveRoomState {
     events_rx: Option<Receiver<Result<crate::live::LiveEvent, String>>>,
     ttwid_rx: Option<Receiver<Result<String, String>>>,
     room_rx: Option<Receiver<Result<Value, String>>>,
+    follow_rx: Option<Receiver<Result<Value, String>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -6239,7 +6334,8 @@ impl LiveRoomState {
             chat_rx: None,
             panel_open: true,
             panel_tab: 0,
-            gift_fx: true,
+            lottery_recent: VecDeque::new(),
+            lottery_phrases: Vec::new(),
             input: String::new(),
             input_sel_all: false,
             share_qr: None,
@@ -6249,6 +6345,7 @@ impl LiveRoomState {
             events_rx: None,
             ttwid_rx: None,
             room_rx: None,
+            follow_rx: None,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -8842,6 +8939,7 @@ struct Shell {
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏）当前是否显示：
     /// 对齐官方「无操作约 6 秒淡出、移动鼠标重现」，由 tick_anims 按 last_activity 维护。
     live_ctl_show: bool,
+    live_hide_lottery: bool,
     /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（持久化到 prefs）。
     live_hide_enter: bool,
     /// 直播间评论区字号档位：0=标准（默认） 1=更大（持久化到 prefs）。
@@ -21483,6 +21581,17 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 .map(|v| v.live_tiers.len())
                 .unwrap_or(0),
             live_quality_menu_open: self.overlay_open(Overlay::LiveQualityMenu),
+            live_block_menu_open: self.live_room.is_some() && self.anims.target(AnimKey::ShieldMenu) > 0.5,
+            live_block_btn: if self.live_room.is_some() && self.live_ctl_show {
+                let qtxt = self.live_quality_text_now();
+                let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                ui::with_font_scale(self.font_ui_level, || {
+                    let row = ui::live_ctl_row(cw, ch, &qtxt, p_open);
+                    if row.gift.2 > 1.0 { Some(row.gift) } else { None }
+                })
+            } else {
+                None
+            },
             live_ctl_show: if self.live_room.is_some() { self.live_ctl_show } else { true },
             // 直播间顶部关注胶囊命中区（未关注「关注」/ 已关注「加粉丝团」两种宽度）
             live_follow_pill: self
@@ -23662,7 +23771,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return None;
         }
         let hide = self.live_hide_enter;
-        let c = l.chats.iter().filter(|c| !(hide && c.enter)).nth(idx)?;
+        let hide_l = self.live_hide_lottery;
+        let c = l.chats.iter().filter(|c| !live_chat_hidden(c, hide, hide_l)).nth(idx)?;
         let user = if c.user.is_empty() { "观众" } else { c.user.as_str() };
         Some(format!("{}：{}", user, c.text))
     }
@@ -23701,10 +23811,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return None;
         }
         let hide = self.live_hide_enter;
+        let hide_l = self.live_hide_lottery;
         let chats: Vec<ui::LiveChatUi> = l
             .chats
             .iter()
-            .filter(|c| !(hide && c.enter))
+            .filter(|c| !live_chat_hidden(c, hide, hide_l))
             .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
             .collect();
         ui::with_font_scale(self.font_ui_level, || {
@@ -23715,10 +23826,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn live_chat_sel_pos_clamped_now(&self, cw: f32, ch: f32, idx: usize, mx: f32, my: f32) -> Option<usize> {
         let l = self.live_room.as_ref()?;
         let hide = self.live_hide_enter;
+        let hide_l = self.live_hide_lottery;
         let chats: Vec<ui::LiveChatUi> = l
             .chats
             .iter()
-            .filter(|c| !(hide && c.enter))
+            .filter(|c| !live_chat_hidden(c, hide, hide_l))
             .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
             .collect();
         ui::with_font_scale(self.font_ui_level, || {
@@ -26424,6 +26536,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             drop(l.events_rx);
             drop(l.ttwid_rx);
             drop(l.room_rx);
+            drop(l.follow_rx);
         }
     }
 
@@ -26529,6 +26642,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 直播间复用主播放器管线打开 FLV（H.264 多档）；不重置关注页 feed 队列。
     unsafe fn open_live_item(&mut self, item: VideoItem) {
         let aid = item.aweme_id.clone();
+        let fk = if item.author_sec_uid.is_empty() { item.author.clone() } else { item.author_sec_uid.clone() };
+        let known_followed = !fk.is_empty() && self.followed.contains(&fk);
+        let check_sec = if item.is_live && !item.follow_known && !item.followed && !known_followed && !item.author_sec_uid.is_empty() {
+            Some(item.author_sec_uid.clone())
+        } else {
+            None
+        };
         // v1.0.85 U07b：直播间关注状态播种（item 带 follow_status 时与普通视频同一套 key）。
         if item.followed {
             let fk = if item.author_sec_uid.is_empty() { item.author.clone() } else { item.author_sec_uid.clone() };
@@ -26565,7 +26685,22 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             l.loading = false;
             l.error = None;
         }
+        if let Some(sec) = check_sec {
+            self.start_live_follow_check(sec);
+        }
         self.ui_dirty = true;
+    }
+
+    fn start_live_follow_check(&mut self, sec_uid: String) {
+        if !self.login_ui.logged_in || self.login_ui.expired || sec_uid.is_empty() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if self.cmt_tx.send(FeedCmd::FetchUserHomeProfile { sec_uid, reply: tx }).is_ok() {
+            if let Some(l) = self.live_room.as_mut() {
+                l.follow_rx = Some(rx);
+            }
+        }
     }
 
     /// v1.0.72 U07d：直播间切换清晰度档位——把当前直播 item 的默认流地址换成目标档位 URL 并重新开流。
@@ -28114,10 +28249,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return None;
         }
         let hide_enter = self.live_hide_enter;
+        let hide_l = self.live_hide_lottery;
         let chats: Vec<ui::LiveChatUi> = l
             .chats
             .iter()
-            .filter(|c| !(hide_enter && c.enter))
+            .filter(|c| !live_chat_hidden(c, hide_enter, hide_l))
             .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
             .collect();
         Some(ui::with_font_scale(self.font_ui_level, || {
@@ -28168,7 +28304,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     fn live_chat_on_pop(&mut self, cw: f32, ch: f32, old: &LiveChatLine) {
         // 旧消息被丢弃后可见聊天流下标整体前移，选字区间会错位，直接清掉选区。
         self.clear_live_selection();
-        if self.live_chat_follow || (self.live_hide_enter && old.enter) {
+        if self.live_chat_follow || (self.live_hide_enter && old.enter) || (self.live_hide_lottery && old.lottery) {
             return;
         }
         let h = ui::with_font_scale(self.font_ui_level, || {
@@ -28188,6 +28324,41 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 l.ui_dirty_pending = false;
                 l.ui_last_flush = now;
                 self.ui_dirty = true;
+            }
+        }
+        // 0.5) 直播间关注态补齐（旧缓存/缺 follow_status 的条目）
+        let follow_res = self
+            .live_room
+            .as_ref()
+            .and_then(|l| l.follow_rx.as_ref())
+            .and_then(|rx| match rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Empty) => None,
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("follow check disconnected".into())),
+            });
+        if let Some(r) = follow_res {
+            if let Some(l) = self.live_room.as_mut() {
+                l.follow_rx = None;
+            }
+            match r {
+                Ok(v) => {
+                    let fs = v.get("follow_status").and_then(|x| x.as_i64()).unwrap_or(0);
+                    crate::logln!("[live] follow check status={}", fs);
+                    if fs == 1 {
+                        let key = self
+                            .current
+                            .and_then(|i| self.videos.get(i))
+                            .filter(|v| v.is_live)
+                            .map(|v| if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() })
+                            .unwrap_or_default();
+                        if !key.is_empty() && self.followed.insert(key) {
+                            self.ui_dirty = true;
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::logln!("[live] follow check err: {}", e.chars().take(80).collect::<String>());
+                }
             }
         }
         // 1) 房间详情 reflow（按需）
@@ -28330,7 +28501,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     Ok(_) => {
                         ok = true;
                         if !text.is_empty() {
-                            popped = live_chat_push_trim(&mut l.chats, LiveChatLine { user: "我".into(), text: text.clone(), enter: false });
+                            popped = live_chat_push_trim(&mut l.chats, LiveChatLine { user: "我".into(), text: text.clone(), enter: false, lottery: false });
                         }
                     }
                     Err(e) => err = e,
@@ -28405,6 +28576,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let mut dirty = false;
         let mut chat_n = 0usize;
         let hide_enter = self.live_hide_enter;
+        let hide_lottery = self.live_hide_lottery;
+        let now_ev = Instant::now();
         let mut dropped: Vec<LiveChatLine> = Vec::new();
         if let Some(l) = self.live_room.as_mut() {
             for ev in events {
@@ -28414,7 +28587,42 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             continue;
                         }
                         chat_n += 1;
-                        if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: if user.is_empty() { "观众".into() } else { user }, text, enter: false }) {
+                        let uname = if user.is_empty() { "观众".to_string() } else { user };
+                        let key = live_chat_lottery_key(&text);
+                        let mut is_lottery = live_chat_lottery_explicit(&text);
+                        if let Some(k) = &key {
+                            if l.lottery_phrases.iter().any(|p| p == k) {
+                                is_lottery = true;
+                            } else {
+                                l.lottery_recent.push_back((now_ev, k.clone(), uname.clone()));
+                                while l.lottery_recent.len() > 256 {
+                                    l.lottery_recent.pop_front();
+                                }
+                                l.lottery_recent.retain(|(t, _, _)| now_ev.saturating_duration_since(*t) <= Duration::from_secs(120));
+                                if live_chat_lottery_burst(&l.lottery_recent, k, now_ev) {
+                                    is_lottery = true;
+                                    l.lottery_phrases.push(k.clone());
+                                    while l.lottery_phrases.len() > 24 {
+                                        l.lottery_phrases.remove(0);
+                                    }
+                                }
+                            }
+                        }
+                        if is_lottery {
+                            if let Some(k) = &key {
+                                for c in l.chats.iter_mut() {
+                                    if !c.enter && !c.lottery && live_chat_lottery_key(&c.text).as_deref() == Some(k.as_str()) {
+                                        c.lottery = true;
+                                        dirty = true;
+                                    }
+                                }
+                            }
+                        }
+                        if hide_lottery && is_lottery {
+                            dirty = true;
+                            continue;
+                        }
+                        if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: uname, text, enter: false, lottery: is_lottery }) {
                             dropped.push(old);
                         }
                         dirty = true;
@@ -28431,7 +28639,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         if !hide_enter && !u.is_empty() {
                             let dup = l.chats.back().map(|c| c.user == u && c.text == "来了").unwrap_or(false);
                             if !dup {
-                                if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: u, text: "来了".into(), enter: true }) {
+                                if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: u, text: "来了".into(), enter: true, lottery: false }) {
                                     dropped.push(old);
                                 }
                                 dirty = true;
@@ -28581,6 +28789,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if !self.login_ui.logged_in || self.login_ui.expired {
             self.open_login_modal();
             return;
+        }
+        if let Some(l) = self.live_room.as_mut() {
+            l.follow_rx = None;
         }
         let Some(v) = self.current_video() else { return };
         if !v.is_live {
@@ -32583,13 +32794,13 @@ unsafe fn submit_search(&mut self) {
                                 self.live_do_follow();
                             }
                         }
-                        // 右下「礼」礼物特效开关（界面状态，对齐官方控制行）
-                        ui::UiHit::LiveGiftFx => {
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.gift_fx = !l.gift_fx;
+                        ui::UiHit::LiveBlockBtn | ui::UiHit::LiveBlockMenuKeep | ui::UiHit::LiveBlockInfo(_) => {}
+                        ui::UiHit::LiveBlockToggle(i) => {
+                            if i == 0 {
+                                self.toggle_live_hide_lottery();
+                            } else {
+                                self.toggle_live_hide_enter();
                             }
-                            self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"live_gift_fx\",\"on\":{}", self.live_room.as_ref().map(|l| l.gift_fx).unwrap_or(false)));
                         }
                         // 右下「网页全屏」：视频铺满整窗（收起侧栏），再点恢复侧栏
                         ui::UiHit::LiveWebFull => {
@@ -32719,15 +32930,6 @@ unsafe fn submit_search(&mut self) {
                             }
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"live_panel_tab\",\"tab\":{}", self.live_room.as_ref().map(|l| l.panel_tab).unwrap_or(0)));
-                        }
-                        ui::UiHit::LiveHideEnter => {
-                            self.clear_live_selection();
-                            self.live_hide_enter = !self.live_hide_enter;
-                            self.ui_dirty = true;
-                            self.save_prefs();
-                            let on = self.live_hide_enter;
-                            self.toast_msg(if on { "已屏蔽「来了」进场消息" } else { "已恢复显示进场消息" });
-                            self.log_ctl(&format!("\"ev\":\"live_hide_enter\",\"on\":{}", on));
                         }
                         ui::UiHit::LiveInput => {
                             if let Some(l) = self.live_room.as_mut() {
@@ -34285,6 +34487,29 @@ unsafe fn submit_search(&mut self) {
             0.0
         };
         self.anims.set_target(AnimKey::Volume, vt_target, 0.12);
+        let bm_target = if self.live_room.is_some()
+            && self.live_ctl_show
+            && !self.overlay_open(Overlay::LiveShare)
+            && !self.overlay_open(Overlay::LiveQualityMenu)
+            && !self.overlay_open(Overlay::Report)
+            && !self.help_open
+            && self.context_menu.is_none()
+        {
+            match self.mouse {
+                Some((mx, my)) => {
+                    let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                    let qtxt = self.live_quality_text_now();
+                    let over_trigger = ui::live_block_trigger(cw, ch, &qtxt, p_open, mx, my);
+                    let keep_open = self.anims.value(AnimKey::ShieldMenu) > 0.01
+                        && ui::live_block_popup_hover(cw, ch, &qtxt, p_open, mx, my);
+                    if over_trigger || keep_open { 1.0f32 } else { 0.0f32 }
+                }
+                None => 0.0,
+            }
+        } else {
+            0.0
+        };
+        self.anims.set_target(AnimKey::ShieldMenu, bm_target, 0.10);
         // control bar show/hide animation (desktop always visible; fullscreen idle auto-hide)
         let ctrl_target = if self.effective_show_controls() { 1.0f32 } else { 0.0f32 };
         self.anims.set_target(AnimKey::Controls, ctrl_target, 0.18);
@@ -35170,13 +35395,14 @@ unsafe fn submit_search(&mut self) {
             live_desc: follow_live_desc_owned.as_str(),
         };
         let hide_enter = self.live_hide_enter;
+        let hide_lottery = self.live_hide_lottery;
         let live_chats_ui: Vec<ui::LiveChatUi> = self
             .live_room
             .as_ref()
             .map(|l| {
                 l.chats
                     .iter()
-                    .filter(|c| !(hide_enter && c.enter))
+                    .filter(|c| !live_chat_hidden(c, hide_enter, hide_lottery))
                     .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
                     .collect()
             })
@@ -35309,7 +35535,8 @@ unsafe fn submit_search(&mut self) {
                 ranks: &live_ranks_ui,
                 panel_open: lr.panel_open,
                 panel_tab: lr.panel_tab,
-                gift_fx: lr.gift_fx,
+                block_menu_t: ease_out_cubic(self.anims.value(AnimKey::ShieldMenu)),
+                block_menu_open: self.anims.target(AnimKey::ShieldMenu) > 0.5,
                 input: lr.input.as_str(),
                 input_focus: self.focused(ui::InputFieldId::LiveInput),
                 loading: lr.loading,
@@ -35329,6 +35556,7 @@ unsafe fn submit_search(&mut self) {
                 ctl_show: self.live_ctl_show,
                 vol_t: vol_t,
                 hide_enter: self.live_hide_enter,
+                hide_lottery: self.live_hide_lottery,
                 chat_font: self.live_chat_font,
                 chat_scroll: self.live_chat_scroll,
                 chat_follow: self.live_chat_follow,
@@ -35347,7 +35575,8 @@ unsafe fn submit_search(&mut self) {
                 ranks: &[],
                 panel_open: false,
                 panel_tab: 0,
-                gift_fx: true,
+                block_menu_t: 0.0,
+                block_menu_open: false,
                 input: "",
                 input_focus: false,
                 loading: false,
@@ -35367,6 +35596,7 @@ unsafe fn submit_search(&mut self) {
                 ctl_show: true,
                 vol_t: 0.0,
                 hide_enter: false,
+                hide_lottery: false,
                 chat_font: 0,
                 chat_scroll: 0.0,
                 chat_follow: true,
@@ -35591,6 +35821,8 @@ unsafe fn submit_search(&mut self) {
                 font_group_collapsed: self.font_group_collapsed,
                 comment_avatar: self.comment_avatar_level.min(2),
                 rail_item: self.rail_item_level.min(2),
+                live_hide_lottery: self.live_hide_lottery,
+                live_hide_enter: self.live_hide_enter,
                 update: crate::ui::SettingsUpdateUi {
                     status: self.upd_status,
                     auto_check: self.auto_check_update,
@@ -36129,6 +36361,7 @@ unsafe fn submit_search(&mut self) {
                 .min((updater::ACCEL_PROXIES.len() - 1) as u8),
             update_last_check: self.upd_last_check,
             last_run_version: updater::current_version().text(),
+            live_hide_lottery: self.live_hide_lottery,
             live_hide_enter: self.live_hide_enter,
             live_chat_font: self.live_chat_font.min(1),
             live_panel_w: crate::ui::live_panel_width_setting(),
@@ -36138,6 +36371,38 @@ unsafe fn submit_search(&mut self) {
     fn save_prefs(&self) {
         let p = self.current_prefs();
         crate::prefs::save_to(&self.opts.state_dir, &p);
+    }
+
+    fn live_quality_text_now(&self) -> String {
+        self.current
+            .and_then(|i| self.videos.get(i))
+            .filter(|v| v.is_live)
+            .map(|v| {
+                if !v.live_quality_name.is_empty() {
+                    v.live_quality_name.clone()
+                } else {
+                    "直播原画".to_string()
+                }
+            })
+            .unwrap_or_default()
+    }
+
+    fn toggle_live_hide_lottery(&mut self) {
+        self.clear_live_selection();
+        self.live_hide_lottery = !self.live_hide_lottery;
+        self.ui_dirty = true;
+        self.save_prefs();
+        let on = self.live_hide_lottery;
+        self.log_ctl(&format!("\"ev\":\"live_hide_lottery\",\"on\":{}", on));
+    }
+
+    fn toggle_live_hide_enter(&mut self) {
+        self.clear_live_selection();
+        self.live_hide_enter = !self.live_hide_enter;
+        self.ui_dirty = true;
+        self.save_prefs();
+        let on = self.live_hide_enter;
+        self.log_ctl(&format!("\"ev\":\"live_hide_enter\",\"on\":{}", on));
     }
 
     /// v1.0.39：当前视频的源帧率（fps，未知返回 None）。
@@ -36488,6 +36753,8 @@ unsafe fn submit_search(&mut self) {
             font_group_collapsed: self.font_group_collapsed,
             comment_avatar: self.comment_avatar_level.min(2),
             rail_item: self.rail_item_level.min(2),
+            live_hide_lottery: self.live_hide_lottery,
+            live_hide_enter: self.live_hide_enter,
             update: self.settings_update_ui(),
         }
     }
@@ -37012,6 +37279,8 @@ unsafe fn submit_search(&mut self) {
                     self.log_ctl(&format!("\"ev\":\"fsr_easu\",\"on\":{}", self.fsr_easu));
                 }
                 ui::ST_TOGGLE_VOL_NORM => self.toggle_volume_normalize(),
+                ui::ST_TOGGLE_LIVE_HIDE_LOTTERY => self.toggle_live_hide_lottery(),
+                ui::ST_TOGGLE_LIVE_HIDE_ENTER => self.toggle_live_hide_enter(),
                 ui::ST_TOGGLE_OCCLUSION => {
                     if self.interp_on {
                         self.interp_occlusion = !self.interp_occlusion;
@@ -40445,6 +40714,7 @@ pub fn cmd_shell(
         comment_at_loading: false,
         comment_mentions: Vec::new(),
         live_ctl_show: true,
+        live_hide_lottery: prefs0.live_hide_lottery,
         live_hide_enter: prefs0.live_hide_enter,
         live_chat_font: prefs0.live_chat_font.min(1),
         live_chat_scroll: 0.0,

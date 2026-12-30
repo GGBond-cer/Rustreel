@@ -515,6 +515,19 @@ pub fn live_item_from_room(room: &Value, nickname: &str, avatar: &str, uid: &str
     live_item_from_room_hw(room, nickname, avatar, uid, sec_uid, room_id, hevc_main_hw_supported())
 }
 
+pub fn room_follow_status(room: &Value) -> Option<i64> {
+    let v = room
+        .pointer("/owner/follow_info/follow_status")
+        .or_else(|| room.pointer("/owner/follow_status"))
+        .or_else(|| room.get("follow_status"))?;
+    match v {
+        Value::Number(n) => n.as_i64(),
+        Value::Bool(b) => Some(*b as i64),
+        Value::String(s) => s.trim().parse().ok(),
+        _ => None,
+    }
+}
+
 pub fn live_item_from_room_hw(room: &Value, nickname: &str, avatar: &str, uid: &str, sec_uid: &str, room_id: &str, allow_hevc: bool) -> Option<Value> {
     if room_id.is_empty() {
         return None;
@@ -585,6 +598,7 @@ pub fn live_item_from_room_hw(room: &Value, nickname: &str, avatar: &str, uid: &
         "live_quality_id": chosen.id.clone(),
         "live_quality_name": chosen.name.clone(),
         "live_online": online,
+        "follow_status": room_follow_status(room),
         // v1.0.72（U07d）：补 url 供播放页实时切换清晰度。
         "live_tiers": tiers.iter().map(|q| json!({
             "id": q.id, "name": q.name, "bitrate": q.bitrate,
@@ -669,6 +683,9 @@ fn parse_follow_user(u: &Value) -> Option<FollowUser> {
         if let Some(rd) = u.get("room_data").and_then(|x| x.as_str()).and_then(|s| serde_json::from_str::<Value>(s).ok()) {
             live_title = rd.get("title").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
             room_item = live_item_from_room(&rd, &nickname, &avatar, &uid, &sec_uid, &room_id);
+            if let Some(it) = room_item.as_mut() {
+                it["follow_status"] = json!(1);
+            }
         }
     }
     Some(FollowUser {
@@ -1895,6 +1912,7 @@ mod tests {
         assert_eq!(item["play_url"], "https://pull/hd.flv");
         assert_eq!(item["live_quality"], "hd");
         assert_eq!(item["live_online"], 1234);
+        assert_eq!(item["follow_status"], 1);
         let b = &page.users[1];
         assert!(!b.live);
         assert!(b.has_unread);

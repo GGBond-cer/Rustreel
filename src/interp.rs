@@ -23,8 +23,6 @@ const CS_BM_COARSE: &[u8] = include_bytes!("../shaders/bm_coarse.cso");
 const CS_BM_REFINE: &[u8] = include_bytes!("../shaders/bm_refine.cso");
 // v1.0.68 方案A：refine 编译期特化（常量半径全展开）。R=2 供 q0/q1，R=3 供 q2。
 const CS_FLOW_SMOOTH: &[u8] = include_bytes!("../shaders/flow_smooth.cso");
-// v1.1.2：画质档光流场 5x5 可分离盒式平滑（水平/垂直两趟，去掉像素级抖动）
-const CS_FLOW_BLUR: &[u8] = include_bytes!("../shaders/flow_blur.cso");
 const CS_OCCL_MASK: &[u8] = include_bytes!("../shaders/occl_mask.cso");
 const CS_OCCL_BLUR: &[u8] = include_bytes!("../shaders/occl_blur.cso");
 const CS_BLEND: &[u8] = include_bytes!("../shaders/blend.cso");
@@ -206,7 +204,6 @@ pub struct Interp {
     cs_bm_coarse: ID3D11ComputeShader,
     cs_bm_refine: ID3D11ComputeShader,
     cs_smooth: ID3D11ComputeShader,
-    cs_flow_blur: ID3D11ComputeShader,
     cs_occl_mask: ID3D11ComputeShader,
     cs_occl_blur: ID3D11ComputeShader,
     cs_blend: ID3D11ComputeShader,
@@ -344,7 +341,6 @@ impl Interp {
         let cs_bm_coarse = load("bm_coarse.cso", CS_BM_COARSE)?;
         let cs_bm_refine = load("bm_refine.cso", CS_BM_REFINE)?;
         let cs_smooth = load("flow_smooth.cso", CS_FLOW_SMOOTH)?;
-        let cs_flow_blur = load("flow_blur.cso", CS_FLOW_BLUR)?;
         let cs_occl_mask = load("occl_mask.cso", CS_OCCL_MASK)?;
         let cs_occl_blur = load("occl_blur.cso", CS_OCCL_BLUR)?;
         let cs_blend = load("blend.cso", CS_BLEND)?;
@@ -456,7 +452,6 @@ impl Interp {
             cs_bm_coarse,
             cs_bm_refine,
             cs_smooth,
-            cs_flow_blur,
             cs_occl_mask,
             cs_occl_blur,
             cs_blend,

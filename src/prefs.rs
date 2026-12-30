@@ -157,6 +157,7 @@ pub struct Prefs {
     pub update_last_check: u64,
     /// 上次运行时的版本号（用于「更新后显示更新内容」判断）
     pub last_run_version: String,
+    pub live_hide_lottery: bool,
     /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（默认关闭，开启后评论区不显示进场消息）
     pub live_hide_enter: bool,
     /// 直播间评论区字号档位：0=标准（默认） 1=更大（持久化，跨房间/重启保留）
@@ -223,6 +224,7 @@ impl Default for Prefs {
             update_proxy: 0,
             update_last_check: 0,
             last_run_version: String::new(),
+            live_hide_lottery: false,
             live_hide_enter: false,
             live_chat_font: 0,
             live_panel_w: 0.0,
@@ -576,6 +578,31 @@ mod tests {
         assert!(p.auto_clean);
         assert_eq!(p.cache_cap_mb, 500);
         assert_eq!(cache_cap_choice(p.cache_cap_mb), 1);
+        assert!(!p.live_hide_lottery);
+        assert!(!p.live_hide_enter);
+    }
+
+    #[test]
+    fn live_hide_prefs_default_and_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("rust-dy-prefs-livehide-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let base = load_from(&dir);
+        assert!(!base.live_hide_lottery);
+        assert!(!base.live_hide_enter);
+        let mut p = base;
+        p.live_hide_lottery = true;
+        p.live_hide_enter = true;
+        save_to(&dir, &p);
+        let loaded = load_from(&dir);
+        assert!(loaded.live_hide_lottery);
+        assert!(loaded.live_hide_enter);
+        p.live_hide_lottery = false;
+        save_to(&dir, &p);
+        let loaded2 = load_from(&dir);
+        assert!(!loaded2.live_hide_lottery);
+        assert!(loaded2.live_hide_enter);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

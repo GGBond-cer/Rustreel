@@ -24,8 +24,6 @@ build cs_flow_refine  'shaders\\flow_refine.cso'
 build cs_flow_refine  'shaders\\flow_refine_r2.cso' '/DREFINE_R=2'
 build cs_flow_refine  'shaders\\flow_refine_r3.cso' '/DREFINE_R=3'
 build cs_flow_smooth  'shaders\\flow_smooth.cso'
-# v1.1.2：画质档光流场 5x5 可分离盒式平滑
-build cs_flow_blur    'shaders\\flow_blur.cso'
 build cs_blend      'shaders\\blend.cso'
 # v1.1.2：画质档专用合成（双向 warp 按时间加权，去置信度逐像素切换）
 build cs_blend_q    'shaders\\blend_q.cso'
