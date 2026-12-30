@@ -21,10 +21,11 @@ pub enum AnimKey {
     /// 控制条显隐
     Controls,
     ShieldMenu,
+    LiveTopBar,
 }
 
 impl AnimKey {
-    const COUNT: usize = 5;
+    const COUNT: usize = 6;
     #[inline]
     fn idx(self) -> usize {
         self as usize

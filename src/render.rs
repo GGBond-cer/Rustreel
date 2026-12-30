@@ -1506,6 +1506,22 @@ pub fn client_size(hwnd: HWND) -> (u32, u32) {
     }
 }
 
+pub fn cursor_client_logical(hwnd: HWND) -> Option<(f32, f32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+        let (cw_p, ch_p) = client_size(hwnd);
+        if cw_p == 0 || ch_p == 0 || pt.x < 0 || pt.y < 0 || pt.x >= cw_p as i32 || pt.y >= ch_p as i32 {
+            return None;
+        }
+        let sc = crate::ui::ui_scale();
+        Some((pt.x as f32 / sc, pt.y as f32 / sc))
+    }
+}
+
 /// Toggle borderless fullscreen on the window's current monitor. `saved` keeps the windowed rect.
 pub fn toggle_fullscreen(hwnd: HWND, fs: &mut bool, saved: &mut RECT) {
     unsafe {

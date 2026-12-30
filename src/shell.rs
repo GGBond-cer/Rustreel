@@ -21749,6 +21749,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 None
             },
             live_ctl_show: if self.live_room.is_some() { self.live_ctl_show } else { true },
+            live_top_show: self
+                .live_room
+                .as_ref()
+                .map(|l| ui::live_top_interactive(l.panel_open, self.anims.value(AnimKey::LiveTopBar)))
+                .unwrap_or(true),
             // 直播间顶部关注胶囊命中区（未关注「关注」/ 已关注「加粉丝团」两种宽度）
             live_follow_pill: self
                 .live_room
@@ -34749,6 +34754,40 @@ unsafe fn submit_search(&mut self) {
         } else if !self.live_ctl_show {
             self.live_ctl_show = true;
         }
+        let live_top_followed = self
+            .live_room
+            .as_ref()
+            .zip(self.current.and_then(|i| self.videos.get(i)))
+            .map(|(_, v)| {
+                let k = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                !k.is_empty() && self.followed.contains(&k)
+            })
+            .unwrap_or(false);
+        let live_top_target = if let Some(lr) = self.live_room.as_ref() {
+            if lr.panel_open {
+                1.0f32
+            } else {
+                match render::cursor_client_logical(self.hwnd) {
+                    Some((mx, my)) => {
+                        let full = self.stage_full() && !self.mini;
+                        let hit = ui::with_font_scale(self.font_ui_level, || {
+                            ui::live_top_hover_sensor_at(cw, ch, lr.nickname.as_str(), live_top_followed, full, mx, my)
+                        });
+                        if hit { 1.0 } else { 0.0 }
+                    }
+                    None => 0.0,
+                }
+            }
+        } else {
+            0.0
+        };
+        if self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false) {
+            self.anims.snap(AnimKey::LiveTopBar, 1.0);
+        } else if self.live_room.is_some() {
+            self.anims.set_target(AnimKey::LiveTopBar, live_top_target, 0.25);
+        } else {
+            self.anims.snap(AnimKey::LiveTopBar, 0.0);
+        }
         // D9: 搜索页左导航抽屉滑入/滑出动画（220ms ease-out cubic）
         self.anims.set_target(AnimKey::SearchDrawer, if self.overlay_open(Overlay::SearchDrawer) { 1.0 } else { 0.0 }, 0.22);
         // comment smooth scroll + near-bottom pagination
@@ -35923,6 +35962,7 @@ unsafe fn submit_search(&mut self) {
                 share_qr: lr.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
                 share_url: live_share_url_owned.as_str(),
                 ctl_show: self.live_ctl_show,
+                top_show_t: ease_out_cubic(self.anims.value(AnimKey::LiveTopBar)),
                 vol_t: vol_t,
                 hide_enter: self.live_hide_enter,
                 hide_lottery: self.live_hide_lottery,
@@ -35963,6 +36003,7 @@ unsafe fn submit_search(&mut self) {
                 share_qr: None,
                 share_url: "",
                 ctl_show: true,
+                top_show_t: 1.0,
                 vol_t: 0.0,
                 hide_enter: false,
                 hide_lottery: false,

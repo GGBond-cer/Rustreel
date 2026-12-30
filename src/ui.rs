@@ -599,6 +599,7 @@ pub struct LiveRoomUi<'a> {
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏、右侧切换直播胶囊）是否显示：
     /// 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」，顶栏与侧栏常驻。
     pub ctl_show: bool,
+    pub top_show_t: f32,
     /// 直播间音量条悬停弹出动画（0..=1，与主播放器音量浮层互不影响）。
     pub vol_t: f32,
     /// 侧栏底部「屏蔽『来了』进场消息」开关是否开启
@@ -3022,6 +3023,36 @@ pub fn search_sug_collapse_rect(cw: f32, logged_in: bool, count: usize, search_p
     (dx + dw - 34.0, dy + 4.0, 28.0, 24.0)
 }
 
+pub(crate) struct SearchSugRowText {
+    pub shown: String,
+    pub pre: String,
+    pub rest: String,
+    pub pre_w: f32,
+}
+
+pub(crate) fn search_sug_row_text(sug: &str, kw_chars: &[char], maxw: f32, measure: &dyn Fn(&str, f32, i32) -> f32) -> SearchSugRowText {
+    let shown = if measure(sug, 14.0, 400) > maxw { fit_text(sug, maxw, 14.0) } else { sug.to_string() };
+    let mut pre_n = 0usize;
+    if !kw_chars.is_empty() {
+        for (a, b) in sug.chars().zip(kw_chars.iter()) {
+            if a.to_lowercase().next() == Some(*b) {
+                pre_n += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    if pre_n == 0 {
+        return SearchSugRowText { shown, pre: String::new(), rest: String::new(), pre_w: 0.0 };
+    }
+    let schars: Vec<char> = shown.chars().collect();
+    let pn = pre_n.min(schars.len());
+    let pre: String = schars[..pn].iter().collect();
+    let rest: String = schars[pn..].iter().collect();
+    let pre_w = measure(&pre, 14.0, 400);
+    SearchSugRowText { shown, pre, rest, pre_w }
+}
+
 /// 搜索发现面板（历史记录胶囊流 + 猜你想搜 3×3 + 抖音热点置顶/排行）。
 pub const SEARCH_DISC_HEAD_H: f32 = 28.0;
 pub const SEARCH_DISC_PAD_X: f32 = 14.0;
@@ -3060,6 +3091,11 @@ impl SearchDiscLayout {
 /// 历史胶囊右上角「×」删除热区（悬停胶囊时出现）。
 pub fn search_disc_hist_del_rect(chip: &(f32, f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     (chip.0 + chip.2 - 12.0, chip.1 - 6.0, 18.0, 18.0)
+}
+
+pub fn guess_refresh_content_x(gr: (f32, f32, f32, f32), text_w: f32) -> (f32, f32) {
+    let lx = gr.0 + ((gr.2 - (18.0 + text_w)) * 0.5).max(10.0);
+    (lx, lx + 18.0)
 }
 
 pub fn search_disc_layout(
@@ -3108,7 +3144,7 @@ pub fn search_disc_layout(
         }
         out.has_guess = true;
         out.guess_title_y = y;
-        out.guess_refresh = (qx + qw - SEARCH_DISC_PAD_X - 72.0, y - 2.0, 72.0, SEARCH_DISC_HEAD_H - 2.0);
+        out.guess_refresh = (qx + qw - SEARCH_DISC_PAD_X - 96.0, y - 2.0, 96.0, SEARCH_DISC_HEAD_H - 2.0);
         y += SEARCH_DISC_HEAD_H;
         let cell_w = inner_w / SEARCH_GUESS_COLS as f32;
         for i in 0..gn {
@@ -4610,34 +4646,112 @@ pub(crate) fn input_scroll_x(caret_rel: f32, inner_w: f32) -> f32 {
     }
 }
 
+const TEXT_LATIN_TRACK: f32 = 0.4;
+const TEXT_LATIN_CJK_GAP: f32 = 2.5;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TextClass {
+    Latin,
+    Cjk,
+    Other,
+}
+
+fn text_class(c: char) -> TextClass {
+    let u = c as u32;
+    if c.is_ascii() {
+        if c.is_ascii_alphanumeric() {
+            TextClass::Latin
+        } else {
+            TextClass::Other
+        }
+    } else if (0x00C0..=0x024F).contains(&u) || (0x1E00..=0x1EFF).contains(&u) {
+        TextClass::Latin
+    } else if (0x1100..=0x11FF).contains(&u)
+        || (0x3040..=0x30FF).contains(&u)
+        || (0x31F0..=0x31FF).contains(&u)
+        || (0x3400..=0x4DBF).contains(&u)
+        || (0x4E00..=0x9FFF).contains(&u)
+        || (0xAC00..=0xD7AF).contains(&u)
+        || (0xF900..=0xFAFF).contains(&u)
+        || (0x20000..=0x2FA1F).contains(&u)
+    {
+        TextClass::Cjk
+    } else {
+        TextClass::Other
+    }
+}
+
+fn text_char_gap(c: char, next: Option<char>, scale: f32) -> f32 {
+    match text_class(c) {
+        TextClass::Latin => match next.map(text_class) {
+            Some(TextClass::Latin) | Some(TextClass::Other) => TEXT_LATIN_TRACK * scale,
+            Some(TextClass::Cjk) => TEXT_LATIN_CJK_GAP * scale,
+            None => 0.0,
+        },
+        TextClass::Cjk => match next.map(text_class) {
+            Some(TextClass::Latin) => TEXT_LATIN_CJK_GAP * scale,
+            _ => 0.0,
+        },
+        TextClass::Other => 0.0,
+    }
+}
+
+unsafe fn apply_text_spacing(layout: &dw::IDWriteTextLayout, s: &str) {
+    let Ok(l1) = layout.cast::<dw::IDWriteTextLayout1>() else {
+        return;
+    };
+    let scale = font_scale();
+    let mut iter = s.chars().peekable();
+    let mut pos = 0u32;
+    while let Some(c) = iter.next() {
+        let next = iter.peek().copied();
+        let gap = text_char_gap(c, next, scale);
+        let len = c.len_utf16() as u32;
+        if gap > 0.0 {
+            let _ = l1.SetCharacterSpacing(0.0, gap, 0.0, dw::DWRITE_TEXT_RANGE { startPosition: pos, length: len });
+        }
+        pos += len;
+    }
+}
+
 pub(crate) fn est_text_w(s: &str, size: f32) -> f32 {
     est_text_w_raw(s, size * font_scale())
 }
 
+fn est_char_base_w(c: char, size: f32) -> f32 {
+    if (c as u32) < 0x2E80 { size * 0.56 } else { size }
+}
+
 fn est_text_w_raw(s: &str, size: f32) -> f32 {
+    let scale = font_scale();
     let mut w = 0.0;
-    for c in s.chars() {
-        w += if (c as u32) < 0x2E80 { size * 0.56 } else { size };
+    let mut iter = s.chars().peekable();
+    while let Some(c) = iter.next() {
+        w += est_char_base_w(c, size) + text_char_gap(c, iter.peek().copied(), scale);
     }
     w
 }
 
 /// D17：单行文本超宽时按估算字宽截断并追加「…」（图文页顶部搜索框显示作品标题用）。
 fn fit_text_ellipsis(s: &str, size: f32, max_w: f32) -> String {
-    let size = size * font_scale();
+    let scale = font_scale();
+    let size = size * scale;
     if est_text_w_raw(s, size) <= max_w {
         return s.to_string();
     }
     let ell_w = size;
     let mut out = String::new();
     let mut w = 0.0f32;
+    let mut prev: Option<char> = None;
     for c in s.chars() {
-        let cw = if (c as u32) < 0x2E80 { size * 0.56 } else { size };
-        if w + cw + ell_w > max_w {
+        let cw = est_char_base_w(c, size) + prev.map_or(0.0, |p| text_char_gap(p, Some(c), scale));
+        let ell_gap = text_char_gap(c, Some('…'), scale);
+        if w + cw + ell_gap + ell_w > max_w {
             break;
         }
         out.push(c);
         w += cw;
+        prev = Some(c);
     }
     out.push('…');
     out
@@ -7860,6 +7974,41 @@ pub fn live_panel_expand_rect_ex(cw: f32, fullscreen: bool) -> (f32, f32, f32, f
 pub fn live_panel_expand_rect(cw: f32) -> (f32, f32, f32, f32) {
     live_panel_expand_rect_ex(cw, false)
 }
+pub fn live_top_interactive(panel_open: bool, t: f32) -> bool {
+    panel_open || t > 0.01
+}
+pub const LIVE_TOP_HOVER_PAD: f32 = 40.0;
+pub fn live_top_left_rect(cw: f32, nickname: &str, followed: bool) -> (f32, f32, f32, f32) {
+    let lay = live_anchor_geom(cw, nickname, followed);
+    let x0 = lay.back.0.min(lay.capsule.0).min(lay.multi.0);
+    let y0 = lay.back.1.min(lay.capsule.1).min(lay.multi.1);
+    let x1 = (lay.back.0 + lay.back.2)
+        .max(lay.capsule.0 + lay.capsule.2)
+        .max(lay.multi.0 + lay.multi.2);
+    let y1 = (lay.back.1 + lay.back.3)
+        .max(lay.capsule.1 + lay.capsule.3)
+        .max(lay.multi.1 + lay.multi.3);
+    (x0, y0, x1 - x0, y1 - y0)
+}
+pub fn live_top_hover_sensor_at(
+    cw: f32,
+    _ch: f32,
+    nickname: &str,
+    followed: bool,
+    fullscreen: bool,
+    mx: f32,
+    my: f32,
+) -> bool {
+    let left = live_top_left_rect(cw, nickname, followed);
+    let right = live_panel_expand_rect_ex(cw, fullscreen);
+    let hit = |r: (f32, f32, f32, f32)| {
+        mx >= r.0 - LIVE_TOP_HOVER_PAD
+            && mx <= r.0 + r.2 + LIVE_TOP_HOVER_PAD
+            && my >= r.1 - LIVE_TOP_HOVER_PAD
+            && my <= r.1 + r.3 + LIVE_TOP_HOVER_PAD
+    };
+    hit(left) || hit(right)
+}
 pub fn live_panel_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let w = live_panel_w(cw);
     ((cw - w).max(0.0), 0.0, w, ch)
@@ -8415,22 +8564,24 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             }
         }
     }
-    if in_r(live_anchor_geom(cw, m.live_nickname, m.live_followed).back) {
-        return UiHit::LiveBack;
-    }
-    // 主播信息胶囊：关注/加粉丝团 / 加会员（仅已关注）/ 「…」分享（与绘制共用按昵称展开的几何）
-    let live_lay = live_anchor_geom(cw, m.live_nickname, m.live_followed);
-    if in_r(live_lay.follow) {
-        return UiHit::LiveFollow;
-    }
-    if m.live_followed && live_lay.member.2 > 1.0 && in_r(live_lay.member) {
-        return UiHit::LiveMember;
-    }
-    if in_r(live_lay.more) {
-        return UiHit::LiveMore;
-    }
-    if in_r(live_lay.multi) {
-        return UiHit::LiveMultiEnter;
+    if m.live_top_show {
+        if in_r(live_anchor_geom(cw, m.live_nickname, m.live_followed).back) {
+            return UiHit::LiveBack;
+        }
+        // 主播信息胶囊：关注/加粉丝团 / 加会员（仅已关注）/ 「…」分享（与绘制共用按昵称展开的几何）
+        let live_lay = live_anchor_geom(cw, m.live_nickname, m.live_followed);
+        if in_r(live_lay.follow) {
+            return UiHit::LiveFollow;
+        }
+        if m.live_followed && live_lay.member.2 > 1.0 && in_r(live_lay.member) {
+            return UiHit::LiveMember;
+        }
+        if in_r(live_lay.more) {
+            return UiHit::LiveMore;
+        }
+        if in_r(live_lay.multi) {
+            return UiHit::LiveMultiEnter;
+        }
     }
     // 视频区左下：暂停 / 刷新；右下：字号 / 清晰度 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏
     if m.live_ctl_show {
@@ -8479,7 +8630,7 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             }
             return UiHit::LiveSwallow;
         }
-    } else if in_r(live_panel_expand_rect_ex(cw, m.fullscreen && !m.mini)) {
+    } else if m.live_top_show && in_r(live_panel_expand_rect_ex(cw, m.fullscreen && !m.mini)) {
         return UiHit::LivePanelToggle;
     }
     if m.live_ctl_show {
@@ -8716,6 +8867,7 @@ pub struct HitCtx<'a> {
     pub live_block_btn: Option<(f32, f32, f32, f32)>,
     /// 直播间底部控制行是否可见（隐藏时不响应命中，点击落到 LiveSwallow 仅唤起控制行）
     pub live_ctl_show: bool,
+    pub live_top_show: bool,
     /// v1.0.85 U07b：直播间顶部关注胶囊命中区（按主播昵称实测宽度定位）
     pub live_follow_pill: Option<(f32, f32, f32, f32)>,
     /// v1.0.72 U08：搜索「用户」页签行数 / 滚动偏移 / 当前搜索页签
@@ -12516,6 +12668,7 @@ impl Ui {
         let wide: Vec<u16> = s.encode_utf16().collect();
         match self.dwrite.CreateTextLayout(&wide, &fmt, w, h) {
             Ok(l) => {
+                apply_text_spacing(&l, s);
                 if cache.len() >= 2048 {
                     if let Some(k) = cache.keys().next().cloned() {
                         cache.remove(&k);
@@ -15102,6 +15255,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let in_r = |r: (f32, f32, f32, f32)| model.mouse.map(|(mx, my)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).unwrap_or(false);
         let st: d2d::ID2D1StrokeStyle = self.icons.stroke.clone();
         let panel_open = lr.panel_open;
+        let top_a = if panel_open { 1.0 } else { lr.top_show_t.clamp(0.0, 1.0) };
         let video_right = live_video_right_ex(cw, panel_open);
         let grad_rr = |x: f32,
                        y: f32,
@@ -15135,6 +15289,20 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
         };
         // ── 左上：返回 + 主播信息玻璃胶囊（整组缩小半档；昵称按完整宽度动态展开）──
+        if top_a > 0.001 {
+        let top_layer = top_a < 0.999;
+        if top_layer {
+            let params = d2d::D2D1_LAYER_PARAMETERS1 {
+                contentBounds: d2dc::D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                geometricMask: std::mem::ManuallyDrop::new(None),
+                maskAntialiasMode: d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+                maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+                opacity: top_a,
+                opacityBrush: std::mem::ManuallyDrop::new(None),
+                layerOptions: d2d::D2D1_LAYER_OPTIONS1_NONE,
+            };
+            let _ = self.ctx.PushLayer(&params, None::<&d2d::ID2D1Layer>);
+        }
         let lay = live_anchor_geom(cw, lr.nickname, lr.followed);
         let s = lay.s;
         let br = lay.back;
@@ -15246,6 +15414,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let mb_hot = in_r(mb);
             self.fill_rr(mb.0, mb.1, mb.2, mb.3, mb.3 * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, if mb_hot { 0.26 } else { 0.16 }));
             self.text("多屏", 13.5 * s, 600, 1, 1, false, mb.0, mb.1, mb.2, mb.3, &self.pal.text);
+        }
+        if top_layer {
+            let _ = self.ctx.PopLayer();
+        }
         }
         // 底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏、右侧切换直播胶囊）：
         // 对齐官方「无操作约 6 秒自动隐藏、移动鼠标重现」；顶栏与侧栏常驻（cf 由 shell 按空闲时长维护）。
@@ -15797,8 +15969,21 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: scx + 5.2 * k, y: scy - 1.6 * k }, d2dc::D2D_POINT_2F { x: scx, y: scy - 6.6 * k }, &self.pal.text, 2.1 * k, &st);
             // 侧栏左缘拉伸手柄（悬停/拖拽高亮，拖拽时显示当前宽度）
             self.draw_live_resize_handle(model, cw, ch, px, pw, ph);
-        } else {
+        } else if top_a > 0.001 {
             // ── 侧栏折叠态：右上角胶囊「展开侧栏图标 + Top3 头像 + 在线人数」（对齐官方；全屏时贴右缘）──
+            let top_layer = top_a < 0.999;
+            if top_layer {
+                let params = d2d::D2D1_LAYER_PARAMETERS1 {
+                    contentBounds: d2dc::D2D_RECT_F { left: 0.0, top: 0.0, right: cw, bottom: ch },
+                    geometricMask: std::mem::ManuallyDrop::new(None),
+                    maskAntialiasMode: d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+                    maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+                    opacity: top_a,
+                    opacityBrush: std::mem::ManuallyDrop::new(None),
+                    layerOptions: d2d::D2D1_LAYER_OPTIONS1_NONE,
+                };
+                let _ = self.ctx.PushLayer(&params, None::<&d2d::ID2D1Layer>);
+            }
             let er = live_panel_expand_rect_ex(cw, model.fullscreen && !model.mini);
             let ehot = in_r(er);
             self.fill_rr(er.0, er.1, er.2, er.3, er.3 * 0.5, &solid(&self.ctx, 0.05, 0.055, 0.08, if ehot { 0.88 } else { 0.70 }));
@@ -15826,6 +16011,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             if lr.online > 0 {
                 let cnt = format!("{}", lr.online);
                 self.text(&cnt, 15.0 * k, 500, 2, 1, false, er.0 + 4.0 * k, er.1, er.2 - 16.0 * k, er.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.90));
+            }
+            if top_layer {
+                let _ = self.ctx.PopLayer();
             }
         }
         // 分享面板（v1.0.85 U07e：与视频分享面板同构——二维码 + 链接 + 复制链接 / 复制口令）
@@ -16400,30 +16588,15 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let col = if hot || sel { &self.pal.text } else { &self.pal.sub };
                 let sug = &model.search_sugs[i];
                 // 与输入词的公共前缀（忽略大小写）用品牌红高亮
-                let mut pre_n = 0usize;
-                if !kw_chars.is_empty() {
-                    for (a, b) in sug.chars().zip(kw_chars.iter()) {
-                        if a.to_lowercase().next() == Some(*b) {
-                            pre_n += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
                 let maxw = row.2 - 24.0;
-                let shown = if est_text_w(sug, 14.0) > maxw { fit_text(sug, maxw, 14.0) } else { sug.clone() };
-                if pre_n > 0 {
-                    let schars: Vec<char> = shown.chars().collect();
-                    let pn = pre_n.min(schars.len());
-                    let pre: String = schars[..pn].iter().collect();
-                    let rest: String = schars[pn..].iter().collect();
-                    let pw = est_text_w(&pre, 14.0);
-                    self.text(&pre, 14.0, 400, 0, 1, false, row.0 + 12.0, ry, pw + 6.0, row.3, &red);
-                    if !rest.is_empty() {
-                        self.text(&rest, 14.0, 400, 0, 1, false, row.0 + 12.0 + pw, ry, (maxw - pw).max(10.0), row.3, col);
+                let rt = search_sug_row_text(sug, &kw_chars, maxw, &|s, size, weight| self.measure_text_w(s, size, weight));
+                if !rt.pre.is_empty() {
+                    self.text(&rt.pre, 14.0, 400, 0, 1, false, row.0 + 12.0, ry, rt.pre_w + 4.0, row.3, &red);
+                    if !rt.rest.is_empty() {
+                        self.text(&rt.rest, 14.0, 400, 0, 1, false, row.0 + 12.0 + rt.pre_w, ry, (maxw - rt.pre_w).max(10.0), row.3, col);
                     }
                 } else {
-                    self.text(&shown, 14.0, 400, 0, 1, false, row.0 + 12.0, ry, maxw, row.3, col);
+                    self.text(&rt.shown, 14.0, 400, 0, 1, false, row.0 + 12.0, ry, maxw, row.3, col);
                 }
             }
             // 右上「收起」（双箭头向上，点击收起联想面板）
@@ -16498,8 +16671,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     self.fill_rr(gr.0, gr.1, gr.2, gr.3, 6.0, &self.pal.hover);
                 }
                 let gcol = if ghot { &self.pal.text } else { &self.pal.weak };
-                self.icon(&self.icons.replay, gr.0 + 16.0, gr.1 + (gr.3 - 13.0) * 0.5, 13.0, gcol, 1.4);
-                self.text("换一换", 12.0, 400, 0, 1, false, gr.0 + 34.0, gr.1, 40.0, gr.3, gcol);
+                let gtw = est_text_w("换一换", 12.0);
+                let (glx, gtx) = guess_refresh_content_x(gr, gtw);
+                self.icon(&self.icons.replay, glx, gr.1 + (gr.3 - 13.0) * 0.5, 13.0, gcol, 1.4);
+                self.text("换一换", 12.0, 400, 0, 1, false, gtx, gr.1, gtw + 4.0, gr.3, gcol);
                 let kw = model.search_text.trim().to_lowercase();
                 for (i, c) in lay.guess_cells.iter().enumerate() {
                     let Some(word) = model.search_guess.get(i) else { continue };
@@ -16762,6 +16937,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 None
             },
             live_ctl_show: model.live_room.ctl_show,
+            live_top_show: live_top_interactive(model.live_room.panel_open, model.live_room.top_show_t),
             live_follow_pill: if model.live_room.open {
                 Some(with_font_scale(model.font_ui_level, || {
                     live_follow_pill_rect_ex(cw, model.live_room.nickname, model.live_room.followed)
@@ -17167,6 +17343,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         let fmt = self.fmt(base, 600, 0, 1, false);
                         let wide: Vec<u16> = text.encode_utf16().collect();
                         d.layout = self.dwrite.CreateTextLayout(&wide, &fmt, d.w + 8.0, lh).ok();
+                        if let Some(l) = d.layout.as_ref() {
+                            apply_text_spacing(l, text);
+                        }
                     }
                     let pw = (((d.w + 8.0) * scale).ceil() as u32).max(1);
                     let ph = ((lh * scale).ceil() as u32).max(1);
@@ -17236,6 +17415,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     let fmt = self.fmt(base, 600, 0, 1, false);
                     let wide: Vec<u16> = text.encode_utf16().collect();
                     d.layout = self.dwrite.CreateTextLayout(&wide, &fmt, d.w + 8.0, lh).ok();
+                    if let Some(l) = d.layout.as_ref() {
+                        apply_text_spacing(l, text);
+                    }
                 }
                 if let Some(l) = d.layout.as_ref() {
                     let sh = solid(&self.ctx, 0.0, 0.0, 0.0, 0.55 * alpha);
@@ -17513,6 +17695,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let wide: Vec<u16> = s.encode_utf16().collect();
             match self.dwrite.CreateTextLayout(&wide, &fmt, w.max(1.0), h.max(1.0)) {
                 Ok(l) => {
+                    apply_text_spacing(&l, s);
                     let _ = l.SetTrimming(&trim, None::<&dw::IDWriteInlineObject>);
                     if cache.len() >= 512 {
                         if let Some(k) = cache.keys().next().cloned() {
@@ -19212,6 +19395,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let fmt = self.fmt(size, weight, ha, va, false);
         let wide: Vec<u16> = s.encode_utf16().collect();
         if let Ok(l) = self.dwrite.CreateTextLayout(&wide, &fmt, w, h) {
+            apply_text_spacing(&l, s);
             let origin = d2dc::D2D_POINT_2F { x, y };
             let _ = self.ctx.DrawTextLayout(origin, &l, brush, d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP);
         }
@@ -24865,29 +25049,34 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
 
 /// Truncate to fit a single line: CJK full width, ASCII ~0.56 em.
 fn fit_text(s: &str, max_w: f32, size: f32) -> String {
-    let size = size * font_scale();
+    let scale = font_scale();
+    let size = size * scale;
     if s.is_empty() || max_w <= size {
         return String::new();
     }
     let mut acc = 0.0f32;
     let mut out = String::new();
     let mut full = true;
+    let mut prev: Option<char> = None;
     for ch in s.chars() {
         if ch == '\n' || ch == '\r' || ch == '\t' {
             if !out.ends_with(' ') {
+                let g = prev.map_or(0.0, |p| text_char_gap(p, Some(' '), scale));
                 out.push(' ');
+                acc += g + size * 0.3;
+                prev = Some(' ');
             }
-            acc += size * 0.3;
             continue;
         }
-        let w = if ch.is_ascii() { size * 0.56 } else { size };
-        let ell = if acc + w > max_w - size * 0.8 { size } else { 0.0 };
+        let w = est_char_base_w(ch, size) + prev.map_or(0.0, |p| text_char_gap(p, Some(ch), scale));
+        let ell = if acc + w + text_char_gap(ch, Some('…'), scale) > max_w - size * 0.8 { size } else { 0.0 };
         if acc + w + ell > max_w {
             full = false;
             break;
         }
         out.push(ch);
         acc += w;
+        prev = Some(ch);
     }
     if !full {
         while out.ends_with(' ') {
@@ -26449,6 +26638,32 @@ mod live_room_chrome_tests {
         let h0 = live_chat_msg_height(cw, ch, "观众", "测试评论内容", 0);
         let h1 = live_chat_msg_height(cw, ch, "观众", "测试评论内容", 1);
         assert!(h1 > h0 * 1.2);
+    }
+
+    #[test]
+    fn live_top_hover_sensor_covers_padded_groups_only() {
+        let cw = 2560.0;
+        let ch = 1440.0;
+        for followed in [false, true] {
+            for fullscreen in [false, true] {
+                let left = live_top_left_rect(cw, "测试主播昵称比较长", followed);
+                let right = live_panel_expand_rect_ex(cw, fullscreen);
+                let pad = LIVE_TOP_HOVER_PAD;
+                assert!(pad >= 30.0 && pad <= 50.0);
+                assert!(live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, left.0 - pad + 1.0, left.1 + left.3 * 0.5));
+                assert!(!live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, left.0 - pad - 1.0, left.1 + left.3 * 0.5));
+                assert!(live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, left.0 + left.2 + pad - 1.0, left.1 + left.3 + pad - 1.0));
+                assert!(!live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, left.0 + left.2 + pad + 1.0, left.1 + left.3 * 0.5));
+                assert!(live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, right.0 - pad + 1.0, right.1 + right.3 * 0.5));
+                assert!(live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, right.0 + right.2 * 0.5, right.1 + right.3 + pad - 1.0));
+                assert!(!live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, right.0 + right.2 * 0.5, right.1 + right.3 + pad + 1.0));
+                assert!(!live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, cw * 0.5, 30.0));
+                assert!(!live_top_hover_sensor_at(cw, ch, "测试主播昵称比较长", followed, fullscreen, cw * 0.5, ch * 0.5));
+            }
+        }
+        assert!(!live_top_interactive(false, 0.0));
+        assert!(live_top_interactive(false, 0.5));
+        assert!(live_top_interactive(true, 0.0));
     }
 
     #[test]
@@ -28031,6 +28246,105 @@ mod input_caret_tests {
     }
 
     #[test]
+    fn text_spacing_rules_are_script_selective() {
+        assert!((text_char_gap('m', Some('u'), 1.0) - 0.4).abs() < 1e-6);
+        assert!((text_char_gap('e', Some('注'), 1.0) - 2.5).abs() < 1e-6);
+        assert!((text_char_gap('注', Some('m'), 1.0) - 2.5).abs() < 1e-6);
+        assert_eq!(text_char_gap('注', Some('册'), 1.0), 0.0);
+        assert_eq!(text_char_gap('册', Some('，'), 1.0), 0.0);
+        assert_eq!(text_char_gap('，', Some('m'), 1.0), 0.0);
+        assert_eq!(text_char_gap('m', Some(' '), 1.0), 0.4);
+        assert_eq!(text_char_gap(' ', Some('m'), 1.0), 0.0);
+        assert_eq!(text_char_gap('m', None, 1.0), 0.0);
+        assert_eq!(text_char_gap('注', None, 1.0), 0.0);
+        assert_eq!(text_char_gap('😀', Some('m'), 1.0), 0.0);
+        assert_eq!(text_char_gap('m', Some('😀'), 1.0), 0.4);
+        assert!((text_char_gap('1', Some('2'), 1.15) - 0.46).abs() < 1e-5);
+    }
+
+    #[test]
+    fn dwrite_character_spacing_matches_gap_model() {
+        unsafe {
+            let f = test_dwrite();
+            for level in [1u8, 2u8, 4u8] {
+                let _g = font_scope(level);
+                let sc = font_scale();
+                for s in ["muse", "muse注册", "注册muse", "Muse会员", "1080P画质", "中文测试", "，muse", "Hello world", "中文，muse", "2026年", "😀muse中文"] {
+                    let l0 = test_layout(&f, s, 14.0 * sc);
+                    let l1 = test_layout(&f, s, 14.0 * sc);
+                    apply_text_spacing(&l1, s);
+                    let mut m0 = dw::DWRITE_TEXT_METRICS::default();
+                    let mut m1 = dw::DWRITE_TEXT_METRICS::default();
+                    l0.GetMetrics(&mut m0).unwrap();
+                    l1.GetMetrics(&mut m1).unwrap();
+                    let mut expect = 0.0f32;
+                    let mut it = s.chars().peekable();
+                    while let Some(c) = it.next() {
+                        expect += text_char_gap(c, it.peek().copied(), sc);
+                    }
+                    let delta = m1.widthIncludingTrailingWhitespace - m0.widthIncludingTrailingWhitespace;
+                    assert!((delta - expect).abs() < 0.05, "level={} s={} delta={} expect={}", level, s, delta, expect);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guess_refresh_fits_full_label_at_all_font_levels() {
+        for level in 0..=FONT_LEVEL_MAX {
+            let _g = font_scope(level);
+            let lay = search_disc_layout(1280.0, true, true, &[], 9, 0);
+            let gr = lay.guess_refresh;
+            let tw = est_text_w("换一换", 12.0);
+            let (icon_x, text_x) = guess_refresh_content_x(gr, tw);
+            assert!(icon_x >= gr.0 + 10.0, "level={} icon_x={}", level, icon_x);
+            assert!(text_x >= icon_x + 18.0, "level={} text_x={}", level, text_x);
+            assert!(text_x + tw <= gr.0 + gr.2 - 4.0, "level={} text_end={} button_end={}", level, text_x + tw, gr.0 + gr.2);
+            assert!(text_x + tw + 4.0 <= gr.0 + gr.2, "level={} text_box_end={} button_end={}", level, text_x + tw + 4.0, gr.0 + gr.2);
+            let (qx, _, qw, _) = search_rect_ex(1280.0, true, true);
+            let title_end = qx + SEARCH_DISC_PAD_X + est_text_w("猜你想搜", 12.5);
+            assert!(gr.0 >= title_end + 12.0, "level={} gr_x={} title_end={}", level, gr.0, title_end);
+            assert!((gr.0 + gr.2 - (qx + qw - SEARCH_DISC_PAD_X)).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn search_sug_split_uses_measured_prefix_advance() {
+        unsafe {
+            let f = test_dwrite();
+            let meas = |s: &str, _size: f32, _weight: i32| dwrite_prefix_metrics_w(&f, s);
+            let kw = vec!['m', 'u', 's', 'e'];
+            let rt = search_sug_row_text("muse注册", &kw, 400.0, &meas);
+            assert_eq!(rt.pre, "muse");
+            assert_eq!(rt.rest, "注册");
+            let full = test_layout(&f, "muse注册", 14.0);
+            let total = "muse注册".encode_utf16().count() as u32;
+            let boundary = layout_caret_x(&full, 4, total);
+            let old = est_text_w_raw("muse", 14.0);
+            assert!(boundary - old > 2.0, "旧估算须复现重叠: old={} boundary={}", old, boundary);
+            assert!((rt.pre_w - boundary).abs() < 0.5, "前缀实测宽须对齐整串边界: pre_w={} boundary={}", rt.pre_w, boundary);
+            assert!(rt.pre_w > old, "前缀实测宽不得小于旧估算: pre_w={} old={}", rt.pre_w, old);
+            assert!(rt.pre_w + 4.0 >= boundary, "前缀绘制盒须容纳完整前缀");
+            for (sug, kw_s, pre, rest) in [
+                ("museai", "mu", "mu", "seai"),
+                ("Muse会员", "muse", "Muse", "会员"),
+                ("注册会员", "注册", "注册", "会员"),
+                ("wwww手机", "ww", "ww", "ww手机"),
+            ] {
+                let kwc: Vec<char> = kw_s.chars().flat_map(|c| c.to_lowercase()).collect();
+                let r = search_sug_row_text(sug, &kwc, 400.0, &meas);
+                assert_eq!(r.pre, pre, "sug={}", sug);
+                assert_eq!(r.rest, rest, "sug={}", sug);
+                let l = test_layout(&f, sug, 14.0);
+                let tot = sug.encode_utf16().count() as u32;
+                let p16 = pre.encode_utf16().count() as u32;
+                let bx = layout_caret_x(&l, p16, tot);
+                assert!((r.pre_w - bx).abs() < 0.5, "sug={} pre_w={} boundary={}", sug, r.pre_w, bx);
+            }
+        }
+    }
+
+    #[test]
     fn dwrite_caret_matches_independent_prefix_layout() {
         unsafe {
             let f = test_dwrite();
@@ -29383,10 +29697,10 @@ mod speed_menu_tests {
     fn speed_menu_aesthetic_metrics() {
         let (cw, ch) = (1280.0, 720.0);
         let (mx, my, mw, mh) = speed_menu_geometry(cw, ch, false, false, "智能", "1.0x");
-        // 1. 最小宽度 86px（默认档下按最长文案 + 内边距 + 勾选列算出 89px）；2. 行高 30（26 + 4）。
+        // 1. 最小宽度 86px（默认档下按最长文案 + 内边距 + 勾选列算出 91px）；2. 行高 30（26 + 4）。
         assert_eq!(mw, speed_menu_width());
         assert!(mw >= SPEED_MENU_MIN_W && mw <= 96.0, "mw={mw}");
-        assert_eq!(mw, 89.0);
+        assert_eq!(mw, 91.0);
         assert_eq!(mh, SPEED_MENU_PAD_Y * 2.0 + SPEED_MENU_ROW_H * SPEED_MENU_LABELS.len() as f32);
         assert_eq!(SPEED_MENU_ROW_H, 30.0);
         // 3. hover 块四边内缩：行矩形左右各距菜单边 4px，上下各内缩 4px 后高度仍足够容纳文字。
