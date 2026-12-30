@@ -60,6 +60,13 @@ jobs:
           if ($bad.Count -gt 0) { throw "版本号与 tag $tag 不一致: $($bad -join ', ')" }
           $notes = "release-notes/$tag.md"
           if ($env:INPUT_DRY_RUN -ne 'true' -and -not (Test-Path -LiteralPath $notes)) { throw "缺少发布说明 $notes" }
+          if ((Get-Content packaging\Rustreel.iss -Raw) -notmatch '(?m)^DisableDirPage=no\r?$') { throw 'Rustreel.iss 缺少 DisableDirPage=no' }
+          if (Test-Path -LiteralPath $notes) {
+            $noteText = Get-Content -LiteralPath $notes -Raw
+            foreach ($w in '抖音', '官方', 'douyin') {
+              if ($noteText -match [regex]::Escape($w)) { throw "发布说明包含禁用词: $w" }
+            }
+          }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
@@ -141,6 +148,56 @@ jobs:
             '```'
           )
           $rows | ForEach-Object { Write-Host $_ }
+      - name: verify installer
+        env:
+          VERSION: ${{ needs.guard.outputs.version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = $env:VERSION
+          $setup = (Resolve-Path "dist\Rustreel-Setup-$v.exe").Path
+          $built = (Resolve-Path 'target\release\Rustreel.exe').Path
+          $inst = Join-Path $env:RUNNER_TEMP 'rr-install-check'
+          $log = Join-Path $env:RUNNER_TEMP 'rr-setup.log'
+          if (Test-Path -LiteralPath $inst) { Remove-Item -LiteralPath $inst -Recurse -Force }
+          $p = Start-Process -FilePath $setup -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', "/DIR=`"$inst`"", '/NOICONS', "/LOG=`"$log`"" -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
+          $installed = Join-Path $inst 'Rustreel.exe'
+          if (-not (Test-Path -LiteralPath $installed)) { throw 'installed exe missing' }
+          $h1 = (Get-FileHash -LiteralPath $built -Algorithm SHA256).Hash
+          $h2 = (Get-FileHash -LiteralPath $installed -Algorithm SHA256).Hash
+          if ($h1 -ne $h2) { throw 'installed exe hash != built exe hash' }
+          $fv = (Get-Item -LiteralPath $installed).VersionInfo.FileVersion
+          if ("$fv" -notlike "$v*") { throw "installed FileVersion $fv != $v" }
+          foreach ($rel in 'THIRD_PARTY\ebur128\LICENSE', 'THIRD_PARTY\dasp\LICENSE-MIT') {
+            if (-not (Test-Path -LiteralPath (Join-Path $inst $rel))) { throw "missing installed file: $rel" }
+          }
+          Add-Type -AssemblyName System.Drawing
+          $a = [System.Drawing.Icon]::ExtractAssociatedIcon($installed).ToBitmap()
+          $b = (New-Object System.Drawing.Icon((Resolve-Path 'icons\rustreel.ico').Path, 32, 32)).ToBitmap()
+          if ($a.Width -ne $b.Width -or $a.Height -ne $b.Height) { throw 'icon size mismatch' }
+          $diff = 0
+          for ($y = 0; $y -lt $a.Height; $y++) {
+            for ($x = 0; $x -lt $a.Width; $x++) {
+              if ($a.GetPixel($x, $y).ToArgb() -ne $b.GetPixel($x, $y).ToArgb()) { $diff++ }
+            }
+          }
+          $a.Dispose(); $b.Dispose()
+          if ($diff -ne 0) { throw "installed exe icon differs from icons\rustreel.ico ($diff pixels)" }
+          $reg = Get-ChildItem 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall' | ForEach-Object { Get-ItemProperty $_.PSPath } | Where-Object { $_.DisplayName -eq 'Rustreel' }
+          if (-not $reg) { throw 'uninstall registry entry missing' }
+          if ("$($reg.DisplayVersion)" -ne $v) { throw "uninstall DisplayVersion $($reg.DisplayVersion) != $v" }
+          $unins = Join-Path $inst 'unins000.exe'
+          if (-not (Test-Path -LiteralPath $unins)) { throw 'unins000.exe missing' }
+          $u = Start-Process -FilePath $unins -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART' -Wait -PassThru
+          if ($u.ExitCode -ne 0) { throw "uninstaller exit code $($u.ExitCode)" }
+          for ($i = 0; $i -lt 60; $i++) {
+            if (-not (Test-Path -LiteralPath (Join-Path $inst 'Rustreel.exe'))) { break }
+            Start-Sleep -Milliseconds 500
+          }
+          if (Test-Path -LiteralPath (Join-Path $inst 'Rustreel.exe')) { throw 'uninstaller left exe behind' }
+          Write-Host "installed exe hash ok: $($h2.ToLower())"
+          Write-Host 'icon matches icons\rustreel.ico'
+          Write-Host "uninstall DisplayVersion ok: $v"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-assets
