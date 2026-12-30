@@ -810,6 +810,94 @@ pub fn save_picks_cache(state: &Path, tag: i64, logged_in: bool, has_more: bool,
     }
 }
 
+const LIVE_CACHE_MAX_ITEMS: usize = 40;
+
+fn live_cache_path(state: &Path) -> std::path::PathBuf {
+    state.join("live_cache.json")
+}
+
+fn read_live_cache_doc(state: &Path) -> Option<Value> {
+    let s = fs::read_to_string(live_cache_path(state)).ok()?;
+    serde_json::from_str(&s).ok()
+}
+
+fn live_cache_entry_age(doc: &Value, logged_in: bool) -> Option<u64> {
+    if doc.get("logged_in")?.as_bool()? != logged_in {
+        return None;
+    }
+    let saved = doc.get("saved_unix")?.as_i64()?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    Some(if now >= saved { (now - saved) as u64 } else { 0 })
+}
+
+pub fn load_live_cache(state: &Path, logged_in: bool, max_age_s: u64) -> Option<(Vec<Value>, bool, i64, u64)> {
+    let doc = read_live_cache_doc(state)?;
+    let age = live_cache_entry_age(&doc, logged_in)?;
+    if age > max_age_s {
+        return None;
+    }
+    let arr = doc.get("videos")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    let has_more = doc.get("has_more").and_then(|x| x.as_bool()).unwrap_or(true);
+    let next_cursor = doc.get("next_cursor").and_then(|x| x.as_i64()).unwrap_or(0);
+    Some((arr.clone(), has_more, next_cursor, age))
+}
+
+pub fn live_cache_age(state: &Path, logged_in: bool) -> Option<u64> {
+    let doc = read_live_cache_doc(state)?;
+    let age = live_cache_entry_age(&doc, logged_in)?;
+    let arr = doc.get("videos")?.as_array()?;
+    if arr.is_empty() {
+        return None;
+    }
+    Some(age)
+}
+
+pub fn save_live_cache(state: &Path, logged_in: bool, has_more: bool, next_cursor: i64, videos: &[Value]) {
+    let mut kept: Vec<Value> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut overflow = false;
+    for v in videos {
+        let aid = v.get("aweme_id").and_then(|x| x.as_str()).map(|s| s.to_string())
+            .or_else(|| v.get("aweme_id").map(|x| x.to_string()))
+            .unwrap_or_default();
+        if aid.is_empty() || !seen.insert(aid) {
+            continue;
+        }
+        if kept.len() >= LIVE_CACHE_MAX_ITEMS {
+            overflow = true;
+            break;
+        }
+        kept.push(v.clone());
+    }
+    if kept.is_empty() || overflow {
+        return;
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs() as i64;
+    let _ = fs::create_dir_all(state);
+    let doc = json!({
+        "saved_unix": now,
+        "logged_in": logged_in,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+        "videos": kept
+    });
+    if let Ok(txt) = serde_json::to_string(&doc) {
+        let path = live_cache_path(state);
+        let tmp = path.with_extension("json.tmp");
+        if fs::write(&tmp, txt).is_ok() {
+            if fs::rename(&tmp, &path).is_err() {
+                if fs::copy(&tmp, &path).is_err() {
+                    crate::logln!("[live] cache replace failed");
+                }
+                let _ = fs::remove_file(&tmp);
+            }
+        }
+    }
+}
+
 fn read_device(state: &Path) -> Option<String> {
     let p = state.join("device.json");
     let s = fs::read_to_string(&p).ok()?;
@@ -1139,6 +1227,13 @@ pub struct PicksPageData {
     pub raw_count: usize,
     pub ads_skipped: u32,
     pub skip_fields: Vec<(String, u32)>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct LivePageData {
+    pub videos: Vec<Value>,
+    pub has_more: bool,
+    pub next_cursor: i64,
 }
 
 struct RawSearchOut {
@@ -3176,6 +3271,11 @@ impl FeedState {
         };
         let has_more = !items.is_empty() && next > 0;
         Ok(RawFeedPage { items, has_more, next_cursor: next })
+    }
+
+    pub fn fetch_live_page(&mut self, cursor: i64) -> Result<LivePageData, String> {
+        let page = self.fetch_live(cursor)?;
+        Ok(LivePageData { videos: page.items, has_more: page.has_more, next_cursor: page.next_cursor })
     }
 
     /// Live homepage "for you" rooms. Read-only and works as guest.
@@ -8928,6 +9028,40 @@ mod im_cache_tests {
         assert_eq!(load_picks_cache(&dir, 0, true, 60).expect("first tag kept").0.len(), 2);
         save_picks_cache(&dir, 200000, true, true, &[]);
         assert!(load_picks_cache(&dir, 200000, true, 60).is_none(), "empty save must not create entry");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_cache_roundtrip_filters_login_state_and_dedupes() {
+        let dir = std::env::temp_dir().join(format!("rustdy_live_cache_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let vids = vec![
+            json!({"aweme_id": "live_1", "desc": "first"}),
+            json!({"aweme_id": "live_2", "desc": "second"}),
+            json!({"aweme_id": "live_1", "desc": "dup"}),
+            json!({"desc": "no id"}),
+        ];
+        save_live_cache(&dir, true, true, 12345, &vids);
+        let (got, has_more, cursor, age) = load_live_cache(&dir, true, 60).expect("logged-in hit");
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0]["aweme_id"], "live_1");
+        assert_eq!(got[1]["aweme_id"], "live_2");
+        assert!(has_more);
+        assert_eq!(cursor, 12345);
+        assert!(age <= 60);
+        assert!(live_cache_age(&dir, true).is_some());
+        assert!(load_live_cache(&dir, false, 60).is_none(), "login state mismatch must miss");
+        assert!(live_cache_age(&dir, false).is_none());
+        save_live_cache(&dir, true, false, 0, &vids[..1]);
+        let (got_one, more_one, cursor_one, _) = load_live_cache(&dir, true, 60).expect("replace hit");
+        assert_eq!(got_one.len(), 1);
+        assert!(!more_one);
+        assert_eq!(cursor_one, 0);
+        save_live_cache(&dir, true, true, 999, &[]);
+        let (kept, _, cursor_kept, _) = load_live_cache(&dir, true, 60).expect("empty save keeps previous");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(cursor_kept, 0);
+        assert!(load_live_cache(&dir, true, 60).is_some());
         let _ = fs::remove_dir_all(&dir);
     }
 }

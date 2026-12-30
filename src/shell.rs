@@ -8273,6 +8273,20 @@ struct PicksSnapshot {
     next_idx: u64,
 }
 
+#[derive(Clone)]
+struct LiveSnapshot {
+    videos: Vec<VideoItem>,
+    seen: HashSet<String>,
+    has_more: bool,
+    next_cursor: i64,
+    fetched_at: Instant,
+}
+
+const LIVE_CACHE_MAX_AGE_S: u64 = 24 * 3600;
+const LIVE_PREFETCH_FRESH_S: u64 = 300;
+const LIVE_SWITCH_FRESH_S: u64 = 60;
+const LIVE_PREFETCH_DELAY_MS: u64 = 300;
+
 const PICKS_CACHE_MAX_AGE_S: u64 = 24 * 3600;
 const PICKS_PREFETCH_FRESH_S: u64 = 600;
 const PICKS_MEM_CACHE_TAGS: usize = 16;
@@ -8503,6 +8517,15 @@ struct Shell {
     picks_next_idx: u64,
     picks_refreshing_bg: bool,
     picks_need_head_refresh: bool,
+    live_page_rx: Option<(u64, i64, Instant, Receiver<Result<feed::LivePageData, String>>)>,
+    live_prefetch_rx: Option<(Instant, Receiver<Result<feed::LivePageData, String>>)>,
+    live_prefetch_due: Option<Instant>,
+    live_mem_cache: Option<LiveSnapshot>,
+    live_next_cursor: i64,
+    live_refreshing_bg: bool,
+    live_seed_age_s: Option<u64>,
+    live_data_at: Option<Instant>,
+    live_switch_started: Option<Instant>,
     browse_single: bool,
     /// 直播广场（「直播」tab = BROWSE_LIVE）：顶部频道 tab / 「更多直播」子标签（0=全部）。
     live_chan: usize,
@@ -11574,6 +11597,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if matches!(self.feed_source, feed::FeedSource::Picks(_)) {
             return self.request_picks_page(force);
         }
+        if matches!(self.feed_source, feed::FeedSource::Live) {
+            return self.request_live_page(force);
+        }
         let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
         let is_picks = matches!(self.feed_source, feed::FeedSource::Picks(_));
         let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, is_picks, cooldown_active);
@@ -12022,6 +12048,442 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.log_ctl(&format!(
             "\"ev\":\"picks_prefetch\",\"tag\":{},\"n\":{},\"has_more\":{},\"ms\":{:.0}",
             tag, n, page.has_more as u8, ms
+        ));
+    }
+
+    fn dispatch_live_fetch(&self, cursor: i64) -> Option<Receiver<Result<feed::LivePageData, String>>> {
+        let (tx, rx) = mpsc::channel();
+        let state_dir = self.opts.state_dir.clone();
+        let jar = self.jar.clone();
+        let uid = self.login_ui.user_uid.clone();
+        let spawned = std::thread::Builder::new()
+            .name(format!("live-fetch-{}", cursor))
+            .spawn(move || {
+                let r: Result<feed::LivePageData, String> = (|| {
+                    let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                    if !uid.trim().is_empty() {
+                        s.set_login_uid(uid.clone());
+                    }
+                    s.fetch_live_page(cursor)
+                })();
+                let _ = tx.send(r);
+            });
+        match spawned {
+            Ok(_) => Some(rx),
+            Err(e) => {
+                crate::logln!("[live] fetch thread spawn failed: {}", e);
+                None
+            }
+        }
+    }
+
+    fn resync_live_interactions(&mut self) {
+        for i in 0..self.videos.len() {
+            let v = self.videos[i].clone();
+            self.sync_video_interaction_from_feed(&v);
+            if v.followed {
+                let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                self.followed.insert(fk);
+            }
+        }
+    }
+
+    fn warm_live_covers(&self, videos: &[VideoItem]) {
+        for v in videos.iter().take(20) {
+            if !v.cover.is_empty() {
+                let _ = crate::imgcache::request(&v.cover);
+            }
+        }
+    }
+
+    fn save_live_snapshot(&mut self) {
+        if self.videos.is_empty() {
+            return;
+        }
+        let fetched_at = self.live_data_at.unwrap_or_else(Instant::now);
+        let snap = LiveSnapshot {
+            videos: self.videos.clone(),
+            seen: self.seen.clone(),
+            has_more: self.feed_has_more,
+            next_cursor: self.live_next_cursor,
+            fetched_at,
+        };
+        crate::logln!("[live] snapshot saved n={} next_cursor={} has_more={}", snap.videos.len(), snap.next_cursor, snap.has_more as u8);
+        self.live_mem_cache = Some(snap);
+    }
+
+    fn seed_live_cache(&mut self) {
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        let t0 = Instant::now();
+        if let Some(snap) = self.live_mem_cache.take() {
+            self.videos = snap.videos;
+            self.seen = snap.seen;
+            self.feed_has_more = snap.has_more;
+            self.live_next_cursor = snap.next_cursor;
+            self.live_data_at = Some(snap.fetched_at);
+            self.live_seed_age_s = Some(snap.fetched_at.elapsed().as_secs());
+            self.resync_live_interactions();
+            self.warm_live_covers(&self.videos);
+            crate::logln!(
+                "[live] seed from mem n={} next_cursor={} has_more={} age_s={} ms={:.2}",
+                self.videos.len(), self.live_next_cursor, self.feed_has_more as u8, self.live_seed_age_s.unwrap_or(0), t0.elapsed().as_secs_f64() * 1000.0
+            );
+            self.log_live_first_content("mem");
+            return;
+        }
+        if let Some((vals, has_more, next_cursor, age)) = feed::load_live_cache(&self.opts.state_dir, logged_in, LIVE_CACHE_MAX_AGE_S) {
+            let mut vids: Vec<VideoItem> = Vec::new();
+            let mut seen: HashSet<String> = HashSet::new();
+            for val in &vals {
+                if let Some(v) = VideoItem::from_value(val) {
+                    if seen.insert(v.aweme_id.clone()) {
+                        self.sync_video_interaction_from_feed(&v);
+                        if v.followed {
+                            let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                            self.followed.insert(fk);
+                        }
+                        vids.push(v);
+                    }
+                }
+            }
+            if !vids.is_empty() {
+                self.videos = vids;
+                self.seen = seen;
+                self.feed_has_more = has_more;
+                self.live_next_cursor = next_cursor;
+                self.live_seed_age_s = Some(age);
+                self.live_data_at = None;
+                self.warm_live_covers(&self.videos);
+                crate::logln!(
+                    "[live] seed from disk n={} next_cursor={} has_more={} age_s={} ms={:.2}",
+                    self.videos.len(), self.live_next_cursor, self.feed_has_more as u8, age, t0.elapsed().as_secs_f64() * 1000.0
+                );
+                self.log_live_first_content("disk");
+                return;
+            }
+        }
+        self.live_seed_age_s = None;
+        self.live_data_at = None;
+        self.live_next_cursor = 0;
+        crate::logln!("[live] cache miss logged_in={} ms={:.2}", logged_in as u8, t0.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    fn log_live_first_content(&mut self, src_kind: &str) {
+        if let Some(t0) = self.live_switch_started {
+            if !self.videos.is_empty() {
+                self.live_switch_started = None;
+                self.log_ctl(&format!(
+                    "\"ev\":\"live_first_content\",\"src\":\"{}\",\"ms\":{:.1},\"n\":{}",
+                    src_kind, t0.elapsed().as_secs_f64() * 1000.0, self.videos.len()
+                ));
+            }
+        }
+    }
+
+    fn request_live_page(&mut self, force: bool) -> bool {
+        let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
+        let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, true, cooldown_active);
+        if let Some(ret) = feed_more_gate_accept(gate) {
+            return ret;
+        }
+        let cursor = if force {
+            let fresh = !self.videos.is_empty() && self.live_seed_age_s.map(|a| a <= LIVE_SWITCH_FRESH_S).unwrap_or(false);
+            if fresh {
+                self.live_refreshing_bg = false;
+                self.ui_dirty = true;
+                return false;
+            }
+            0
+        } else {
+            let c = self.live_next_cursor;
+            if c <= 0 {
+                self.feed_has_more = false;
+                return false;
+            }
+            c
+        };
+        if cursor == 0 {
+            if let Some((started, rx)) = self.live_prefetch_rx.take() {
+                let gen = self.feed_gen;
+                self.fetching = true;
+                self.fetch_cooldown = None;
+                self.live_refreshing_bg = !self.videos.is_empty();
+                self.live_page_rx = Some((gen, 0, started, rx));
+                crate::logln!("[live] attach in-flight prefetch gen={} cached={}", gen, self.videos.len());
+                self.ui_dirty = true;
+                return true;
+            }
+        }
+        match self.dispatch_live_fetch(cursor) {
+            Some(rx) => {
+                let gen = self.feed_gen;
+                self.fetching = true;
+                self.fetch_cooldown = None;
+                self.live_refreshing_bg = !self.videos.is_empty() && cursor == 0;
+                self.live_page_rx = Some((gen, cursor, Instant::now(), rx));
+                crate::logln!("[live] dispatch cursor={} gen={} cached={}", cursor, gen, self.videos.len());
+                self.ui_dirty = true;
+                true
+            }
+            None => {
+                self.fetching = false;
+                self.live_refreshing_bg = false;
+                if self.videos.is_empty() {
+                    self.feed_error = Some("直播加载失败，请重试".into());
+                }
+                self.ui_dirty = true;
+                false
+            }
+        }
+    }
+
+    fn poll_live_page(&mut self) {
+        enum LivePoll {
+            Empty,
+            Gone,
+            Done(u64, i64, Instant, Result<feed::LivePageData, String>),
+        }
+        let poll = match self.live_page_rx.as_ref() {
+            None => LivePoll::Empty,
+            Some((gen, cursor, started, rx)) => match rx.try_recv() {
+                Ok(r) => LivePoll::Done(*gen, *cursor, *started, r),
+                Err(mpsc::TryRecvError::Empty) => LivePoll::Empty,
+                Err(mpsc::TryRecvError::Disconnected) => LivePoll::Gone,
+            },
+        };
+        match poll {
+            LivePoll::Empty => {}
+            LivePoll::Gone => {
+                self.live_page_rx = None;
+                self.fetching = false;
+                self.live_refreshing_bg = false;
+                if matches!(self.feed_source, feed::FeedSource::Live) && self.videos.is_empty() {
+                    self.feed_error = Some("直播加载失败，请重试".into());
+                }
+                self.ui_dirty = true;
+            }
+            LivePoll::Done(gen, cursor, started, r) => {
+                self.live_page_rx = None;
+                if gen != self.feed_gen || !matches!(self.feed_source, feed::FeedSource::Live) {
+                    crate::logln!("[live] stale page ignored cursor={} gen={} cur_gen={}", cursor, gen, self.feed_gen);
+                    return;
+                }
+                self.fetching = false;
+                self.live_refreshing_bg = false;
+                match r {
+                    Ok(page) => {
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        self.apply_live_page_result(cursor, page, ms);
+                    }
+                    Err(e) => self.handle_live_page_error(e),
+                }
+            }
+        }
+    }
+
+    fn apply_live_empty_page(&mut self) {
+        self.empty_feed_pages = self.empty_feed_pages.saturating_add(1);
+        if self.feed_has_more {
+            self.feed_has_more = false;
+            self.log_feed(&format!("live page empty/no new items (streak={}) -> end state", self.empty_feed_pages));
+        }
+        self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1200));
+    }
+
+    fn apply_live_page_result(&mut self, cursor: i64, page: feed::LivePageData, req_ms: f64) {
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        self.feed_pages_ok += 1;
+        if cursor == 0 {
+            let mut fresh: Vec<VideoItem> = Vec::new();
+            let mut fresh_seen: HashSet<String> = HashSet::new();
+            for val in &page.videos {
+                if let Some(v) = VideoItem::from_value(val) {
+                    if fresh_seen.insert(v.aweme_id.clone()) {
+                        self.sync_video_interaction_from_feed(&v);
+                        if v.followed {
+                            let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                            self.followed.insert(fk);
+                        }
+                        fresh.push(v);
+                    }
+                }
+            }
+            let fresh_n = fresh.len();
+            if fresh_n > 0 {
+                let had_old = !self.videos.is_empty();
+                if had_old {
+                    for v in &self.videos {
+                        if fresh_seen.contains(&v.aweme_id) {
+                            self.duplicates_skipped += 1;
+                        }
+                    }
+                }
+                self.videos = fresh;
+                self.seen = fresh_seen;
+                self.feed_has_more = page.has_more;
+                self.live_next_cursor = page.next_cursor;
+                self.empty_feed_pages = 0;
+                self.feed_error = None;
+                self.fetch_cooldown = None;
+                self.live_seed_age_s = Some(0);
+                self.live_data_at = Some(Instant::now());
+                self.warm_live_covers(&self.videos);
+                feed::save_live_cache(&self.opts.state_dir, logged_in, page.has_more, page.next_cursor, &page.videos);
+                self.log_live_first_content("net");
+                self.log_feed(&format!(
+                    "live page head fresh={} total={} has_more={} next_cursor={} replaced={} req_ms={:.0}",
+                    fresh_n, self.videos.len(), self.feed_has_more as u8, self.live_next_cursor, had_old as u8, req_ms
+                ));
+            } else {
+                self.live_seed_age_s = Some(0);
+                if self.videos.is_empty() {
+                    self.feed_has_more = page.has_more;
+                    self.live_next_cursor = page.next_cursor;
+                    self.apply_live_empty_page();
+                } else {
+                    crate::logln!("[live] head refresh empty, keep cached n={}", self.videos.len());
+                }
+                self.log_feed(&format!(
+                    "live page head fresh=0 total={} has_more={} req_ms={:.0}",
+                    self.videos.len(), self.feed_has_more as u8, req_ms
+                ));
+            }
+        } else {
+            let mut fresh_n = 0usize;
+            for val in &page.videos {
+                if let Some(v) = VideoItem::from_value(val) {
+                    if self.seen.insert(v.aweme_id.clone()) {
+                        self.sync_video_interaction_from_feed(&v);
+                        if v.followed {
+                            let fk = if v.author_sec_uid.is_empty() { v.author.clone() } else { v.author_sec_uid.clone() };
+                            self.followed.insert(fk);
+                        }
+                        self.videos.push(v);
+                        fresh_n += 1;
+                    } else {
+                        self.duplicates_skipped += 1;
+                    }
+                }
+            }
+            self.live_next_cursor = page.next_cursor;
+            self.feed_has_more = page.has_more;
+            self.live_seed_age_s = Some(0);
+            self.live_data_at = Some(Instant::now());
+            if fresh_n == 0 {
+                self.apply_live_empty_page();
+            } else {
+                self.empty_feed_pages = 0;
+                self.feed_error = None;
+                self.fetch_cooldown = None;
+            }
+            self.log_feed(&format!(
+                "live page more new={} total={} has_more={} next_cursor={} req_ms={:.0}",
+                fresh_n, self.videos.len(), self.feed_has_more as u8, self.live_next_cursor, req_ms
+            ));
+        }
+        self.ui_dirty = true;
+    }
+
+    fn handle_live_page_error(&mut self, e: String) {
+        self.feed_errors += 1;
+        let trunc: String = e.chars().take(180).collect();
+        self.log_feed(&format!("ERROR (live) {}", trunc));
+        if is_session_expired_err(&e) {
+            self.mark_session_expired("feed");
+        }
+        if self.videos.is_empty() {
+            self.feed_error = Some(e.clone());
+            self.toast = Some((format!("加载失败：{}", e.chars().take(40).collect::<String>()), Instant::now()));
+        }
+        self.fetch_cooldown = Some(Instant::now() + Duration::from_millis(1500));
+        self.ui_dirty = true;
+    }
+
+    fn schedule_live_prefetch(&mut self, delay_ms: u64) {
+        self.live_prefetch_due = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+
+    fn poll_live_prefetch(&mut self) {
+        enum LivePrefetchPoll {
+            Empty,
+            Gone,
+            Done(Instant, Result<feed::LivePageData, String>),
+        }
+        let poll = match self.live_prefetch_rx.as_ref() {
+            None => LivePrefetchPoll::Empty,
+            Some((started, rx)) => match rx.try_recv() {
+                Ok(r) => LivePrefetchPoll::Done(*started, r),
+                Err(mpsc::TryRecvError::Empty) => LivePrefetchPoll::Empty,
+                Err(mpsc::TryRecvError::Disconnected) => LivePrefetchPoll::Gone,
+            },
+        };
+        match poll {
+            LivePrefetchPoll::Empty => {}
+            LivePrefetchPoll::Gone => self.live_prefetch_rx = None,
+            LivePrefetchPoll::Done(started, r) => {
+                self.live_prefetch_rx = None;
+                match r {
+                    Ok(page) => self.apply_live_prefetch(page, started),
+                    Err(e) => crate::logln!("[live] prefetch failed err={}", e.chars().take(160).collect::<String>()),
+                }
+            }
+        }
+        let Some(due) = self.live_prefetch_due else { return };
+        if Instant::now() < due {
+            return;
+        }
+        if self.live_prefetch_rx.is_some() || self.live_page_rx.is_some() || matches!(self.feed_source, feed::FeedSource::Live) {
+            self.live_prefetch_due = None;
+            return;
+        }
+        self.live_prefetch_due = None;
+        if self.live_mem_cache.is_some() {
+            return;
+        }
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        if let Some(age) = feed::live_cache_age(&self.opts.state_dir, logged_in) {
+            if age <= LIVE_PREFETCH_FRESH_S {
+                return;
+            }
+        }
+        if let Some(rx) = self.dispatch_live_fetch(0) {
+            self.live_prefetch_rx = Some((Instant::now(), rx));
+            crate::logln!("[live] prefetch dispatched");
+        }
+    }
+
+    fn apply_live_prefetch(&mut self, page: feed::LivePageData, started: Instant) {
+        let ms = started.elapsed().as_secs_f64() * 1000.0;
+        let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
+        let mut n = 0usize;
+        if !page.videos.is_empty() {
+            feed::save_live_cache(&self.opts.state_dir, logged_in, page.has_more, page.next_cursor, &page.videos);
+            if self.live_mem_cache.is_none() {
+                let mut vids: Vec<VideoItem> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                for val in &page.videos {
+                    if let Some(v) = VideoItem::from_value(val) {
+                        if seen.insert(v.aweme_id.clone()) {
+                            vids.push(v);
+                        }
+                    }
+                }
+                n = vids.len();
+                if !vids.is_empty() {
+                    self.warm_live_covers(&vids);
+                    self.live_mem_cache = Some(LiveSnapshot {
+                        videos: vids,
+                        seen,
+                        has_more: page.has_more,
+                        next_cursor: page.next_cursor,
+                        fetched_at: Instant::now(),
+                    });
+                }
+            }
+        }
+        self.log_ctl(&format!(
+            "\"ev\":\"live_prefetch\",\"n\":{},\"has_more\":{},\"ms\":{:.0}",
+            n, page.has_more as u8, ms
         ));
     }
 
@@ -18081,8 +18543,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.picks_prefetch_rx = None;
         self.picks_prefetch_due = None;
         self.picks_need_head_refresh = false;
+        self.live_mem_cache = None;
+        self.live_prefetch_rx = None;
+        self.live_prefetch_due = None;
+        self.live_seed_age_s = None;
+        self.live_data_at = None;
         if !_bootstrap {
             self.schedule_picks_prefetch(300);
+            self.schedule_live_prefetch(LIVE_PREFETCH_DELAY_MS);
         }
         // 登录后推荐流的 SetSource + FetchMore 统一由紧随其后的 switch_feed_source(src, "login_refresh")
         // 权威发出一次，这里不再重复发送（避免双 SetSource 导致 worker source_idx 二次归零拉两次首页）。
@@ -18537,6 +19005,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.picks_refreshing_bg = false;
         self.picks_need_head_refresh = false;
         self.picks_prefetch_due = None;
+        self.live_mem_cache = None;
+        self.live_prefetch_rx = None;
+        self.live_prefetch_due = None;
+        self.live_page_rx = None;
+        self.live_refreshing_bg = false;
+        self.live_seed_age_s = None;
+        self.live_data_at = None;
         self.notices.clear();
         self.chats.clear();
         // 私信会话/聊天记录/用户资料缓存属于登录账号数据，退出即删（表情列表是公开数据，保留）。
@@ -21282,6 +21757,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if let feed::FeedSource::Picks(tag) = &source {
             self.picks_switch_started = Some((*tag, Instant::now()));
         }
+        if matches!(source, feed::FeedSource::Live) {
+            self.live_switch_started = Some(Instant::now());
+        } else {
+            self.live_switch_started = None;
+        }
         let kind = match &source {
             feed::FeedSource::Recommend => "recommend",
             feed::FeedSource::Picks(_) => "picks",
@@ -21319,6 +21799,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         // 图文播放页切走（回推荐/搜索/精选等）时先停背景音乐与图文状态（D17）。
         self.stop_image_post();
         let same_picks = matches!((&self.feed_source, &source), (feed::FeedSource::Picks(a), feed::FeedSource::Picks(b)) if a == b);
+        let same_live = matches!((&self.feed_source, &source), (feed::FeedSource::Live, feed::FeedSource::Live));
         let leaving_picks_tag = match &self.feed_source {
             feed::FeedSource::Picks(t) => Some(*t),
             _ => None,
@@ -21327,6 +21808,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             if !same_picks && !self.videos.is_empty() {
                 self.save_picks_snapshot(old_tag);
             }
+        }
+        if matches!(self.feed_source, feed::FeedSource::Live) && !self.videos.is_empty() {
+            self.save_live_snapshot();
         }
         self.feed_source = source.clone();
         if !matches!(source, feed::FeedSource::Search(_, _)) {
@@ -21411,6 +21895,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.fetching = false;
         self.picks_page_rx = None;
         self.picks_refreshing_bg = false;
+        self.live_page_rx = None;
+        self.live_refreshing_bg = false;
         self.feed_error = None;
         self.fetch_cooldown = None;
         self.side_panel = ui::PANEL_NONE;
@@ -21435,6 +21921,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.live_sub = 0;
         }
         let to_browse = matches!(&source, feed::FeedSource::Picks(_) | feed::FeedSource::Search(_, _) | feed::FeedSource::Live);
+        let keep_live_grid = same_live && !self.videos.is_empty();
         if to_browse {
             // 不恢复之前的详情来源列表（否则 suspend_for_browse 会 begin_switch 拉起旧推荐播放画面）
             self.author_detail_home = None;
@@ -21444,7 +21931,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             // 立即清空旧 videos：切到搜索页第一帧网格即 n==0，立刻显示「正在搜索…」，
             // 绝不把上一页推荐/精选残留卡片当搜索结果先画出来（图5根因）。
             let keep_picks_grid = same_picks && !self.videos.is_empty();
-            if !keep_picks_grid {
+            if !keep_picks_grid && !keep_live_grid {
                 self.videos.clear();
                 self.seen.clear();
                 self.startup_cache_ids.clear();
@@ -21472,6 +21959,22 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         } else {
             self.picks_need_head_refresh = false;
         }
+        if matches!(source, feed::FeedSource::Live) {
+            if keep_live_grid {
+                if let Some(snap) = self.live_mem_cache.as_ref() {
+                    self.feed_has_more = snap.has_more;
+                    self.live_next_cursor = snap.next_cursor;
+                    self.live_seed_age_s = Some(snap.fetched_at.elapsed().as_secs());
+                    self.live_data_at = Some(snap.fetched_at);
+                }
+                crate::logln!("[live] nav keep grid n={}", self.videos.len());
+                self.log_live_first_content("keep");
+            } else {
+                self.seed_live_cache();
+            }
+        } else {
+            self.live_seed_age_s = None;
+        }
         self.issue_feed_source_reset_commands();
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"source\",\"kind\":\"{}\",\"reason\":\"{}\"", kind, reason));
@@ -21483,6 +21986,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if matches!(self.feed_source, feed::FeedSource::Picks(_)) {
             self.feed_gen = self.feed_gen.wrapping_add(1);
             self.picks_page_rx = None;
+            self.request_feed_more(true);
+            return;
+        }
+        if matches!(self.feed_source, feed::FeedSource::Live) {
+            self.feed_gen = self.feed_gen.wrapping_add(1);
+            self.live_page_rx = None;
             self.request_feed_more(true);
             return;
         }
@@ -35228,7 +35737,7 @@ unsafe fn submit_search(&mut self) {
             browse_cards: &browse_cards,
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
-            browse_loading: (self.fetching && !self.picks_refreshing_bg)
+            browse_loading: (self.fetching && !self.picks_refreshing_bg && !self.live_refreshing_bg)
                 || (self.videos.is_empty()
                     && self.feed_error.is_none()
                     && !self.search_empty_done
@@ -38074,6 +38583,8 @@ unsafe fn submit_search(&mut self) {
             self.poll_search_prefetch();
             self.poll_picks_page();
             self.poll_picks_prefetch();
+            self.poll_live_page();
+            self.poll_live_prefetch();
             self.auto_fill_search_grid();
             self.auto_fill_picks_grid();
             self.sync_interp_live_bypass();
@@ -39691,6 +40202,15 @@ pub fn cmd_shell(
             picks_next_idx: 1,
             picks_refreshing_bg: false,
             picks_need_head_refresh: false,
+            live_page_rx: None,
+            live_prefetch_rx: None,
+            live_prefetch_due: None,
+            live_mem_cache: None,
+            live_next_cursor: 0,
+            live_refreshing_bg: false,
+            live_seed_age_s: None,
+            live_data_at: None,
+            live_switch_started: None,
             browse_single: false,
             live_chan: 0,
             live_sub: 0,
@@ -40392,6 +40912,7 @@ pub fn cmd_shell(
         // initial guest feed page
         shell.request_feed_more(true);
         shell.schedule_picks_prefetch(PICKS_PREFETCH_DELAY_MS);
+        shell.schedule_live_prefetch(LIVE_PREFETCH_DELAY_MS);
         let run_res = shell.run();
         let elapsed = shell.t_start.elapsed().as_secs_f64();
         let sv = shell.stats_value();
