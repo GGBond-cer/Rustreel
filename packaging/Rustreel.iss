@@ -14,6 +14,7 @@ AppVerName={#MyAppName} {#MyAppVersion}
 DefaultDirName={autopf}\{#MyAppName}
 DefaultGroupName={#MyAppName}
 DisableProgramGroupPage=yes
+DisableDirPage=no
 OutputDir=..\dist
 OutputBaseFilename=Rustreel-Setup-{#MyAppVersion}
 Compression=lzma2
