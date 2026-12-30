@@ -1,0 +1,154 @@
+name: release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: windows-latest
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+      tag: ${{ steps.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: check
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = "${{ github.ref_name }}"
+          if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "tag 格式非法: $tag" }
+          $version = $Matches[1]
+          $toml = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
+          $lock = [regex]::Match((Get-Content Cargo.lock -Raw), 'name = "Rustreel"\r?\nversion = "([^"]+)"').Groups[1].Value
+          $readme = [regex]::Match((Get-Content README.md -Raw), '当前版本：\*\*([0-9.]+)\*\*').Groups[1].Value
+          $iss = [regex]::Match((Get-Content packaging\Rustreel.iss -Raw), '#define MyAppVersion "([^"]+)"').Groups[1].Value
+          $ps1 = [regex]::Match((Get-Content scripts\package-portable.ps1 -Raw), '\$Version\s*=\s*''([^'']+)''').Groups[1].Value
+          $found = [ordered]@{ 'Cargo.toml' = $toml; 'Cargo.lock' = $lock; 'README.md' = $readme; 'Rustreel.iss' = $iss; 'package-portable.ps1' = $ps1 }
+          $found.GetEnumerator() | ForEach-Object { "{0} = {1}" -f $_.Key, $_.Value }
+          $bad = @($found.Keys | Where-Object { $found[$_] -ne $version })
+          if ($bad.Count -gt 0) { throw "版本号与 tag $tag 不一致: $($bad -join ', ')" }
+          $notes = "release-notes/$tag.md"
+          if (-not (Test-Path -LiteralPath $notes)) { throw "缺少发布说明 $notes" }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+
+  build:
+    needs: guard
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/rustreel-ffmpeg-cache
+          key: ffmpeg-autobuild-2026-12-21-12-44
+      - name: build
+        run: cargo build --release --locked
+      - name: fetch ffmpeg runtime
+        run: ./scripts/fetch-ffmpeg.ps1 -OutDir target/release
+      - name: ffverify
+        run: ./target/release/Rustreel.exe ffverify
+      - name: cargo test
+        run: cargo test --release --locked
+      - name: package portable zip
+        run: ./scripts/package-portable.ps1 -Version ${{ needs.guard.outputs.version }}
+      - name: build installer
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $iscc = Join-Path ${env:ProgramFiles(x86)} 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $iscc)) { choco install innosetup -y --no-progress }
+          if (-not (Test-Path -LiteralPath $iscc)) { throw 'ISCC.exe not found' }
+          & $iscc 'packaging\Rustreel.iss'
+          if ($LASTEXITCODE -ne 0) { throw "ISCC failed: $LASTEXITCODE" }
+      - name: verify artifacts
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $v = '${{ needs.guard.outputs.version }}'
+          $zip = "dist\Rustreel-$v-win64-portable.zip"
+          $setup = "dist\Rustreel-Setup-$v.exe"
+          $exe = 'target\release\Rustreel.exe'
+          foreach ($p in $zip, $setup, $exe) { if (-not (Test-Path -LiteralPath $p)) { throw "missing $p" } }
+          $fv = (Get-Item -LiteralPath $exe).VersionInfo.FileVersion
+          if ("$fv" -notlike "$v*") { throw "exe FileVersion $fv != $v" }
+          $tmp = Join-Path $env:RUNNER_TEMP 'zipcheck'
+          if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Recurse -Force }
+          Expand-Archive -LiteralPath $zip -DestinationPath $tmp
+          $files = @(Get-ChildItem -LiteralPath $tmp -Recurse -File)
+          $built = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+          $zipped = (Get-FileHash -LiteralPath (Join-Path $tmp 'Rustreel.exe') -Algorithm SHA256).Hash
+          if ($built -ne $zipped) { throw 'zip exe hash != built exe hash' }
+          foreach ($rel in 'THIRD_PARTY\ebur128\LICENSE', 'THIRD_PARTY\dasp\LICENSE-MIT') {
+            if (-not (Test-Path -LiteralPath (Join-Path $tmp $rel))) { throw "missing in zip: $rel" }
+          }
+          $rows = foreach ($p in $zip, $setup) {
+            "{0}  {1}" -f (Get-FileHash -LiteralPath $p -Algorithm SHA256).Hash.ToLower(), (Split-Path -Leaf $p)
+          }
+          $rows | Set-Content -LiteralPath 'dist\SHA256SUMS.txt' -Encoding ascii
+          Add-Content -LiteralPath $env:GITHUB_STEP_SUMMARY -Value @(
+            "## Rustreel $v 云端构建结果"
+            ""
+            "- exe SHA256: $($built.ToLower())"
+            "- zip 文件数: $($files.Count)"
+            "- FileVersion: $fv"
+            ""
+            '```'
+            $rows
+            '```'
+          )
+          $rows | ForEach-Object { Write-Host $_ }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-assets
+          path: |
+            dist/Rustreel-Setup-${{ needs.guard.outputs.version }}.exe
+            dist/Rustreel-${{ needs.guard.outputs.version }}-win64-portable.zip
+            dist/SHA256SUMS.txt
+
+  release:
+    needs: [guard, build]
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-assets
+          path: dist
+      - name: create draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $tag = '${{ needs.guard.outputs.tag }}'
+          $v = '${{ needs.guard.outputs.version }}'
+          $notes = "release-notes/$tag.md"
+          $assets = @("dist/Rustreel-Setup-$v.exe", "dist/Rustreel-$v-win64-portable.zip", "dist/SHA256SUMS.txt")
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -eq 0) {
+            gh release edit $tag --notes-file $notes
+            if ($LASTEXITCODE -ne 0) { throw 'gh release edit failed' }
+            gh release upload $tag @assets --clobber
+            if ($LASTEXITCODE -ne 0) { throw 'gh release upload failed' }
+          } else {
+            gh release create $tag --draft --title "Rustreel $v" --notes-file $notes @assets
+            if ($LASTEXITCODE -ne 0) { throw 'gh release create failed' }
+          }

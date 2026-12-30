@@ -93,7 +93,7 @@ fn sm3(msg: &[u8]) -> [u8; 32] {
 }
 
 // ---------------------------------------------------------------- a_bogus
-// Per-build salt, injected through `RUSTREEL_FEED_SALT` (see `build.rs`).
+// Salt defaults to the value embedded in `build.rs`; override at build time with `RUSTREEL_FEED_SALT`.
 const SALT: &str = env!("RUSTREEL_FEED_SALT_EFFECTIVE");
 const PAYLOAD_KEY: u8 = 0xD3;
 const PAGE_ID: i64 = 6241;

@@ -1,8 +1,8 @@
 //! Douyin `x-secsdk-web-signature` (Argus webSign / `webSignUrl`), in pure Rust.
 //!
-//! The per-project salt used by the signature is NOT shipped in this repository:
-//! provide it at build time through the `RUSTREEL_WEBSIGN_SALT` environment
-//! variable. Without it the signature will not match the platform.
+//! The per-project salt used by the signature defaults to the value embedded in
+//! `build.rs`; set the `RUSTREEL_WEBSIGN_SALT` environment variable at build
+//! time to override it.
 //!
 //! `encode_pairs` mirrors JavaScript `URLSearchParams.toString()`: only
 //! `A-Za-z0-9*-._~` stay literal, space becomes `%20`, everything else is `%XX`
@@ -11,7 +11,7 @@
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// Per-project salt, injected at build time (`RUSTREEL_WEBSIGN_SALT`, see `build.rs`).
+/// Per-project salt (default embedded in `build.rs`; override at build time with `RUSTREEL_WEBSIGN_SALT`).
 pub const SALT: &str = env!("RUSTREEL_WEBSIGN_SALT_EFFECTIVE");
 pub const SIGNATURE_PARAM: &str = "x-secsdk-web-signature";
 pub const UIFID_PARAM: &str = "uifid";
@@ -265,7 +265,7 @@ mod tests {
     #[test]
     fn dtk_sdk_oracle_vectors() {
         if SALT.is_empty() {
-            return; // salt 由构建环境注入；公开仓库默认不带，跳过依赖真实盐值的向量
+            return; // 盐值为空时跳过依赖真实盐值的向量
         }
         const UIFID: &str = "aabbccddeeff00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff0011";
         let ws = sign_query("device_platform=webapp&aid=6383&aweme_id=123", UIFID, 1788848841).unwrap();

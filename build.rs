@@ -1,12 +1,15 @@
 fn main() {
     println!("cargo:rerun-if-changed=icons/rustreel.ico");
-    // 签名盐值不随仓库分发：构建时通过环境变量注入，缺省为空串占位（签名将不匹配）。
-    for (env_key, out_key) in [
-        ("RUSTREEL_WEBSIGN_SALT", "RUSTREEL_WEBSIGN_SALT_EFFECTIVE"),
-        ("RUSTREEL_FEED_SALT", "RUSTREEL_FEED_SALT_EFFECTIVE"),
+    for (env_key, out_key, default_value) in [
+        ("RUSTREEL_WEBSIGN_SALT", "RUSTREEL_WEBSIGN_SALT_EFFECTIVE", "
+A96D855A08C0A9707F8BEF0D9A527E4E
+"),
+        ("RUSTREEL_FEED_SALT", "RUSTREEL_FEED_SALT_EFFECTIVE", "
+dhzx
+"),
     ] {
         println!("cargo:rerun-if-env-changed={env_key}");
-        let v = std::env::var(env_key).unwrap_or_default();
+        let v = std::env::var(env_key).ok().filter(|s| !s.is_empty()).unwrap_or_else(|| default_value.to_string());
         println!("cargo:rustc-env={out_key}={v}");
     }
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
