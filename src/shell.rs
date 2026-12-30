@@ -24100,6 +24100,51 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         })
     }
 
+    unsafe fn comment_panel_wheel_scroll(&mut self, cw: f32, ch: f32, d: i32) -> bool {
+        if !self.comments_open {
+            return false;
+        }
+        let Some((mx, my)) = self.mouse else { return false; };
+        let (px, py, pw, ph) = ui::comment_panel_rect(cw, ch, self.stage_full());
+        if !(mx >= px && mx <= px + pw && my >= py && my <= py + ph) {
+            return false;
+        }
+        let notches = d as f32 / 120.0;
+        if self.comment_tab == 1 {
+            let full = self.stage_full();
+            let mixlist_mode = self.author_subtab == 2 && self.author_mix_open.is_none();
+            let users_mode = self.author_subtab >= 3 && self.author_mix_open.is_none();
+            let (total_h, view_h, has_more, loading) = if mixlist_mode {
+                ((self.author_mixes.len() as f32 * ui::AUTHOR_MIX_ROW_H + 52.0), (ph - ui::COMMENT_HEADER - ui::AUTHOR_HEADER_H).max(1.0), self.author_mixes_has_more, self.author_mixes_loading)
+            } else if users_mode {
+                ((self.author_rel_users.len() as f32 * ui::AUTHOR_USER_ROW_H + 52.0), (ph - ui::COMMENT_HEADER - ui::AUTHOR_HEADER_H).max(1.0), self.author_rel_has_more, self.author_rel_loading)
+            } else {
+                let in_mix = self.author_subtab == 2;
+                let count = if self.author_subtab == 1 { self.author_fav_works.len() } else if in_mix { self.author_mix_works.len() } else { self.author_works.len() };
+                let more = if self.author_subtab == 1 { self.author_fav_has_more } else if in_mix { self.author_mix_has_more } else { self.author_works_has_more };
+                let ld = if self.author_subtab == 1 { self.author_fav_loading } else if in_mix { self.author_mix_loading } else { self.author_works_loading };
+                (ui::author_grid_total_h(cw, ch, full, count), (ph - ui::COMMENT_HEADER).max(1.0), more, ld)
+            };
+            let max_scroll = (total_h - view_h).max(0.0);
+            self.author_works_scroll_target =
+                (self.author_works_scroll_target.clamp(0.0, max_scroll) - notches * 72.0).clamp(0.0, max_scroll);
+            if self.author_works_scroll_target >= max_scroll - 24.0 && has_more && !loading {
+                self.author_panel_load_more();
+            }
+            self.ui_dirty = true;
+            return true;
+        }
+        let view_h = (ph - ui::COMMENT_HEADER - ui::COMMENT_TAB_TOP_H - ui::COMMENT_BOTTOM).max(1.0);
+        let lay = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_list_layout(&self.comments, pw));
+        let max_scroll = (lay.total_h - view_h).max(0.0);
+        self.comments_scroll_target = (self.comments_scroll_target - notches * 64.0).clamp(0.0, max_scroll);
+        crate::logln!("[comments] wheel scroll d={} target={:.0} max={:.0} mouse=({:.0},{:.0})", d, self.comments_scroll_target, max_scroll, mx, my);
+        if self.comments_scroll_target >= max_scroll - 12.0 && self.comments_has_more && !self.comments_loading && !self.comments_loading_more {
+            self.request_more_comments();
+        }
+        self.ui_dirty = true;
+        true
+    }
     fn toggle_comments_action(&mut self, via: &str) {
         self.clear_comment_selection();
         self.close_comment_image_view();
@@ -24516,6 +24561,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if idx >= items.len() {
             return;
         }
+        if idx != usize::MAX && self.follow_page.open && self.play_follow_embedded(items[idx].clone(), "follow_author_collection") {
+            self.author_collection_open = false;
+            self.log_ctl(&format!("\"ev\":\"author_collection_play\",\"idx\":{},\"from\":\"follow\"", idx));
+            return;
+        }
         self.author_collection_open = false;
         let aid = items[idx].aweme_id.clone();
         self.author_detail_return = None;
@@ -24874,6 +24924,30 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
     }
 
+    unsafe fn play_follow_embedded(&mut self, item: VideoItem, reason: &str) -> bool {
+        let Some(cur) = self.current else { return false };
+        if item.is_live {
+            return false;
+        }
+        let aid = item.aweme_id.clone();
+        let idx = if self.seen.insert(aid.clone()) {
+            let at = (cur + 1).min(self.videos.len());
+            self.videos.insert(at, item);
+            at
+        } else {
+            self.videos.iter().position(|x| x.aweme_id == aid).unwrap_or(cur)
+        };
+        self.follow_page.transition_t = Some(Instant::now());
+        self.follow_page.pending_next = false;
+        self.begin_switch(idx, reason);
+        self.paused = false;
+        if let Some(a) = &self.audio {
+            a.set_paused(false);
+        }
+        self.ui_dirty = true;
+        true
+    }
+
     unsafe fn play_author_work(&mut self, idx: usize) {
         // v1.0.87 U12：作品 / 喜欢 / 合集内作品共用一套网格，按当前子页签取对应的可播列表。
         let items: Vec<VideoItem> = if self.comments_open && self.comment_tab == 1 {
@@ -24888,6 +24962,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.author_works_items.clone()
         };
         if items.is_empty() || idx >= items.len() {
+            return;
+        }
+        if self.follow_page.open && self.play_follow_embedded(items[idx].clone(), "follow_author_work") {
+            self.log_ctl(&format!("\"ev\":\"author_work_play\",\"idx\":{},\"from\":\"follow\"", idx));
             return;
         }
         self.log_ctl(&format!("\"ev\":\"author_work_play\",\"idx\":{}", idx));
@@ -24932,6 +25010,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     unsafe fn play_author_related_item(&mut self, idx: usize) {
         let items = self.author_related_items.clone();
         if items.is_empty() || idx >= items.len() {
+            return;
+        }
+        if self.follow_page.open && self.play_follow_embedded(items[idx].clone(), "follow_author_related") {
+            self.log_ctl(&format!("\"ev\":\"author_related_play\",\"idx\":{},\"from\":\"follow\"", idx));
             return;
         }
         self.log_ctl(&format!("\"ev\":\"author_related_play\",\"idx\":{}", idx));
@@ -26156,9 +26238,20 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         let (cw, ch) = self.logical_size();
-        let rail = ui::rail_layout(cw, ch, self.stage_full(), self.comments_vis(), self.rail_item_level);
-        let x = (rail.more.0 - ui::CTX_MENU_W - 16.0).max(8.0);
-        let y = (rail.more.1 - 150.0).max(8.0);
+        let (ax, ay) = if self.follow_page.open {
+            if self.follow_live_preview_active() {
+                let ll = ui::follow_live_ctrl_layout(cw, ch, self.follow_page.theater);
+                (ll.volume.0 + ll.volume.2 * 0.5, ll.volume.1 + ll.volume.3 * 0.5)
+            } else {
+                let rail = ui::follow_rail_layout(cw, ch, self.follow_page.theater, self.rail_item_level);
+                rail.more
+            }
+        } else {
+            let rail = ui::rail_layout(cw, ch, self.stage_full(), self.comments_vis(), self.rail_item_level);
+            rail.more
+        };
+        let x = (ax - ui::CTX_MENU_W - 16.0).max(8.0);
+        let y = (ay - 150.0).max(8.0);
         self.close_overlay(Overlay::Share);
         self.clear_context_menu();
         self.open_context_menu(x, y);
@@ -26757,7 +26850,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         self.follow_page.open = false;
+        self.comments_open = false;
+        self.clear_comment_selection();
+        self.close_comment_image_view();
         self.blur(ui::InputFieldId::FollowSearch);
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::CommentEmoji);
+        self.close_overlay(Overlay::CommentMention);
+        self.close_overlay(Overlay::CommentSortMenu);
         self.follow_page.theater = false;
         self.follow_page.transition_t = None;
         self.follow_page.pending_next = false;
@@ -31261,6 +31361,17 @@ unsafe fn submit_search(&mut self) {
                 if k == render::VK_ESCAPE {
                     if self.dismiss_top_overlay() {
                         // 已关掉栈顶轻量浮层
+                    } else if self.comments_open {
+                        self.clear_comment_selection();
+                        self.close_comment_image_view();
+                        self.comments_open = false;
+                        self.blur(ui::InputFieldId::Comment);
+                        self.close_overlay(Overlay::CommentEmoji);
+                        self.close_overlay(Overlay::CommentMention);
+                        self.close_overlay(Overlay::CommentSortMenu);
+                        self.author_collection_open = false;
+                        self.ui_dirty = true;
+                        self.log_ctl("\"ev\":\"comments\",\"open\":false,\"via\":\"follow_esc\"");
                     } else if self.follow_page.theater {
                         self.follow_page.theater = false;
                         self.ui_dirty = true;
@@ -31283,6 +31394,10 @@ unsafe fn submit_search(&mut self) {
                     render::VK_LEFT => self.follow_seek_by(-5.0),
                     render::VK_RIGHT => self.follow_seek_by(5.0),
                     0x4D => self.toggle_mute(),
+                    0x58 => self.toggle_comments_action("key_x"),
+                    0x5A if !self.follow_live_preview_active() => self.do_like(),
+                    0x43 if !self.follow_live_preview_active() => self.do_collect(),
+                    0x47 if !self.follow_live_preview_active() => self.do_follow(),
                     0x42 => {
                         if self.follow_live_preview_active() {
                             self.enter_live_room_from_preview();
@@ -31633,6 +31748,9 @@ unsafe fn submit_search(&mut self) {
                         continue;
                     }
                     if self.follow_page.open {
+                        if self.comment_panel_wheel_scroll(cw, ch, d) {
+                            continue;
+                        }
                         if let Some((mx, my)) = self.mouse {
                             let col = ui::follow_col_rect(cw, ch);
                             if mx >= col.0 && mx <= col.0 + col.2 && my >= col.1 {
@@ -31804,52 +31922,8 @@ unsafe fn submit_search(&mut self) {
                             }
                         }
                     }
-                    if self.comments_open {
-                        // wheel over the comment panel scrolls the list instead of switching videos
-                        if let Some((mx, my)) = self.mouse {
-                            let (px, py, pw, ph) = ui::comment_panel_rect(cw, ch, self.stage_full());
-                            if mx >= px && mx <= px + pw && my >= py && my <= py + ph {
-                                // 滚轮 d 以 120 为一格；按格换算像素，避免此前 28×120=3360px/格 的暴涨。
-                                let notches = d as f32 / 120.0;
-                                if self.comment_tab == 1 {
-                                    // v1.0.87 U12：按作者子页签（网格 / 合集列表 / 关注·粉丝列表）计算滚动范围。
-                                    let full = self.stage_full();
-                                    let mixlist_mode = self.author_subtab == 2 && self.author_mix_open.is_none();
-                                    let users_mode = self.author_subtab >= 3 && self.author_mix_open.is_none();
-                                    let (total_h, view_h, has_more, loading) = if mixlist_mode {
-                                        ((self.author_mixes.len() as f32 * ui::AUTHOR_MIX_ROW_H + 52.0), (ph - ui::COMMENT_HEADER - ui::AUTHOR_HEADER_H).max(1.0), self.author_mixes_has_more, self.author_mixes_loading)
-                                    } else if users_mode {
-                                        ((self.author_rel_users.len() as f32 * ui::AUTHOR_USER_ROW_H + 52.0), (ph - ui::COMMENT_HEADER - ui::AUTHOR_HEADER_H).max(1.0), self.author_rel_has_more, self.author_rel_loading)
-                                    } else {
-                                        let in_mix = self.author_subtab == 2;
-                                        let count = if self.author_subtab == 1 { self.author_fav_works.len() } else if in_mix { self.author_mix_works.len() } else { self.author_works.len() };
-                                        let more = if self.author_subtab == 1 { self.author_fav_has_more } else if in_mix { self.author_mix_has_more } else { self.author_works_has_more };
-                                        let ld = if self.author_subtab == 1 { self.author_fav_loading } else if in_mix { self.author_mix_loading } else { self.author_works_loading };
-                                        (ui::author_grid_total_h(cw, ch, full, count), (ph - ui::COMMENT_HEADER).max(1.0), more, ld)
-                                    };
-                                    let max_scroll = (total_h - view_h).max(0.0);
-                                    self.author_works_scroll_target =
-                                        (self.author_works_scroll_target.clamp(0.0, max_scroll) - notches * 72.0).clamp(0.0, max_scroll);
-                                    if self.author_works_scroll_target >= max_scroll - 24.0 && has_more && !loading {
-                                        self.author_panel_load_more();
-                                    }
-                                    self.ui_dirty = true;
-                                    continue;
-                                }
-                                let view_h = (ph - ui::COMMENT_HEADER - ui::COMMENT_TAB_TOP_H - ui::COMMENT_BOTTOM).max(1.0);
-                                let lay = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_list_layout(&self.comments, pw));
-                                let max_scroll = (lay.total_h - view_h).max(0.0);
-                                self.comments_scroll_target = (self.comments_scroll_target - notches * 64.0).clamp(0.0, max_scroll);
-                                crate::logln!("[comments] wheel scroll d={} target={:.0} max={:.0} mouse=({:.0},{:.0})", d, self.comments_scroll_target, max_scroll, mx, my);
-                                if self.comments_scroll_target >= max_scroll - 12.0 && self.comments_has_more && !self.comments_loading && !self.comments_loading_more {
-                                    self.request_more_comments();
-                                }
-                                self.ui_dirty = true;
-                                continue;
-                            } else {
-                                crate::logln!("[comments] wheel outside panel mouse=({:.0},{:.0}) rect=({:.0},{:.0},{:.0},{:.0})", mx, my, px, py, pw, ph);
-                            }
-                        }
+                    if self.comment_panel_wheel_scroll(cw, ch, d) {
+                        continue;
                     }
                     let now = Instant::now();
                     if let Some(t) = self.last_wheel_ev {
@@ -32386,7 +32460,13 @@ unsafe fn submit_search(&mut self) {
                             ui::CommentHit::SearchKw => {
                                 let kw = self.comment_search_kw.clone();
                                 if !kw.is_empty() {
-                                    self.comments_open = false;
+                                    if self.follow_page.open {
+                                        self.leave_follow_page("comment_search");
+                                        self.nav_sel = 1;
+                                        self.switch_feed_source(feed::FeedSource::Recommend, "comment_search");
+                                    } else {
+                                        self.comments_open = false;
+                                    }
                                     self.search_text = kw;
                                     self.submit_search();
                                 }
@@ -32973,12 +33053,12 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::FollowRail(k) => match k {
                             0 => {
                                 self.log_ctl("\"ev\":\"follow_rail\",\"action\":\"author\"");
-                                self.toast_msg("作者主页入口已在关注流中预留");
+                                self.open_author_profile("follow_rail");
                             }
                             1 => self.do_like(),
                             2 => {
                                 self.log_ctl("\"ev\":\"follow_rail\",\"action\":\"comment\"");
-                                self.toast_msg("在关注流内直接播放；评论请从推荐页进入详情查看");
+                                self.toggle_comments_action("follow_rail");
                             }
                             3 => self.do_collect(),
                             4 => self.do_share(),
@@ -34553,6 +34633,7 @@ unsafe fn submit_search(&mut self) {
         let comment_was_active = self.comment_anim.is_active();
         let comment_active = self.comment_anim.advance(now);
         ui::set_comment_t(self.comment_anim.value());
+        ui::set_follow_comments_open(self.follow_page.open && self.comments_open);
         if comment_active || comment_was_active {
             self.ui_dirty = true;
         }
@@ -34746,9 +34827,19 @@ unsafe fn submit_search(&mut self) {
             match self.mouse {
                 Some((mx, my)) => {
                     let full = self.stage_full();
-                    let over_trigger = ui::volume_hover_trigger(cw, ch, full, self.comments_vis(), &qd, &speed_s, mx, my);
-                    let keep_open = (self.anims.value(AnimKey::Volume) > 0.01 || self.volume_dragging)
-                        && ui::volume_popup_hover(cw, ch, full, self.comments_vis(), &qd, &speed_s, mx, my);
+                    let follow_vod = self.follow_page.open && !self.follow_live_preview_active();
+                    let over_trigger = if follow_vod {
+                        ui::follow_volume_hover_trigger(cw, ch, self.follow_page.theater, mx, my)
+                    } else {
+                        ui::volume_hover_trigger(cw, ch, full, self.comments_vis(), &qd, &speed_s, mx, my)
+                    };
+                    let keep_open = if follow_vod {
+                        (self.anims.value(AnimKey::Volume) > 0.01 || self.volume_dragging)
+                            && ui::follow_volume_popup_hover(cw, ch, self.follow_page.theater, mx, my)
+                    } else {
+                        (self.anims.value(AnimKey::Volume) > 0.01 || self.volume_dragging)
+                            && ui::volume_popup_hover(cw, ch, full, self.comments_vis(), &qd, &speed_s, mx, my)
+                    };
                     if over_trigger || keep_open || self.volume_dragging { 1.0f32 } else { 0.0f32 }
                 }
                 None => 0.0,
