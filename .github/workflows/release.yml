@@ -5,6 +5,15 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: '要构建的 tag（如 v1.1.26）；留空则取触发 ref 名'
+        required: false
+        default: ''
+      dry_run:
+        description: '试跑：只构建与校验，不创建或更新 Release'
+        required: false
+        default: 'false'
 
 permissions:
   contents: write
@@ -25,7 +34,8 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          $tag = "${{ github.ref_name }}"
+          $tag = '${{ github.event.inputs.tag }}'
+          if ([string]::IsNullOrWhiteSpace($tag)) { $tag = "${{ github.ref_name }}" }
           if ($tag -notmatch '^v(\d+\.\d+\.\d+)$') { throw "tag 格式非法: $tag" }
           $version = $Matches[1]
           $toml = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
@@ -38,7 +48,7 @@ jobs:
           $bad = @($found.Keys | Where-Object { $found[$_] -ne $version })
           if ($bad.Count -gt 0) { throw "版本号与 tag $tag 不一致: $($bad -join ', ')" }
           $notes = "release-notes/$tag.md"
-          if (-not (Test-Path -LiteralPath $notes)) { throw "缺少发布说明 $notes" }
+          if ('${{ github.event.inputs.dry_run }}' -ne 'true' -and -not (Test-Path -LiteralPath $notes)) { throw "缺少发布说明 $notes" }
           "version=$version" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
 
@@ -122,6 +132,7 @@ jobs:
 
   release:
     needs: [guard, build]
+    if: ${{ github.event.inputs.dry_run != 'true' }}
     runs-on: windows-latest
     defaults:
       run:
