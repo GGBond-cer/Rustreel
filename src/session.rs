@@ -1769,26 +1769,10 @@ mod p202_audio_open_tests {
     }
 
     fn make_av_fixture() -> Option<TempAv> {
-        let Some(ffmpeg_bin) = crate::session::test_ffmpeg_locator::ffmpeg_exe() else {
-            return None;
-        };
-        if !ffmpeg_bin.exists() {
-            return None;
-        }
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
-        let path = std::env::temp_dir().join(format!("rr_p202_av_{}_{}.ts", std::process::id(), nanos));
-        let path_str = path.to_string_lossy().replace('\\', "/");
-        let ok = std::process::Command::new(&ffmpeg_bin)
-            .args(["-hide_banner", "-loglevel", "error", "-y",
-                   "-f", "lavfi", "-i", "testsrc=size=320x240:rate=25:duration=2",
-                   "-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=44100:duration=2",
-                   "-c:v", "libopenh264", "-b:v", "800k", "-pix_fmt", "yuv420p",
-                   "-c:a", "aac", "-b:a", "96k", "-f", "mpegts", &path_str])
-            .status().map(|s| s.success()).unwrap_or(false);
-        if !ok || !path.exists() {
-            let _ = std::fs::remove_file(&path);
-            return None;
-        }
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        let path = dir.join(format!("rr_p202_av_{}_{}.ts", std::process::id(), nanos));
+        std::fs::write(&path, include_bytes!("testdata/av_fixture.ts")).ok()?;
         Some(TempAv(path))
     }
 

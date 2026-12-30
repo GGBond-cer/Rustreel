@@ -74,8 +74,8 @@ jobs:
         run: ./scripts/fetch-ffmpeg.ps1 -OutDir target/release
       - name: ffverify
         run: ./target/release/Rustreel.exe ffverify
-      - name: cargo test (ci skips local-fixture and GPU-dependent cases)
-        run: cargo test --release --locked -- --skip p202_audio_open_tests --skip p202_probe_tests --skip bytevc1_room_maps_to_hevc_tiers_and_falls_back_when_gated
+      - name: cargo test (ci skips GPU-dependent decoder_probe case)
+        run: cargo test --release --locked -- --skip p202_probe_tests
       - name: package portable zip
         run: ./scripts/package-portable.ps1 -Version ${{ needs.guard.outputs.version }}
       - name: build installer

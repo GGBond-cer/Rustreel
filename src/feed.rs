@@ -7296,6 +7296,10 @@ pub fn parse_follow_live_hw(v: &Value, allow_hevc: bool) -> Vec<FollowLiveEntry>
 }
 
 fn parse_live_rooms(v: &Value) -> Vec<Value> {
+    parse_live_rooms_hw(v, crate::live::hevc_main_hw_supported())
+}
+
+fn parse_live_rooms_hw(v: &Value, allow_hevc: bool) -> Vec<Value> {
     let mut out = Vec::new();
     let list = match v.get("data").and_then(|x| x.as_array()) {
         Some(l) => l,
@@ -7306,7 +7310,7 @@ fn parse_live_rooms(v: &Value) -> Vec<Value> {
             continue;
         }
         let d = wrap.get("data").unwrap_or(wrap);
-        if let Some(item) = live_room_to_item(d) {
+        if let Some(item) = live_room_to_item_hw(d, allow_hevc) {
             out.push(item);
         }
     }
@@ -8652,9 +8656,10 @@ mod tests {
         assert!(item["play_backup_urls"].as_array().unwrap().iter().any(|u| u == "https://pull-q26.douyincdn.com/third/stream-1_uhd5.flv"));
         let gated = live_room_to_item_hw(room, false);
         assert!(gated.is_none());
-        let rooms = parse_live_rooms(&v);
+        let rooms = parse_live_rooms_hw(&v, true);
         assert_eq!(rooms.len(), 1);
         assert!(!rooms[0]["play_url"].as_str().unwrap_or("").is_empty());
+        assert!(parse_live_rooms_hw(&v, false).is_empty());
     }
 
     #[test]
