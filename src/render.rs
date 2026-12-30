@@ -467,9 +467,105 @@ pub fn is_installer_quit_message(msg: u32) -> bool {
 
 /// 从托盘恢复并置前主窗口（托盘左键 / 单击更新通知共用）。
 pub unsafe fn window_show_foreground(hwnd: HWND) {
-    let _ = ShowWindow(hwnd, SW_SHOW);
-    let _ = ShowWindow(hwnd, SW_RESTORE);
+    if IsIconic(hwnd).as_bool() {
+        let _ = ShowWindow(hwnd, SW_RESTORE);
+    } else {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+    }
+    let _ = BringWindowToTop(hwnd);
     let _ = SetForegroundWindow(hwnd);
+}
+
+pub unsafe fn is_window_visible(hwnd: HWND) -> bool {
+    windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool()
+}
+
+pub const SINGLE_INSTANCE_ACTIVATE_MESSAGE_NAME: &str = "Rustreel.SingleInstanceActivate";
+
+pub static SINGLE_INSTANCE_ACTIVATE: AtomicBool = AtomicBool::new(false);
+
+pub fn single_instance_activate_message() -> u32 {
+    static MSG: OnceLock<u32> = OnceLock::new();
+    *MSG.get_or_init(|| {
+        let wide: Vec<u16> = SINGLE_INSTANCE_ACTIVATE_MESSAGE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) }
+    })
+}
+
+pub fn is_single_instance_activate_message(msg: u32) -> bool {
+    msg != 0 && msg == single_instance_activate_message()
+}
+
+unsafe fn window_exe_matches_current(hwnd: HWND) -> bool {
+    use windows::core::PWSTR;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return false;
+    }
+    let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return false;
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, PWSTR(buf.as_mut_ptr()), &mut len).is_ok();
+    let _ = CloseHandle(h);
+    if !ok {
+        return false;
+    }
+    let exe = String::from_utf16_lossy(&buf[..len as usize]);
+    std::env::current_exe()
+        .map(|p| p.to_string_lossy().eq_ignore_ascii_case(&exe))
+        .unwrap_or(false)
+}
+
+unsafe fn find_running_instance_window() -> Option<HWND> {
+    let mut after = HWND(std::ptr::null_mut());
+    let mut fallback: Option<HWND> = None;
+    loop {
+        let Ok(h) = FindWindowExW(HWND(std::ptr::null_mut()), after, w!("TTSpikeWnd"), w!("Rustreel")) else {
+            break;
+        };
+        if h.0.is_null() {
+            break;
+        }
+        if window_exe_matches_current(h) {
+            return Some(h);
+        }
+        if fallback.is_none() {
+            fallback = Some(h);
+        }
+        after = h;
+    }
+    fallback
+}
+
+pub fn activate_running_instance() -> bool {
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
+        let msg = single_instance_activate_message();
+        if msg == 0 {
+            return false;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(3000);
+        loop {
+            if let Some(hwnd) = find_running_instance_window() {
+                let _ = PostMessageW(hwnd, msg, WPARAM(0), LPARAM(0));
+                return true;
+            }
+            if std::time::Instant::now() >= deadline {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
 }
 
 /// 更新通知被单击（托盘气泡 NIN_BALLOONUSERCLICK）：由主循环轮询后打开设置 → 更新页。
@@ -998,6 +1094,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         crate::logln!("[win] installer quit message received, quitting via quit_window");
         save_window_geom(hwnd);
         quit_window(hwnd);
+        return LRESULT(0);
+    }
+    if is_single_instance_activate_message(msg) {
+        SINGLE_INSTANCE_ACTIVATE.store(true, Ordering::Release);
         return LRESULT(0);
     }
     match msg {
@@ -4137,6 +4237,46 @@ mod stage_fit_tests {
         let (_, _, w, h) = stage_fit_rect(1920, 1080, 0.0, 0.0, 1600.0, 900.0, 100.0);
         assert!((w - 1500.0).abs() < 0.01);
         assert!((h - 843.75).abs() < 0.01);
+    }
+}
+
+#[cfg(test)]
+mod single_instance_message_tests {
+    use super::{
+        is_single_instance_activate_message, single_instance_activate_message,
+        SINGLE_INSTANCE_ACTIVATE_MESSAGE_NAME,
+    };
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{RegisterWindowMessageW, WM_APP, WM_CLOSE};
+
+    #[test]
+    fn single_instance_activate_message_registers_stable_nonzero_id() {
+        let id = single_instance_activate_message();
+        assert_ne!(id, 0, "RegisterWindowMessageW must succeed");
+        assert_eq!(single_instance_activate_message(), id, "cached message id must be stable");
+        assert!(id >= WM_APP, "registered messages live in 0x8000..=0xBFFF range");
+        let wide: Vec<u16> = SINGLE_INSTANCE_ACTIVATE_MESSAGE_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let direct = unsafe { RegisterWindowMessageW(PCWSTR(wide.as_ptr())) };
+        assert_eq!(direct, id, "must match system RegisterWindowMessage for the same name");
+        assert!(is_single_instance_activate_message(id));
+        assert!(!is_single_instance_activate_message(0));
+        assert!(!is_single_instance_activate_message(WM_CLOSE));
+    }
+
+    #[test]
+    fn second_launch_signals_existing_instance_without_message_box() {
+        let main = include_str!("main.rs");
+        let start = main
+            .find("fn acquire_single_instance() -> bool {")
+            .expect("acquire_single_instance found");
+        let body = &main[start..];
+        let end = body.find("\n}\n").map(|i| start + i).unwrap_or(main.len());
+        let body = &main[start..end];
+        assert!(body.contains("crate::render::activate_running_instance();"));
+        assert!(!body.contains("MessageBoxW"));
     }
 }
 

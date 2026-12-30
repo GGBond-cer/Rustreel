@@ -8428,6 +8428,9 @@ struct ScrollDrag {
     grab: f32,
 }
 
+const SINGLE_INSTANCE_BUBBLE_MS: u64 = 2000;
+const SINGLE_INSTANCE_BUBBLE_TEXT: &str = "Rustreel 已在运行";
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -8859,6 +8862,8 @@ struct Shell {
     dm_input: String,
     dm_sel_all: bool,
     toast: Option<(String, Instant)>,
+    single_instance_bubble_pending: bool,
+    single_instance_bubble_at: Option<Instant>,
     mouse: Option<(f32, f32)>,
     comments_open: bool,
     comments_available: bool,
@@ -9515,9 +9520,22 @@ fn draw_video_chrome_visible(
     (held_present && current_present && session_present && !on_browse_page) || image_view_present
 }
 
+fn video_controls_visible(
+    effective_show_controls: bool,
+    controls_animating: bool,
+    follow_page_open: bool,
+    live_room_open: bool,
+    browse_page: u8,
+) -> bool {
+    (effective_show_controls || controls_animating)
+        && !follow_page_open
+        && !live_room_open
+        && browse_page == ui::BROWSE_NONE
+}
+
 #[cfg(test)]
 mod video_chrome_visibility_tests {
-    use super::draw_video_chrome_visible;
+    use super::*;
 
     #[test]
     fn retained_old_frame_keeps_chrome_visible_during_switch_loading() {
@@ -9540,6 +9558,17 @@ mod video_chrome_visibility_tests {
     #[test]
     fn image_view_keeps_its_own_chrome() {
         assert!(draw_video_chrome_visible(false, false, false, false, true));
+    }
+
+    #[test]
+    fn player_controls_only_show_on_playback_page() {
+        assert!(video_controls_visible(true, false, false, false, ui::BROWSE_NONE));
+        assert!(video_controls_visible(false, true, false, false, ui::BROWSE_NONE));
+        assert!(!video_controls_visible(true, true, false, false, ui::BROWSE_LIVE));
+        assert!(!video_controls_visible(true, true, false, false, ui::BROWSE_PICKS));
+        assert!(!video_controls_visible(true, true, false, false, ui::BROWSE_SEARCH));
+        assert!(!video_controls_visible(true, true, true, false, ui::BROWSE_NONE));
+        assert!(!video_controls_visible(true, true, false, true, ui::BROWSE_NONE));
     }
 }
 
@@ -21633,7 +21662,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             side_panel: self.side_panel,
             comments_open: self.comments_vis(),
             has_video: (self.current.is_some() && self.s.is_some() && bp == ui::BROWSE_NONE) || self.image_view.is_some(),
-            show_controls: self.effective_show_controls(),
+            show_controls: video_controls_visible(
+                self.effective_show_controls(),
+                false,
+                self.follow_page.open,
+                self.live_room.is_some(),
+                bp,
+            ),
             quality: &qdisp,
             speed: &speed,
             quality_menu_open: self.overlay_open(Overlay::QualityMenu) && self.image_view.is_none(),
@@ -21949,6 +21984,20 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
     fn toast_msg(&mut self, msg: impl Into<String>) {
         self.toast = Some((msg.into(), Instant::now()));
+        self.ui_dirty = true;
+    }
+
+    fn single_instance_bubble_active(&self) -> bool {
+        self.single_instance_bubble_pending
+            || self
+                .single_instance_bubble_at
+                .map(|t| t.elapsed() < Duration::from_millis(SINGLE_INSTANCE_BUBBLE_MS))
+                .unwrap_or(false)
+    }
+
+    fn queue_single_instance_bubble(&mut self) {
+        self.single_instance_bubble_pending = true;
+        self.single_instance_bubble_at = None;
         self.ui_dirty = true;
     }
 
@@ -34573,6 +34622,13 @@ unsafe fn submit_search(&mut self) {
                 self.ui_dirty = true;
             }
         }
+        if let Some(t) = self.single_instance_bubble_at {
+            if now.duration_since(t) >= Duration::from_millis(SINGLE_INSTANCE_BUBBLE_MS) {
+                self.single_instance_bubble_at = None;
+                self.ui_dirty = true;
+                crate::logln!("[single-instance] bubble expired at {}ms", self.t_start.elapsed().as_millis());
+            }
+        }
         // v1.0.89：首次展开回复淡提示到期自动清除
         if let Some(t) = self.reply_hint_at {
             if now.duration_since(t) >= Duration::from_millis(2600) {
@@ -35156,6 +35212,14 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn draw_ui_overlay(&mut self) {
+        if self.single_instance_bubble_pending
+            && !render::is_minimized()
+            && render::is_window_visible(self.hwnd)
+        {
+            self.single_instance_bubble_pending = false;
+            self.single_instance_bubble_at = Some(Instant::now());
+            crate::logln!("[single-instance] bubble shown at {}ms", self.t_start.elapsed().as_millis());
+        }
         let (cw, ch) = self.logical_size();
         let (cur_input_field, model_ime_field, caret_on) = self.sync_ime_ui_state();
         let immersive = self.immersive_layout();
@@ -35905,7 +35969,13 @@ unsafe fn submit_search(&mut self) {
             muted: self.muted,
             fullscreen: self.stage_full(),
             mini: self.mini,
-            show_controls: (self.effective_show_controls() || self.anims.value(AnimKey::Controls) > 0.001) && !self.follow_page.open && self.live_room.is_none(),
+            show_controls: video_controls_visible(
+                self.effective_show_controls(),
+                self.anims.value(AnimKey::Controls) > 0.001,
+                self.follow_page.open,
+                self.live_room.is_some(),
+                browse_visible,
+            ),
             has_video,
             nav_sel: self.nav_sel,
             nav_hover: self.nav_hover,
@@ -35955,6 +36025,10 @@ unsafe fn submit_search(&mut self) {
                 .as_ref()
                 .filter(|(_, t)| t.elapsed() < Duration::from_millis(3200))
                 .map(|(s, _)| s.as_str()),
+            top_bubble: self
+                .single_instance_bubble_at
+                .filter(|t| t.elapsed() < Duration::from_millis(SINGLE_INSTANCE_BUBBLE_MS))
+                .map(|_| SINGLE_INSTANCE_BUBBLE_TEXT),
             font_ui_level: self.font_ui_level.min(ui::FONT_LEVEL_MAX),
             font_comment_level: self.font_comment_level.min(ui::FONT_LEVEL_MAX),
             font_nav_level: self.font_nav_level.min(ui::FONT_LEVEL_MAX),
@@ -36261,6 +36335,7 @@ unsafe fn submit_search(&mut self) {
             || self.ui.nav_static_anim_active()
             || self.flash.is_some()
             || self.toast.as_ref().map(|(_, t)| t.elapsed() < Duration::from_millis(3200)).unwrap_or(false)
+            || self.single_instance_bubble_active()
             || self.reply_hint_at.map(|t| t.elapsed() < Duration::from_millis(2600)).unwrap_or(false)
             || switch_loading
             || ov_kind != ui::OverlayKind::None
@@ -38887,6 +38962,7 @@ unsafe fn submit_search(&mut self) {
         let mut read_sim_fired = false;
         // 1.0.18：窗口以隐藏方式创建，首帧真正画完后才显示（消除冷启动白屏）。
         let mut shown = false;
+        let mut pending_activate_show = false;
         // 1.0.21：验证参数在首帧之后应用，避免被启动流程关闭
         let mut verify_applied = false;
         loop {
@@ -38977,6 +39053,15 @@ unsafe fn submit_search(&mut self) {
             // WM_DPICHANGED：重读窗口所在屏 DPI，更新缩放基准并重算 UI 缩放（不动窗口几何）。
             if render::take_dpi_dirty() {
                 self.sync_dpi_with_window();
+            }
+            if render::SINGLE_INSTANCE_ACTIVATE.swap(false, Ordering::AcqRel) {
+                crate::logln!("[single-instance] activate received");
+                self.queue_single_instance_bubble();
+                if shown {
+                    render::window_show_foreground(self.hwnd);
+                } else {
+                    pending_activate_show = true;
+                }
             }
             // v1.0.94：实测合成时钟累计足够样本后，把档位基准从「最高屏标称值」切到实测值。
             self.maybe_promote_pacing_base();
@@ -39195,6 +39280,7 @@ unsafe fn submit_search(&mut self) {
                     || self.smooth_scroll_active()
                     || self.flash.is_some()
                     || self.toast.is_some()
+                    || self.single_instance_bubble_active()
                     || self.dragging
                     || self.volume_dragging;
                 let interval = 1000.0f64 / self.present_hz.max(24.0) as f64;
@@ -39287,6 +39373,10 @@ unsafe fn submit_search(&mut self) {
                             self.hwnd,
                             windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
                         );
+                        if pending_activate_show {
+                            pending_activate_show = false;
+                            render::window_show_foreground(self.hwnd);
+                        }
                         crate::logln!(
                             "[boot] window_shown at {:.0}ms (first frame ready)",
                             self.t_start.elapsed().as_secs_f64() * 1000.0
@@ -40860,6 +40950,8 @@ pub fn cmd_shell(
             dm_input: String::new(),
             dm_sel_all: false,
             toast: None,
+            single_instance_bubble_pending: false,
+            single_instance_bubble_at: None,
             mouse: None,
             comments_open: false,
             comments_available: true,

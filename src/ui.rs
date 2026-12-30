@@ -795,6 +795,7 @@ pub struct UiModel<'a> {
     pub dm_input: &'a str,
     pub dm_input_focus: bool,
     pub toast: Option<&'a str>,
+    pub top_bubble: Option<&'a str>,
     /// v1.0.89：字体大小档位（0=小 1=标准 2=更大），四类独立
     pub font_ui_level: u8,
     pub font_comment_level: u8,
@@ -13345,6 +13346,7 @@ impl Ui {
             || model.search_focus
             || model.comment_input_focus
             || model.toast.is_some()
+            || model.top_bubble.is_some()
             || model.flash.is_some()
             || model.panel_loading
             || model.mine_loading
@@ -13406,13 +13408,32 @@ impl Ui {
             );
         }
     }
+    unsafe fn draw_top_bubble(&self, text: &str, cw: f32, ch: f32) {
+        if text.is_empty() || cw <= 0.0 || ch <= 0.0 {
+            return;
+        }
+        let fs = 14.0;
+        let th = 40.0;
+        let tw = (est_text_w(text, fs) + 48.0).min((cw - 24.0).max(80.0));
+        let tx = (cw - tw) * 0.5;
+        let ty = 16.0;
+        self.fill_rr(tx, ty + 4.0, tw, th, th * 0.5, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.32));
+        self.fill_rr(tx, ty, tw, th, th * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.16));
+        self.fill_rr(tx + 1.0, ty + 1.0, tw - 2.0, th - 2.0, (th - 2.0) * 0.5, &solid(&self.ctx, 0.105, 0.112, 0.150, 0.97));
+        self.text(text, fs, 500, 1, 1, false, tx, ty, tw, th, &self.pal.text);
+    }
+
     unsafe fn draw_dynamic(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
         if model.splash {
-            // 启动页是纯静态画面：动态层（进度条/控制条/弹幕等）全部不画。
+            if let Some(t) = model.top_bubble {
+                self.draw_top_bubble(t, cw, ch);
+            }
             return;
         }
         if model.comment_image_view.is_some() {
-            // 评论图片大图预览是模态层：弹幕/进度条/控制条等动态内容全部让位，避免压在暗遮罩和大图之上。
+            if let Some(t) = model.top_bubble {
+                self.draw_top_bubble(t, cw, ch);
+            }
             return;
         }
         // 1.1.22：动态层（页面/浮层/菜单/toast/弹幕等）与静态层统一使用「界面文字」字号档位。
@@ -13422,6 +13443,9 @@ impl Ui {
         // 测试版：多屏直播间页面独占整个窗口（自绘顶栏/卡片角标/候选面板），不画任何标准播放器 chrome。
         if model.live_multi.open {
             self.draw_live_multi(model, cw, ch);
+            if let Some(t) = model.top_bubble {
+                self.draw_top_bubble(t, cw, ch);
+            }
             return;
         }
         if !model.follow_page.open && !model.mine_open && !model.live_room.open && (model.browse_page == BROWSE_NONE || model.browse_detail) {
@@ -13615,6 +13639,9 @@ impl Ui {
             && model.live_sel_menu.is_none()
         {
             self.draw_fullscreen_exit_button(model, cw);
+        }
+        if let Some(t) = model.top_bubble {
+            self.draw_top_bubble(t, cw, ch);
         }
     }
 

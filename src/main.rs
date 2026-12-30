@@ -353,9 +353,6 @@ fn acquire_single_instance() -> bool {
     use windows::core::w;
     use windows::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        MessageBoxW, MB_ICONINFORMATION, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
-    };
     // 自动化测试钩子：允许测试实例与用户正在运行的实例并存（默认仍严格单实例）。
     if std::env::var_os("RUSTDY_NO_SINGLE_INSTANCE").is_some() {
         return true;
@@ -366,12 +363,7 @@ fn acquire_single_instance() -> bool {
             Ok(h) => {
                 if GetLastError() == ERROR_ALREADY_EXISTS {
                     let _ = CloseHandle(h);
-                    MessageBoxW(
-                        None,
-                        w!("Rustreel 已经在运行，可能最小化在后台或系统托盘中。\n\n请切换到已打开的窗口；为避免多个实例抢占前台和音频设备，本次启动已取消。"),
-                        w!("Rustreel 单实例保护"),
-                        MB_OK | MB_ICONINFORMATION | MB_TOPMOST | MB_SETFOREGROUND,
-                    );
+                    crate::render::activate_running_instance();
                     false
                 } else {
                     // HANDLE 没有 Drop，离开作用域也不会调用 CloseHandle；
