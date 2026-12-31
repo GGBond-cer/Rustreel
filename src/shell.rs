@@ -2076,6 +2076,92 @@ fn comments_ui_timeout_should_fire(loading: bool, loading_more: bool, started_at
     }
 }
 
+const COMMENT_PREFETCH_SCREENS: f32 = 1.5;
+
+fn comment_prefetch_due(scroll_target: f32, max_scroll: f32, view_h: f32) -> bool {
+    let max_scroll = max_scroll.max(0.0);
+    let target = scroll_target.clamp(0.0, max_scroll);
+    max_scroll - target <= view_h.max(1.0) * COMMENT_PREFETCH_SCREENS
+}
+
+fn comment_more_prefetch_gate(
+    has_more: bool,
+    loading: bool,
+    loading_more: bool,
+    rx_pending: bool,
+    error_present: bool,
+    count: usize,
+    cursor: u64,
+) -> bool {
+    has_more && !loading && !loading_more && !rx_pending && !error_present && count > 0 && cursor > 0
+}
+
+#[derive(Default, Clone, Copy)]
+struct CommentPageMergeStats {
+    raw: usize,
+    added: usize,
+    dup_existing: usize,
+    dup_inpage: usize,
+}
+
+fn dedup_comments_preserve_first(incoming: Vec<ui::CommentUi>) -> (Vec<ui::CommentUi>, usize) {
+    let raw = incoming.len();
+    let mut seen = HashSet::with_capacity(raw);
+    let mut out = Vec::with_capacity(raw);
+    for c in incoming {
+        if seen.insert(c.cid.clone()) {
+            out.push(c);
+        }
+    }
+    let dropped = raw.saturating_sub(out.len());
+    (out, dropped)
+}
+
+fn append_unique_comments(
+    existing: &mut Vec<ui::CommentUi>,
+    comment_order: &mut Vec<String>,
+    incoming: Vec<ui::CommentUi>,
+) -> (CommentPageMergeStats, Vec<usize>) {
+    let existing_cids: HashSet<String> = existing.iter().map(|c| c.cid.clone()).collect();
+    let mut seen = existing_cids.clone();
+    let mut stats = CommentPageMergeStats { raw: incoming.len(), ..Default::default() };
+    let mut new_indices = Vec::new();
+    for c in incoming {
+        if seen.contains(&c.cid) {
+            if existing_cids.contains(&c.cid) {
+                stats.dup_existing += 1;
+            } else {
+                stats.dup_inpage += 1;
+            }
+            continue;
+        }
+        seen.insert(c.cid.clone());
+        comment_order.push(c.cid.clone());
+        new_indices.push(existing.len());
+        existing.push(c);
+        stats.added += 1;
+    }
+    (stats, new_indices)
+}
+
+fn prefetch_comment_avatars(comments: &[ui::CommentUi], indices: &[usize]) {
+    let mut requested = 0usize;
+    for &idx in indices {
+        let Some(c) = comments.get(idx) else { continue };
+        if !c.avatar.is_empty() && !crate::imgcache::avatar_recently_failed(&c.avatar) {
+            let _ = crate::imgcache::request(&c.avatar);
+            requested += 1;
+        }
+        for r in &c.replies {
+            if !r.avatar.is_empty() && !crate::imgcache::avatar_recently_failed(&r.avatar) {
+                let _ = crate::imgcache::request(&r.avatar);
+                requested += 1;
+            }
+        }
+    }
+    crate::logln!("[comments] avatars prefetch rows={} urls={}", indices.len(), requested);
+}
+
 /// 执行评论在途超时复位：丢弃当前通道（迟到回包随旧 rx drop 被忽略）、复位 loading 与计时器；
 /// 首页超时置明确超时错误供重试，翻页超时保留已加载评论并给现有翻页失败 toast。
 fn apply_comments_ui_timeout(
@@ -2099,7 +2185,7 @@ fn apply_comments_ui_timeout(
         *comments_error = Some(msg);
     } else {
         *comments_error = Some(msg);
-        *toast = Some(("评论加载失败，滑到底部重试".into(), Instant::now()));
+        *toast = Some(("评论加载失败，点击列表底部重试".into(), Instant::now()));
     }
     *ui_dirty = true;
     first_page
@@ -2230,7 +2316,7 @@ mod comments_seq_timeout_tests {
         let first = apply_comments_ui_timeout(&mut rx_opt, &mut loading, &mut loading_more, &mut started, &mut error, &mut available, &mut toast, &mut ui_dirty);
         assert!(!first, "load-more timeout is not a first-page error");
         assert!(available, "load-more timeout keeps already loaded comments available");
-        assert!(toast.as_ref().map(|t| t.0.as_str()) == Some("评论加载失败，滑到底部重试"));
+        assert!(toast.as_ref().map(|t| t.0.as_str()) == Some("评论加载失败，点击列表底部重试"));
         assert!(rx_opt.is_none() && !loading && !loading_more && started.is_none());
     }
 
@@ -15326,6 +15412,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.comments_for = Some(aweme_id.to_string());
         self.comments_req += 1;
         self.comments.clear();
+        ui::clear_comment_layout_cache();
         self.comment_order.clear();
         self.comment_total = 0;
         self.comments_cursor = 0;
@@ -15406,7 +15493,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     }
 
     fn request_more_comments(&mut self) {
-        if self.comments_loading || self.comments_loading_more || !self.comments_has_more {
+        if self.comments_loading || self.comments_loading_more || self.comments_rx.is_some() || !self.comments_has_more {
             return;
         }
         let aweme_id = match &self.comments_for {
@@ -15414,8 +15501,38 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             None => return,
         };
         let cursor = self.comments_cursor;
+        if self.comments_error.take().is_some() {
+            crate::logln!("[comments] retry_more manual aweme_id={} cursor={}", aweme_id, cursor);
+        }
         crate::logln!("[comments] load_more aweme_id={} cursor={}", aweme_id, cursor);
+        self.ui_dirty = true;
         self.request_comments_page(aweme_id, cursor);
+    }
+
+    fn maybe_prefetch_more_comments(&mut self, view_h: f32, max_scroll: f32) {
+        if !self.comments_open || self.comment_tab != 0 {
+            return;
+        }
+        if !comment_more_prefetch_gate(
+            self.comments_has_more,
+            self.comments_loading,
+            self.comments_loading_more,
+            self.comments_rx.is_some(),
+            self.comments_error.is_some(),
+            self.comments.len(),
+            self.comments_cursor,
+        ) {
+            return;
+        }
+        let target = self.comments_scroll_target.clamp(0.0, max_scroll);
+        if comment_prefetch_due(target, max_scroll, view_h) {
+            let remaining = max_scroll - target;
+            crate::logln!(
+                "[comments] prefetch trigger remaining={:.1} view_h={:.1} scroll={:.1} target={:.1} max_scroll={:.1} cursor={}",
+                remaining, view_h, self.comments_scroll, target, max_scroll, self.comments_cursor
+            );
+            self.request_more_comments();
+        }
     }
 
     fn reply_native_in_cooldown(&self) -> bool {
@@ -16746,6 +16863,26 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             match r {
                 Ok(page) => {
                     let aid = self.comments_for.clone().unwrap_or_default();
+                    let (cw, ch) = self.logical_size();
+                    let pw = ui::comment_width_for(cw);
+                    let (_, _, _, ph) = ui::comment_panel_rect(cw, ch, self.stage_full());
+                    let view_h = (ph - ui::COMMENT_HEADER - ui::COMMENT_TAB_TOP_H - ui::COMMENT_BOTTOM).max(1.0);
+                    let rows_top = (if self.stage_full() || ui::immersive_layout_ctx() { 0.0 } else { ui::TOP_H }) + ui::COMMENT_HEADER + ui::COMMENT_TAB_TOP_H;
+                    let old_scroll = self.comments_scroll;
+                    let old_target = self.comments_scroll_target;
+                    let old_lay = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_list_layout(&self.comments, pw));
+                    let old_total_h = old_lay.total_h;
+                    let old_anchor = ui::comment_scroll_anchor(&self.comments, &old_lay, old_scroll);
+                    let (old_anchor_cid, old_anchor_off) = match &old_anchor {
+                        Some((cid, off)) => (cid.clone(), *off),
+                        None => (String::new(), 0.0),
+                    };
+                    let old_anchor_idx = self.comments.iter().position(|c| c.cid == old_anchor_cid).unwrap_or(usize::MAX);
+                    let old_first_y = rows_top + old_anchor_off;
+                    crate::logln!(
+                        "[comments][anchor] before aweme_id={} first={} cursor={} sort={} scroll={:.2} target={:.2} total_h={:.2} view_h={:.2} max_scroll={:.2} first_id={} first_idx={} first_row_y={:.2} first_y={:.2} anchor_off={:.2}",
+                        aid, first_page, page.cursor, self.comment_sort, old_scroll, old_target, old_total_h, view_h, (old_total_h - view_h).max(0.0), old_anchor_cid, old_anchor_idx, old_scroll + old_anchor_off, old_first_y, old_anchor_off
+                    );
                     self.comments_loading = false;
                     self.comments_loading_more = false;
                     self.comments_error = None;
@@ -16753,7 +16890,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     self.comment_total = page.total;
                     self.comments_cursor = page.cursor;
                     self.comments_has_more = page.has_more;
-                    let before = self.comments.len();
+                    let mut merge_stats = CommentPageMergeStats::default();
+                    let mut prefetch_indices: Vec<usize> = Vec::new();
                     if first_page {
                         // v1.0.74：网络成功首页入缓存；缓存命中交付不重复入缓存（TTL 以原始抓取时间为准）。
                         if !from_cache {
@@ -16764,11 +16902,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                                 has_more: page.has_more,
                             });
                         }
+                        merge_stats.raw = page.comments.len();
+                        let (mut fresh, dup_inpage) = dedup_comments_preserve_first(page.comments);
+                        merge_stats.dup_inpage = dup_inpage;
+                        merge_stats.added = fresh.len();
                         let mut old_map: std::collections::HashMap<String, crate::ui::CommentUi> = std::collections::HashMap::new();
                         for oc in self.comments.drain(..) {
                             old_map.entry(oc.cid.clone()).or_insert(oc);
                         }
-                        let mut fresh = page.comments;
                         for nc in fresh.iter_mut() {
                             if let Some(oc) = old_map.get(&nc.cid) {
                                 nc.expanded = oc.expanded;
@@ -16795,22 +16936,52 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         }
                         self.comments = fresh;
                         self.comment_order = self.comments.iter().map(|c| c.cid.clone()).collect();
+                        prefetch_indices = (0..self.comments.len()).collect();
                     } else {
-                        for nc in page.comments {
-                            if !self.comments.iter().any(|x| x.cid == nc.cid) {
-                                self.comment_order.push(nc.cid.clone());
-                                self.comments.push(nc);
+                        let (stats, new_indices) = append_unique_comments(&mut self.comments, &mut self.comment_order, page.comments);
+                        merge_stats = stats;
+                        prefetch_indices = new_indices;
+                    }
+                    {
+                        let new_lay = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_list_layout(&self.comments, pw));
+                        let new_total_h = new_lay.total_h;
+                        let new_max = (new_total_h - view_h).max(0.0);
+                        let mut anchor_applied = false;
+                        if let Some((cid, off)) = old_anchor.as_ref() {
+                            if let Some(ns) = ui::comment_anchor_scroll(&self.comments, &new_lay, cid, *off, new_max) {
+                                let delta = ns - old_scroll;
+                                self.comments_scroll = ns;
+                                self.comments_scroll_target = (old_target + delta).clamp(0.0, new_max);
+                                anchor_applied = true;
                             }
                         }
+                        if !anchor_applied {
+                            self.comments_scroll = old_scroll.clamp(0.0, new_max);
+                            self.comments_scroll_target = old_target.clamp(0.0, new_max);
+                        }
+                        let new_first = ui::comment_scroll_anchor(&self.comments, &new_lay, self.comments_scroll);
+                        let (new_first_cid, new_first_off) = match &new_first {
+                            Some((cid, off)) => (cid.clone(), *off),
+                            None => (String::new(), 0.0),
+                        };
+                        let new_first_y = rows_top + new_first_off;
+                        let anchor_now = new_lay.rows.iter().find(|r| self.comments.get(r.idx).map(|c| c.cid == old_anchor_cid).unwrap_or(false));
+                        let anchor_new_idx = anchor_now.map(|r| r.idx).unwrap_or(usize::MAX);
+                        let anchor_new_off = anchor_now.map(|r| r.y - self.comments_scroll).unwrap_or(0.0);
+                        let anchor_new_y = rows_top + anchor_new_off;
+                        let first_idx_before = old_anchor_idx;
+                        let first_idx_after = self.comments.iter().position(|c| c.cid == new_first_cid).unwrap_or(usize::MAX);
+                        crate::logln!(
+                            "[comments][anchor] after aweme_id={} first={} added={} anchor_applied={} first_idx_before={} first_idx_after={} scroll={:.2} target={:.2} total_h={:.2} view_h={:.2} max_scroll={:.2} first_id={} first_y={:.2} anchor_id={} anchor_idx_before={} anchor_idx_after={} anchor_off_before={:.2} anchor_off_after={:.2} anchor_y_before={:.2} anchor_y_after={:.2} delta_scroll={:.2} content_shift={:.2}",
+                            aid, first_page, merge_stats.added, anchor_applied, first_idx_before, first_idx_after, self.comments_scroll, self.comments_scroll_target, new_total_h, view_h, new_max, new_first_cid, new_first_y, old_anchor_cid, old_anchor_idx, anchor_new_idx, old_anchor_off, anchor_new_off, old_first_y, anchor_new_y, self.comments_scroll - old_scroll, anchor_new_y - old_first_y
+                        );
                     }
-                    // v1.0.92：三种排序都需在每次分页追加后重排，保持当前排序语义。
-                    self.apply_comment_sort();
+                    prefetch_comment_avatars(&self.comments, &prefetch_indices);
                     // 列表替换/追加/重排后旧下标可能指向别的评论或回复，清掉选区避免复制到错内容。
                     self.clear_comment_selection();
-                    let added = self.comments.len() - before;
                     crate::logln!(
-                        "[comments] page ok aweme_id={} first={} added={} count={} total={} cursor={} has_more={}",
-                        aid, first_page, if first_page { self.comments.len() } else { added }, self.comments.len(), self.comment_total, self.comments_cursor, self.comments_has_more
+                        "[comments] page ok aweme_id={} first={} added={} count={} total={} cursor={} has_more={} raw={} dup_existing={} dup_inpage={}",
+                        aid, first_page, merge_stats.added, self.comments.len(), self.comment_total, self.comments_cursor, self.comments_has_more, merge_stats.raw, merge_stats.dup_existing, merge_stats.dup_inpage
                     );
                     // log comment rows that carry reply previews (used by the M4 reply-expand screenshot test)
                     let (cw, _ch) = self.logical_size();
@@ -16848,7 +17019,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         self.comments_error = Some(e);
                     } else {
                         self.comments_error = Some(e);
-                        self.toast = Some(("评论加载失败，滑到底部重试".into(), Instant::now()));
+                        self.toast = Some(("评论加载失败，点击列表底部重试".into(), Instant::now()));
                     }
                     self.ui_dirty = true;
                 }
@@ -25346,9 +25517,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let max_scroll = (lay.total_h - view_h).max(0.0);
         self.comments_scroll_target = (self.comments_scroll_target - notches * 64.0).clamp(0.0, max_scroll);
         crate::logln!("[comments] wheel scroll d={} target={:.0} max={:.0} mouse=({:.0},{:.0})", d, self.comments_scroll_target, max_scroll, mx, my);
-        if self.comments_scroll_target >= max_scroll - 12.0 && self.comments_has_more && !self.comments_loading && !self.comments_loading_more {
-            self.request_more_comments();
-        }
         self.ui_dirty = true;
         true
     }
@@ -33553,6 +33721,9 @@ unsafe fn submit_search(&mut self) {
                                 tab: self.comment_tab,
                                 comments: &self.comments,
                                 scroll: self.comments_scroll,
+                                comments_has_more: self.comments_has_more,
+                                comments_loading_more: self.comments_loading_more || self.comments_loading,
+                                comment_error: self.comments_error.as_deref(),
                                 author_works: a_works,
                                 author_scroll: self.author_works_scroll,
                                 author_loading: a_loading,
@@ -33681,6 +33852,11 @@ unsafe fn submit_search(&mut self) {
                             }
                             ui::CommentHit::Dislike(idx) => {
                                 self.do_comment_dislike(idx);
+                                continue;
+                            }
+                            ui::CommentHit::RetryMore => {
+                                crate::logln!("[comments] retry_more click aweme_id={} cursor={}", self.comments_for.clone().unwrap_or_default(), self.comments_cursor);
+                                self.request_more_comments();
                                 continue;
                             }
                             ui::CommentHit::Toggle(idx) => {
@@ -36060,17 +36236,7 @@ unsafe fn submit_search(&mut self) {
                 self.comments_scroll = self.comments_scroll_target;
                 self.ui_dirty = true;
             }
-            if self.comments_has_more
-                && !self.comments_loading
-                && !self.comments_loading_more
-                && max_scroll > 20.0
-                && self.comments_scroll_target >= max_scroll - 60.0
-            {
-                let near = self.comments_scroll >= max_scroll - 80.0;
-                if near {
-                    self.request_more_comments();
-                }
-            }
+            self.maybe_prefetch_more_comments(view_h, max_scroll);
         }
         // 其余可滚动区域的滚轮平滑：滚轮只更新各自的 *_target，这里沿用评论区同一套
         // 指数逼近参数（k = min(dt*14, 1)，0.3px 内收口）。收口后 smooth_scroll_step 返回 false，
@@ -37397,6 +37563,7 @@ unsafe fn submit_search(&mut self) {
             comments_t: ct,
             comments_sliding: self.comment_anim.is_active(),
             comments_loading_more: self.comments_loading_more || self.comments_loading,
+            comments_has_more: self.comments_has_more,
             comment_error: comment_err,
             quality: &quality_disp,
             speed: &speed_s,
@@ -37781,6 +37948,7 @@ unsafe fn submit_search(&mut self) {
             || ov_kind != ui::OverlayKind::None
             || loading_active
             || self.comments_open && (self.comments_loading_more || self.comments_loading)
+            || ui::comment_avatar_fade_active()
             || self.overlay_open(Overlay::QualityMenu)
             || self.overlay_open(Overlay::SpeedMenu)
             || self.focused(ui::InputFieldId::Search)
@@ -44811,5 +44979,121 @@ mod live_h265_tests {
         let urls: Vec<String> = v.pick_candidates().into_iter().map(|p| p.url).collect();
         assert_eq!(urls, vec!["https://x/hd.flv", "https://x/ld.flv", "https://x/md.flv", "https://x/hls.m3u8"]);
         assert_eq!(live_multi_urls_from(&v.live_tiers, 0), vec!["https://x/hd.flv", "https://x/ld.flv", "https://x/md.flv"]);
+    }
+}
+
+#[cfg(test)]
+mod comment_scroll_paging_tests {
+    use super::*;
+
+    fn mk_c(cid: &str, digg: u64) -> ui::CommentUi {
+        ui::CommentUi {
+            cid: cid.to_string(),
+            user: format!("user-{cid}"),
+            text: format!("text-{cid}"),
+            images: Vec::new(),
+            digg,
+            liked: false,
+            disliked: false,
+            avatar: String::new(),
+            time_ago: "刚刚".into(),
+            create_time: 0,
+            latest_reply_time: 0,
+            ip: String::new(),
+            author: false,
+            pinned: false,
+            reply_total: 0,
+            replies: Vec::new(),
+            expanded: false,
+            reply_loading: false,
+            replies_loaded: false,
+            reply_cursor: 0,
+            replies_has_more: false,
+            reply_error: None,
+            reply_to_reply_id: String::new(),
+            reply_to_username: String::new(),
+            reply_to: String::new(),
+            author_digged: false,
+        }
+    }
+
+    #[test]
+    fn server_order_append_ignores_higher_digg_and_dedups_overlap() {
+        let mut comments = vec![mk_c("c1", 1), mk_c("c2", 2), mk_c("c3", 3)];
+        let mut order = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
+        let (stats, new_idx) = append_unique_comments(
+            &mut comments,
+            &mut order,
+            vec![mk_c("c4", 9999), mk_c("c2", 8888), mk_c("c5", 7777), mk_c("c4", 6666)],
+        );
+        let cids: Vec<&str> = comments.iter().map(|c| c.cid.as_str()).collect();
+        assert_eq!(cids, vec!["c1", "c2", "c3", "c4", "c5"], "new high-digg page must stay appended in server order");
+        assert_eq!(order, cids);
+        assert_eq!(new_idx, vec![3, 4]);
+        assert_eq!((stats.raw, stats.added, stats.dup_existing, stats.dup_inpage), (4, 2, 1, 1));
+        assert_eq!(comments[1].digg, 2, "overlapping cid keeps the earlier entry untouched");
+        assert_eq!(comments[3].digg, 9999, "first appearance inside the page wins");
+        let (stats2, new_idx2) = append_unique_comments(
+            &mut comments,
+            &mut order,
+            vec![mk_c("c5", 1), mk_c("c6", 9000), mk_c("c6", 8000)],
+        );
+        let cids2: Vec<&str> = comments.iter().map(|c| c.cid.as_str()).collect();
+        assert_eq!(cids2, vec!["c1", "c2", "c3", "c4", "c5", "c6"]);
+        assert_eq!(new_idx2, vec![5]);
+        assert_eq!((stats2.raw, stats2.added, stats2.dup_existing, stats2.dup_inpage), (3, 1, 1, 1));
+        assert_eq!(comments[4].digg, 7777, "existing entry keeps position and data");
+    }
+
+    #[test]
+    fn first_page_dedup_keeps_first_occurrence_and_position() {
+        let (kept, dropped) = dedup_comments_preserve_first(vec![mk_c("a", 1), mk_c("b", 2), mk_c("a", 99)]);
+        let cids: Vec<&str> = kept.iter().map(|c| c.cid.as_str()).collect();
+        assert_eq!(cids, vec!["a", "b"]);
+        assert_eq!(dropped, 1);
+        assert_eq!(kept[0].digg, 1, "duplicate cid is dropped and the first occurrence stays in place");
+    }
+
+    #[test]
+    fn prefetch_triggers_at_one_and_half_screens_not_at_bottom() {
+        let view_h = 800.0f32;
+        let max_scroll = 5000.0f32;
+        assert!(!comment_prefetch_due(3799.0, max_scroll, view_h));
+        assert!(comment_prefetch_due(3800.0, max_scroll, view_h));
+        assert!(comment_prefetch_due(4500.0, max_scroll, view_h));
+        assert!(comment_prefetch_due(5000.0, max_scroll, view_h));
+        assert!(comment_prefetch_due(0.0, 100.0, view_h));
+    }
+
+    #[test]
+    fn prefetch_gate_single_inflight_and_no_auto_retry_after_error() {
+        assert!(comment_more_prefetch_gate(true, false, false, false, false, 20, 20));
+        assert!(!comment_more_prefetch_gate(true, true, false, false, false, 20, 20));
+        assert!(!comment_more_prefetch_gate(true, false, true, false, false, 20, 20));
+        assert!(!comment_more_prefetch_gate(true, false, false, true, false, 20, 20));
+        assert!(!comment_more_prefetch_gate(true, false, false, false, true, 20, 20));
+        assert!(!comment_more_prefetch_gate(false, false, false, false, false, 20, 20));
+        assert!(!comment_more_prefetch_gate(true, false, false, false, false, 20, 0));
+        assert!(!comment_more_prefetch_gate(true, false, false, false, false, 0, 20));
+    }
+
+    #[test]
+    fn timeout_keeps_pagination_error_for_footer_retry() {
+        let (_tx, rx) = mpsc::channel::<Result<CommentsPage, String>>();
+        let mut rx_opt = Some(rx);
+        let mut loading = false;
+        let mut loading_more = true;
+        let mut started = Some(Instant::now());
+        let mut error = None;
+        let mut available = true;
+        let mut toast = None;
+        let mut dirty = false;
+        let first = apply_comments_ui_timeout(&mut rx_opt, &mut loading, &mut loading_more, &mut started, &mut error, &mut available, &mut toast, &mut dirty);
+        assert!(!first);
+        assert!(!loading && !loading_more);
+        assert!(error.is_some());
+        assert!(available);
+        assert!(dirty);
+        assert!(!comment_more_prefetch_gate(true, loading, loading_more, rx_opt.is_some(), error.is_some(), 20, 20));
     }
 }

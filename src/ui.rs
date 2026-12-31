@@ -748,6 +748,7 @@ pub struct UiModel<'a> {
     /// 评论抽屉正在展开/收起（或刚从反向动画回弹）：此时鼠标 hover 不参与静态层缓存指纹，面板也不接受内部命中/焦点。
     pub comments_sliding: bool,
     pub comments_loading_more: bool,
+    pub comments_has_more: bool,
     pub comment_error: Option<&'a str>,
     pub quality: &'a str,
     pub speed: &'a str,
@@ -6526,6 +6527,8 @@ pub struct ReplyRowGeom {
     pub like_btn: (f32, f32, f32, f32),
 }
 
+pub const COMMENT_FOOTER_H: f32 = 46.0;
+
 #[derive(Clone)]
 pub struct CommentRowLayout {
     pub idx: usize,
@@ -6537,7 +6540,166 @@ pub struct CommentRowLayout {
 
 pub struct CommentListLayout {
     pub rows: Vec<CommentRowLayout>,
+    pub footer_y: f32,
+    pub footer_h: f32,
     pub total_h: f32,
+}
+
+struct CachedCommentMeasure {
+    fp: u64,
+    h: f32,
+    toggle: Option<(f32, f32, f32, f32)>,
+    replies: Vec<ReplyRowGeom>,
+}
+
+struct CommentLayoutCache {
+    sc_bits: u32,
+    av_bits: u32,
+    pw_bits: u32,
+    map: std::collections::HashMap<String, CachedCommentMeasure>,
+}
+
+thread_local! {
+    static COMMENT_LAYOUT_CACHE: std::cell::RefCell<Option<CommentLayoutCache>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static COMMENT_MEASURE_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+pub fn clear_comment_layout_cache() {
+    COMMENT_LAYOUT_CACHE.with(|cell| {
+        *cell.borrow_mut() = None;
+    });
+}
+
+fn comment_row_fingerprint(c: &CommentUi) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    c.text.hash(&mut h);
+    c.images.len().hash(&mut h);
+    for im in &c.images {
+        im.thumb.hash(&mut h);
+        im.origin.hash(&mut h);
+        im.width.hash(&mut h);
+        im.height.hash(&mut h);
+        im.sticker.hash(&mut h);
+    }
+    c.reply_total.hash(&mut h);
+    c.expanded.hash(&mut h);
+    c.reply_loading.hash(&mut h);
+    c.reply_error.is_some().hash(&mut h);
+    c.replies.len().hash(&mut h);
+    for r in &c.replies {
+        r.text.hash(&mut h);
+        r.digg.hash(&mut h);
+        r.images.len().hash(&mut h);
+        for im in &r.images {
+            im.thumb.hash(&mut h);
+            im.width.hash(&mut h);
+            im.height.hash(&mut h);
+            im.sticker.hash(&mut h);
+        }
+    }
+    h.finish()
+}
+
+fn measure_comment_row(c: &CommentUi, content_w: f32, pw: f32, sc: f32) -> (f32, Option<(f32, f32, f32, f32)>, Vec<ReplyRowGeom>) {
+    #[cfg(test)]
+    COMMENT_MEASURE_CALLS.with(|c| c.set(c.get() + 1));
+    let gm = comment_main_geom(&c.text, &c.images, content_w);
+    let mut h = gm.core_h;
+    let mut toggle = None;
+    let mut reply_geoms = Vec::new();
+    if c.reply_total > 0 || !c.replies.is_empty() || c.expanded {
+        let label = c.reply_toggle_label();
+        let full_label = format!("展开 {} 条回复", c.reply_total.max(1));
+        let tw = (est_text_w(&full_label, 12.5).max(est_text_w(&label, 12.5)).max(80.0) + 44.0).min(content_w + 16.0);
+        let tg_y = h + 3.0 * sc;
+        toggle = Some((c_sub_cnx_rel() - 20.0, tg_y, tw, 26.0 * sc));
+        h = tg_y + 26.0 * sc + 4.0 * sc;
+        if c.expanded {
+            let rw = comment_reply_content_w(pw);
+            for (r_idx, r) in c.replies.iter().enumerate() {
+                let rl = reply_text_lines(&r.text, comment_reply_wrap_w(rw), !r.images.is_empty());
+                let rimg_h = comment_images_h(&r.images, rw, true);
+                let (b1, b2) = comment_reply_buttons(rl, rimg_h, r.digg);
+                let (_, _, _, rh) = comment_reply_metrics(rl, rimg_h);
+                let b1_rel = (b1.0, h + b1.1, b1.2, b1.3);
+                let b2_rel = (b2.0, h + b2.1, b2.2, b2.3);
+                reply_geoms.push(ReplyRowGeom { r_idx, y: h, h: rh, lines: rl, reply_btn: b1_rel, like_btn: b2_rel });
+                h += rh;
+            }
+            h += 6.0 * sc;
+        } else {
+            h += 10.0 * sc;
+        }
+    } else {
+        h += 16.0 * sc;
+    }
+    (h, toggle, reply_geoms)
+}
+
+pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout {
+    let content_w = comment_main_content_w(pw);
+    let sc = font_scale();
+    let av = comment_avatar_scale();
+    let mut rows = Vec::with_capacity(comments.len());
+    let mut y = 8.0f32;
+    COMMENT_LAYOUT_CACHE.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let key_changed = match guard.as_ref() {
+            Some(cache) => cache.sc_bits != sc.to_bits() || cache.av_bits != av.to_bits() || cache.pw_bits != pw.to_bits(),
+            None => true,
+        };
+        if key_changed {
+            *guard = Some(CommentLayoutCache {
+                sc_bits: sc.to_bits(),
+                av_bits: av.to_bits(),
+                pw_bits: pw.to_bits(),
+                map: std::collections::HashMap::new(),
+            });
+        }
+        let cache = guard.as_mut().unwrap();
+        for (idx, c) in comments.iter().enumerate() {
+            let fp = comment_row_fingerprint(c);
+            let cached = if c.cid.is_empty() {
+                None
+            } else {
+                cache.map.get(&c.cid).filter(|m| m.fp == fp)
+            };
+            let (h, toggle, replies) = match cached {
+                Some(m) => (m.h, m.toggle, m.replies.clone()),
+                None => {
+                    let (h, toggle, replies) = measure_comment_row(c, content_w, pw, sc);
+                    if !c.cid.is_empty() {
+                        if cache.map.len() >= 8192 && !cache.map.contains_key(&c.cid) {
+                            cache.map.clear();
+                        }
+                        cache.map.insert(c.cid.clone(), CachedCommentMeasure { fp, h, toggle, replies: replies.clone() });
+                    }
+                    (h, toggle, replies)
+                }
+            };
+            rows.push(CommentRowLayout { idx, y, h, toggle, replies });
+            y += h;
+        }
+    });
+    let footer_y = y;
+    let footer_h = if comments.is_empty() { 0.0 } else { COMMENT_FOOTER_H * sc };
+    CommentListLayout { rows, footer_y, footer_h, total_h: y + footer_h + 8.0 }
+}
+
+pub fn comment_scroll_anchor(comments: &[CommentUi], lay: &CommentListLayout, scroll: f32) -> Option<(String, f32)> {
+    let row = lay.rows.iter().find(|r| r.y + r.h > scroll + 0.5)?;
+    let cid = comments.get(row.idx)?.cid.clone();
+    if cid.is_empty() {
+        return None;
+    }
+    Some((cid, row.y - scroll))
+}
+
+pub fn comment_anchor_scroll(comments: &[CommentUi], lay: &CommentListLayout, anchor_cid: &str, anchor_off: f32, max_scroll: f32) -> Option<f32> {
+    let row = lay.rows.iter().find(|r| comments.get(r.idx).map(|c| c.cid == anchor_cid).unwrap_or(false))?;
+    Some((row.y - anchor_off).clamp(0.0, max_scroll.max(0.0)))
 }
 
 pub fn wrap_lines(text: &str, size: f32, max_w: f32) -> usize {
@@ -6574,51 +6736,6 @@ fn comment_reply_buttons(rl: usize, img_h: f32, digg: u64) -> ((f32, f32, f32, f
     let x2 = b1.0 + bw1 + 16.0;
     let b2 = (x2, act_y, bw2, ah);
     (b1, b2)
-}
-
-pub fn comment_list_layout(comments: &[CommentUi], pw: f32) -> CommentListLayout {
-    let content_w = comment_main_content_w(pw);
-    let sc = font_scale();
-    let mut rows = Vec::with_capacity(comments.len());
-    let mut y = 8.0f32;
-    for (idx, c) in comments.iter().enumerate() {
-        let gm = comment_main_geom(&c.text, &c.images, content_w);
-        let mut h = gm.core_h;
-        let mut toggle = None;
-        let mut reply_geoms = Vec::new();
-        if c.reply_total > 0 || !c.replies.is_empty() || c.expanded {
-            let label = c.reply_toggle_label();
-            let full_label = format!("展开 {} 条回复", c.reply_total.max(1));
-            // 点击热区宽度保持恒定（不随「收起/展开/加载中」文案长短跳动），避免原地再点落空。
-            let tw = (est_text_w(&full_label, 12.5).max(est_text_w(&label, 12.5)).max(80.0) + 44.0).min(content_w + 16.0);
-            let tg_y = h + 3.0 * sc;
-            // 展开/收起按钮与回复列表同层级：文字左缘对齐二级回复正文（短横线落在二级头像列下方），
-            // 收起/展开两态 x 位置一致，原地再点仍命中。
-            toggle = Some((c_sub_cnx_rel() - 20.0, tg_y, tw, 26.0 * sc));
-            h = tg_y + 26.0 * sc + 4.0 * sc;
-            if c.expanded {
-                let rw = comment_reply_content_w(pw);
-                for (r_idx, r) in c.replies.iter().enumerate() {
-                    let rl = reply_text_lines(&r.text, comment_reply_wrap_w(rw), !r.images.is_empty());
-                    let rimg_h = comment_images_h(&r.images, rw, true);
-                    let (b1, b2) = comment_reply_buttons(rl, rimg_h, r.digg);
-                    let (_, _, _, rh) = comment_reply_metrics(rl, rimg_h);
-                    let b1_rel = (b1.0, h + b1.1, b1.2, b1.3);
-                    let b2_rel = (b2.0, h + b2.1, b2.2, b2.3);
-                    reply_geoms.push(ReplyRowGeom { r_idx, y: h, h: rh, lines: rl, reply_btn: b1_rel, like_btn: b2_rel });
-                    h += rh;
-                }
-                h += 6.0 * sc;
-            } else {
-                h += 10.0 * sc;
-            }
-        } else {
-            h += 16.0 * sc;
-        }
-        rows.push(CommentRowLayout { idx, y, h, toggle, replies: reply_geoms });
-        y += h;
-    }
-    CommentListLayout { rows, total_h: y + 8.0, }
 }
 
 /// 子楼正文行数（纯图片回复 = 0 行；与 comment_main_text_lines 口径一致）。
@@ -6931,6 +7048,9 @@ pub struct CommentHitCtx<'a> {
     pub tab: u8,
     pub comments: &'a [CommentUi],
     pub scroll: f32,
+    pub comments_has_more: bool,
+    pub comments_loading_more: bool,
+    pub comment_error: Option<&'a str>,
     pub author_works: &'a [MineItemUi],
     pub author_scroll: f32,
     pub author_loading: bool,
@@ -6974,6 +7094,7 @@ pub enum CommentHit {
     Photo(usize, usize),
     /// 点击楼中楼图片评论打开大图预览：(评论下标, 子回复下标, 图片下标)。
     ReplyPhoto(usize, usize, usize),
+    RetryMore,
     /// D14: 点踩（心碎图标）。
     Dislike(usize),
     Tab(usize),
@@ -7260,6 +7381,12 @@ pub fn comment_hit_at(cw: f32, ch: f32, fullscreen: bool, ctx: &CommentHitCtx, m
                 }
             }
             return CommentHit::Panel;
+        }
+    }
+    if lay.footer_h > 0.0 && ctx.comment_error.is_some() && ctx.comments_has_more && !ctx.comments_loading_more {
+        let fy = rows_top - ctx.scroll + lay.footer_y;
+        if my >= fy && my <= fy + lay.footer_h && mx >= px && mx <= px + pw {
+            return CommentHit::RetryMore;
         }
     }
     CommentHit::Panel
@@ -9890,6 +10017,9 @@ pub fn comment_hit_ctx<'a>(model: &'a UiModel<'a>) -> CommentHitCtx<'a> {
         tab: model.comment_tab,
         comments: model.comments,
         scroll: model.comments_scroll,
+        comments_has_more: model.comments_has_more,
+        comments_loading_more: model.comments_loading_more,
+        comment_error: model.comment_error,
         author_works: if model.comment_tab == 2 { model.author_related_works } else { model.author_works },
         author_scroll: model.author_works_scroll,
         author_loading: model.author_works_loading,
@@ -12284,6 +12414,59 @@ impl NavHoverAnim {
     }
 }
 
+const COMMENT_AVATAR_FADE_MS: f32 = 220.0;
+
+thread_local! {
+    static COMMENT_AVATAR_FADE_START: std::cell::RefCell<std::collections::HashMap<String, std::time::Instant>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+fn comment_avatar_fade_alpha(url: &str) -> f32 {
+    let now = std::time::Instant::now();
+    COMMENT_AVATAR_FADE_START.with(|cell| {
+        let mut map = cell.borrow_mut();
+        let start = match map.get(url) {
+            Some(t) => *t,
+            None => {
+                if map.len() >= 512 {
+                    map.retain(|_, t| now.duration_since(*t).as_secs_f32() * 1000.0 < COMMENT_AVATAR_FADE_MS);
+                    if map.len() >= 512 {
+                        map.clear();
+                    }
+                }
+                map.insert(url.to_string(), now);
+                now
+            }
+        };
+        (now.duration_since(start).as_secs_f32() * 1000.0 / COMMENT_AVATAR_FADE_MS).clamp(0.0, 1.0)
+    })
+}
+
+pub fn comment_avatar_fade_active() -> bool {
+    COMMENT_AVATAR_FADE_START.with(|cell| {
+        let map = cell.borrow();
+        let now = std::time::Instant::now();
+        map.values().any(|t| now.duration_since(*t).as_secs_f32() * 1000.0 < COMMENT_AVATAR_FADE_MS)
+    })
+}
+
+pub fn comment_avatar_fade_phase() -> u64 {
+    COMMENT_AVATAR_FADE_START.with(|cell| {
+        let map = cell.borrow();
+        let now = std::time::Instant::now();
+        let mut acc = 0u64;
+        let mut n = 0u64;
+        for t in map.values() {
+            let ms = now.duration_since(*t).as_millis() as u64;
+            if ms < COMMENT_AVATAR_FADE_MS as u64 {
+                acc = acc.wrapping_add(ms);
+                n += 1;
+            }
+        }
+        if n == 0 { 0 } else { acc.wrapping_add(n.wrapping_mul(0x9E37)) }
+    })
+}
+
 pub struct Ui {
     ctx: d2d::ID2D1DeviceContext,
     /// v1.0.31: 独立于主合成上下文的离屏上下文，用于把每条弹幕一次性光栅化成小位图，
@@ -13237,6 +13420,7 @@ impl Ui {
         model.comment_avatar_level.hash(&mut h);
         // 头像/封面异步加载完成后 ready_gen 递增，触发缓存重建。
         crate::imgcache::ready_gen().hash(&mut h);
+        comment_avatar_fade_phase().hash(&mut h);
         // 评论内联表情表更新后版本号递增，触发缓存重建。
         comment_emoji_gen().hash(&mut h);
         model.comment_tab.hash(&mut h);
@@ -13244,6 +13428,7 @@ impl Ui {
         model.comments_scroll.to_bits().hash(&mut h);
         model.scroll_drag.map(|id| id as u8).hash(&mut h);
         model.comments_loading_more.hash(&mut h);
+        model.comments_has_more.hash(&mut h);
         opt_str(&mut h, model.comment_error);
         model.comment_input.hash(&mut h);
         model.comment_reply_to.hash(&mut h);
@@ -23143,9 +23328,25 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                         }
                     }
                 }
-                if model.comments_loading_more && !model.comments.is_empty() {
-                    let by = (list_bottom - 24.0).max(rows_top + 4.0);
-                    self.text("加载中…", 12.0, 400, 1, 1, false, px, by, pw, 20.0, &self.pal.weak);
+                if lay.footer_h > 0.0 && !model.comments.is_empty() {
+                    let fy = rows_top - scroll + lay.footer_y;
+                    if fy < list_bottom && fy + lay.footer_h > rows_top {
+                        let ty = fy + (lay.footer_h - 20.0) * 0.5;
+                        if model.comments_loading_more {
+                            self.text("加载中…", 12.0, 400, 1, 1, false, px, ty, pw, 20.0, &self.pal.weak);
+                        } else if model.comment_error.is_some() && model.comments_has_more {
+                            let label = "加载失败，点击重试";
+                            let hot_r = in_rect((px + 8.0, fy, pw - 16.0, lay.footer_h));
+                            let bw = (est_text_w(label, 12.5) + 44.0).min(pw - 32.0);
+                            let bh = 28.0;
+                            let bx = px + (pw - bw) * 0.5;
+                            let by = fy + (lay.footer_h - bh) * 0.5;
+                            self.fill_rr(bx, by, bw, bh, bh * 0.5, if hot_r { &self.pal.pill } else { &self.pal.input });
+                            self.text(label, 12.5, 500, 1, 1, false, bx, by, bw, bh, &self.pal.text);
+                        } else if !model.comments_has_more {
+                            self.text("没有更多了", 12.0, 400, 1, 1, false, px, ty, pw, 20.0, &self.pal.weak);
+                        }
+                    }
                 }
                 let _ = self.ctx.PopAxisAlignedClip();
                 // list scrollbar
@@ -25093,11 +25294,16 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
     }
 
     unsafe fn draw_avatar_url(&self, url: &str, cx: f32, cy: f32, r: f32) -> bool {
+        self.draw_avatar_url_opacity(url, cx, cy, r, 1.0)
+    }
+
+    unsafe fn draw_avatar_url_opacity(&self, url: &str, cx: f32, cy: f32, r: f32, alpha: f32) -> bool {
         if let Some(v) = self.brushes.borrow().get(url) {
             let (br, w, h) = match v {
                 Some(c) => (&c.brush, c.w, c.h),
                 None => return false,
             };
+            let _ = br.SetOpacity(alpha.clamp(0.0, 1.0));
             let _ = br.SetTransform(&Matrix3x2 {
                 M11: (2.0 * r) / w,
                 M12: 0.0,
@@ -25127,6 +25333,7 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
             (sz.width.max(1.0), sz.height.max(1.0))
         };
         if let Ok(br) = self.ctx.CreateBitmapBrush(&bmp, None, None) {
+            let _ = br.SetOpacity(alpha.clamp(0.0, 1.0));
             let _ = br.SetTransform(&Matrix3x2 {
                 M11: (2.0 * r) / w,
                 M12: 0.0,
@@ -25154,14 +25361,17 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
         false
     }
 
-    unsafe fn draw_avatar(&self, url: &str, name: &str, cx: f32, cy: f32, r: f32) {
+    unsafe fn draw_avatar(&self, url: &str, _name: &str, cx: f32, cy: f32, r: f32) {
         self.fill_circle(cx, cy, r, &self.pal.input);
-        if self.draw_avatar_url(url, cx, cy, r) {
-            return;
+        let ph = solid(&self.ctx, 1.0, 1.0, 1.0, 0.28);
+        self.fill_circle(cx, cy - r * 0.16, r * 0.32, &ph);
+        let bw = r * 0.92;
+        let bh = r * 0.52;
+        self.fill_rr(cx - bw * 0.5, cy + r * 0.16, bw, bh, bw * 0.42, &ph);
+        if !url.is_empty() {
+            let a = comment_avatar_fade_alpha(url);
+            let _ = self.draw_avatar_url_opacity(url, cx, cy, r, a);
         }
-        let initial: String = name.chars().take(1).collect();
-        let fs = (r * 0.9).clamp(10.0, 18.0);
-        self.text(&initial, fs, 600, 1, 1, false, cx - r, cy - r, 2.0 * r, 2.0 * r, &self.pal.text);
     }
 
 
@@ -27260,6 +27470,7 @@ mod comment_layout_tests {
             let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
             let ctx = CommentHitCtx {
                 tab: 0, comments: std::slice::from_ref(&pic_only), scroll: 0.0,
+                comments_has_more: false, comments_loading_more: false, comment_error: None,
                 author_works: &[], author_scroll: 0.0, author_loading: false, author_error: None,
                 author_subtab: 0, author_mix_open: false, author_mixes_len: 0, author_users_len: 0, author_has_more: false,
                 emoji_open: false, mention_open: false, mention_nicks: &[], search_kw: "",
@@ -27399,6 +27610,7 @@ mod comment_layout_tests {
                     }
                     let ctx_c = CommentHitCtx {
                         tab: 0, comments: std::slice::from_ref(&c), scroll: 0.0,
+                        comments_has_more: false, comments_loading_more: false, comment_error: None,
                         author_works: &[], author_scroll: 0.0, author_loading: false, author_error: None,
                         author_subtab: 0, author_mix_open: false, author_mixes_len: 0, author_users_len: 0, author_has_more: false,
                         emoji_open: false, mention_open: false, mention_nicks: &[], search_kw: "",
@@ -27515,6 +27727,7 @@ mod comment_layout_tests {
                 let scroll = 37.0f32;
                 let ctx_c = CommentHitCtx {
                     tab: 0, comments: std::slice::from_ref(&c), scroll,
+                    comments_has_more: false, comments_loading_more: false, comment_error: None,
                     author_works: &[], author_scroll: 0.0, author_loading: false, author_error: None,
                     author_subtab: 0, author_mix_open: false, author_mixes_len: 0, author_users_len: 0, author_has_more: false,
                     emoji_open: false, mention_open: false, mention_nicks: &[], search_kw: "",
@@ -27766,6 +27979,137 @@ mod comment_layout_tests {
         assert!((with_comment_layout_scale(1, 0, || comment_list_layout(&[c.clone()], 360.0).total_h)
             - with_comment_layout_scale(1, 2, || comment_list_layout(&[c], 360.0).total_h)).abs() < 1e-3,
             "同一字体档下改变头像档位不改变行高");
+    }
+
+    #[test]
+    fn comment_append_server_order_keeps_indices_and_anchor_when_height_changes() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        clear_comment_layout_cache();
+        let pw = 360.0f32;
+        let view_h = 600.0f32;
+        let mk = |i: usize| -> CommentUi {
+            let mut c = mk_comment(&format!("用户{i}"), &format!("评论内容 {i} 中文换行测试中文换行测试 {}", "中".repeat(i % 7)), vec![], false);
+            c.cid = format!("c{i}");
+            c.digg = if i < 20 {
+                5000 - i as u64 * 10
+            } else if i < 40 {
+                9000 - i as u64 * 10
+            } else if i < 60 {
+                8500 - i as u64 * 10
+            } else {
+                9500 - (i - 60) as u64 * 5
+            };
+            c
+        };
+        let mut all: Vec<CommentUi> = (0..100).map(mk).collect();
+        let mut comments: Vec<CommentUi> = all.drain(..20).collect();
+        let mut scroll = 900.0f32.min((comment_list_layout(&comments, pw).total_h - view_h).max(0.0));
+        for page in 1..=4usize {
+            let lay_before = comment_list_layout(&comments, pw);
+            let total_before = lay_before.total_h;
+            let (cid, off) = comment_scroll_anchor(&comments, &lay_before, scroll).expect("anchor before append");
+            let pos_before = comments.iter().position(|c| c.cid == cid).unwrap();
+            let old_cids: Vec<String> = comments.iter().map(|c| c.cid.clone()).collect();
+            comments.extend(all.drain(..20));
+            let old_after: Vec<String> = comments.iter().take(old_cids.len()).map(|c| c.cid.clone()).collect();
+            assert_eq!(old_after, old_cids, "page {page}: existing indices must stay unchanged after append");
+            let pos_after = comments.iter().position(|c| c.cid == cid).unwrap();
+            assert_eq!(pos_after, pos_before, "page {page}: anchor index must stay unchanged");
+            assert!(comments.iter().skip(old_cids.len()).all(|c| !old_cids.contains(&c.cid)));
+            let expected_page: Vec<String> = (20 + (page - 1) * 20..20 + page * 20).map(|i| format!("c{i}")).collect();
+            let appended: Vec<String> = comments.iter().skip(old_cids.len()).map(|c| c.cid.clone()).collect();
+            assert_eq!(appended, expected_page, "page {page}: appended page must follow server order even with higher digg");
+            let calls0 = COMMENT_MEASURE_CALLS.with(|c| c.get());
+            let lay_after = comment_list_layout(&comments, pw);
+            let calls1 = COMMENT_MEASURE_CALLS.with(|c| c.get());
+            assert!(lay_after.total_h > total_before, "page {page}: content height grows after append");
+            assert_eq!(calls1 - calls0, 20, "page {page}: only the 20 appended rows may be measured, existing cache must stay valid");
+            let max_scroll = (lay_after.total_h - view_h).max(0.0);
+            let restored = comment_anchor_scroll(&comments, &lay_after, &cid, off, max_scroll).expect("anchor after append");
+            assert!((restored - scroll).abs() < 0.01, "page {page}: append at tail must keep scroll offset unchanged, delta={:.2}", restored - scroll);
+            scroll = restored;
+            let (first_cid, first_off) = comment_scroll_anchor(&comments, &lay_after, scroll).expect("first visible after restore");
+            assert_eq!(first_cid, cid, "page {page}: first visible comment id must stay on the anchor");
+            assert!((first_off - off).abs() <= 2.0, "page {page}: anchor screen y moved {:.2}px (>2px)", (first_off - off).abs());
+            assert!(scroll >= 0.0 && scroll <= max_scroll + 0.01);
+            if page < 4 {
+                scroll = (scroll + 700.0).min(max_scroll);
+            }
+        }
+        assert!((comment_list_layout(&comments, pw).footer_h - COMMENT_FOOTER_H * font_scale()).abs() < 0.01);
+
+        let lay_before = comment_list_layout(&comments, pw);
+        let scroll_mid = 1200.0f32.min((lay_before.total_h - view_h).max(0.0));
+        let (anchor_cid, anchor_off) = comment_scroll_anchor(&comments, &lay_before, scroll_mid).expect("mid anchor");
+        let anchor_idx = comments.iter().position(|c| c.cid == anchor_cid).unwrap();
+        assert!(anchor_idx > 0);
+        let anchor_row_y_before = lay_before.rows.iter().find(|r| r.idx == anchor_idx).unwrap().y;
+        comments[0].text = format!("高度变化测试 {}", "很长的中文换行内容".repeat(30));
+        let lay_grown = comment_list_layout(&comments, pw);
+        let anchor_row_y_after = lay_grown.rows.iter().find(|r| r.idx == anchor_idx).unwrap().y;
+        assert!(anchor_row_y_after > anchor_row_y_before + 20.0, "earlier row height growth must move anchor content y");
+        let max_scroll = (lay_grown.total_h - view_h).max(0.0);
+        let restored = comment_anchor_scroll(&comments, &lay_grown, &anchor_cid, anchor_off, max_scroll).expect("anchor after height change");
+        assert!(restored > scroll_mid + 20.0, "scroll must absorb content height change above anchor");
+        let (first_cid, first_off) = comment_scroll_anchor(&comments, &lay_grown, restored).expect("first visible after height restore");
+        assert_eq!(first_cid, anchor_cid);
+        assert!((first_off - anchor_off).abs() <= 2.0, "anchor screen y must stay after content height change");
+    }
+
+    #[test]
+    fn comment_footer_slot_is_constant_and_retry_hit_only_on_error() {
+        let _g = COMMENT_TEST_LOCK.lock().unwrap();
+        let cs: Vec<CommentUi> = (0..3)
+            .map(|i| {
+                let mut c = mk_comment(&format!("用户{i}"), "正文内容 中文换行测试", vec![], false);
+                c.cid = format!("f{i}");
+                c
+            })
+            .collect();
+        let (px, py, pw, ph) = comment_panel_rect(1280.0, 900.0, false);
+        let lay = comment_list_layout(&cs, pw);
+        assert!((lay.footer_h - COMMENT_FOOTER_H * font_scale()).abs() < 0.01, "footer slot has a fixed height");
+        assert!((lay.total_h - (lay.footer_y + lay.footer_h + 8.0)).abs() < 0.01);
+        assert_eq!(comment_list_layout(&[], pw).footer_h, 0.0, "empty list draws its own empty state, no footer slot");
+        let rows_top = py + COMMENT_HEADER + COMMENT_TAB_TOP_H;
+        let scroll = lay.footer_y;
+        let fy = rows_top - scroll + lay.footer_y;
+        let cx = px + pw * 0.5;
+        let cy = fy + lay.footer_h * 0.5;
+        assert!(cy > rows_top && cy < py + ph - COMMENT_BOTTOM);
+        let ctx = CommentHitCtx {
+            tab: 0,
+            comments: &cs,
+            scroll,
+            comments_has_more: true,
+            comments_loading_more: false,
+            comment_error: Some("boom"),
+            author_works: &[],
+            author_scroll: 0.0,
+            author_loading: false,
+            author_error: None,
+            author_subtab: 0,
+            author_mix_open: false,
+            author_mixes_len: 0,
+            author_users_len: 0,
+            author_has_more: false,
+            emoji_open: false,
+            mention_open: false,
+            mention_nicks: &[],
+            search_kw: "",
+            has_input_text: false,
+            sort_menu_open: false,
+            author_collection_available: false,
+            author_collection_open: false,
+            author_collection_rows: 0,
+        };
+        assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx, cx, cy), CommentHit::RetryMore));
+        let ctx_ok = CommentHitCtx { comment_error: None, ..ctx };
+        assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx_ok, cx, cy), CommentHit::Panel));
+        let ctx_loading = CommentHitCtx { comments_loading_more: true, ..ctx };
+        assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx_loading, cx, cy), CommentHit::Panel));
+        let ctx_end = CommentHitCtx { comment_error: None, comments_has_more: false, ..ctx };
+        assert!(matches!(comment_hit_at(1280.0, 900.0, false, &ctx_end, cx, cy), CommentHit::Panel));
     }
 
     #[test]
