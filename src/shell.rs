@@ -22472,6 +22472,10 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.browse_detail && self.author_works_entry
     }
 
+    fn search_detail_active(&self) -> bool {
+        self.browse_detail && !self.author_works_entry && self.browse_page_kind() == ui::BROWSE_SEARCH
+    }
+
     /// 离开正在播放的视频页面（推荐 / 朋友 / 直播流 / 精选·搜索详情等）前往其它主页面时，
     /// 立即暂停主播放器：停音频、置暂停态，并作废在途切换/预取，避免旧视频在新页面后台继续
     /// 出声或跑帧。目标页若自带视频流（推荐/朋友/直播），会在新数据到达后自动起播；返回原页时
@@ -23128,6 +23132,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             browse_page: bp,
             browse_detail: self.browse_detail,
             hide_immersive_top_icons: self.author_works_detail_active(),
+            hide_immersive_account: self.search_detail_active(),
             browse_cards_len: self.videos.len(),
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
@@ -38449,6 +38454,7 @@ unsafe fn submit_search(&mut self) {
             browse_page: browse_visible,
             browse_detail: self.browse_detail,
             hide_immersive_top_icons: self.author_works_detail_active(),
+            hide_immersive_account: self.search_detail_active(),
             browse_cards: &browse_cards,
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,

@@ -997,6 +997,7 @@ pub struct UiModel<'a> {
     pub browse_detail: bool,
     /// 从个人/TA作品页打开的二级播放：隐藏沉浸顶栏右上角的「账户」与「消息」两个入口。
     pub hide_immersive_top_icons: bool,
+    pub hide_immersive_account: bool,
     pub browse_cards: &'a [BrowseCardUi],
     pub browse_scroll: f32,
     pub browse_single: bool,
@@ -1560,6 +1561,16 @@ pub fn back_arrow_rect() -> (f32, f32, f32, f32) {
     (42.0, 42.0, 40.0, 38.0)
 }
 
+pub const BACK_CHIP_ALPHA: f32 = 0.60;
+pub const BACK_CHIP_HOVER_ALPHA: f32 = 0.68;
+pub const BACK_CHIP_HOVER_SHEEN: f32 = 0.10;
+pub const BACK_CHIP_RADIUS: f32 = 10.0;
+
+pub fn back_chip_rect() -> (f32, f32, f32, f32) {
+    let (x, y, w, h) = back_arrow_rect();
+    (x + 3.0, y + 1.0, w - 6.0, h - 2.0)
+}
+
 /// 沉浸式详情页顶栏左上交互控件（返回箭头 + 搜索胶囊）命中判定，含 6px 外扩（逻辑坐标）。
 /// 供 render.rs 的 WM_NCHITTEST 排除标题栏拖动区：这两个控件位于 y=42..80，上半部在
 /// TOP_H 内，若返回 HTCAPTION 真实鼠标点击会被系统当成拖窗而吞掉。
@@ -1617,13 +1628,16 @@ pub fn immersive_top_account_msg_hit(
     comments_open: bool,
     logged_in: bool,
     hide: bool,
+    hide_account: bool,
 ) -> Option<UiHit> {
     if hide {
         return None;
     }
-    let (ax, ay, aw, ah) = immersive_account_rect_ex(cw, logged_in, comments_open);
-    if mx >= ax && mx <= ax + aw && my >= ay && my <= ay + ah {
-        return Some(UiHit::LoginBtn);
+    if !hide_account {
+        let (ax, ay, aw, ah) = immersive_account_rect_ex(cw, logged_in, comments_open);
+        if mx >= ax && mx <= ax + aw && my >= ay && my <= ay + ah {
+            return Some(UiHit::LoginBtn);
+        }
     }
     let (mx0, my0, mw, mh) = immersive_msg_rect_ex(cw, comments_open);
     if mx >= mx0 && mx <= mx0 + mw && my >= my0 && my <= my0 + mh {
@@ -9052,6 +9066,7 @@ pub struct HitCtx<'a> {
     pub browse_page: u8,
     pub browse_detail: bool,
     pub hide_immersive_top_icons: bool,
+    pub hide_immersive_account: bool,
     pub browse_cards_len: usize,
     pub browse_scroll: f32,
     pub browse_single: bool,
@@ -10828,6 +10843,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
                     model.comments_open,
                     model.logged_in,
                     model.hide_immersive_top_icons,
+                    model.hide_immersive_account,
                 ) {
                     return hit;
                 }
@@ -17287,6 +17303,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             browse_page: model.browse_page,
             browse_detail: model.browse_detail,
             hide_immersive_top_icons: model.hide_immersive_top_icons,
+            hide_immersive_account: model.hide_immersive_account,
             browse_cards_len: model.browse_cards.len(),
             browse_scroll: model.browse_scroll,
             browse_single: model.browse_single,
@@ -23803,17 +23820,21 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 // back chevron
                 let br = back_arrow_rect();
                 let bhot = hover(model.mouse, br);
+                let (chip_x, chip_y, chip_w, chip_h) = back_chip_rect();
+                self.fill_rr(
+                    chip_x,
+                    chip_y,
+                    chip_w,
+                    chip_h,
+                    BACK_CHIP_RADIUS,
+                    &solid(&self.ctx, 0.0, 0.0, 0.0, if bhot { BACK_CHIP_HOVER_ALPHA } else { BACK_CHIP_ALPHA }),
+                );
                 if bhot {
-                    self.fill_rr(br.0, br.1, br.2, br.3, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
-                }
-                let img_mode = model.image_post.is_some();
-                if img_mode {
-                    // D17：图文页顶部 chrome 叠在任意亮度的作品图上，加深半透明底保证白字可读。
-                    self.fill_rr(br.0 + 3.0, br.1 + 1.0, br.2 - 6.0, br.3 - 2.0, 10.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.24));
+                    self.fill_rr(chip_x, chip_y, chip_w, chip_h, BACK_CHIP_RADIUS, &solid(&self.ctx, 1.0, 1.0, 1.0, BACK_CHIP_HOVER_SHEEN));
                 }
                 let bcx = br.0 + br.2 * 0.5;
                 let bcy = br.1 + br.3 * 0.5;
-                let bcol = if bhot { &self.pal.text } else { &self.pal.sub };
+                let bcol = &self.pal.text;
                 let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx + 4.0, y: bcy - 6.0 }, d2dc::D2D_POINT_2F { x: bcx - 2.0, y: bcy }, bcol, 1.8, &st);
                 let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx - 2.0, y: bcy }, d2dc::D2D_POINT_2F { x: bcx + 4.0, y: bcy + 6.0 }, bcol, 1.8, &st);
 
@@ -23878,13 +23899,15 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                     // account (login pill when logged out; avatar circle when logged in)
                     let ar = immersive_account_rect_ex(cw, model.logged_in, comments_open);
                     if model.logged_in {
-                        let acx = ar.0 + ar.2 * 0.5;
-                        let acy = ar.1 + ar.3 * 0.5;
-                        self.fill_circle(acx, acy, 17.0, &self.pal.pill);
-                        if !(!model.auth_avatar.is_empty() && self.draw_avatar_url(model.auth_avatar, acx, acy, 16.0)) {
-                            self.icon(&self.icons.person, acx - 9.0, acy - 9.0, 18.0, &self.pal.sub, 1.5);
+                        if !model.hide_immersive_account {
+                            let acx = ar.0 + ar.2 * 0.5;
+                            let acy = ar.1 + ar.3 * 0.5;
+                            self.fill_circle(acx, acy, 17.0, &self.pal.pill);
+                            if !(!model.auth_avatar.is_empty() && self.draw_avatar_url(model.auth_avatar, acx, acy, 16.0)) {
+                                self.icon(&self.icons.person, acx - 9.0, acy - 9.0, 18.0, &self.pal.sub, 1.5);
+                            }
+                            self.stroke_circle(acx, acy, 16.5, 1.0, &self.pal.track);
                         }
-                        self.stroke_circle(acx, acy, 16.5, 1.0, &self.pal.track);
                     } else {
                         self.fill_rr(ar.0, ar.1, ar.2, ar.3, ar.3 * 0.5, &self.pal.red);
                         self.text("登录", 13.5, 600, 1, 1, false, ar.0, ar.1, ar.2, ar.3, &self.pal.text);
@@ -28942,8 +28965,37 @@ mod works_top_icon_tests {
             let mr = immersive_msg_rect_ex(cw, comments_open);
             let (ax, ay) = center(ar);
             let (mx, my) = center(mr);
-            assert_eq!(immersive_top_account_msg_hit(cw, ax, ay, comments_open, logged_in, false), Some(UiHit::LoginBtn));
-            assert_eq!(immersive_top_account_msg_hit(cw, mx, my, comments_open, logged_in, false), Some(UiHit::TopIcon(1)));
+            assert_eq!(immersive_top_account_msg_hit(cw, ax, ay, comments_open, logged_in, false, false), Some(UiHit::LoginBtn));
+            assert_eq!(immersive_top_account_msg_hit(cw, mx, my, comments_open, logged_in, false, false), Some(UiHit::TopIcon(1)));
+        }
+    }
+
+    #[test]
+    fn search_source_hides_account_only_and_keeps_msg_hit() {
+        for &(cw, comments_open, logged_in) in &[
+            (2560.0, true, true),
+            (1440.0, false, true),
+            (1080.0, true, true),
+            (1280.0, true, false),
+        ] {
+            let ar = immersive_account_rect_ex(cw, logged_in, comments_open);
+            let mr = immersive_msg_rect_ex(cw, comments_open);
+            for r in [ar] {
+                let (cx, cy) = center(r);
+                for (px, py) in [(cx, cy), (r.0 + 1.0, r.1 + 1.0), (r.0 + r.2 - 1.0, r.1 + r.3 - 1.0)] {
+                    assert_eq!(
+                        immersive_top_account_msg_hit(cw, px, py, comments_open, logged_in, false, true),
+                        None
+                    );
+                }
+            }
+            let (mx, my) = center(mr);
+            assert_eq!(
+                immersive_top_account_msg_hit(cw, mx, my, comments_open, logged_in, false, true),
+                Some(UiHit::TopIcon(1))
+            );
+            let (bx, by) = center(back_arrow_rect());
+            assert_eq!(immersive_top_account_msg_hit(cw, bx, by, comments_open, logged_in, false, true), None);
         }
     }
 
@@ -28961,16 +29013,16 @@ mod works_top_icon_tests {
                 let (cx, cy) = center(r);
                 for (px, py) in [(cx, cy), (r.0 + 1.0, r.1 + 1.0), (r.0 + r.2 - 1.0, r.1 + r.3 - 1.0)] {
                     assert_eq!(
-                        immersive_top_account_msg_hit(cw, px, py, comments_open, logged_in, true),
+                        immersive_top_account_msg_hit(cw, px, py, comments_open, logged_in, true, false),
                         None
                     );
                 }
             }
             // 隐藏区域与返回箭头、搜索框几何不重叠（穿透命中不会误伤左侧控件）
             let (bx, by) = center(back_arrow_rect());
-            assert_eq!(immersive_top_account_msg_hit(cw, bx, by, comments_open, logged_in, false), None);
+            assert_eq!(immersive_top_account_msg_hit(cw, bx, by, comments_open, logged_in, false, false), None);
             let (qx, qy) = center(search_rect_ex(cw, logged_in, false));
-            assert_eq!(immersive_top_account_msg_hit(cw, qx, qy, comments_open, logged_in, false), None);
+            assert_eq!(immersive_top_account_msg_hit(cw, qx, qy, comments_open, logged_in, false, false), None);
         }
     }
 }
@@ -29005,6 +29057,66 @@ mod immersive_topbar_hittest_tests {
         assert!(!immersive_topbar_client_at(qx + qw + 40.0, 30.0, cw));
         set_immersive_layout(false);
         assert!(!immersive_topbar_client_at(bx + 20.0, by + 10.0, cw));
+    }
+}
+
+#[cfg(test)]
+mod immersive_back_chip_tests {
+    use super::*;
+
+    fn srgb_lin(c: f32) -> f32 {
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    }
+
+    fn srgb_lum(r: f32, g: f32, b: f32) -> f32 {
+        0.2126 * srgb_lin(r) + 0.7152 * srgb_lin(g) + 0.0722 * srgb_lin(b)
+    }
+
+    fn contrast(a: f32, b: f32) -> f32 {
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    fn chip_over(bg: (f32, f32, f32), alpha: f32, sheen: f32) -> (f32, f32, f32) {
+        let base = (bg.0 * (1.0 - alpha), bg.1 * (1.0 - alpha), bg.2 * (1.0 - alpha));
+        (base.0 * (1.0 - sheen) + sheen, base.1 * (1.0 - sheen) + sheen, base.2 * (1.0 - sheen) + sheen)
+    }
+
+    #[test]
+    fn immersive_back_chip_covers_chevron_and_stays_in_hit_rect() {
+        let (bx, by, bw, bh) = back_arrow_rect();
+        let (cx, cy, cw, ch) = back_chip_rect();
+        assert!(cx >= bx && cy >= by && cx + cw <= bx + bw && cy + ch <= by + bh);
+        let bcx = bx + bw * 0.5;
+        let bcy = by + bh * 0.5;
+        let half_sw = 1.8 * 0.5;
+        assert!(cx <= bcx - 2.0 - half_sw, "chip 未盖住箭头左端");
+        assert!(cx + cw >= bcx + 4.0 + half_sw, "chip 未盖住箭头右端");
+        assert!(cy <= bcy - 6.0 - half_sw, "chip 未盖住箭头上端");
+        assert!(cy + ch >= bcy + 6.0 + half_sw, "chip 未盖住箭头下端");
+    }
+
+    #[test]
+    fn immersive_back_chevron_meets_contrast_on_pure_white_and_black() {
+        let text_l = srgb_lum(0.92, 0.92, 0.93);
+        for (name, bg) in [
+            ("纯白 #FFFFFF", (1.0f32, 1.0f32, 1.0f32)),
+            ("截图白底 #FDFBF3", (253.0 / 255.0, 251.0 / 255.0, 243.0 / 255.0)),
+            ("纯黑 #000000", (0.0f32, 0.0f32, 0.0f32)),
+            ("深灰 #0D0D0D", (13.0 / 255.0, 13.0 / 255.0, 13.0 / 255.0)),
+        ] {
+            for (state, alpha, sheen) in [("常态", BACK_CHIP_ALPHA, 0.0), ("悬停", BACK_CHIP_HOVER_ALPHA, BACK_CHIP_HOVER_SHEEN)] {
+                let c = chip_over(bg, alpha, sheen);
+                let ratio = contrast(text_l, srgb_lum(c.0, c.1, c.2));
+                assert!(ratio >= 4.5, "{name} {state} 箭头对比度 {ratio:.2} < 4.5");
+            }
+        }
+        let old_l = srgb_lum(0.72, 0.72, 0.75);
+        let old_ratio = contrast(old_l, srgb_lum(1.0, 1.0, 1.0));
+        assert!(old_ratio < 2.2, "旧样式白底对比度应明显不足: {old_ratio:.2}");
     }
 }
 
