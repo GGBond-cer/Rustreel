@@ -613,6 +613,8 @@ pub struct LiveRoomUi<'a> {
     pub chat_follow: bool,
     /// 是否正在拖动评论区滚动条（仅用于滑块高亮）
     pub chat_scroll_dragging: bool,
+    pub dm_layer: Option<&'a RefCell<crate::live_danmaku::LiveDanmaku>>,
+    pub dm_area: (f32, f32, f32, f32),
 }
 
 /// 多屏直播间（测试版）单格视图数据。
@@ -2863,17 +2865,39 @@ pub fn dm_menu_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, qua
     (x, y, DM_MENU_W, DM_MENU_H)
 }
 
+pub fn live_dm_menu_rect_from_btn(cw: f32, ch: f32, btn: (f32, f32, f32, f32), panel_open: bool) -> (f32, f32, f32, f32) {
+    let right_limit = if panel_open { live_video_right_ex(cw, panel_open) } else { cw };
+    let max_x = (right_limit - DM_MENU_W - 8.0).max(8.0);
+    let x = (btn.0 + (btn.2 - DM_MENU_W) * 0.5).clamp(8.0, max_x);
+    let y = (btn.1 - DM_MENU_H - 8.0).max(8.0);
+    let _ = ch;
+    (x, y, DM_MENU_W, DM_MENU_H)
+}
+
+pub fn live_dm_menu_rect(cw: f32, ch: f32, qtxt: &str, panel_open: bool) -> (f32, f32, f32, f32) {
+    let btn = live_ctl_row(cw, ch, qtxt, panel_open).dm;
+    live_dm_menu_rect_from_btn(cw, ch, btn, panel_open)
+}
+
+fn dm_reset_rect_at(menu: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = menu;
+    (x + w - DM_RIGHT_PAD - DM_RESET_W, y + DM_HEADER_TOP, DM_RESET_W, DM_RESET_H)
+}
+
+fn dm_slider_hit_rect_at(menu: (f32, f32, f32, f32), i: usize) -> (f32, f32, f32, f32) {
+    let (x, y, _, _) = menu;
+    let cy = y + DM_ROW_TOP + i.min(DM_MENU_SLIDERS - 1) as f32 * DM_ROW_H + DM_ROW_H * 0.5;
+    (x + DM_TRACK_X - 10.0, cy - 18.0, DM_TRACK_W + 20.0, 36.0)
+}
+
 /// 「恢复默认设置」胶囊：右对齐，与右侧数值列同右缘。
 pub fn dm_reset_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str) -> (f32, f32, f32, f32) {
-    let (x, y, w, _) = dm_menu_rect(cw, ch, fullscreen, comments_open, quality, speed);
-    (x + w - DM_RIGHT_PAD - DM_RESET_W, y + DM_HEADER_TOP, DM_RESET_W, DM_RESET_H)
+    dm_reset_rect_at(dm_menu_rect(cw, ch, fullscreen, comments_open, quality, speed))
 }
 
 /// 某一行滑块的可命中条带（轨道左右各留 10px 余量，纵向 36px，相邻行留 6px 间隙）。
 pub fn dm_slider_hit_rect(cw: f32, ch: f32, fullscreen: bool, comments_open: bool, quality: &str, speed: &str, i: usize) -> (f32, f32, f32, f32) {
-    let (x, y, _, _) = dm_menu_rect(cw, ch, fullscreen, comments_open, quality, speed);
-    let cy = y + DM_ROW_TOP + i.min(DM_MENU_SLIDERS - 1) as f32 * DM_ROW_H + DM_ROW_H * 0.5;
-    (x + DM_TRACK_X - 10.0, cy - 18.0, DM_TRACK_W + 20.0, 36.0)
+    dm_slider_hit_rect_at(dm_menu_rect(cw, ch, fullscreen, comments_open, quality, speed), i)
 }
 
 /// 按鼠标 x 换算滑块 0..=1 比例（只需面板左缘 x，拖动时无需重复计算控制条布局）。
@@ -8865,6 +8889,7 @@ pub struct HitCtx<'a> {
     pub live_quality_menu_open: bool,
     pub live_block_menu_open: bool,
     pub live_block_btn: Option<(f32, f32, f32, f32)>,
+    pub live_dm_btn: Option<(f32, f32, f32, f32)>,
     /// 直播间底部控制行是否可见（隐藏时不响应命中，点击落到 LiveSwallow 仅唤起控制行）
     pub live_ctl_show: bool,
     pub live_top_show: bool,
@@ -10511,6 +10536,21 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
         return UiHit::ShareDismiss;
     }
+    if model.live_room_open && !model.mini && model.dm_menu_open {
+        let btn = model.live_dm_btn.unwrap_or((0.0, 0.0, 0.0, 0.0));
+        let mr = live_dm_menu_rect_from_btn(cw, ch, btn, model.live_panel_open);
+        if in_r(dm_reset_rect_at(mr)) {
+            return UiHit::DmReset;
+        }
+        for i in 0..DM_MENU_SLIDERS {
+            if in_r(dm_slider_hit_rect_at(mr, i)) {
+                return UiHit::DmSlider(i);
+            }
+        }
+        if mx >= mr.0 && mx <= mr.0 + mr.2 && my >= mr.1 && my <= mr.1 + mr.3 {
+            return UiHit::DmMenuSwallow;
+        }
+    }
     // 测试版：多屏直播间页面（优先于单屏直播间与其它页面；窗口按钮已在上方处理）。
     if model.live_multi.open && !model.mini {
         return live_multi_hit(cw, ch, model, mx, my);
@@ -11869,19 +11909,19 @@ const DM_LANE_GAP_PX: f32 = 40.0;
 
 /// One scheduled scrolling danmaku after lane assignment.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct DmSlot {
-    idx: usize,
-    t: f64,
-    w: f32,
-    lane: usize,
-    travel: f64,
+pub(crate) struct DmSlot {
+    pub(crate) idx: usize,
+    pub(crate) t: f64,
+    pub(crate) w: f32,
+    pub(crate) lane: usize,
+    pub(crate) travel: f64,
 }
 
 /// P1-3: deterministic lane planner. A lane is eligible only when the previous item's tail plus
 /// `DM_LANE_GAP_PX` has fully cleared the right edge (`free[lane] <= t`). When all lanes are busy
 /// at `t`, the item is dropped instead of being stacked on the least-busy lane (the old greedy
 /// `min(free)` bug forced overlap whenever the 16 lanes were full).
-fn layout_danmaku(
+pub(crate) fn layout_danmaku(
     items: &[(u64, String)],
     lanes: usize,
     base: f32,
@@ -12262,6 +12302,7 @@ pub struct Ui {
     imgs: RefCell<HashMap<String, Option<d2d::ID2D1Bitmap1>>>,
     brushes: RefCell<HashMap<String, Option<CachedAvatar>>>,
     dm_plan: RefCell<DmPlan>,
+    live_dm_cache: RefCell<HashMap<(u64, usize, u32, u32, u32, u32), d2d::ID2D1Bitmap1>>,
     overlay_bmp: Option<d2d::ID2D1Bitmap1>,
     overlay_img: Option<d2d::ID2D1Image>,
     // 1.0.33: 静态层（overlay）与动态层（comp）拆分：静态 UI 只在 redraw_cache 时画一次到
@@ -12412,6 +12453,7 @@ impl Ui {
             imgs: RefCell::new(HashMap::new()),
             brushes: RefCell::new(HashMap::new()),
             dm_plan: RefCell::new(DmPlan::empty()),
+            live_dm_cache: RefCell::new(HashMap::new()),
             overlay_bmp: None,
             overlay_img: None,
             overlay_tex: None,
@@ -13540,6 +13582,14 @@ impl Ui {
                 && !model.login_modal
                 && !model.share_open
                 && model.ctx_menu.is_none())
+            || (model.live_room.open
+                && model.danmaku_on
+                && model
+                    .live_room
+                    .dm_layer
+                    .as_ref()
+                    .map(|d| d.borrow().has_activity())
+                    .unwrap_or(false))
             || (model.perf_hud_on && model.perf_hud.tick != self.last_hud_tick);
         if model.perf_hud_on {
             self.last_hud_tick = model.perf_hud.tick;
@@ -13625,6 +13675,9 @@ impl Ui {
         }
         if !model.follow_page.open && !model.mine_open && !model.live_room.open && (model.browse_page == BROWSE_NONE || model.browse_detail) {
             self.draw_danmaku(model, cw, ch, full, comments_open);
+        }
+        if model.live_room.open {
+            self.draw_live_danmaku(model, cw, ch);
         }
         // D17+：图文作品左右翻页圆钮（固定在动态层，不随卡片滑动）。
         if model.image_post.is_some() && !model.follow_page.open {
@@ -16085,7 +16138,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let label: Option<String> = match self.hov_hit {
                     UiHit::LiveQuality => Some("清晰度".to_string()),
                     UiHit::LiveFontSize => Some(format!("评论区字号：{}", live_chat_font_label(lr.chat_font))),
-                    UiHit::DanmakuToggle => Some(if model.danmaku_on { "关闭弹幕" } else { "开启弹幕" }.to_string()),
+                    UiHit::DanmakuToggle => if model.danmaku_on { None } else { Some("开启弹幕".to_string()) },
                     UiHit::LiveBlockBtn => Some("屏蔽设置".to_string()),
                     UiHit::LiveBlockInfo(_) => Some("开启即屏蔽".to_string()),
                     UiHit::VolumeIcon => if lr.vol_t > 0.01 { None } else { Some(if model.muted || model.volume <= 0.001 { "取消静音" } else { "静音" }.to_string()) },
@@ -16936,6 +16989,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             } else {
                 None
             },
+            live_dm_btn: if model.live_room.open && !model.mini {
+                let qtxt = live_quality_label(&model.live_room);
+                Some(live_ctl_row(cw, ch, &qtxt, model.live_room.panel_open).dm)
+            } else {
+                None
+            },
             live_ctl_show: model.live_room.ctl_show,
             live_top_show: live_top_interactive(model.live_room.panel_open, model.live_room.top_show_t),
             live_follow_pill: if model.live_room.open {
@@ -17223,6 +17282,170 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
     }
 
+    unsafe fn dm_text_layout(&self, text: &str, base: f32, w: f32, lh: f32) -> Option<dw::IDWriteTextLayout> {
+        let fmt = self.fmt(base, 600, 0, 1, false);
+        let wide: Vec<u16> = text.encode_utf16().collect();
+        let l = self.dwrite.CreateTextLayout(&wide, &fmt, w + 8.0, lh).ok()?;
+        apply_text_spacing(&l, text);
+        Some(l)
+    }
+
+    unsafe fn rasterize_dm_bitmap(&self, layout: &dw::IDWriteTextLayout, w: f32, lh: f32, scale: f32) -> Option<d2d::ID2D1Bitmap1> {
+        let pw = (((w + 8.0) * scale).ceil() as u32).max(1);
+        let ph = ((lh * scale).ceil() as u32).max(1);
+        let props = d2d::D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: d2dc::D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0 * scale,
+            dpiY: 96.0 * scale,
+            bitmapOptions: d2d::D2D1_BITMAP_OPTIONS_TARGET,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = d2dc::D2D_SIZE_U { width: pw, height: ph };
+        let bmp = self.dm_ctx.CreateBitmap(size, None, 0, &props).ok()?;
+        let img = bmp.cast::<d2d::ID2D1Image>().ok()?;
+        self.dm_ctx.SetTarget(&img);
+        let _ = self.dm_ctx.SetDpi(96.0 * scale, 96.0 * scale);
+        self.dm_ctx.BeginDraw();
+        let _ = self.dm_ctx.Clear(Some(&d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
+        let _ = self.dm_ctx.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
+        let _ = self.dm_ctx.DrawTextLayout(
+            d2dc::D2D_POINT_2F { x: 1.4, y: 1.4 },
+            layout,
+            &self.dm_shadow,
+            d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+        let _ = self.dm_ctx.DrawTextLayout(
+            d2dc::D2D_POINT_2F { x: 0.0, y: 0.0 },
+            layout,
+            &self.dm_white,
+            d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
+        );
+        let _ = self.dm_ctx.EndDraw(None, None);
+        self.dm_ctx.SetTarget(None::<&d2d::ID2D1Image>);
+        Some(bmp)
+    }
+
+    unsafe fn blit_dm_bitmap(&self, b: &d2d::ID2D1Bitmap1, xf: f64, y: f32, w: f32, lh: f32, scale: f32, alpha: f32) {
+        let pw = (((w + 8.0) * scale).ceil() as u32).max(1) as f32;
+        let ph = ((lh * scale).ceil() as u32).max(1) as f32;
+        let left = (xf * scale as f64).round() as f32 / scale;
+        let top = (y as f64 * scale as f64).round() as f32 / scale;
+        let dst = d2dc::D2D_RECT_F { left, top, right: left + pw / scale, bottom: top + ph / scale };
+        let _ = self.ctx.DrawBitmap(
+            b,
+            Some(&dst),
+            alpha.clamp(0.0, 1.0),
+            d2d::D2D1_INTERPOLATION_MODE_LINEAR,
+            None,
+            None,
+        );
+    }
+
+    fn dm_text_key(text: &str, w: f32, base: f32, lh: f32, scale: f32) -> (u64, usize, u32, u32, u32, u32) {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in text.as_bytes() {
+            h ^= *b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        (h, text.len(), w.to_bits(), base.to_bits(), lh.to_bits(), scale.to_bits())
+    }
+
+    unsafe fn draw_live_danmaku(&self, model: &UiModel, _cw: f32, _ch: f32) {
+        let _fg_dm = font_scale_guard(1.0);
+        let lr = &model.live_room;
+        if !lr.open || !model.danmaku_on {
+            return;
+        }
+        let Some(layer_cell) = lr.dm_layer else { return };
+        let (ax, ay, aw, ah) = lr.dm_area;
+        if aw < 80.0 || ah < 24.0 {
+            return;
+        }
+        if model.login_modal || model.share_open || model.ctx_menu.is_some() || model.mine_open || overlay_kind(&model.overlay) != OverlayKind::None {
+            return;
+        }
+        let alpha = model.danmaku_opacity.clamp(0.0, 1.0);
+        if alpha <= 0.01 {
+            return;
+        }
+        let size_lv = (model.danmaku_size as usize).min(DM_SIZE_BASE.len() - 1);
+        let base: f32 = DM_SIZE_BASE[size_lv] * font_level_scale(model.font_danmaku_level);
+        let lh = base * 1.5;
+        let top_pad = 8.0;
+        let max_lanes = (((ah - top_pad - 8.0).max(lh)) / lh).floor().clamp(1.0, 16.0) as usize;
+        let lanes = (model.danmaku_rows.max(1) as usize).min(max_lanes);
+        let kzoom = (aw / 1100.0).clamp(0.8, 1.6);
+        let speed_lv = (model.danmaku_speed as usize).min(DM_SPEED_MUL.len() - 1);
+        let speed: f32 = 150.0 * kzoom * DM_SPEED_MUL[speed_lv];
+        layer_cell.borrow_mut().reconcile(lanes, base, aw, speed);
+        let layer = layer_cell.borrow();
+        let now = layer.now();
+        let clip_top = ay + top_pad - 4.0;
+        let clip_bottom = (ay + top_pad + lanes as f32 * lh).min(ay + ah);
+        if clip_bottom <= clip_top + 4.0 {
+            return;
+        }
+        let _ = self.ctx.PushAxisAlignedClip(
+            &d2dc::D2D_RECT_F { left: ax, top: clip_top, right: ax + aw, bottom: clip_bottom },
+            d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        let scale = ui_scale().max(1.0);
+        for d in layer.items() {
+            if d.t > now || now > d.t + d.travel {
+                continue;
+            }
+            let xf = (ax + aw) as f64 - (now - d.t) * speed as f64;
+            if xf > (ax + aw) as f64 || (xf + d.w as f64) < ax as f64 {
+                continue;
+            }
+            let y = ay + top_pad + d.lane as f32 * lh;
+            let key = Self::dm_text_key(&d.text, d.w, base, lh, scale);
+            let bmp = {
+                let mut cache = self.live_dm_cache.borrow_mut();
+                if let Some(b) = cache.get(&key) {
+                    Some(b.clone())
+                } else {
+                    let made = self
+                        .dm_text_layout(&d.text, base, d.w, lh)
+                        .and_then(|l| self.rasterize_dm_bitmap(&l, d.w, lh, scale));
+                    if std::env::var_os("RUSTREEL_LIVE_DM_DEBUG").is_some() {
+                        crate::logln!(
+                            "[live-dm-draw] area=({:.1},{:.1},{:.1},{:.1}) base={:.1} lh={:.1} lane={} t={:.3} now={:.3} w={:.1} travel={:.2} xf={:.1} y={:.1} ok={}",
+                            ax,
+                            ay,
+                            aw,
+                            ah,
+                            base,
+                            lh,
+                            d.lane,
+                            d.t,
+                            now,
+                            d.w,
+                            d.travel,
+                            xf,
+                            y,
+                            made.is_some()
+                        );
+                    }
+                    if let Some(b) = &made {
+                        if cache.len() >= 512 {
+                            cache.clear();
+                        }
+                        cache.insert(key, b.clone());
+                    }
+                    made
+                }
+            };
+            if let Some(b) = bmp.as_ref() {
+                self.blit_dm_bitmap(b, xf, y, d.w, lh, scale, alpha);
+            }
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+    }
+
     /// 1.0.9: scrolling bullet comments across the top band of the stage. Lane assignment is a
     /// deterministic greedy pass over the time-sorted list so items never overlap while the
     /// position keys purely off `model.pos_s` (seek / pause / speed stay in sync with the video).
@@ -17340,84 +17563,27 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if d.bmp.is_none() {
                     if d.layout.is_none() {
                         let (_, text) = &model.danmaku_items[d.idx];
-                        let fmt = self.fmt(base, 600, 0, 1, false);
-                        let wide: Vec<u16> = text.encode_utf16().collect();
-                        d.layout = self.dwrite.CreateTextLayout(&wide, &fmt, d.w + 8.0, lh).ok();
-                        if let Some(l) = d.layout.as_ref() {
-                            apply_text_spacing(l, text);
-                        }
+                        d.layout = self.dm_text_layout(text, base, d.w, lh);
                     }
-                    let pw = (((d.w + 8.0) * scale).ceil() as u32).max(1);
-                    let ph = ((lh * scale).ceil() as u32).max(1);
-                    let props = d2d::D2D1_BITMAP_PROPERTIES1 {
-                        pixelFormat: d2dc::D2D1_PIXEL_FORMAT {
-                            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                            alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
-                        },
-                        dpiX: 96.0 * scale,
-                        dpiY: 96.0 * scale,
-                        bitmapOptions: d2d::D2D1_BITMAP_OPTIONS_TARGET,
-                        colorContext: std::mem::ManuallyDrop::new(None),
+                    let made = match d.layout.as_ref() {
+                        Some(l) => self.rasterize_dm_bitmap(l, d.w, lh, scale),
+                        None => None,
                     };
-                    let size = d2dc::D2D_SIZE_U { width: pw, height: ph };
-                    if let Ok(bmp) = self.dm_ctx.CreateBitmap(size, None, 0, &props) {
-                        if let Ok(img) = bmp.cast::<d2d::ID2D1Image>() {
-                            self.dm_ctx.SetTarget(&img);
-                            let _ = self.dm_ctx.SetDpi(96.0 * scale, 96.0 * scale);
-                            self.dm_ctx.BeginDraw();
-                            let _ = self.dm_ctx.Clear(Some(&d2dc::D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.0 }));
-                            let _ = self.dm_ctx.SetTransform(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 });
-                            if let Some(l) = d.layout.as_ref() {
-                                let _ = self.dm_ctx.DrawTextLayout(
-                                    d2dc::D2D_POINT_2F { x: 1.4, y: 1.4 },
-                                    l,
-                                    &self.dm_shadow,
-                                    d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                );
-                                let _ = self.dm_ctx.DrawTextLayout(
-                                    d2dc::D2D_POINT_2F { x: 0.0, y: 0.0 },
-                                    l,
-                                    &self.dm_white,
-                                    d2d::D2D1_DRAW_TEXT_OPTIONS_CLIP,
-                                );
-                            }
-                            let _ = self.dm_ctx.EndDraw(None, None);
-                            self.dm_ctx.SetTarget(None::<&d2d::ID2D1Image>);
-                            d.bmp = Some(bmp);
-                            d.layout = None;
-                            new_bmps += 1;
-                        }
+                    if let Some(bmp) = made {
+                        d.bmp = Some(bmp);
+                        d.layout = None;
+                        new_bmps += 1;
                     }
                 }
                 if let Some(b) = d.bmp.as_ref() {
-                    // v1.0.74：位图按设备像素 1:1 对齐绘制，消除移动时亚像素重采样模糊。
-                    // 位置吸附到设备像素整数边界；目标逻辑尺寸=位图像素尺寸/scale，
-                    // 经 ctx(base_s=scale) 变换后设备下恰好 pw×ph，无缩放重采样。
-                    let pw = (((d.w + 8.0) * scale).ceil() as u32).max(1) as f32;
-                    let ph = ((lh * scale).ceil() as u32).max(1) as f32;
-                    let left = (xf * scale as f64).round() as f32 / scale;
-                    let top = (y as f64 * scale as f64).round() as f32 / scale;
-                    let dst = d2dc::D2D_RECT_F { left, top, right: left + pw / scale, bottom: top + ph / scale };
-                    let _ = self.ctx.DrawBitmap(
-                        b,
-                        Some(&dst),
-                        alpha.clamp(0.0, 1.0),
-                        d2d::D2D1_INTERPOLATION_MODE_LINEAR,
-                        None,
-                        None,
-                    );
+                    self.blit_dm_bitmap(b, xf, y, d.w, lh, scale, alpha);
                     drawn = true;
                 }
             }
             if !drawn {
                 if d.layout.is_none() {
                     let (_, text) = &model.danmaku_items[d.idx];
-                    let fmt = self.fmt(base, 600, 0, 1, false);
-                    let wide: Vec<u16> = text.encode_utf16().collect();
-                    d.layout = self.dwrite.CreateTextLayout(&wide, &fmt, d.w + 8.0, lh).ok();
-                    if let Some(l) = d.layout.as_ref() {
-                        apply_text_spacing(l, text);
-                    }
+                    d.layout = self.dm_text_layout(text, base, d.w, lh);
                 }
                 if let Some(l) = d.layout.as_ref() {
                     let sh = solid(&self.ctx, 0.0, 0.0, 0.0, 0.55 * alpha);
@@ -17441,7 +17607,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
 
     /// 弹幕设置浮层：标题 + 恢复默认设置 + 「弹幕展示」分组 + 四行滑块（显示行数 / 字号区间 / 不透明度 / 弹幕速度）。
     unsafe fn draw_dm_menu(&self, model: &UiModel, cw: f32, ch: f32, full: bool, comments_open: bool) {
-        let (x, y, w, h) = dm_menu_rect(cw, ch, full, comments_open, model.quality, model.speed);
+        let (x, y, w, h) = if model.live_room.open && !model.mini {
+            live_dm_menu_rect(cw, ch, &live_quality_label(&model.live_room), model.live_room.panel_open)
+        } else {
+            dm_menu_rect(cw, ch, full, comments_open, model.quality, model.speed)
+        };
         self.fill_rr(x + 1.0, y + 3.0, w, h, 9.0, &self.pal.black_a);
         // 半透明深色底：能透出后方视频/简介，但仍压暗到文字清晰可读（不是纯透明）。
         let panel_bg = solid(&self.ctx, DM_PANEL_BG_RGBA.0, DM_PANEL_BG_RGBA.1, DM_PANEL_BG_RGBA.2, DM_PANEL_BG_RGBA.3);
@@ -17455,7 +17625,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let _ = self.ctx.DrawRoundedRectangle(&rr, &edge, 1.0, None);
         // 标题 + 右上角「恢复默认设置」胶囊
         self.text("弹幕设置", 15.5, 600, 0, 1, false, x + DM_PAD_L, y + DM_HEADER_TOP, 120.0, DM_HEADER_H, &self.pal.text);
-        let rs = dm_reset_rect(cw, ch, full, comments_open, model.quality, model.speed);
+        let rs = dm_reset_rect_at((x, y, w, h));
         let pill_bg = solid(&self.ctx, 1.0, 1.0, 1.0, if hover(model.mouse, rs) { 0.20 } else { 0.14 });
         self.fill_rr(rs.0, rs.1, rs.2, rs.3, rs.3 * 0.5, &pill_bg);
         self.text("恢复默认设置", 11.0, 500, 1, 1, false, rs.0, rs.1, rs.2, rs.3, &self.pal.text);
@@ -26453,6 +26623,22 @@ mod live_room_chrome_tests {
             assert!(live_block_popup_hover(cw, ch, qtxt, panel, gap_x, gap_y), "从按钮移向菜单经过间隙时不能闪退");
             assert!(!live_block_popup_hover(cw, ch, qtxt, panel, menu.0 - 20.0 * k, menu.1 + menu.3 * 0.5));
         }
+    }
+
+    #[test]
+    fn live_dm_menu_above_button_and_inside_stage() {
+        for &(cw, ch, panel) in &[(1280.0f32, 720.0f32, true), (1600.0, 900.0, true), (2048.0, 1152.0, true), (1280.0, 720.0, false)] {
+            let btn = live_ctl_row(cw, ch, "蓝光 1080P60", panel).dm;
+            let m = live_dm_menu_rect_from_btn(cw, ch, btn, panel);
+            assert_eq!((m.2, m.3), (DM_MENU_W, DM_MENU_H));
+            assert!(m.0 >= 8.0 - 0.01);
+            assert!(m.1 >= 8.0 - 0.01);
+            let right_limit = if panel { live_video_right_ex(cw, panel) } else { cw };
+            assert!(m.0 + m.2 <= right_limit - 8.0 + 0.01, "menu must stay left of chat panel cw={cw} panel={panel}");
+            assert!(m.1 + m.3 <= btn.1 - 8.0 + 0.01, "menu must open above button");
+        }
+        let m = live_dm_menu_rect_from_btn(1280.0, 360.0, (100.0, 250.0, 44.0, 44.0), false);
+        assert!((m.1 - 8.0).abs() < 0.01);
     }
 
     /// 按停靠点线性插值压暗透明度（与 D2D 线性渐变一致）。

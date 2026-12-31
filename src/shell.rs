@@ -17,6 +17,7 @@ use crate::audio::AudioEngine;
 use crate::feed;
 use crate::ffi::*;
 use crate::im_unread::{self, PendingMarkRead, UnreadLedger, UnreadTask};
+use crate::live_danmaku::LiveDanmaku;
 use crate::render::{self, MouseEv};
 use crate::session::{color_params, OpenPrio, Session};
 use crate::ui::{self, Ui, UiModel};
@@ -24,6 +25,7 @@ use crate::updater;
 use crate::{audio_frame_to_stereo, PS_CSO, VS_CSO};
 
 use serde_json::{json, Value};
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
@@ -6415,6 +6417,7 @@ fn live_chat_hidden(c: &LiveChatLine, hide_enter: bool, hide_lottery: bool) -> b
 
 /// D19：直播间全宽沉浸页状态（弹幕 WS 子线程 + 在线观众榜单 + 输入/面板）。
 const LIVE_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
+const LIVE_DM_MENU_CLOSE_GRACE: Duration = Duration::from_millis(260);
 
 /// 直播间聊天流保留上限：支持向上滚动查看更早评论，超过上限才丢弃最旧消息。
 const LIVE_CHAT_KEEP: usize = 400;
@@ -6515,6 +6518,9 @@ struct LiveRoomState {
     /// 直播间高频弹幕/进场事件合并到最多 10Hz 刷新一次 UI，避免每条消息重建整张静态层。
     ui_dirty_pending: bool,
     ui_last_flush: Instant,
+    live_dm: RefCell<LiveDanmaku>,
+    dm_log_at: Instant,
+    dm_log_sig: (u64, u64, u64, u64, u64),
     events_rx: Option<Receiver<Result<crate::live::LiveEvent, String>>>,
     ttwid_rx: Option<Receiver<Result<String, String>>>,
     room_rx: Option<Receiver<Result<Value, String>>>,
@@ -6556,6 +6562,9 @@ impl LiveRoomState {
             connected: false,
             ui_dirty_pending: false,
             ui_last_flush: Instant::now() - Duration::from_millis(200),
+            live_dm: RefCell::new(LiveDanmaku::new()),
+            dm_log_at: Instant::now(),
+            dm_log_sig: (0, 0, 0, 0, 0),
             events_rx: None,
             ttwid_rx: None,
             room_rx: None,
@@ -9257,6 +9266,8 @@ struct Shell {
     /// 直播间底部控制行（左下暂停/刷新、右下清晰度/弹幕/音量/小窗/全屏）当前是否显示：
     /// 对齐官方「无操作约 6 秒淡出、移动鼠标重现」，由 tick_anims 按 last_activity 维护。
     live_ctl_show: bool,
+    live_dm_menu_close_at: Option<Instant>,
+    live_dm_hover_block: bool,
     live_hide_lottery: bool,
     /// 直播间评论侧栏：屏蔽「昵称 来了」进场消息（持久化到 prefs）。
     live_hide_enter: bool,
@@ -15226,6 +15237,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
     /// 弹幕设置浮层的几何锚点：复用 UiModel 同一套 quality/speed 文案，保证命中与绘制一致。
     fn dm_menu_anchor(&self, cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+        if self.live_room.is_some() && !self.mini {
+            let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+            let qtxt = self.live_quality_text_now();
+            return ui::with_font_scale(self.font_ui_level, || ui::live_dm_menu_rect(cw, ch, &qtxt, p_open));
+        }
         let quality = if self.current.is_some() { smart_button_label(self.quality_pref.as_deref()) } else { String::new() };
         let speed = fmt_speed(self.play_speed);
         ui::dm_menu_rect(cw, ch, self.stage_full(), self.comments_vis(), &quality, &speed)
@@ -19508,9 +19524,15 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if o == Overlay::QualityMenu {
             self.quality_menu_opened_at = None;
         }
-        if o == Overlay::DmMenu && self.dm_slider_drag.take().is_some() {
-            unsafe {
-                let _ = ReleaseCapture();
+        if o == Overlay::DmMenu {
+            if self.dm_slider_drag.take().is_some() {
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+            }
+            self.live_dm_menu_close_at = None;
+            if self.live_room.is_some() {
+                self.last_activity = Instant::now();
             }
         }
     }
@@ -19559,6 +19581,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 self.comment_image_view = None;
                 self.ui_dirty = true;
                 self.log_ctl("\"ev\":\"comment_image_view\",\"open\":false");
+            }
+            Overlay::DmMenu => {
+                self.close_overlay(o);
+                if self.live_room.is_some() {
+                    self.live_dm_hover_block = true;
+                    self.log_ctl("\"ev\":\"danmaku_menu\",\"open\":false,\"via\":\"esc\"");
+                }
+                self.ui_dirty = true;
             }
             other => {
                 self.close_overlay(other);
@@ -22787,6 +22817,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             } else {
                 None
             },
+            live_dm_btn: if self.live_room.is_some() && !self.mini {
+                let qtxt = self.live_quality_text_now();
+                let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+                ui::with_font_scale(self.font_ui_level, || Some(ui::live_ctl_row(cw, ch, &qtxt, p_open).dm))
+            } else {
+                None
+            },
             live_ctl_show: if self.live_room.is_some() { self.live_ctl_show } else { true },
             live_top_show: self
                 .live_room
@@ -22848,9 +22885,98 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
     fn toggle_danmaku(&mut self) {
         self.danmaku_on = !self.danmaku_on;
+        if !self.danmaku_on {
+            if let Some(l) = self.live_room.as_ref() {
+                let s = l.live_dm.borrow().stats();
+                l.live_dm.borrow_mut().clear();
+                if s.pushed > 0 || s.on_screen > 0 {
+                    crate::logln!(
+                        "[live-dm] cleared reason=toggle_off pushed={} admitted={} dropped_full={} dropped_cap={} max_on_screen={}",
+                        s.pushed,
+                        s.admitted,
+                        s.dropped_full,
+                        s.dropped_cap,
+                        s.max_on_screen
+                    );
+                }
+            }
+            if self.live_room.is_some() && self.overlay_open(Overlay::DmMenu) {
+                self.close_overlay(Overlay::DmMenu);
+                self.log_ctl("\"ev\":\"danmaku_menu\",\"open\":false,\"via\":\"toggle_off\"");
+            }
+        }
         self.ui_dirty = true;
         self.save_prefs();
         self.log_ctl(&format!("\"ev\":\"danmaku\",\"on\":{}", self.danmaku_on));
+    }
+
+    unsafe fn tick_live_dm_menu_hover(&mut self, cw: f32, ch: f32, now: Instant) {
+        if self.live_room.is_none() || self.mini {
+            self.live_dm_menu_close_at = None;
+            self.live_dm_hover_block = false;
+            return;
+        }
+        let qtxt = self.live_quality_text_now();
+        let p_open = self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false);
+        let (btn, menu) = ui::with_font_scale(self.font_ui_level, || {
+            let row = ui::live_ctl_row(cw, ch, &qtxt, p_open);
+            (row.dm, ui::live_dm_menu_rect_from_btn(cw, ch, row.dm, p_open))
+        });
+        let (mx, my) = crate::render::cursor_client_logical(self.hwnd).unwrap_or((-1.0e6, -1.0e6));
+        let hit = |r: (f32, f32, f32, f32), pad: f32| {
+            mx >= r.0 - pad && mx <= r.0 + r.2 + pad && my >= r.1 - pad && my <= r.1 + r.3 + pad
+        };
+        let in_btn = hit(btn, 4.0);
+        let in_menu = hit(menu, 4.0);
+        let in_bridge = mx >= btn.0 - 4.0
+            && mx <= btn.0 + btn.2 + 4.0
+            && my >= menu.1 + menu.3 - 4.0
+            && my <= btn.1 + btn.3 + 4.0;
+        let inside = in_btn || in_menu || in_bridge;
+        if !in_btn {
+            self.live_dm_hover_block = false;
+        }
+        if !self.overlay_open(Overlay::DmMenu) {
+            self.live_dm_menu_close_at = None;
+            if !self.danmaku_on || !self.live_ctl_show || self.live_dm_hover_block || !in_btn || self.dm_slider_drag.is_some() {
+                return;
+            }
+            if self.top_overlay().is_some() || self.settings_open {
+                return;
+            }
+            self.push_overlay(Overlay::DmMenu);
+            self.last_activity = now;
+            self.ui_dirty = true;
+            self.log_ctl("\"ev\":\"danmaku_menu\",\"open\":true,\"via\":\"live_hover\"");
+            return;
+        }
+        if self.dm_slider_drag.is_some() {
+            self.live_dm_menu_close_at = None;
+            return;
+        }
+        if inside {
+            self.live_dm_menu_close_at = None;
+            return;
+        }
+        match self.live_dm_menu_close_at {
+            None => self.live_dm_menu_close_at = Some(now + LIVE_DM_MENU_CLOSE_GRACE),
+            Some(t) if now >= t => {
+                self.close_overlay(Overlay::DmMenu);
+                self.ui_dirty = true;
+                self.log_ctl("\"ev\":\"danmaku_menu\",\"open\":false,\"via\":\"live_hover_leave\"");
+            }
+            _ => {}
+        }
+    }
+
+    fn live_danmaku_animating(&self) -> bool {
+        self.danmaku_on
+            && self.live_multi.is_none()
+            && self
+                .live_room
+                .as_ref()
+                .map(|l| l.live_dm.borrow().has_activity())
+                .unwrap_or(false)
     }
 
     fn toggle_clear_screen(&mut self) {
@@ -27976,6 +28102,19 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     fn stop_live_worker(&mut self) {
         if let Some(l) = self.live_room.take() {
+            let s = l.live_dm.borrow().stats();
+            l.live_dm.borrow_mut().clear();
+            if s.pushed > 0 || s.on_screen > 0 {
+                crate::logln!(
+                    "[live-dm] cleared room={} pushed={} admitted={} dropped_full={} dropped_cap={} max_on_screen={}",
+                    l.room_id,
+                    s.pushed,
+                    s.admitted,
+                    s.dropped_full,
+                    s.dropped_cap,
+                    s.max_on_screen
+                );
+            }
             l.stop.store(true, std::sync::atomic::Ordering::Relaxed);
             drop(l.events_rx);
             drop(l.ttwid_rx);
@@ -28187,6 +28326,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.clear_live_selection();
         self.clear_context_menu();
         self.close_overlay(Overlay::LiveQualityMenu);
+        self.close_overlay(Overlay::DmMenu);
+        self.live_dm_hover_block = false;
         self.live_chat_scroll = 0.0; self.live_chat_scroll_target = 0.0;
         self.live_chat_follow = true;
         if self.live_chat_scroll_drag.take().is_some() {
@@ -29775,6 +29916,24 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 l.ui_last_flush = now;
                 self.ui_dirty = true;
             }
+            if now.duration_since(l.dm_log_at) >= Duration::from_millis(1500) {
+                let s = l.live_dm.borrow().stats();
+                let sig = (s.pushed, s.admitted, s.dropped_full, s.dropped_cap, s.on_screen as u64);
+                if s.pushed > 0 && sig != l.dm_log_sig {
+                    l.dm_log_at = now;
+                    l.dm_log_sig = sig;
+                    crate::logln!(
+                        "[live-dm] lanes={} pushed={} admitted={} on_screen={} max_on_screen={} dropped_full={} dropped_cap={}",
+                        s.lanes,
+                        s.pushed,
+                        s.admitted,
+                        s.on_screen,
+                        s.max_on_screen,
+                        s.dropped_full,
+                        s.dropped_cap
+                    );
+                }
+            }
         }
         // 0.5) 直播间关注态补齐（旧缓存/缺 follow_status 的条目）
         let follow_res = self
@@ -29943,6 +30102,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             let mut err = String::new();
             let mut text = String::new();
             let mut popped: Option<LiveChatLine> = None;
+            let dm_on = self.danmaku_on;
             if let Some(l) = self.live_room.as_mut() {
                 l.chat_pending = false;
                 l.chat_rx = None;
@@ -29951,6 +30111,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     Ok(_) => {
                         ok = true;
                         if !text.is_empty() {
+                            if dm_on {
+                                l.live_dm.borrow_mut().push(&text);
+                            }
                             popped = live_chat_push_trim(&mut l.chats, LiveChatLine { user: "我".into(), text: text.clone(), enter: false, lottery: false });
                         }
                     }
@@ -30027,6 +30190,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let mut chat_n = 0usize;
         let hide_enter = self.live_hide_enter;
         let hide_lottery = self.live_hide_lottery;
+        let dm_on = self.danmaku_on;
         let now_ev = Instant::now();
         let mut dropped: Vec<LiveChatLine> = Vec::new();
         if let Some(l) = self.live_room.as_mut() {
@@ -30071,6 +30235,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         if hide_lottery && is_lottery {
                             dirty = true;
                             continue;
+                        }
+                        if !is_lottery && dm_on {
+                            l.live_dm.borrow_mut().push(&text);
                         }
                         if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: uname, text, enter: false, lottery: is_lottery }) {
                             dropped.push(old);
@@ -32436,6 +32603,7 @@ unsafe fn submit_search(&mut self) {
                     }
                     render::VK_UP | 0x57 => self.switch_live(-1, "key_up"),
                     render::VK_DOWN | 0x53 => self.switch_live(1, "key_down"),
+                    0x42 => self.toggle_danmaku(),
                     _ => {}
                 }
                 continue;
@@ -35821,9 +35989,13 @@ unsafe fn submit_search(&mut self) {
         // 直播间底部控制行自动隐藏（对齐官方 PC 端：无操作约 6 秒淡出，移动鼠标重现）；
         // 暂停 / 清晰度下拉 / 分享面板 / 输入聚焦 / toast 提示期间保持显示。
         if self.live_room.is_some() {
+            if self.overlay_open(Overlay::DmMenu) {
+                self.last_activity = now;
+            }
             let hold = self.paused
                 || self.overlay_open(Overlay::LiveQualityMenu)
                 || self.overlay_open(Overlay::LiveShare)
+                || self.overlay_open(Overlay::DmMenu)
                 || self.focused(ui::InputFieldId::LiveInput)
                 || self.toast.is_some()
                 || self.volume_dragging
@@ -35833,6 +36005,7 @@ unsafe fn submit_search(&mut self) {
                 self.live_ctl_show = hold;
                 self.ui_dirty = true;
             }
+            self.tick_live_dm_menu_hover(cw, ch, now);
         } else if !self.live_ctl_show {
             self.live_ctl_show = true;
         }
@@ -37031,6 +37204,29 @@ unsafe fn submit_search(&mut self) {
             .filter(|v| v.is_live)
             .map(|v| v.live_online)
             .unwrap_or(0);
+        let live_dm_area = if self.live_room.is_some() {
+            let (sx_p, sy_p, sw_p, sh_p) = self.stage_rect_phys();
+            let s = ui::ui_scale().max(0.01);
+            let dims = self
+                .held
+                .or(self.reopen_kept)
+                .map(|h| (h.fw, h.fh))
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .or_else(|| self.s.as_ref().map(|ss| (ss.width, ss.height)))
+                .filter(|(w, h)| *w > 0 && *h > 0);
+            if let Some((fw, fh)) = dims {
+                let vw = fw as f32;
+                let vh = fh as f32;
+                let sc = (sw_p / vw).min(sh_p / vh);
+                let dw = vw * sc;
+                let dh = vh * sc;
+                ((sx_p + (sw_p - dw) * 0.5) / s, (sy_p + (sh_p - dh) * 0.5) / s, dw / s, dh / s)
+            } else {
+                (sx_p / s, sy_p / s, sw_p / s, sh_p / s)
+            }
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
         let live_room_ui = if let Some(lr) = self.live_room.as_ref() {
             ui::LiveRoomUi {
                 open: true,
@@ -37078,6 +37274,8 @@ unsafe fn submit_search(&mut self) {
                 chat_scroll: self.live_chat_scroll,
                 chat_follow: self.live_chat_follow,
                 chat_scroll_dragging: self.live_chat_scroll_drag.is_some(),
+                dm_layer: Some(&lr.live_dm),
+                dm_area: live_dm_area,
             }
         } else {
             ui::LiveRoomUi {
@@ -37119,6 +37317,8 @@ unsafe fn submit_search(&mut self) {
                 chat_scroll: 0.0,
                 chat_follow: true,
                 chat_scroll_dragging: false,
+                dm_layer: None,
+                dm_area: (0.0, 0.0, 0.0, 0.0),
             }
         };
         let settings_cap_choice = crate::prefs::cache_cap_choice(self.cache_cap_mb);
@@ -37257,7 +37457,7 @@ unsafe fn submit_search(&mut self) {
             danmaku_rows: self.danmaku_rows,
             danmaku_size: self.danmaku_size,
             danmaku_speed: self.danmaku_speed,
-            dm_menu_open: self.overlay_open(Overlay::DmMenu) && cur_v.is_some() && self.image_view.is_none(),
+            dm_menu_open: self.overlay_open(Overlay::DmMenu) && self.image_view.is_none() && (cur_v.is_some() || self.live_room.is_some()),
             dm_input: &self.dm_input,
             dm_input_focus: self.focused(ui::InputFieldId::Danmaku),
             toast: self
@@ -40516,6 +40716,7 @@ unsafe fn submit_search(&mut self) {
 
             // ---- vsync-paced hold presents while playing; UI animations redraw as needed ----
             if self.s.is_some() && !self.paused && !self.ended && self.pending_switch.is_none() {
+                let live_dm_anim = self.live_danmaku_animating();
                 let anim_active = self.anims.any_active()
                     || self.comment_anim.is_active()
                     || self.smooth_scroll_active()
@@ -40523,12 +40724,23 @@ unsafe fn submit_search(&mut self) {
                     || self.toast.is_some()
                     || self.single_instance_bubble_active()
                     || self.dragging
-                    || self.volume_dragging;
+                    || self.volume_dragging
+                    || live_dm_anim;
                 let interval = 1000.0f64 / self.present_hz.max(24.0) as f64;
                 let due = self.perf.last_present.map(|t| t.elapsed().as_secs_f64() * 1000.0 >= interval * 0.82).unwrap_or(true);
+                let live_dm_due = self.perf.last_present.map(|t| t.elapsed().as_secs_f64() * 1000.0 >= 15.5).unwrap_or(true);
                 // Video frames drive steady playback; this branch only serves UI animations and
                 // one-shot dirty repaints (ticket UI, flash, toast, comment slide/scroll).
-                if due && self.ui_dirty {
+                if live_dm_anim && live_dm_due {
+                    if !(self.interp_effectively_on() && self.slide.is_none()) {
+                        if self.ui_dirty {
+                            self.repaint_current();
+                        } else {
+                            self.repaint_heartbeat();
+                        }
+                        self.note_anim_frame(Instant::now());
+                    }
+                } else if due && self.ui_dirty {
                     // v1.0.52：插帧开启时仍禁止在这里 raw held 重绘（会多插一次 Present、打乱输出时隙），
                     // 但不能清掉 ui_dirty —— 保留给下一帧 interp_pump_pending 的 draw_ui_overlay 去重建
                     // 静态叠加层缓存并在绘制后清除，否则连播/清屏/导航悬停等 UI 要等很久才刷新。
@@ -41306,7 +41518,25 @@ unsafe fn submit_search(&mut self) {
             .collect();
         let img_files = crate::imgcache::cache_stats().0;
         let img_bytes = crate::imgcache::cache_stats().1;
+        let live_dm_json = self
+            .live_room
+            .as_ref()
+            .map(|l| {
+                let s = l.live_dm.borrow().stats();
+                json!({
+                    "pushed": s.pushed,
+                    "admitted": s.admitted,
+                    "on_screen": s.on_screen,
+                    "max_on_screen": s.max_on_screen,
+                    "dropped_full": s.dropped_full,
+                    "dropped_cap": s.dropped_cap,
+                    "lanes": s.lanes,
+                    "cap": crate::live_danmaku::LIVE_DM_MAX_ON_SCREEN,
+                })
+            })
+            .unwrap_or(Value::Null);
         json!({
+            "live_dm": live_dm_json,
             "m4_ads_skipped": self.ads_skipped_total,
             "m4_skip_fields": self.skip_fields_total.iter().map(|(k, n)| json!({"field": k, "count": n})).collect::<Vec<_>>(),
             "frame_intervals": {
@@ -42289,6 +42519,8 @@ pub fn cmd_shell(
         comment_at_loading: false,
         comment_mentions: Vec::new(),
         live_ctl_show: true,
+        live_dm_menu_close_at: None,
+        live_dm_hover_block: false,
         live_hide_lottery: prefs0.live_hide_lottery,
         live_hide_enter: prefs0.live_hide_enter,
         live_chat_font: prefs0.live_chat_font.min(1),

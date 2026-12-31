@@ -33,6 +33,7 @@ mod interp_seq_selftest;
 mod interp_selftest;
 mod login;
 mod live;
+mod live_danmaku;
 mod png;
 mod prefs;
 mod probe_p010;
