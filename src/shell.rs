@@ -3683,6 +3683,7 @@ struct OpenReq {
     candidates: Vec<CandReq>,
     resume_us: i64,
     hedged: bool,
+    open_budget_ms: u32,
 }
 
 struct OpenFrame {
@@ -5295,6 +5296,10 @@ fn drain_audio_reaper() {
     let _ = brx.recv_timeout(Duration::from_secs(4));
 }
 
+const SINGLE_OPEN_TIMEOUT_MS: u32 = 2500;
+const SPLICE_OPEN_BUDGET_MS: u32 = 8000;
+const SPLICE_TOTAL_RETRY_BUDGET_MS: u64 = 12000;
+const SPLICE_RETRY_ATTEMPT_TIMEOUT_MS: u64 = SPLICE_OPEN_BUDGET_MS as u64 + 1000;
 const M5_RACE_TIMEOUT_MS: u32 = 1250;
 const M5_FALLBACK_TIMEOUT_MS: u32 = 700;
 
@@ -5807,8 +5812,10 @@ unsafe fn run_open_req(
         }
         let timeout_ms = if start_idx > 0 {
             M5_FALLBACK_TIMEOUT_MS
+        } else if req.open_budget_ms > 0 {
+            req.open_budget_ms
         } else if req.candidates.len() == 1 || ci == 0 {
-            2500
+            SINGLE_OPEN_TIMEOUT_MS
         } else {
             M5_RACE_TIMEOUT_MS
         };
@@ -5949,6 +5956,7 @@ mod open_worker_guard_tests {
             }],
             resume_us: 0,
             hedged: true,
+            open_budget_ms: 0,
         };
         let big_id1 = 9_000_000_201u64;
         let big_id2 = 9_000_000_202u64;
@@ -9076,6 +9084,8 @@ struct Shell {
     stall_splice: Option<StallSplice>,
     stall_splice_track: Option<StallSpliceTrack>,
     splice_swap: Option<PendingSpliceSwap>,
+    splice_clock_frozen: bool,
+    splice_retry_began: Option<Instant>,
     eio_splice_failed: bool,
     last_present_wall: Option<(i64, Instant)>,
     /// 直播非 403 读错/早 EOF 有限重连状态（与 VOD stall 看门狗隔离）。
@@ -14349,6 +14359,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates,
             resume_us,
             hedged: !v.is_live,
+            open_budget_ms: 0,
         };
         self.pending_switch = Some(PendingSwitch {
             id: req_id,
@@ -14448,6 +14459,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                                 candidates,
                                 resume_us: pend.resume_us,
                                 hedged,
+                                open_budget_ms: 0,
                             };
                             // P0-C：改派专用 open 必须换新票据，否则新请求的响应会被当成旧票丢弃。
                             let mut pend = pend;
@@ -17258,6 +17270,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates,
             resume_us,
             hedged: !v.is_live,
+            open_budget_ms: 0,
         };
         self.pending_switch = Some(PendingSwitch {
             id: self.open_seq,
@@ -17611,6 +17624,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 candidates: cands,
                 resume_us: 0,
                 hedged,
+                open_budget_ms: 0,
             };
             self.pref_inflight[slot] = Some((t, aid.clone(), self.open_seq));
             self.pref_started[slot] = Some(Instant::now());
@@ -17752,6 +17766,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates: cands,
             resume_us,
             hedged,
+            open_budget_ms: 0,
         };
         self.pending_switch = Some(PendingSwitch {
             id: self.open_seq,
@@ -17923,6 +17938,64 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         true
     }
 
+    fn clear_splice_clock_freeze(&mut self, why: &str) {
+        if !self.splice_clock_frozen {
+            return;
+        }
+        self.splice_clock_frozen = false;
+        let mut audio_resumed = 0u8;
+        if !self.paused {
+            if let Some(a) = &self.audio {
+                a.set_paused(false);
+                audio_resumed = 1;
+            }
+        }
+        self.last_master = None;
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_splice_clock_cleared\",\"why\":\"{}\",\"audio_resumed\":{}}}",
+            why, audio_resumed
+        );
+    }
+
+    fn maybe_freeze_splice_clock(&mut self) {
+        if self.splice_clock_frozen || self.paused || self.ended {
+            return;
+        }
+        if !self.vq.is_empty() || !self.vpkts.is_empty() {
+            return;
+        }
+        let (id, resume_us) = match (&self.stall_splice, &self.splice_swap) {
+            (Some(sp), _) => (sp.id, sp.resume_us),
+            (None, Some(sw)) => (sw.id, sw.resume_us),
+            _ => return,
+        };
+        let (master, ring_ms, has_audio) = if let Some(a) = &self.audio {
+            if a.is_paused() {
+                return;
+            }
+            let m = a.master_us();
+            let r = a.ring_ms();
+            a.set_paused(true);
+            (m, r, 1u8)
+        } else {
+            self.wc_base = None;
+            (None, 0.0, 0u8)
+        };
+        self.splice_clock_frozen = true;
+        self.last_master = None;
+        let master_s = master.map(|m| m as f64 / 1e6).unwrap_or(-1.0);
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_splice_clock_frozen\",\"id\":{},\"resume_s\":{:.3},\"master_s\":{:.3},\"ring_ms\":{:.1},\"vq\":{},\"vpkts\":{},\"audio\":{}}}",
+            id,
+            resume_us as f64 / 1e6,
+            master_s,
+            ring_ms,
+            self.vq.len(),
+            self.vpkts.len(),
+            has_audio
+        );
+    }
+
     fn cancel_stall_splice(&mut self, why: &str) {
         let took = self.stall_splice.take();
         self.stall_splice_track = None;
@@ -17950,12 +18023,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 why
             );
         }
+        self.clear_splice_clock_freeze(why);
     }
 
     /// 用户动作（切条/暂停/seek/离开页面等）打断停滞恢复：清状态与连续失败计数。
     fn reset_stall_state(&mut self, why: &str) {
         self.cancel_stall_splice(why);
         self.eio_splice_failed = false;
+        self.splice_retry_began = None;
         self.stall_recover_track = StallRecoverTrack::default();
         if self.stall_phase == StallPhase::Idle && self.stall_fail_count == 0 {
             return;
@@ -18032,6 +18107,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         self.drop_queue();
         self.retire_current_session();
+        self.splice_clock_frozen = false;
         set_paused_audio(&self.audio, true);
         self.reconnect_prebuffer_wait = false;
         self.reconnect_prebuffer_until = None;
@@ -18090,6 +18166,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let attempt = self.stall_fail_count;
         self.stall_resume_us = resume_us;
         self.stall_detected_at.get_or_insert(now);
+        self.splice_retry_began.get_or_insert(now);
         self.stall_phase = StallPhase::Retrying { started: now };
         self.stall_recover_track = StallRecoverTrack::default();
         self.stall_progress_at = now;
@@ -18116,6 +18193,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates: vec![cand],
             resume_us,
             hedged: false,
+            open_budget_ms: SPLICE_OPEN_BUDGET_MS,
         };
         self.stall_splice = Some(StallSplice {
             id,
@@ -18234,6 +18312,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let Some(sw) = self.splice_swap.take() else { return };
         let now = Instant::now();
         let resume_us = sw.resume_us;
+        let clock_frozen = self.splice_clock_frozen;
+        self.splice_clock_frozen = false;
+        self.splice_retry_began = None;
         let vq_before = self.vq.len();
         let frames_pre = sw.frames.len();
         let audio_pre = sw.audio.len();
@@ -18291,6 +18372,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         let sr_now = self.s.as_ref().map(|s| s.a_sample_rate).unwrap_or(48000).max(8000) as u32;
         let sr_hz = sr_now as f64;
+        if clock_frozen {
+            if let Some(a) = &self.audio {
+                a.reset();
+            }
+        }
         let mut audio_dropped = 0usize;
         let mut audio_trimmed = 0usize;
         let mut audio_kept = 0usize;
@@ -18307,6 +18393,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             let pcm: &[f32] = &chunk.pcm[skip * 2..];
             if let Some(a) = &self.audio {
                 a.push(pcm, chunk_pts_us);
+            }
+        }
+        if clock_frozen {
+            if let Some(a) = &self.audio {
+                a.set_paused(false);
             }
         }
         self.drop_v_before_us = None;
@@ -18328,7 +18419,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.stall_recover_track = track;
         self.stall_splice_track = Some(StallSpliceTrack { resume_us, installed_at: now, started: sw.started });
         crate::logln!(
-            "[watchdog] {{\"ev\":\"stall_splice_installed\",\"id\":{},\"attempt\":{},\"old_epoch\":{},\"new_epoch\":{},\"resume_s\":{:.3},\"seek_rc\":{},\"open_ms\":{:.0},\"since_start_ms\":{:.0},\"waited_ms\":{:.0},\"demux_max_s\":{:.2},\"pos_s\":{:.2},\"vq_before\":{},\"vq_kept\":{},\"vq_drop\":{},\"frames_pre\":{},\"audio_pre\":{},\"audio_kept\":{},\"audio_trimmed\":{},\"audio_dropped\":{},\"audio_queue_ms\":{}}}",
+            "[watchdog] {{\"ev\":\"stall_splice_installed\",\"id\":{},\"attempt\":{},\"old_epoch\":{},\"new_epoch\":{},\"resume_s\":{:.3},\"seek_rc\":{},\"open_ms\":{:.0},\"since_start_ms\":{:.0},\"waited_ms\":{:.0},\"demux_max_s\":{:.2},\"pos_s\":{:.2},\"vq_before\":{},\"vq_kept\":{},\"vq_drop\":{},\"frames_pre\":{},\"audio_pre\":{},\"audio_kept\":{},\"audio_trimmed\":{},\"audio_dropped\":{},\"audio_queue_ms\":{},\"clock_frozen\":{}}}",
             sw.id,
             sw.attempt,
             sw.old_epoch,
@@ -18348,7 +18439,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             audio_kept,
             audio_trimmed,
             audio_dropped,
-            self.audio.as_ref().map(|a| a.ring_ms() as i64).unwrap_or(0)
+            self.audio.as_ref().map(|a| a.ring_ms() as i64).unwrap_or(0),
+            if clock_frozen { 1 } else { 0 }
         );
     }
 
@@ -18376,6 +18468,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     /// 连续 3 次自动重连失败：停止后台自动重连，界面切到可手动重试的错误态（ErrorRetry）。
     unsafe fn stall_give_up(&mut self, now: Instant, err: &str) {
         let fails = self.stall_fail_count.max(1);
+        self.splice_retry_began = None;
         let fallback = self.eio_splice_failed
             && !self.stall_live_context()
             && (self.auto_replay || self.auto_next);
@@ -18389,6 +18482,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         self.drop_queue();
         self.retire_current_session();
+        self.splice_clock_frozen = false;
         set_paused_audio(&self.audio, true);
         if fallback {
             let action = if self.follow_page.open && self.auto_next {
@@ -18459,7 +18553,32 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             let pause_dur = now.saturating_duration_since(p0);
             shift_stall_phase_for_pause(&mut self.stall_phase, pause_dur);
             shift_stall_recover_track(&mut self.stall_recover_track, pause_dur);
+            if let Some(t0) = self.splice_retry_began {
+                self.splice_retry_began = Some(t0 + pause_dur);
+            }
             self.stall_progress_at = now;
+        }
+        if matches!(self.stall_phase, StallPhase::Backoff { .. } | StallPhase::Retrying { .. }) {
+            if let Some(t0) = self.splice_retry_began {
+                let elapsed = now.saturating_duration_since(t0);
+                if elapsed >= Duration::from_millis(SPLICE_TOTAL_RETRY_BUDGET_MS) {
+                    crate::logln!(
+                        "[watchdog] {{\"ev\":\"splice_retry_budget_exceeded\",\"elapsed_ms\":{},\"fails\":{}}}",
+                        elapsed.as_secs_f64() * 1000.0,
+                        self.stall_fail_count
+                    );
+                    self.cancel_stall_splice("splice total budget");
+                    if let Some(p) = self.pending_switch.take() {
+                        self.switch_mb.cancel_id(p.id);
+                    }
+                    SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+                    self.coalesced_switch = None;
+                    self.loading_since = None;
+                    self.switch_t0 = None;
+                    self.stall_give_up(now, "splice total budget exceeded");
+                    return;
+                }
+            }
         }
         match self.stall_phase {
             StallPhase::Idle => {
@@ -18521,14 +18640,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     return;
                 }
                 if self.stall_splice.is_some() {
-                    if now.saturating_duration_since(started) > Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS) {
+                    if now.saturating_duration_since(started) > Duration::from_millis(SPLICE_RETRY_ATTEMPT_TIMEOUT_MS) {
                         self.cancel_stall_splice("splice attempt timeout");
                         self.on_stall_attempt_failed(now, "splice attempt timeout");
                     }
                     return;
                 }
                 if self.splice_swap.is_some() {
-                    if now.saturating_duration_since(started) > Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS) {
+                    if now.saturating_duration_since(started) > Duration::from_millis(SPLICE_RETRY_ATTEMPT_TIMEOUT_MS) {
                         self.cancel_stall_splice("splice swap timeout");
                         self.on_stall_attempt_failed(now, "splice swap timeout");
                     }
@@ -21843,6 +21962,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates: cands,
             resume_us: 0,
             hedged: !v.is_live,
+            open_budget_ms: 0,
         };
         self.pref_inflight[slot] = Some((pool, aid.clone(), id));
         self.pref_started[slot] = Some(Instant::now());
@@ -22241,6 +22361,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates,
             resume_us: 0,
             hedged: !v.is_live,
+            open_budget_ms: 0,
         };
         let retry_used = self.author_detail_return.as_ref().map(|r| r.retry_used).unwrap_or(false);
         self.pending_switch = Some(PendingSwitch {
@@ -35966,12 +36087,13 @@ unsafe fn submit_search(&mut self) {
                     .map(|(_, t)| wall_now.saturating_duration_since(t).as_secs_f64() * 1000.0)
                     .unwrap_or(-1.0);
                 crate::logln!(
-                    "[watchdog] {{\"ev\":\"stall_splice_resumed\",\"resume_s\":{:.3},\"pts_s\":{:.3},\"wall_gap_ms\":{:.1},\"since_installed_ms\":{:.0},\"since_start_ms\":{:.0}}}",
+                    "[watchdog] {{\"ev\":\"stall_splice_resumed\",\"resume_s\":{:.3},\"pts_s\":{:.3},\"wall_gap_ms\":{:.1},\"since_installed_ms\":{:.0},\"since_start_ms\":{:.0},\"dropped_late\":{}}}",
                     tr.resume_us as f64 / 1e6,
                     pts_us as f64 / 1e6,
                     wall_gap_ms,
                     wall_now.saturating_duration_since(tr.installed_at).as_secs_f64() * 1000.0,
-                    wall_now.saturating_duration_since(tr.started).as_secs_f64() * 1000.0
+                    wall_now.saturating_duration_since(tr.started).as_secs_f64() * 1000.0,
+                    self.dropped_late
                 );
                 self.stall_splice_track = None;
             }
@@ -40503,6 +40625,7 @@ unsafe fn submit_search(&mut self) {
             {
                 self.activate_splice_swap();
             }
+            self.maybe_freeze_splice_clock();
 
             // P2-2: decode-wait bucket = time playback is active with an empty video queue
             // until the next decoded frame actually arrives. Cleared across pause/switch/seek.
@@ -40547,6 +40670,9 @@ unsafe fn submit_search(&mut self) {
             // old feed is intentionally not pumped then, so a frozen master is expected)
             if self.pending_switch.is_some() {
                 self.last_master = None;
+            } else if self.splice_clock_frozen {
+                self.last_master = None;
+                self.audio_wd_rebuf_skip_logged = false;
             } else {
                 if let Some(a) = &self.audio {
                     if let Some(e) = a.error() {
@@ -40785,6 +40911,7 @@ unsafe fn submit_search(&mut self) {
             if self.pending_seek.is_some() {
                 continue;
             }
+            self.maybe_freeze_splice_clock();
             if let Some(wait) = self.sparse_hold_due_in() {
                 if wait.is_zero() {
                     self.repaint_heartbeat();
@@ -42027,6 +42154,8 @@ pub fn cmd_shell(
             stall_splice: None,
             stall_splice_track: None,
             splice_swap: None,
+            splice_clock_frozen: false,
+            splice_retry_began: None,
             eio_splice_failed: false,
             last_present_wall: None,
             live_read_err_streak: 0,
