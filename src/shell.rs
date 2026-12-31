@@ -27,7 +27,7 @@ use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -3704,6 +3704,14 @@ struct OpenAudio {
 struct SendSession(Session);
 unsafe impl Send for SendSession {}
 
+struct LiveReconnectResult {
+    res: Result<SendSession, String>,
+    elapsed_ms: f64,
+    reason: String,
+    resume_us: i64,
+    gen: u64,
+}
+
 struct OpenReady {
     sess: SendSession,
     frames: Vec<OpenFrame>,
@@ -4044,6 +4052,11 @@ const DEMUX_AHEAD_PKTS: usize = 240;
 /// 1.0.33: read-ahead 队列低于该水位时唤醒 demux 线程一次补满（240）；补齐后又睡回条件变量。
 /// 之前队列满时每 16ms 轮询一次（~60 次/秒）；现在稳态约 1~2 次/秒，Seek/Stop 仍即时通知。
 const DEMUX_WAKE_LOW_PKTS: usize = 220;
+const DEMUX_RUSH_EXTRA_PKTS: usize = 720;
+const LOOP_RUSH_REMAIN_S: f64 = 3.0;
+const LOOP_FLAG_ARMABLE: u8 = 1;
+const LOOP_FLAG_ARMED: u8 = 2;
+const LOOP_FLAG_RUSH: u8 = 4;
 
 /// 分流压缩视频包字节上限（12MB，纯压缩码流不占 D3D11 surface）：达到上限后暂停从 demux 拉新包，
 /// `Demux` worker 原生 `outstanding` 背压（高水位 240 包）随之生效，网络预读停在有界范围内，内存可控。
@@ -4478,6 +4491,7 @@ enum DemuxMsg {
     /// 任何一项与当前 demux 不符的包都视为旧代数据，直接释放，绝不喂给新会话。
     Pkt(usize, u32, u64),
     Eof,
+    EofLoop { rc: i32, seek_ms: u32, round: u32, seek_done: Instant },
     Err(String),
 }
 
@@ -4512,11 +4526,13 @@ struct Demux {
     /// 读流吞吐/av_read_frame 耗时诊断计数。
     stats: Arc<DemuxStats>,
     max_pts_us: Arc<AtomicI64>,
+    loop_flags: Arc<AtomicU8>,
+    loop_seen: Arc<AtomicU32>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Demux {
-    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>) -> Demux {
+    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>) -> Demux {
         let (ctx, crx) = mpsc::channel::<DemuxCmd>();
         let (otx, orx) = mpsc::channel::<DemuxMsg>();
         let fptr = f as *const Ffi as usize;
@@ -4531,6 +4547,12 @@ impl Demux {
         let st = stats.clone();
         let max_pts = Arc::new(AtomicI64::new(0));
         let mp = max_pts.clone();
+        let loop_flags = Arc::new(AtomicU8::new(0));
+        let lf = loop_flags.clone();
+        let ld = Arc::new(AtomicU32::new(0));
+        let loop_seen = Arc::new(AtomicU32::new(0));
+        let ls = loop_seen.clone();
+        let rw = read_watch;
         let join = std::thread::Builder::new()
             .name("demux".into())
             .spawn(move || {
@@ -4557,7 +4579,12 @@ impl Demux {
                             Err(mpsc::TryRecvError::Disconnected) => break 'outer,
                         }
                     }
-                    if ow.load(Ordering::Acquire) >= DEMUX_AHEAD_PKTS {
+                    let cap_now = if lf.load(Ordering::Acquire) & LOOP_FLAG_RUSH != 0 {
+                        DEMUX_AHEAD_PKTS + DEMUX_RUSH_EXTRA_PKTS
+                    } else {
+                        DEMUX_AHEAD_PKTS
+                    };
+                    if ow.load(Ordering::Acquire) >= cap_now {
                         // 1.0.33: queue full -> park on the condvar until consumption crosses the
                         // low-water mark (220) or a Seek/Stop arrives. 500ms timeout is only a
                         // safety net against missed notifications, not a polling tick.
@@ -4572,7 +4599,13 @@ impl Demux {
                                 Err(mpsc::TryRecvError::Disconnected) => stop_now = true,
                                 Err(mpsc::TryRecvError::Empty) => {}
                             }
-                            if seek_now.is_none() && !stop_now && ow.load(Ordering::Acquire) > DEMUX_WAKE_LOW_PKTS {
+                            let cap2 = if lf.load(Ordering::Acquire) & LOOP_FLAG_RUSH != 0 {
+                                DEMUX_AHEAD_PKTS + DEMUX_RUSH_EXTRA_PKTS
+                            } else {
+                                DEMUX_AHEAD_PKTS
+                            };
+                            let ow_now = ow.load(Ordering::Acquire);
+                            if seek_now.is_none() && !stop_now && ow_now >= cap2 && ow_now > DEMUX_WAKE_LOW_PKTS {
                                 let _ = cv.wait_timeout(g, Duration::from_millis(500));
                             }
                         }
@@ -4600,6 +4633,9 @@ impl Demux {
                             _ => break 'outer,
                         }
                         continue;
+                    }
+                    if let Some(w) = rw.as_ref() {
+                        w.touch();
                     }
                     let read_t0 = Instant::now();
                     let r = (f.av_read_frame)(ic, pkt);
@@ -4630,11 +4666,103 @@ impl Demux {
                             // 被 interrupt_callback 打断：旧代 worker 静默退出，不向 UI 投递错误。
                             break 'outer;
                         }
-                        if r == AVERROR_EOF {
-                            let _ = otx.send(DemuxMsg::Eof);
-                        } else {
-                            let _ = otx.send(DemuxMsg::Err(f.err_str(r)));
+                        if let Some(w) = rw.as_ref() {
+                            if w.tripped() {
+                                let quiet_ms = w.quiet_ms();
+                                crate::logln!(
+                                    "[live] read stall interrupt epoch={} quiet_ms={} limit_ms={}",
+                                    epoch,
+                                    quiet_ms,
+                                    w.limit_ms()
+                                );
+                                let _ = otx.send(DemuxMsg::Err(format!("{} quiet={}ms", LIVE_READ_STALL_ERR, quiet_ms)));
+                                match crx.recv() {
+                                    Ok(DemuxCmd::Seek { units, gen: g, ack }) => {
+                                        gen = g;
+                                        mp.store(0, Ordering::Release);
+                                        let rc = (f.av_seek_frame)(ic, vidx, units, 1);
+                                        let _ = ack.send(rc);
+                                    }
+                                    _ => break 'outer,
+                                }
+                                continue 'outer;
+                            }
                         }
+                        if r == AVERROR_EOF {
+                            loop {
+                                if interrupt_w.load(Ordering::Acquire) {
+                                    break 'outer;
+                                }
+                                let mut cmd: Option<DemuxCmd> = None;
+                                let mut act: u8 = 0;
+                                {
+                                    let (lock, cv) = &*wk;
+                                    let g = lock.lock().unwrap();
+                                    match crx.try_recv() {
+                                        Ok(c) => cmd = Some(c),
+                                        Err(mpsc::TryRecvError::Disconnected) => break 'outer,
+                                        Err(mpsc::TryRecvError::Empty) => {}
+                                    }
+                                    if cmd.is_none() {
+                                        let fl = lf.load(Ordering::Acquire);
+                                        let armable = fl & LOOP_FLAG_ARMABLE != 0;
+                                        let armed = fl & LOOP_FLAG_ARMED != 0;
+                                        if !armable {
+                                            act = 1;
+                                        } else if armed && ld.load(Ordering::Acquire) == ls.load(Ordering::Acquire) {
+                                            act = 2;
+                                        } else {
+                                            let _ = cv.wait_timeout(g, Duration::from_millis(100));
+                                            continue;
+                                        }
+                                    }
+                                }
+                                match cmd {
+                                    Some(DemuxCmd::Stop) => break 'outer,
+                                    Some(DemuxCmd::Seek { units, gen: g2, ack }) => {
+                                        gen = g2;
+                                        mp.store(0, Ordering::Release);
+                                        let rc = (f.av_seek_frame)(ic, vidx, units, 1);
+                                        let _ = ack.send(rc);
+                                        continue 'outer;
+                                    }
+                                    _ => {}
+                                }
+                                if act == 1 {
+                                    let _ = otx.send(DemuxMsg::Eof);
+                                    match crx.recv() {
+                                        Ok(DemuxCmd::Seek { units, gen: g2, ack }) => {
+                                            gen = g2;
+                                            mp.store(0, Ordering::Release);
+                                            let rc = (f.av_seek_frame)(ic, vidx, units, 1);
+                                            let _ = ack.send(rc);
+                                            continue 'outer;
+                                        }
+                                        _ => break 'outer,
+                                    }
+                                }
+                                if act == 2 {
+                                    let t_ls = Instant::now();
+                                    mp.store(0, Ordering::Release);
+                                    let rc = (f.av_seek_frame)(ic, vidx, 0, 1);
+                                    let seek_done = Instant::now();
+                                    let seek_ms = t_ls.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                                    let round = ld.fetch_add(1, Ordering::AcqRel) + 1;
+                                    crate::logln!(
+                                        "[demux] eof loop-seek epoch={} round={} rc={} seek_ms={}",
+                                        epoch,
+                                        round,
+                                        rc,
+                                        seek_ms
+                                    );
+                                    let _ = otx.send(DemuxMsg::EofLoop { rc, seek_ms, round, seek_done });
+                                    if rc >= 0 {
+                                        continue 'outer;
+                                    }
+                                }
+                            }
+                        }
+                        let _ = otx.send(DemuxMsg::Err(f.err_str(r)));
                         // Terminal state: stop reading until a Seek resets the demuxer (reconnect)
                         // or the worker is told to stop.
                         match crx.recv() {
@@ -4699,7 +4827,30 @@ impl Demux {
                 );
             })
             .ok();
-        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, max_pts_us: max_pts, join }
+        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, max_pts_us: max_pts, loop_flags, loop_seen, join }
+    }
+
+    fn set_loop_flags(&self, armable: bool, armed: bool, rush: bool) {
+        let mut v = 0u8;
+        if armable {
+            v |= LOOP_FLAG_ARMABLE;
+        }
+        if armed {
+            v |= LOOP_FLAG_ARMED;
+        }
+        if rush {
+            v |= LOOP_FLAG_RUSH;
+        }
+        if self.loop_flags.swap(v, Ordering::AcqRel) != v {
+            let _g = self.wake.0.lock().unwrap();
+            self.wake.1.notify_all();
+        }
+    }
+
+    fn note_loop_consumed(&self) {
+        self.loop_seen.fetch_add(1, Ordering::AcqRel);
+        let _g = self.wake.0.lock().unwrap();
+        self.wake.1.notify_all();
     }
 
     /// Never blocks: returns whatever has arrived from the read-ahead queue.
@@ -4719,10 +4870,18 @@ impl Demux {
     /// Free every packet still sitting in the channel (stale generations / session teardown).
     unsafe fn drop_pkts(&mut self, f: &Ffi) {
         while let Ok(m) = self.out.try_recv() {
-            if let DemuxMsg::Pkt(p, _, _) = m {
-                self.room_freed();
-                let mut p = p as Vp;
-                (f.av_packet_free)(&mut p);
+            match m {
+                DemuxMsg::Pkt(p, _, _) => {
+                    self.room_freed();
+                    let mut p = p as Vp;
+                    (f.av_packet_free)(&mut p);
+                }
+                DemuxMsg::EofLoop { .. } => {
+                    self.loop_seen.fetch_add(1, Ordering::AcqRel);
+                    let _g = self.wake.0.lock().unwrap();
+                    self.wake.1.notify_all();
+                }
+                _ => {}
             }
         }
     }
@@ -7140,6 +7299,9 @@ const RECONNECT_OPEN_TIMEOUT_MS: u32 = 4000;
 const LIVE_RECONNECT_INITIAL_BACKOFF_MS: u64 = 500;
 /// 直播重连后需持续健康播放并有新帧上屏这么久才清零连续失败计数。
 const LIVE_RECONNECT_STABLE_RESET_SECS: u64 = 3;
+const LIVE_READ_STALL_MS: u64 = 800;
+const LIVE_READ_STALL_ERR: &str = "live read stall";
+const LIVE_RECONNECT_INFLIGHT_TIMEOUT_MS: u64 = RECONNECT_OPEN_TIMEOUT_MS as u64 * 2 + 1500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadErrorAction {
@@ -8452,6 +8614,10 @@ struct Shell {
     apakts_bytes: usize,
     /// 当前 demux 会话已读到 EOF：等 `vpkts`/`apakts` 全部送入解码器后再上报 `__eof__`，不丢尾部压缩包。
     demux_eof: bool,
+    demux_loop_rc: Option<i32>,
+    demux_loop_round: u32,
+    demux_loop_seek_ms: u32,
+    demux_loop_slack_ms: u64,
     demux_max_pts_us: i64,
     frame: Vp,
     aframe: Vp,
@@ -8824,6 +8990,11 @@ struct Shell {
     live_read_err_streak: u32,
     live_reconnect_at: Option<Instant>,
     live_reconnect_ok_at: Option<Instant>,
+    live_reconnect_rx: Option<mpsc::Receiver<LiveReconnectResult>>,
+    live_reconnect_started: Option<Instant>,
+    live_reconnect_url: String,
+    live_reconnect_reason: String,
+    live_reconnect_gen: u64,
     /// 音频 watchdog 本回合是否已记录「重缓冲期间主时钟冻结不重启引擎」。
     audio_wd_rebuf_skip_logged: bool,
     master_prev: Option<i64>,
@@ -13272,6 +13443,10 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.live_read_err_streak = 0;
             self.live_reconnect_at = None;
             self.live_reconnect_ok_at = None;
+            self.live_reconnect_rx = None;
+            self.live_reconnect_started = None;
+            self.live_reconnect_reason.clear();
+            self.live_reconnect_gen = self.live_reconnect_gen.wrapping_add(1);
         }
         if reason != "stall_retry" && reason != "device_recover" {
             self.drop_reopen_kept("switch");
@@ -17042,11 +17217,81 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             // 重播立即查内存缓存：首帧即装载记忆固定增益（Fresh 同时重置本条响度累计，重测可刷新缓存）。
             a.configure_loudness(self.loudness_track_context(), crate::loudness::LoudnessStart::Fresh);
         }
-        self.pending_seek = Some(0.0);
         self.eof_time = None;
         self.eof_pending = false;
+        if !self.apply_prearmed_loop(0.0) {
+            self.pending_seek = Some(0.0);
+        }
         self.ui_dirty = true;
         self.log_ctl("\"ev\":\"replay\"");
+    }
+
+    unsafe fn apply_prearmed_loop(&mut self, target_s: f64) -> bool {
+        let rc = match self.demux_loop_rc.take() {
+            Some(rc) => rc,
+            None => return false,
+        };
+        if rc < 0 {
+            if let Some(d) = self.demux.as_ref() {
+                d.note_loop_consumed();
+            }
+            crate::logln!("[seek] loop prearmed unavailable rc={} -> fallback sync seek", rc);
+            return false;
+        }
+        let round = self.demux_loop_round;
+        let seek_ms = self.demux_loop_seek_ms;
+        let slack_ms = self.demux_loop_slack_ms;
+        self.demux_eof = false;
+        self.demux_max_pts_us = 0;
+        self.decode_wait_since = None;
+        let tu = (target_s * 1e6) as i64;
+        self.drop_v_before_us = Some(tu);
+        self.drop_a_before_us = Some(tu);
+        self.wc_base = None;
+        self.last_master = None;
+        self.master_prev = None;
+        self.audio_was_rebuffering = false;
+        self.interp_reset_runtime(true);
+        let f = self.f;
+        if let Some(s) = self.s.as_ref() {
+            if !s.vctx.is_null() {
+                (f.avcodec_flush_buffers)(s.vctx);
+            }
+            if !s.actx.is_null() {
+                (f.avcodec_flush_buffers)(s.actx);
+            }
+        }
+        if let Some(a) = &self.audio {
+            a.reset();
+            a.notify_seek_loudness();
+        }
+        if let Some(d) = self.demux.as_ref() {
+            d.note_loop_consumed();
+        }
+        self.seeks += 1;
+        crate::logln!(
+            "[seek] loop prearmed round={} target={:.2}s seek_ms={} slack_ms={} (worker self-seeked at EOF; no main-thread seek)",
+            round,
+            target_s,
+            seek_ms,
+            slack_ms
+        );
+        true
+    }
+
+    fn sync_demux_loop_armed(&self) {
+        let Some(d) = self.demux.as_ref() else { return };
+        let duration_s = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
+        let replay_branch = self.auto_replay && !(self.follow_page.open && self.auto_next);
+        let base_ok = self.s.is_some()
+            && duration_s > 0.0
+            && self.pending_switch.is_none()
+            && self.stall_context_ok();
+        let armable = replay_branch && base_ok;
+        let armed = armable && self.pending_seek.is_none() && !self.eof_pending;
+        let read_s = self.demux_read_max_s();
+        let rush = armable && read_s > 0.0 && duration_s - read_s < LOOP_RUSH_REMAIN_S;
+        d.set_loop_flags(armable, armed, rush);
     }
 
     /// Opens `url` and installs it as the current session. Does not touch audio/playback state.
@@ -17854,11 +18099,64 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
     }
 
-    /// Common reconnect path for read errors / early EOF. If the original error or the reopen
-    /// error is a 403, delegate to the refresh chain.
-    unsafe fn reconnect_same_url(&mut self, reason: &str) -> Result<(), String> {
-        self.reconnects += 1;
+    unsafe fn finish_reconnect_install(&mut self, reason: &str, resume_us: i64) {
+        let (vctx, actx) = {
+            let s = self.s.as_ref().unwrap();
+            (s.vctx, s.actx)
+        };
+        (self.f.avcodec_flush_buffers)(vctx);
+        if !actx.is_null() {
+            (self.f.avcodec_flush_buffers)(actx);
+        }
+        self.drop_v_before_us = None;
+        self.drop_a_before_us = None;
+        if let Some(a) = &self.audio {
+            a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
+            a.notify_seek_loudness();
+            self.reconnect_prebuffer_wait = true;
+            self.reconnect_prebuffer_until = Some(
+                Instant::now() + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS),
+            );
+        } else {
+            self.reconnect_prebuffer_wait = false;
+            self.reconnect_prebuffer_until = None;
+        }
+        self.wc_base = None;
+        self.last_master = None;
+        self.eof_time = None;
+        self.eof_pending = false;
+        self.none_since = None;
+        self.master_prev = None;
+        self.audio_was_rebuffering = false;
+        self.reconnect_grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_GRACE_MS));
+        let msg = format!(
+            "reconnect ok reason={} resume_s={:.3} prebuffer_ms={} grace_ms={} live_seek=skipped",
+            reason, resume_us as f64 / 1e6, RECONNECT_AUDIO_PREBUFFER_MS, RECONNECT_GRACE_MS
+        );
+        crate::logln!("[reconnect] {}", msg);
+        self.reconnect_log.push(msg);
+    }
+
+    unsafe fn reap_session(sess: Session) {
+        let job = ReapJob { frames: Vec::new(), sess: Some(sess), demux: None, barrier: None, delay_ms: 0 };
+        let mut job = match REAP_TX.get() {
+            Some(tx) => match tx.lock() {
+                Ok(g) => match g.send(job) {
+                    Ok(()) => return,
+                    Err(e) => e.0,
+                },
+                Err(_) => job,
+            },
+            None => job,
+        };
+        if let Some(s) = job.sess.take() {
+            Self::close_parts(s, job.frames);
+        }
+    }
+
+    unsafe fn begin_live_reconnect_async(&mut self, reason: &str) -> bool {
         let resume_us = self.last_presented_pts_us.unwrap_or(0);
+        self.reconnects += 1;
         let line = format!(
             "{{\"t\":{:.2},\"ev\":\"reconnect\",\"reason\":\"{}\",\"resume_s\":{:.3}}}",
             self.t_start.elapsed().as_secs_f64(), jesc(reason), resume_us as f64 / 1e6
@@ -17869,72 +18167,190 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.drop_queue();
         self.retire_current_session();
         let url = self.active_url.clone();
-        match self.try_open_session(&url, 2) {
-            Ok(()) => {
-                if self.s.is_some() {
-                    let (units, vctx, actx) = {
-                        let s = self.s.as_ref().unwrap();
-                        ((resume_us as f64 / 1e6 / s.tb()) as i64, s.vctx, s.actx)
-                    };
-                    let r = self.demux_seek(units);
-                    (self.f.avcodec_flush_buffers)(vctx);
-                    if !actx.is_null() {
-                        (self.f.avcodec_flush_buffers)(actx);
-                    }
-                    // 直播 FLV 不支持 seek（r<0）：新流从实时边缘开始，旧 resume 位置不能再当丢帧门槛。
-                    if r >= 0 {
-                        self.drop_v_before_us = Some(resume_us + 1);
-                        self.drop_a_before_us = Some(resume_us + 1);
-                    } else {
-                        self.drop_v_before_us = None;
-                        self.drop_a_before_us = None;
-                    }
-                    if let Some(a) = &self.audio {
-                        // 重连：音频环清空 + 起播前先攒够预缓冲（见 RECONNECT_AUDIO_PREBUFFER_MS）。
-                        a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
-                        a.notify_seek_loudness();
-                        self.reconnect_prebuffer_wait = true;
-                        self.reconnect_prebuffer_until = Some(
-                            Instant::now() + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS),
-                        );
-                    } else {
-                        self.reconnect_prebuffer_wait = false;
-                        self.reconnect_prebuffer_until = None;
-                    }
-                    self.wc_base = None;
-                    self.last_master = None;
-                    self.eof_time = None;
-        self.eof_pending = false;
-                    self.none_since = None;
-                    self.master_prev = None;
-                    self.audio_was_rebuffering = false;
-                    self.reconnect_grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_GRACE_MS));
-                    let msg = format!(
-                        "reconnect ok reason={} seek_rc={} resume_s={:.3} prebuffer_ms={} grace_ms={}",
-                        reason, r, resume_us as f64 / 1e6, RECONNECT_AUDIO_PREBUFFER_MS, RECONNECT_GRACE_MS
+        let (tx, rx) = mpsc::channel::<LiveReconnectResult>();
+        let ffi_addr = &*self.f as *const Ffi as usize;
+        let hwdev_addr = self.master_hw as usize;
+        let url_w = url.clone();
+        let reason_w = reason.to_string();
+        self.live_reconnect_gen = self.live_reconnect_gen.wrapping_add(1);
+        let attempt_gen = self.live_reconnect_gen;
+        let spawned = std::thread::Builder::new()
+            .name("live-reconnect".into())
+            .spawn(move || {
+                let t0 = Instant::now();
+                let f = &*(ffi_addr as *const Ffi);
+                let r = Session::open_retries_timeout(
+                    f,
+                    &url_w,
+                    true,
+                    16,
+                    1,
+                    Some(hwdev_addr as Vp),
+                    2,
+                    RECONNECT_OPEN_TIMEOUT_MS,
+                );
+                let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let msg = match r {
+                    Ok(s) => LiveReconnectResult { res: Ok(SendSession(s)), elapsed_ms, reason: reason_w, resume_us, gen: attempt_gen },
+                    Err(e) => LiveReconnectResult { res: Err(e), elapsed_ms, reason: reason_w, resume_us, gen: attempt_gen },
+                };
+                if let Err(e) = tx.send(msg) {
+                    let m = &e.0;
+                    crate::logln!(
+                        "[reconnect] live async open done ok={} elapsed_ms={:.0} reason={} gen={} dropped=receiver_gone",
+                        m.res.is_ok(),
+                        m.elapsed_ms,
+                        m.reason,
+                        m.gen
                     );
-                    crate::logln!("[reconnect] {}", msg);
-                    self.reconnect_log.push(msg);
-                    Ok(())
-                } else {
-                    Err("reconnect: no session".into())
+                    if let Ok(ss) = e.0.res {
+                        let mut s = ss.0;
+                        s.close();
+                    }
                 }
+            });
+        match spawned {
+            Ok(_) => {
+                self.live_reconnect_rx = Some(rx);
+                self.live_reconnect_started = Some(Instant::now());
+                self.live_reconnect_url = url;
+                self.live_reconnect_reason = reason.to_string();
+                true
             }
             Err(e) => {
-                if is_403_msg(&e) {
-                    self.refresh_after_403(&e, Some(resume_us as i64))
+                crate::logln!("[live] reconnect thread spawn failed: {}", e);
+                false
+            }
+        }
+    }
+
+    unsafe fn poll_live_reconnect_result(&mut self, now: Instant) {
+        let Some(rx) = self.live_reconnect_rx.as_ref() else { return };
+        let got: Result<LiveReconnectResult, String> = match rx.try_recv() {
+            Ok(r) => Ok(r),
+            Err(mpsc::TryRecvError::Empty) => {
+                let over = self
+                    .live_reconnect_started
+                    .map(|t| now.saturating_duration_since(t) > Duration::from_millis(LIVE_RECONNECT_INFLIGHT_TIMEOUT_MS))
+                    .unwrap_or(true);
+                if over {
+                    self.live_reconnect_rx = None;
+                    self.live_reconnect_started = None;
+                    crate::logln!("[live] reconnect inflight timeout -> treat as failure");
+                    self.handle_live_reconnect_failure(now, "reconnect inflight timeout".into());
+                }
+                return;
+            }
+            Err(mpsc::TryRecvError::Disconnected) => Err("reconnect worker gone".to_string()),
+        };
+        self.live_reconnect_rx = None;
+        self.live_reconnect_started = None;
+        let msg = match got {
+            Ok(m) => m,
+            Err(e) => {
+                let valid = self.live_reconnect_context_ok();
+                if valid {
+                    self.handle_live_reconnect_failure(now, e);
+                }
+                return;
+            }
+        };
+        let valid = msg.gen == self.live_reconnect_gen && self.live_reconnect_context_ok();
+        crate::logln!(
+            "[reconnect] live async open done ok={} elapsed_ms={:.0} reason={} gen={} valid={}",
+            msg.res.is_ok(),
+            msg.elapsed_ms,
+            msg.reason,
+            msg.gen,
+            valid
+        );
+        match msg.res {
+            Ok(sess) if valid => {
+                self.retire_current_session();
+                self.s = Some(sess.0);
+                self.refresh_interp_target_hint();
+                self.spawn_demux();
+                self.finish_reconnect_install(&msg.reason, msg.resume_us);
+                self.live_reconnect_ok_at = Some(now);
+                self.ui_dirty = true;
+            }
+            Ok(sess) => {
+                crate::logln!("[live] reconnect result discarded (context changed) gen={} cur_gen={}", msg.gen, self.live_reconnect_gen);
+                Self::reap_session(sess.0);
+            }
+            Err(e) => {
+                if valid {
+                    self.handle_live_reconnect_failure(now, e);
                 } else {
-                    let msg = format!("reconnect failed reason={} err={}", reason, e);
-                    crate::logln!("[reconnect] {}", msg);
-                    self.reconnect_log.push(msg);
-                    Err(e)
+                    crate::logln!("[live] reconnect failure ignored (context changed): {}", e);
                 }
             }
         }
     }
 
+    fn live_reconnect_context_ok(&self) -> bool {
+        self.s.is_none()
+            && self.stall_live_context()
+            && !self.ended
+            && self.pending_switch.is_none()
+            && self.play_error.is_none()
+            && self.active_url == self.live_reconnect_url
+    }
+
+    unsafe fn handle_live_reconnect_failure(&mut self, now: Instant, e: String) {
+        if is_403_msg(&e) {
+            crate::logln!("[live] reconnect hit 403: {}", e);
+            self.play_error = Some(format!("403 刷新失败：{}", e));
+            self.play_error_skip = true;
+            self.loading_since = None;
+            self.ui_dirty = true;
+        } else if stall_can_auto_retry(self.live_read_err_streak) {
+            let delay_ms = stall_backoff_ms(self.live_read_err_streak);
+            self.live_read_err_streak += 1;
+            self.live_reconnect_at = Some(now + Duration::from_millis(delay_ms));
+            crate::logln!(
+                "[live] reconnect retry failed attempt={}/{} next_delay_ms={} err={}",
+                self.live_read_err_streak,
+                STALL_MAX_AUTO_RETRIES,
+                delay_ms,
+                e
+            );
+        } else {
+            crate::logln!("[live] reconnect gave up after {} attempts: {}", self.live_read_err_streak, e);
+            self.play_error = Some(format!(
+                "直播连接中断，已自动重连 {} 次仍未恢复，请点击重试",
+                self.live_read_err_streak.max(1)
+            ));
+            self.play_error_skip = false;
+            self.loading_since = None;
+            self.ui_dirty = true;
+        }
+    }
+
+    unsafe fn schedule_live_reconnect(&mut self, now: Instant, attempt: u32, delay_ms: u64, reason: &str) {
+        if let Some(d) = self.demux.as_mut() {
+            d.stop();
+        }
+        self.drop_queue();
+        self.retire_current_session();
+        set_paused_audio(&self.audio, true);
+        self.live_read_err_streak = attempt;
+        self.live_reconnect_ok_at = None;
+        self.live_reconnect_at = Some(now + Duration::from_millis(delay_ms));
+        self.live_reconnect_reason = reason.to_string();
+        self.ui_dirty = true;
+        crate::logln!(
+            "[live] {{\"ev\":\"live_reconnect_scheduled\",\"attempt\":{},\"max\":{},\"delay_ms\":{},\"reason\":\"{}\"}}",
+            attempt,
+            STALL_MAX_AUTO_RETRIES,
+            delay_ms,
+            jesc(reason)
+        );
+    }
+
     /// 直播非 403 断流有限退避重连推进（不套用 VOD stall_context_ok 限制）。
     unsafe fn tick_live_reconnect(&mut self, now: Instant) {
+        self.poll_live_reconnect_result(now);
         if let Some(ok_at) = self.live_reconnect_ok_at {
             if self.s.is_some()
                 && now.saturating_duration_since(ok_at) >= Duration::from_secs(LIVE_RECONNECT_STABLE_RESET_SECS)
@@ -17949,42 +18365,19 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             return;
         }
         self.live_reconnect_at = None;
+        if self.live_reconnect_rx.is_some() {
+            return;
+        }
         if !self.stall_live_context() || self.paused || self.ended || self.active_url.is_empty() {
             return;
         }
-        match self.reconnect_same_url("live_retry") {
-            Ok(()) => {
-                self.live_reconnect_ok_at = Some(now);
-            }
-            Err(e) => {
-                if is_403_msg(&e) {
-                    crate::logln!("[live] reconnect hit 403: {}", e);
-                    self.play_error = Some(format!("403 刷新失败：{}", e));
-                    self.play_error_skip = true;
-                    self.loading_since = None;
-                    self.ui_dirty = true;
-                } else if stall_can_auto_retry(self.live_read_err_streak) {
-                    let delay_ms = stall_backoff_ms(self.live_read_err_streak);
-                    self.live_read_err_streak += 1;
-                    self.live_reconnect_at = Some(now + Duration::from_millis(delay_ms));
-                    crate::logln!(
-                        "[live] reconnect retry failed attempt={}/{} next_delay_ms={} err={}",
-                        self.live_read_err_streak,
-                        STALL_MAX_AUTO_RETRIES,
-                        delay_ms,
-                        e
-                    );
-                } else {
-                    crate::logln!("[live] reconnect gave up after {} attempts: {}", self.live_read_err_streak, e);
-                    self.play_error = Some(format!(
-                        "直播连接中断，已自动重连 {} 次仍未恢复，请点击重试",
-                        self.live_read_err_streak.max(1)
-                    ));
-                    self.play_error_skip = false;
-                    self.loading_since = None;
-                    self.ui_dirty = true;
-                }
-            }
+        let reason = if self.live_reconnect_reason.is_empty() {
+            "live_retry".to_string()
+        } else {
+            self.live_reconnect_reason.clone()
+        };
+        if !self.begin_live_reconnect_async(&reason) {
+            self.handle_live_reconnect_failure(now, "reconnect thread spawn failed".into());
         }
     }
 
@@ -18044,23 +18437,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 self.ui_dirty = true;
             }
             ReadErrorAction::ScheduleLiveReconnect { attempt, delay_ms } => {
-                if let Some(d) = self.demux.as_mut() {
-                    d.stop();
+                if reason.starts_with(LIVE_READ_STALL_ERR) && attempt <= 1 {
+                    self.schedule_live_reconnect(now, attempt, 0, "read_stall_interrupt");
+                } else {
+                    self.schedule_live_reconnect(now, attempt, delay_ms, reason);
                 }
-                self.drop_queue();
-                self.retire_current_session();
-                set_paused_audio(&self.audio, true);
-                self.live_read_err_streak = attempt;
-                self.live_reconnect_ok_at = None;
-                self.live_reconnect_at = Some(now + Duration::from_millis(delay_ms));
-                self.ui_dirty = true;
-                crate::logln!(
-                    "[live] {{\"ev\":\"live_reconnect_scheduled\",\"attempt\":{},\"max\":{},\"delay_ms\":{},\"reason\":\"{}\"}}",
-                    attempt,
-                    STALL_MAX_AUTO_RETRIES,
-                    delay_ms,
-                    jesc(reason)
-                );
             }
             ReadErrorAction::GiveUpLive => {
                 if let Some(d) = self.demux.as_mut() {
@@ -23543,7 +23924,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             Some(s) => (s.interrupt.clone(), s.vidx, s.aidx, s.tb(), s.atb()),
             None => return,
         };
-        self.demux = Some(Demux::spawn(&self.f, self.s.as_ref().unwrap().ic, vidx, aidx, vtb, atb, interrupt));
+        let read_watch = if self.stall_live_context() {
+            let w = Arc::new(crate::session::ReadStallWatch::new(LIVE_READ_STALL_MS));
+            if let Some(s) = self.s.as_ref() {
+                s.set_read_stall_watch(Some(w.clone()));
+            }
+            Some(w)
+        } else {
+            None
+        };
+        self.demux = Some(Demux::spawn(&self.f, self.s.as_ref().unwrap().ic, vidx, aidx, vtb, atb, interrupt, read_watch));
     }
 
     /// Hand the current session (and its demux worker) to the reaper. Never blocks the caller:
@@ -23597,6 +23987,20 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         let mut pv = p as Vp;
                         (self.f.av_packet_free)(&mut pv);
                     }
+                    Some(DemuxMsg::EofLoop { rc, seek_ms, round, seek_done }) => {
+                        self.demux_loop_rc = Some(rc);
+                        self.demux_loop_round = round;
+                        self.demux_loop_seek_ms = seek_ms;
+                        self.demux_loop_slack_ms = seek_done.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                        crate::logln!(
+                            "[demux] eof loop ready round={} rc={} seek_ms={} epoch={}",
+                            round,
+                            rc,
+                            seek_ms,
+                            d.epoch
+                        );
+                        return Some(Err("__eof__".into()));
+                    }
                     Some(DemuxMsg::Eof) => return Some(Err("__eof__".into())),
                     Some(DemuxMsg::Err(e)) => return Some(Err(e)),
                 }
@@ -23627,6 +24031,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.vpkts_bytes = 0;
         self.apakts_bytes = 0;
         self.demux_eof = false;
+        if self.demux_loop_rc.take().is_some() {
+            if let Some(d) = self.demux.as_ref() {
+                d.note_loop_consumed();
+            }
+        }
+        self.demux_loop_round = 0;
+        self.demux_loop_seek_ms = 0;
+        self.demux_loop_slack_ms = 0;
         self.demux_max_pts_us = 0;
     }
 
@@ -27102,6 +27514,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if self.live_room.is_none() {
             return;
         }
+        let reconnect_pending = self.live_reconnect_rx.is_some();
+        self.live_reconnect_rx = None;
+        self.live_reconnect_started = None;
+        self.live_reconnect_at = None;
+        self.live_reconnect_reason.clear();
+        self.live_reconnect_gen = self.live_reconnect_gen.wrapping_add(1);
         self.clear_live_selection();
         self.clear_context_menu();
         self.close_overlay(Overlay::LiveQualityMenu);
@@ -27190,7 +27608,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
         self.ui_dirty = true;
-        crate::logln!("[live] leave reason={}", reason);
+        crate::logln!("[live] leave reason={} reconnect_pending={} reconnect_gen={}", reason, reconnect_pending, self.live_reconnect_gen);
         self.log_ctl(&format!("\"ev\":\"live_leave\",\"reason\":\"{}\"", reason));
     }
 
@@ -39313,6 +39731,7 @@ unsafe fn submit_search(&mut self) {
             let wd_now = Instant::now();
             self.tick_stall_watchdog(wd_now);
             self.tick_live_reconnect(wd_now);
+            self.sync_demux_loop_armed();
 
             // loading indicator (>800ms) over the retained old frame; animate at ~30fps
             if self.loading_since.is_some() && self.s.is_some() {
@@ -40729,6 +41148,10 @@ pub fn cmd_shell(
             vpkts_bytes: 0,
             apakts_bytes: 0,
             demux_eof: false,
+            demux_loop_rc: None,
+            demux_loop_round: 0,
+            demux_loop_seek_ms: 0,
+            demux_loop_slack_ms: 0,
             demux_max_pts_us: 0,
             frame,
             aframe,
@@ -41049,6 +41472,11 @@ pub fn cmd_shell(
             live_read_err_streak: 0,
             live_reconnect_at: None,
             live_reconnect_ok_at: None,
+            live_reconnect_rx: None,
+            live_reconnect_started: None,
+            live_reconnect_url: String::new(),
+            live_reconnect_reason: String::new(),
+            live_reconnect_gen: 0,
             audio_wd_rebuf_skip_logged: false,
             master_prev: None,
             audio_was_rebuffering: false,

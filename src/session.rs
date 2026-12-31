@@ -3,8 +3,9 @@
 //! pipeline is backend-agnostic.
 use crate::ffi::*;
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
 
 static OPEN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -39,9 +40,36 @@ pub type OpenCancelArc = Arc<dyn Fn() -> bool + Send + Sync>;
 /// 会话级 AVIO 打断桥接上下文：以 Arc 分配在堆上并由 Session 持有到 avformat_close_input 完成之后，
 /// 因此 avformat_open_input 把 {callback, opaque} 按值复制进各层 URLContext 后，opaque 永远指向有效堆内存。
 /// 槽内 cancel 用 Option<Arc<...>> 存放，平时为 None；读写均在 Mutex 下且回调先克隆 Arc 出锁再调用。
+pub struct ReadStallWatch {
+    base: Instant,
+    last_ms: AtomicU64,
+    limit_ms: AtomicU64,
+}
+
+impl ReadStallWatch {
+    pub fn new(limit_ms: u64) -> Self {
+        ReadStallWatch { base: Instant::now(), last_ms: AtomicU64::new(0), limit_ms: AtomicU64::new(limit_ms) }
+    }
+    pub fn touch(&self) {
+        self.last_ms.store(self.base.elapsed().as_millis().min(u64::MAX as u128) as u64, Ordering::Relaxed);
+    }
+    pub fn limit_ms(&self) -> u64 {
+        self.limit_ms.load(Ordering::Relaxed)
+    }
+    pub fn quiet_ms(&self) -> u64 {
+        let now = self.base.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        now.saturating_sub(self.last_ms.load(Ordering::Relaxed))
+    }
+    pub fn tripped(&self) -> bool {
+        let lim = self.limit_ms.load(Ordering::Relaxed);
+        lim > 0 && self.quiet_ms() >= lim
+    }
+}
+
 struct InterruptBridge {
     interrupt: Arc<AtomicBool>,
     cancel_slot: std::sync::Mutex<Option<OpenCancelArc>>,
+    read_stall: std::sync::Mutex<Option<Arc<ReadStallWatch>>>,
 }
 
 unsafe extern "C" fn bridge_interrupt_cb(opaque: Vp) -> i32 {
@@ -51,6 +79,13 @@ unsafe extern "C" fn bridge_interrupt_cb(opaque: Vp) -> i32 {
     let b = &*(opaque as *const InterruptBridge);
     if b.interrupt.load(Ordering::Relaxed) {
         return 1;
+    }
+    if let Ok(g) = b.read_stall.lock() {
+        if let Some(w) = g.as_ref() {
+            if w.tripped() {
+                return 1;
+            }
+        }
     }
     let cb = b.cancel_slot.lock().ok().and_then(|g| g.clone());
     if let Some(c) = cb {
@@ -375,7 +410,11 @@ impl Session {
     ) -> Result<Session, String> {
         let canceled = || cancel.as_ref().map(|c| c()).unwrap_or(false);
         let interrupt = Arc::new(AtomicBool::new(false));
-        let bridge = Arc::new(InterruptBridge { interrupt: interrupt.clone(), cancel_slot: std::sync::Mutex::new(cancel.clone()) });
+        let bridge = Arc::new(InterruptBridge {
+            interrupt: interrupt.clone(),
+            cancel_slot: std::sync::Mutex::new(cancel.clone()),
+            read_stall: std::sync::Mutex::new(None),
+        });
         let curl = CString::new(url).map_err(|_| "url contains NUL byte".to_string())?;
         let mut ic: Vp = std::ptr::null_mut();
         // Douyin's signed play URLs answer 403 to FFmpeg's default "Lavf/x" UA and to requests
@@ -759,6 +798,12 @@ impl Session {
             interrupt,
             interrupt_bridge: bridge,
         })
+    }
+
+    pub fn set_read_stall_watch(&self, w: Option<Arc<ReadStallWatch>>) {
+        if let Ok(mut g) = self.interrupt_bridge.read_stall.lock() {
+            *g = w;
+        }
     }
 
     pub fn tb(&self) -> f64 {
@@ -1507,7 +1552,7 @@ mod open_cancel_tests {
         unsafe {
             assert_eq!(bridge_interrupt_cb(std::ptr::null_mut()), 0);
             let flag = Arc::new(AtomicBool::new(false));
-            let bridge = InterruptBridge { interrupt: flag.clone(), cancel_slot: std::sync::Mutex::new(None) };
+            let bridge = InterruptBridge { interrupt: flag.clone(), cancel_slot: std::sync::Mutex::new(None), read_stall: std::sync::Mutex::new(None) };
             let p = &bridge as *const InterruptBridge as Vp;
             assert_eq!(bridge_interrupt_cb(p), 0);
 
@@ -1980,6 +2025,26 @@ mod p202_audio_open_tests {
             assert_eq!(ALLOC_CALLS.load(Ordering::SeqCst) - a0, FREE_CALLS.load(Ordering::SeqCst) - f0);
             assert_eq!(NULL_FREE_CALLS.load(Ordering::SeqCst), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod read_stall_watch_tests {
+    use super::*;
+
+    #[test]
+    fn watch_trips_after_limit_and_touch_resets_quiet() {
+        let w = ReadStallWatch::new(80);
+        assert!(!w.tripped());
+        w.touch();
+        assert!(!w.tripped());
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        assert!(w.tripped());
+        w.touch();
+        assert!(!w.tripped());
+        let off = ReadStallWatch::new(0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!off.tripped());
     }
 }
 

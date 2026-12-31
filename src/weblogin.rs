@@ -2369,10 +2369,17 @@ impl GuardPageFetch {
         self.try_suspend_state.store(1, Ordering::SeqCst);
         let state = self.try_suspend_state.clone();
         let core3_cb = core3.clone();
+        let t_req = Instant::now();
         let handler = TrySuspendCompletedHandler::create(Box::new(move |hr, ok: bool| {
             let mut susp = windows_core::BOOL(0);
             let is_susp = unsafe { core3_cb.IsSuspended(&mut susp) }.is_ok() && susp.as_bool();
-            crate::logln!("[reply-page] TrySuspend result ok={} suspended={} hr={:?}", ok, is_susp, hr);
+            crate::logln!(
+                "[reply-page] TrySuspend result ok={} suspended={} hr={:?} callback_ms={:.1}",
+                ok,
+                is_susp,
+                hr,
+                t_req.elapsed().as_secs_f64() * 1000.0
+            );
             if ok {
                 match state.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst) {
                     Ok(_) => {}
@@ -2389,7 +2396,11 @@ impl GuardPageFetch {
             Ok(())
         }));
         match unsafe { core3.TrySuspend(&handler) } {
-            Ok(()) => crate::logln!("[reply-page] TrySuspend requested (idle={}ms)", since.elapsed().as_millis()),
+            Ok(()) => crate::logln!(
+                "[reply-page] TrySuspend requested (idle={}ms call_ms={:.1})",
+                since.elapsed().as_millis(),
+                t_req.elapsed().as_secs_f64() * 1000.0
+            ),
             Err(e) => {
                 crate::logln!("[reply-page] TrySuspend call failed: {}", e);
                 self.try_suspend_state.store(3, Ordering::SeqCst);
