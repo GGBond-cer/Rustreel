@@ -7672,6 +7672,13 @@ fn stall_can_auto_retry(failed_attempts: u32) -> bool {
     failed_attempts < STALL_MAX_AUTO_RETRIES
 }
 
+fn splice_retry_open_budget_ms(began: Option<Instant>, now: Instant) -> u32 {
+    let Some(t0) = began else { return 0 };
+    let elapsed_ms = now.saturating_duration_since(t0).as_millis() as u64;
+    let remaining_ms = SPLICE_TOTAL_RETRY_BUDGET_MS.saturating_sub(elapsed_ms);
+    remaining_ms.min(SPLICE_OPEN_BUDGET_MS as u64).max(1) as u32
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FeedMoreGate {
     Proceed,
@@ -14351,6 +14358,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         self.open_seq += 1;
         let req_id = self.open_seq;
+        let stall_retry_budget_ms = if reason == "stall_retry" {
+            splice_retry_open_budget_ms(self.splice_retry_began, Instant::now())
+        } else {
+            0
+        };
         let req = OpenReq {
             id: req_id,
             idx,
@@ -14359,7 +14371,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             candidates,
             resume_us,
             hedged: !v.is_live,
-            open_budget_ms: 0,
+            open_budget_ms: stall_retry_budget_ms,
         };
         self.pending_switch = Some(PendingSwitch {
             id: req_id,
@@ -14459,7 +14471,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                                 candidates,
                                 resume_us: pend.resume_us,
                                 hedged,
-                                open_budget_ms: 0,
+                                open_budget_ms: if is_stall_retry_reason(&pend.reason) {
+                                    splice_retry_open_budget_ms(self.splice_retry_began, Instant::now())
+                                } else {
+                                    0
+                                },
                             };
                             // P0-C：改派专用 open 必须换新票据，否则新请求的响应会被当成旧票丢弃。
                             let mut pend = pend;
@@ -18657,7 +18673,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     self.on_stall_attempt_failed(now, "pending switch cleared");
                     return;
                 }
-                if now.saturating_duration_since(started) > Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS) {
+                if now.saturating_duration_since(started) > Duration::from_millis(if self.splice_retry_began.is_some() {
+                    SPLICE_RETRY_ATTEMPT_TIMEOUT_MS
+                } else {
+                    STALL_RETRY_ATTEMPT_TIMEOUT_MS
+                }) {
                     // 在途重连超时：票据作废让 worker 取消旧候选，按失败进入退避/放弃。
                     SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
                     self.pending_switch = None;
@@ -18716,6 +18736,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         );
                         self.stall_fail_count = 0;
                         self.stall_detected_at = None;
+                        self.splice_retry_began = None;
                         self.eio_splice_failed = false;
                         self.stall_phase = StallPhase::Watching;
                         self.stall_progress_at = now;
