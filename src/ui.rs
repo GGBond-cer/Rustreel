@@ -315,6 +315,7 @@ pub struct CommentUi {
     pub disliked: bool,
     pub avatar: String,
     pub time_ago: String,
+    pub server_seq: u64,
     /// 发布时间（Unix 秒，评论排序用；0 表示未知）。
     pub create_time: i64,
     /// 最新回复时间（自身发布时间与已解析回复时间取最大，评论排序用）。
@@ -6860,7 +6861,7 @@ pub fn comment_tab_search_kw_rect(cw: f32, ch: f32, fullscreen: bool, kw: &str) 
     Some((kw_x, sr.1, kw_w, sr.3))
 }
 
-pub const COMMENT_SORT_LABELS: [&str; 3] = ["热门", "最新回复", "发布时间"];
+pub const COMMENT_SORT_LABELS: [&str; 4] = ["默认", "热门", "最新回复", "发布时间"];
 pub const COMMENT_SORT_ITEM_H: f32 = 32.0;
 pub const COMMENT_SORT_MENU_W: f32 = 112.0;
 
@@ -27342,6 +27343,7 @@ mod comment_layout_tests {
             disliked: false,
             avatar: String::new(),
             time_ago: "刚刚".into(),
+            server_seq: 0,
             create_time: 0,
             latest_reply_time: 0,
             ip: "广东".into(),
@@ -30010,6 +30012,7 @@ mod comment_emoji_tests {
             disliked: false,
             avatar: String::new(),
             time_ago: "2个月前".into(),
+            server_seq: 0,
             create_time: 0,
             latest_reply_time: 0,
             ip: "贵州".into(),

@@ -6729,6 +6729,7 @@ pub fn parse_comment(c: &Value, now: i64, nested: bool) -> crate::ui::CommentUi 
         disliked,
         avatar,
         time_ago,
+        server_seq: 0,
         create_time,
         latest_reply_time,
         ip,
@@ -6814,7 +6815,7 @@ mod reply_relation_tests {
     fn mk_reply(cid: &str, user: &str, rtri: &str, rtu: &str) -> crate::ui::CommentUi {
         crate::ui::CommentUi {
             cid: cid.into(), user: user.into(), text: "内容".into(), images: vec![], digg: 3, liked: false, disliked: false,
-            avatar: String::new(), time_ago: "1小时前".into(), create_time: 0, latest_reply_time: 0,
+            avatar: String::new(), time_ago: "1小时前".into(), server_seq: 0, create_time: 0, latest_reply_time: 0,
             ip: "广东".into(), author: false, pinned: false, reply_total: 0, replies: vec![], expanded: false,
             reply_loading: false, replies_loaded: true, reply_cursor: 0, replies_has_more: false, reply_error: None,
             reply_to_reply_id: rtri.into(), reply_to_username: rtu.into(), reply_to: String::new(), author_digged: false,

@@ -2096,6 +2096,64 @@ fn comment_more_prefetch_gate(
     has_more && !loading && !loading_more && !rx_pending && !error_present && count > 0 && cursor > 0
 }
 
+const COMMENT_SORT_DEFAULT: u8 = 0;
+const COMMENT_SORT_HOT: u8 = 1;
+const COMMENT_SORT_LATEST_REPLY: u8 = 2;
+const COMMENT_SORT_PUBLISH_TIME: u8 = 3;
+const COMMENT_SORT_MAX: u8 = 3;
+
+fn comment_sort_mode_name(sort: u8) -> &'static str {
+    match sort {
+        COMMENT_SORT_HOT => "hot",
+        COMMENT_SORT_LATEST_REPLY => "latest_reply",
+        COMMENT_SORT_PUBLISH_TIME => "publish_time",
+        _ => "default",
+    }
+}
+
+fn comment_sort_is_manual(sort: u8) -> bool {
+    matches!(sort, COMMENT_SORT_HOT | COMMENT_SORT_LATEST_REPLY | COMMENT_SORT_PUBLISH_TIME)
+}
+
+fn sort_comments_in_place(comments: &mut [ui::CommentUi], sort: u8) {
+    match sort {
+        COMMENT_SORT_HOT => comments.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.digg.cmp(&a.digg))
+                .then_with(|| a.server_seq.cmp(&b.server_seq))
+        }),
+        COMMENT_SORT_LATEST_REPLY => comments.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.latest_reply_time.cmp(&a.latest_reply_time))
+                .then_with(|| a.server_seq.cmp(&b.server_seq))
+        }),
+        COMMENT_SORT_PUBLISH_TIME => comments.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| b.create_time.cmp(&a.create_time))
+                .then_with(|| a.server_seq.cmp(&b.server_seq))
+        }),
+        _ => comments.sort_by_key(|c| c.server_seq),
+    }
+}
+
+fn count_new_comments_above_anchor(comments: &[ui::CommentUi], new_cids: &[String], anchor_cid: &str) -> usize {
+    if anchor_cid.is_empty() || new_cids.is_empty() {
+        return 0;
+    }
+    let Some(anchor_idx) = comments.iter().position(|c| c.cid == anchor_cid) else {
+        return 0;
+    };
+    let new_set: HashSet<&str> = new_cids.iter().map(|s| s.as_str()).collect();
+    comments
+        .iter()
+        .take(anchor_idx)
+        .filter(|c| new_set.contains(c.cid.as_str()))
+        .count()
+}
+
 #[derive(Default, Clone, Copy)]
 struct CommentPageMergeStats {
     raw: usize,
@@ -2117,6 +2175,12 @@ fn dedup_comments_preserve_first(incoming: Vec<ui::CommentUi>) -> (Vec<ui::Comme
     (out, dropped)
 }
 
+fn assign_server_seq_in_place(comments: &mut [ui::CommentUi]) {
+    for (seq, c) in comments.iter_mut().enumerate() {
+        c.server_seq = seq as u64;
+    }
+}
+
 fn append_unique_comments(
     existing: &mut Vec<ui::CommentUi>,
     comment_order: &mut Vec<String>,
@@ -2126,7 +2190,7 @@ fn append_unique_comments(
     let mut seen = existing_cids.clone();
     let mut stats = CommentPageMergeStats { raw: incoming.len(), ..Default::default() };
     let mut new_indices = Vec::new();
-    for c in incoming {
+    for mut c in incoming {
         if seen.contains(&c.cid) {
             if existing_cids.contains(&c.cid) {
                 stats.dup_existing += 1;
@@ -2137,6 +2201,7 @@ fn append_unique_comments(
         }
         seen.insert(c.cid.clone());
         comment_order.push(c.cid.clone());
+        c.server_seq = existing.len() as u64;
         new_indices.push(existing.len());
         existing.push(c);
         stats.added += 1;
@@ -16880,8 +16945,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     let old_anchor_idx = self.comments.iter().position(|c| c.cid == old_anchor_cid).unwrap_or(usize::MAX);
                     let old_first_y = rows_top + old_anchor_off;
                     crate::logln!(
-                        "[comments][anchor] before aweme_id={} first={} cursor={} sort={} scroll={:.2} target={:.2} total_h={:.2} view_h={:.2} max_scroll={:.2} first_id={} first_idx={} first_row_y={:.2} first_y={:.2} anchor_off={:.2}",
-                        aid, first_page, page.cursor, self.comment_sort, old_scroll, old_target, old_total_h, view_h, (old_total_h - view_h).max(0.0), old_anchor_cid, old_anchor_idx, old_scroll + old_anchor_off, old_first_y, old_anchor_off
+                        "[comments][anchor] before aweme_id={} first={} cursor={} sort={} sort_mode={} scroll={:.2} target={:.2} total_h={:.2} view_h={:.2} max_scroll={:.2} first_id={} first_idx={} first_row_y={:.2} first_y={:.2} anchor_off={:.2}",
+                        aid, first_page, page.cursor, self.comment_sort, comment_sort_mode_name(self.comment_sort), old_scroll, old_target, old_total_h, view_h, (old_total_h - view_h).max(0.0), old_anchor_cid, old_anchor_idx, old_scroll + old_anchor_off, old_first_y, old_anchor_off
                     );
                     self.comments_loading = false;
                     self.comments_loading_more = false;
@@ -16934,6 +16999,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                                 crate::feed::normalize_comment_reply_relations(&rcid, &runame, &mut nc.replies);
                             }
                         }
+                        assign_server_seq_in_place(&mut fresh);
                         self.comments = fresh;
                         self.comment_order = self.comments.iter().map(|c| c.cid.clone()).collect();
                         prefetch_indices = (0..self.comments.len()).collect();
@@ -16941,6 +17007,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         let (stats, new_indices) = append_unique_comments(&mut self.comments, &mut self.comment_order, page.comments);
                         merge_stats = stats;
                         prefetch_indices = new_indices;
+                    }
+                    let new_cids: Vec<String> = prefetch_indices
+                        .iter()
+                        .filter_map(|&i| self.comments.get(i).map(|c| c.cid.clone()))
+                        .collect();
+                    prefetch_comment_avatars(&self.comments, &prefetch_indices);
+                    if comment_sort_is_manual(self.comment_sort) {
+                        sort_comments_in_place(&mut self.comments, self.comment_sort);
                     }
                     {
                         let new_lay = ui::with_comment_layout_scale(self.font_comment_level, self.comment_avatar_level, || ui::comment_list_layout(&self.comments, pw));
@@ -16971,17 +17045,17 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         let anchor_new_y = rows_top + anchor_new_off;
                         let first_idx_before = old_anchor_idx;
                         let first_idx_after = self.comments.iter().position(|c| c.cid == new_first_cid).unwrap_or(usize::MAX);
+                        let inserted_above_anchor = count_new_comments_above_anchor(&self.comments, &new_cids, &old_anchor_cid);
                         crate::logln!(
-                            "[comments][anchor] after aweme_id={} first={} added={} anchor_applied={} first_idx_before={} first_idx_after={} scroll={:.2} target={:.2} total_h={:.2} view_h={:.2} max_scroll={:.2} first_id={} first_y={:.2} anchor_id={} anchor_idx_before={} anchor_idx_after={} anchor_off_before={:.2} anchor_off_after={:.2} anchor_y_before={:.2} anchor_y_after={:.2} delta_scroll={:.2} content_shift={:.2}",
-                            aid, first_page, merge_stats.added, anchor_applied, first_idx_before, first_idx_after, self.comments_scroll, self.comments_scroll_target, new_total_h, view_h, new_max, new_first_cid, new_first_y, old_anchor_cid, old_anchor_idx, anchor_new_idx, old_anchor_off, anchor_new_off, old_first_y, anchor_new_y, self.comments_scroll - old_scroll, anchor_new_y - old_first_y
+                            "[comments][anchor] after aweme_id={} first={} sort_mode={} added={} anchor_applied={} first_idx_before={} first_idx_after={} scroll={:.2} target={:.2} total_h={:.2} view_h={:.2} max_scroll={:.2} first_id={} first_y={:.2} anchor_id={} anchor_idx_before={} anchor_idx_after={} anchor_off_before={:.2} anchor_off_after={:.2} anchor_y_before={:.2} anchor_y_after={:.2} delta_scroll={:.2} content_shift={:.2} inserted_above_anchor={}",
+                            aid, first_page, comment_sort_mode_name(self.comment_sort), merge_stats.added, anchor_applied, first_idx_before, first_idx_after, self.comments_scroll, self.comments_scroll_target, new_total_h, view_h, new_max, new_first_cid, new_first_y, old_anchor_cid, old_anchor_idx, anchor_new_idx, old_anchor_off, anchor_new_off, old_first_y, anchor_new_y, self.comments_scroll - old_scroll, anchor_new_y - old_first_y, inserted_above_anchor
                         );
                     }
-                    prefetch_comment_avatars(&self.comments, &prefetch_indices);
                     // 列表替换/追加/重排后旧下标可能指向别的评论或回复，清掉选区避免复制到错内容。
                     self.clear_comment_selection();
                     crate::logln!(
-                        "[comments] page ok aweme_id={} first={} added={} count={} total={} cursor={} has_more={} raw={} dup_existing={} dup_inpage={}",
-                        aid, first_page, merge_stats.added, self.comments.len(), self.comment_total, self.comments_cursor, self.comments_has_more, merge_stats.raw, merge_stats.dup_existing, merge_stats.dup_inpage
+                        "[comments] page ok aweme_id={} first={} added={} count={} total={} cursor={} has_more={} raw={} dup_existing={} dup_inpage={} sort_mode={}",
+                        aid, first_page, merge_stats.added, self.comments.len(), self.comment_total, self.comments_cursor, self.comments_has_more, merge_stats.raw, merge_stats.dup_existing, merge_stats.dup_inpage, comment_sort_mode_name(self.comment_sort)
                     );
                     // log comment rows that carry reply previews (used by the M4 reply-expand screenshot test)
                     let (cw, _ch) = self.logical_size();
@@ -25677,44 +25751,19 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.log_ctl("\"ev\":\"author_profile\",\"open\":true,\"from\":\"follow_list\"");
     }
 
-    /// v1.0.92：评论排序（置顶始终最前）——
-    /// 0 热门：点赞数倒序；1 最新回复：最新回复/发布时间倒序；2 发布时间：发布时间倒序；
-    /// 同值时按接口原始顺序稳定排列。
     fn apply_comment_sort(&mut self) {
-        let order = self.comment_order.clone();
-        let pos = |cid: &str| order.iter().position(|x| x == cid).unwrap_or(usize::MAX);
-        match self.comment_sort {
-            1 => self.comments.sort_by(|a, b| {
-                b.pinned
-                    .cmp(&a.pinned)
-                    .then_with(|| b.latest_reply_time.cmp(&a.latest_reply_time))
-                    .then_with(|| b.create_time.cmp(&a.create_time))
-                    .then_with(|| pos(&a.cid).cmp(&pos(&b.cid)))
-            }),
-            2 => self.comments.sort_by(|a, b| {
-                b.pinned
-                    .cmp(&a.pinned)
-                    .then_with(|| b.create_time.cmp(&a.create_time))
-                    .then_with(|| pos(&a.cid).cmp(&pos(&b.cid)))
-            }),
-            _ => self.comments.sort_by(|a, b| {
-                b.pinned
-                    .cmp(&a.pinned)
-                    .then_with(|| b.digg.cmp(&a.digg))
-                    .then_with(|| pos(&a.cid).cmp(&pos(&b.cid)))
-            }),
-        }
+        sort_comments_in_place(&mut self.comments, self.comment_sort);
     }
 
     fn set_comment_sort(&mut self, sort: u8) {
-        let sort = sort.min(2);
+        let sort = sort.min(COMMENT_SORT_MAX);
         self.comment_sort = sort;
         self.apply_comment_sort();
         self.comments_scroll = 0.0;
         self.comments_scroll_target = 0.0;
         self.clear_comment_selection();
         self.ui_dirty = true;
-        self.log_ctl(&format!("\"ev\":\"comment_sort\",\"value\":{}", sort));
+        self.log_ctl(&format!("\"ev\":\"comment_sort\",\"value\":{},\"sort_mode\":\"{}\"", sort, comment_sort_mode_name(sort)));
     }
 
     fn request_author_works_page(&mut self, sec_uid: String, cursor: i64, append: bool) {
@@ -44997,6 +45046,7 @@ mod comment_scroll_paging_tests {
             disliked: false,
             avatar: String::new(),
             time_ago: "刚刚".into(),
+            server_seq: 0,
             create_time: 0,
             latest_reply_time: 0,
             ip: String::new(),
@@ -45017,9 +45067,15 @@ mod comment_scroll_paging_tests {
         }
     }
 
+    fn mk_c_seq(cid: &str, digg: u64, seq: u64) -> ui::CommentUi {
+        let mut c = mk_c(cid, digg);
+        c.server_seq = seq;
+        c
+    }
+
     #[test]
     fn server_order_append_ignores_higher_digg_and_dedups_overlap() {
-        let mut comments = vec![mk_c("c1", 1), mk_c("c2", 2), mk_c("c3", 3)];
+        let mut comments = vec![mk_c_seq("c1", 1, 0), mk_c_seq("c2", 2, 1), mk_c_seq("c3", 3, 2)];
         let mut order = vec!["c1".to_string(), "c2".to_string(), "c3".to_string()];
         let (stats, new_idx) = append_unique_comments(
             &mut comments,
@@ -45032,7 +45088,9 @@ mod comment_scroll_paging_tests {
         assert_eq!(new_idx, vec![3, 4]);
         assert_eq!((stats.raw, stats.added, stats.dup_existing, stats.dup_inpage), (4, 2, 1, 1));
         assert_eq!(comments[1].digg, 2, "overlapping cid keeps the earlier entry untouched");
+        assert_eq!(comments[1].server_seq, 1, "duplicate cid keeps first occurrence server_seq");
         assert_eq!(comments[3].digg, 9999, "first appearance inside the page wins");
+        assert_eq!((comments[3].server_seq, comments[4].server_seq), (3, 4), "new page server_seq increases in return order");
         let (stats2, new_idx2) = append_unique_comments(
             &mut comments,
             &mut order,
@@ -45043,15 +45101,128 @@ mod comment_scroll_paging_tests {
         assert_eq!(new_idx2, vec![5]);
         assert_eq!((stats2.raw, stats2.added, stats2.dup_existing, stats2.dup_inpage), (3, 1, 1, 1));
         assert_eq!(comments[4].digg, 7777, "existing entry keeps position and data");
+        assert_eq!(comments[5].server_seq, 5);
     }
 
     #[test]
     fn first_page_dedup_keeps_first_occurrence_and_position() {
-        let (kept, dropped) = dedup_comments_preserve_first(vec![mk_c("a", 1), mk_c("b", 2), mk_c("a", 99)]);
+        let (mut kept, dropped) = dedup_comments_preserve_first(vec![mk_c("a", 1), mk_c("b", 2), mk_c("a", 99)]);
         let cids: Vec<&str> = kept.iter().map(|c| c.cid.as_str()).collect();
         assert_eq!(cids, vec!["a", "b"]);
         assert_eq!(dropped, 1);
         assert_eq!(kept[0].digg, 1, "duplicate cid is dropped and the first occurrence stays in place");
+        assign_server_seq_in_place(&mut kept);
+        assert_eq!((kept[0].server_seq, kept[1].server_seq), (0, 1));
+    }
+
+    #[test]
+    fn hot_mode_append_sorts_all_keeps_anchor_y_and_default_restores_server_order() {
+        ui::clear_comment_layout_cache();
+        let pw = 360.0f32;
+        let view_h = 400.0f32;
+        let mut comments: Vec<ui::CommentUi> = (0..24)
+            .map(|i| {
+                let mut c = mk_c_seq(&format!("hot{i}"), 100 - i as u64 * 2, i);
+                if i == 11 {
+                    c.pinned = true;
+                    c.digg = 0;
+                }
+                c.text = format!("hot anchor text {} {}", i, "补充内容".repeat((i % 3) as usize));
+                c
+            })
+            .collect();
+        sort_comments_in_place(&mut comments, COMMENT_SORT_HOT);
+        let lay_before = ui::comment_list_layout(&comments, pw);
+        let scroll = 900.0f32.min((lay_before.total_h - view_h).max(0.0));
+        let (anchor_cid, anchor_off) = ui::comment_scroll_anchor(&comments, &lay_before, scroll).expect("anchor before append");
+        let anchor_idx_before = comments.iter().position(|c| c.cid == anchor_cid).unwrap();
+        let anchor_y_before = lay_before.rows.iter().find(|r| r.idx == anchor_idx_before).unwrap().y - scroll;
+        let mut order: Vec<String> = comments.iter().map(|c| c.cid.clone()).collect();
+        let mut incoming: Vec<ui::CommentUi> = (24..48)
+            .map(|i| {
+                let mut c = mk_c_seq(&format!("hot{i}"), 9000 - i as u64 * 10, i);
+                c.text = format!("new high comment {i}");
+                c
+            })
+            .collect();
+        incoming.push(mk_c_seq("hot5", 1, 999));
+        let (stats, new_idx) = append_unique_comments(&mut comments, &mut order, incoming);
+        assert_eq!((stats.raw, stats.added, stats.dup_existing), (25, 24, 1));
+        let new_cids: Vec<String> = new_idx.iter().map(|&i| comments[i].cid.clone()).collect();
+        sort_comments_in_place(&mut comments, COMMENT_SORT_HOT);
+        assert_eq!(comments[0].cid, "hot11", "pinned comment stays first");
+        for w in comments[1..].windows(2) {
+            assert!(w[0].digg >= w[1].digg, "non-pinned likes must be monotonic non-increasing after hot append");
+        }
+        assert_eq!(comments.iter().find(|c| c.cid == "hot5").unwrap().server_seq, 5);
+        assert_eq!(comments.iter().find(|c| c.cid == "hot5").unwrap().digg, 90);
+        let lay_after = ui::comment_list_layout(&comments, pw);
+        let max_scroll = (lay_after.total_h - view_h).max(0.0);
+        let restored = ui::comment_anchor_scroll(&comments, &lay_after, &anchor_cid, anchor_off, max_scroll).expect("anchor after append");
+        let anchor_idx_after = comments.iter().position(|c| c.cid == anchor_cid).unwrap();
+        let anchor_y_after = lay_after.rows.iter().find(|r| r.idx == anchor_idx_after).unwrap().y - restored;
+        assert!((anchor_y_after - anchor_y_before).abs() <= 2.0, "anchor y moved {:.2}px", anchor_y_after - anchor_y_before);
+        let inserted_above = count_new_comments_above_anchor(&comments, &new_cids, &anchor_cid);
+        assert_eq!(inserted_above, 24, "all new high-like comments should insert above the old anchor");
+        assert_ne!(anchor_idx_after, anchor_idx_before, "hot append moves anchor index while preserving screen y");
+        sort_comments_in_place(&mut comments, COMMENT_SORT_DEFAULT);
+        let default_cids: Vec<String> = comments.iter().map(|c| c.cid.clone()).collect();
+        let expected: Vec<String> = (0..48).map(|i| format!("hot{i}")).collect();
+        assert_eq!(default_cids, expected, "default mode restores server arrival order by server_seq");
+    }
+
+    #[test]
+    fn manual_sort_with_all_zero_digg_keeps_server_order() {
+        let base: Vec<ui::CommentUi> = (0..30)
+            .map(|i| {
+                let mut c = mk_c_seq(&format!("zero{i}"), 0, i);
+                c.create_time = 1000;
+                c.latest_reply_time = 1000;
+                c
+            })
+            .collect();
+        let expected: Vec<String> = (0..30).map(|i| format!("zero{i}")).collect();
+        let mut shuffled = base.clone();
+        shuffled.reverse();
+        for mode in [COMMENT_SORT_HOT, COMMENT_SORT_LATEST_REPLY, COMMENT_SORT_PUBLISH_TIME] {
+            let mut v = shuffled.clone();
+            sort_comments_in_place(&mut v, mode);
+            let cids: Vec<String> = v.iter().map(|c| c.cid.clone()).collect();
+            assert_eq!(cids, expected, "zero-like/equal-key manual sort must match server order for {}", comment_sort_mode_name(mode));
+        }
+    }
+
+    #[test]
+    fn latest_reply_mode_append_is_monotonic_and_ties_use_server_seq() {
+        let mut comments: Vec<ui::CommentUi> = (0..12)
+            .map(|i| {
+                let mut c = mk_c_seq(&format!("reply{i}"), 0, i);
+                c.latest_reply_time = (i as i64 % 4) * 100;
+                c
+            })
+            .collect();
+        sort_comments_in_place(&mut comments, COMMENT_SORT_LATEST_REPLY);
+        let mut order: Vec<String> = comments.iter().map(|c| c.cid.clone()).collect();
+        let incoming: Vec<ui::CommentUi> = (12..24)
+            .map(|i| {
+                let mut c = mk_c_seq(&format!("reply{i}"), 0, i);
+                c.latest_reply_time = 500 - i as i64 * 10;
+                c
+            })
+            .collect();
+        let (stats, _) = append_unique_comments(&mut comments, &mut order, incoming);
+        assert_eq!(stats.added, 12);
+        sort_comments_in_place(&mut comments, COMMENT_SORT_LATEST_REPLY);
+        for w in comments.windows(2) {
+            assert!(w[0].latest_reply_time >= w[1].latest_reply_time, "latest reply time must be monotonic non-increasing");
+        }
+        let mut ties = vec![mk_c_seq("t2", 0, 2), mk_c_seq("t0", 0, 0), mk_c_seq("t1", 0, 1)];
+        for c in ties.iter_mut() {
+            c.latest_reply_time = 777;
+        }
+        sort_comments_in_place(&mut ties, COMMENT_SORT_LATEST_REPLY);
+        let tie_cids: Vec<&str> = ties.iter().map(|c| c.cid.as_str()).collect();
+        assert_eq!(tie_cids, vec!["t0", "t1", "t2"]);
     }
 
     #[test]
