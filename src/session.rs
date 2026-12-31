@@ -2,10 +2,264 @@
 //! zero-copy) + audio decode. Public interface unchanged — the interpolation/render
 //! pipeline is backend-agnostic.
 use crate::ffi::*;
+use std::cell::{Cell, RefCell};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::Instant;
+
+const FF_LOG_INFO: i32 = 32;
+const FF_LOG_TRACE: i32 = 56;
+
+static LOG_FMT_LINE2: AtomicUsize = AtomicUsize::new(0);
+static LOG_DEFAULT_CB: AtomicUsize = AtomicUsize::new(0);
+static DIAG_INIT: Once = Once::new();
+
+#[derive(Clone, Default)]
+pub struct ReadDiag {
+    pub requests: u32,
+    pub http_status: i32,
+    pub premature_at: i64,
+    pub premature_end: i64,
+    pub last_err: String,
+    pub req_age_ms: i64,
+}
+
+struct DiagTls {
+    mode: Cell<u8>,
+    ic: Cell<usize>,
+    url_ctx: Cell<usize>,
+    reqs: Cell<u32>,
+    status: Cell<i32>,
+    prem_at: Cell<i64>,
+    prem_end: Cell<i64>,
+    last_err: RefCell<String>,
+    req_at: Cell<Option<Instant>>,
+}
+
+impl DiagTls {
+    fn new() -> DiagTls {
+        DiagTls {
+            mode: Cell::new(0),
+            ic: Cell::new(0),
+            url_ctx: Cell::new(0),
+            reqs: Cell::new(0),
+            status: Cell::new(0),
+            prem_at: Cell::new(-1),
+            prem_end: Cell::new(-1),
+            last_err: RefCell::new(String::new()),
+            req_at: Cell::new(None),
+        }
+    }
+}
+
+thread_local! {
+    static DIAG: DiagTls = DiagTls::new();
+}
+
+fn parse_i32_after(s: &str, marker: &str) -> Option<i32> {
+    let i = s.find(marker)?;
+    let rest = &s[i + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse::<i32>().ok()
+}
+
+fn parse_premature(s: &str) -> Option<(i64, i64)> {
+    let i = s.find("Stream ends prematurely at ")?;
+    let rest = &s[i + "Stream ends prematurely at ".len()..];
+    let comma = rest.find(", should be ")?;
+    let a = rest[..comma].trim().parse::<i64>().ok()?;
+    let tail = &rest[comma + ", should be ".len()..];
+    let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let b = digits.parse::<i64>().ok()?;
+    Some((a, b))
+}
+
+fn parse_reply_status(s: &str) -> Option<i32> {
+    if !s.contains("HTTP reply header") && !s.contains("HTTP/1.") {
+        return None;
+    }
+    let i = s.find("HTTP/1.")?;
+    let rest = &s[i..];
+    let sp = rest.find(' ')?;
+    let after = rest[sp + 1..].trim_start();
+    let digits: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let code = digits.parse::<i32>().ok()?;
+    if (100..600).contains(&code) { Some(code) } else { None }
+}
+
+fn diag_ingest(d: &DiagTls, line: &str, level: i32) {
+    if line.contains("request: ") && line.find("request: ").map(|i| {
+        let after = line[i + "request: ".len()..].trim_start();
+        after.starts_with("GET ") || after.starts_with("POST ") || after.starts_with("HEAD ")
+    }).unwrap_or(false) {
+        d.reqs.set(d.reqs.get().saturating_add(1));
+        d.req_at.set(Some(Instant::now()));
+        d.prem_at.set(-1);
+        d.prem_end.set(-1);
+        if let Ok(mut g) = d.last_err.try_borrow_mut() {
+            g.clear();
+        }
+        return;
+    }
+    if let Some((a, b)) = parse_premature(line) {
+        d.prem_at.set(a);
+        d.prem_end.set(b);
+    }
+    if let Some(code) = parse_reply_status(line) {
+        d.status.set(code);
+    }
+    if let Some(code) = parse_i32_after(line, "HTTP error ") {
+        if (100..600).contains(&code) {
+            d.status.set(code);
+        }
+    }
+    if level <= 24 && !line.contains("://") && !line.contains("request: ") {
+        let msg = match line.find("] ") {
+            Some(i) => line[i + 2..].trim().to_string(),
+            None => line.trim().to_string(),
+        };
+        if !msg.is_empty() {
+            let clipped: String = msg.chars().take(160).collect();
+            if let Ok(mut g) = d.last_err.try_borrow_mut() {
+                *g = clipped;
+            }
+        }
+    }
+}
+
+unsafe extern "C" fn ff_log_trampoline(avcl: *mut std::ffi::c_void, level: i32, fmt: *const std::ffi::c_char, vl: *mut std::ffi::c_void) {
+    let fmt_addr = LOG_FMT_LINE2.load(Ordering::Relaxed);
+    let def_addr = LOG_DEFAULT_CB.load(Ordering::Relaxed);
+    if fmt_addr == 0 || def_addr == 0 {
+        return;
+    }
+    let fmt_line2: unsafe extern "C" fn(*mut std::ffi::c_void, i32, *const std::ffi::c_char, *mut std::ffi::c_void, *mut std::ffi::c_char, i32, *mut i32) -> i32 = std::mem::transmute(fmt_addr);
+    let default_cb: unsafe extern "C" fn(*mut std::ffi::c_void, i32, *const std::ffi::c_char, *mut std::ffi::c_void) = std::mem::transmute(def_addr);
+    let captured = DIAG.try_with(|d| {
+        let mode = d.mode.get();
+        if mode == 0 {
+            return false;
+        }
+        let a = avcl as usize;
+        let want = if mode == 1 {
+            true
+        } else {
+            if d.url_ctx.get() == 0 && d.ic.get() != 0 {
+                let ic = d.ic.get() as Vp;
+                let pb = fmt_ctx(ic).pb;
+                if !pb.is_null() {
+                    let op = (*(pb as *const AvioDiagView)).opaque as usize;
+                    d.url_ctx.set(op);
+                }
+            }
+            let url_hit = d.url_ctx.get() != 0 && a == d.url_ctx.get();
+            let ic_hit = a == d.ic.get() && level <= FF_LOG_INFO;
+            url_hit || ic_hit
+        };
+        if !want {
+            return false;
+        }
+        let mut buf = [0i8; 1200];
+        let mut print_prefix = 1i32;
+        let n = fmt_line2(avcl, level, fmt, vl, buf.as_mut_ptr() as *mut std::ffi::c_char, buf.len() as i32, &mut print_prefix);
+        if n > 0 {
+            let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let bytes: Vec<u8> = buf[..end].iter().map(|&c| c as u8).collect();
+            let line = String::from_utf8_lossy(&bytes);
+            diag_ingest(d, &line, level);
+        }
+        true
+    }).unwrap_or(false);
+    if captured {
+        if level <= FF_LOG_INFO {
+            default_cb(avcl, level, fmt, vl);
+        }
+    } else if level <= FF_LOG_INFO {
+        default_cb(avcl, level, fmt, vl);
+    }
+}
+
+pub unsafe fn diag_init(f: &Ffi) {
+    DIAG_INIT.call_once(|| {
+        LOG_FMT_LINE2.store(f.av_log_format_line2 as usize, Ordering::Relaxed);
+        LOG_DEFAULT_CB.store(f.av_log_default_callback as usize, Ordering::Relaxed);
+        (f.av_log_set_level)(FF_LOG_TRACE);
+        (f.av_log_set_callback)(Some(ff_log_trampoline));
+    });
+}
+
+pub fn diag_begin_open() {
+    DIAG.with(|d| {
+        d.mode.set(1);
+        d.ic.set(0);
+        d.url_ctx.set(0);
+        d.reqs.set(0);
+        d.status.set(0);
+        d.prem_at.set(-1);
+        d.prem_end.set(-1);
+        d.req_at.set(None);
+        if let Ok(mut g) = d.last_err.try_borrow_mut() {
+            g.clear();
+        }
+    });
+}
+
+pub fn diag_end_open() -> ReadDiag {
+    DIAG.with(|d| {
+        let snap = read_tls(d);
+        d.mode.set(0);
+        d.ic.set(0);
+        d.url_ctx.set(0);
+        snap
+    })
+}
+
+fn read_tls(d: &DiagTls) -> ReadDiag {
+    let now = Instant::now();
+    ReadDiag {
+        requests: d.reqs.get(),
+        http_status: d.status.get(),
+        premature_at: d.prem_at.get(),
+        premature_end: d.prem_end.get(),
+        last_err: d.last_err.try_borrow().map(|g| g.clone()).unwrap_or_default(),
+        req_age_ms: d.req_at.get().map(|t| now.saturating_duration_since(t).as_millis().min(i64::MAX as u128) as i64).unwrap_or(-1),
+    }
+}
+
+pub fn diag_bind_session(ic: Vp, req0: u32, status0: i32, _opened_at: Instant) {
+    DIAG.with(|d| {
+        d.mode.set(2);
+        d.ic.set(ic as usize);
+        d.url_ctx.set(0);
+        d.reqs.set(req0);
+        d.status.set(status0);
+        d.prem_at.set(-1);
+        d.prem_end.set(-1);
+        d.req_at.set(Some(Instant::now()));
+        if let Ok(mut g) = d.last_err.try_borrow_mut() {
+            g.clear();
+        }
+    });
+}
+
+pub fn diag_snapshot() -> ReadDiag {
+    DIAG.with(|d| read_tls(d))
+}
+
+pub unsafe fn avio_diag(ic: Vp, f: &Ffi) -> (i64, i64, i64, i64, i64) {
+    if ic.is_null() {
+        return (-1, -1, -1, -1, -1);
+    }
+    let pb = fmt_ctx(ic).pb;
+    if pb.is_null() {
+        return (-1, -1, -1, -1, -1);
+    }
+    let v = &*(pb as *const AvioDiagView);
+    let total = (f.avio_size)(pb);
+    let tail = &*((pb as *const u8).add(std::mem::size_of::<AvioDiagView>()) as *const FfioDiagTail);
+    (tail.bytes_read, total, v.pos, v.error as i64, tail.seek_count as i64)
+}
 
 static OPEN_LOCK: Mutex<()> = Mutex::new(());
 
@@ -316,6 +570,9 @@ pub struct Session {
     /// AVIO 打断标志：true 时 FFmpeg 阻塞调用（av_read_frame 等）经 interrupt_callback 退出。
     pub interrupt: Arc<AtomicBool>,
     interrupt_bridge: Arc<InterruptBridge>,
+    pub opened_at: Instant,
+    pub http_reqs: u32,
+    pub http_status: i32,
 }
 
 impl Session {
@@ -408,6 +665,9 @@ impl Session {
         prio: Option<OpenPrio>,
         cancel: Option<OpenCancelArc>,
     ) -> Result<Session, String> {
+        diag_init(f);
+        diag_begin_open();
+        let mut opened_at: Option<Instant> = None;
         let canceled = || cancel.as_ref().map(|c| c()).unwrap_or(false);
         let interrupt = Arc::new(AtomicBool::new(false));
         let bridge = Arc::new(InterruptBridge {
@@ -495,6 +755,7 @@ impl Session {
             if open_rc < 0 {
                 return Err(format!("avformat_open_input: {}", f.err_str(open_rc)));
             }
+            opened_at = Some(Instant::now());
             trace!("[trace] open_input ok ic={:?}", ic);
             if !ic.is_null() {
                 set_bridge_interrupt_callback(ic, &bridge);
@@ -519,11 +780,14 @@ impl Session {
             (f.av_dict_free)(&mut opts);
         }
         if let Err(e) = prep {
+            diag_end_open();
             if !ic.is_null() {
                 (f.avformat_close_input)(&mut ic);
             }
             return Err(e);
         }
+        let open_diag = diag_end_open();
+        let opened_at = opened_at.unwrap_or_else(Instant::now);
         let mut dummy: Vp = std::ptr::null_mut();
         let vidx = (f.av_find_best_stream)(ic, 0, -1, -1, &mut dummy, 0);
         trace!("[trace] vidx={} nb={}", vidx, fmt_ctx(ic).nb_streams);
@@ -797,6 +1061,9 @@ impl Session {
             atb_den,
             interrupt,
             interrupt_bridge: bridge,
+            opened_at,
+            http_reqs: open_diag.requests,
+            http_status: open_diag.http_status,
         })
     }
 

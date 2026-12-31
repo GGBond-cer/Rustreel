@@ -15,7 +15,7 @@
 //! Loading: runtime `LoadLibraryExW` (absolute path, DLL-load-dir + System32 search only)
 //! + `GetProcAddress`. No import-table linkage: a missing/corrupt DLL produces an explicit
 //! error at startup instead of a loader crash or a silent black screen.
-use std::ffi::{c_char, c_int, c_uint, c_void, CString};
+use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void, CString};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 pub type Vp = *mut c_void;
@@ -219,6 +219,56 @@ pub struct AVStream {
 pub struct AVIOInterruptCB {
     pub callback: Vp,
     pub opaque: Vp,
+}
+
+pub type AvLogCallback = unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void);
+
+#[repr(C)]
+pub struct AvioDiagView {
+    pub av_class: Vp,
+    pub buffer: *mut u8,
+    pub buffer_size: c_int,
+    pub buf_ptr: *mut u8,
+    pub buf_end: *mut u8,
+    pub opaque: Vp,
+    pub read_packet: Vp,
+    pub write_packet: Vp,
+    pub seek: Vp,
+    pub pos: i64,
+    pub eof_reached: c_int,
+    pub error: c_int,
+    pub write_flag: c_int,
+    pub max_packet_size: c_int,
+    pub min_packet_size: c_int,
+    pub checksum: c_ulong,
+    pub checksum_ptr: *mut u8,
+    pub update_checksum: Vp,
+    pub read_pause: Vp,
+    pub read_seek: Vp,
+    pub seekable: c_int,
+    pub direct: c_int,
+    pub protocol_whitelist: *const c_char,
+    pub protocol_blacklist: *const c_char,
+    pub write_data_type: Vp,
+    pub ignore_boundary_point: c_int,
+    pub buf_ptr_max: *mut u8,
+    pub bytes_read: i64,
+    pub bytes_written: i64,
+}
+
+#[repr(C)]
+pub struct FfioDiagTail {
+    pub short_seek_get: Vp,
+    pub short_seek_threshold: c_int,
+    pub current_type: c_int,
+    pub last_time: i64,
+    pub maxsize: i64,
+    pub bytes_read: i64,
+    pub bytes_written: i64,
+    pub seek_count: c_int,
+    pub writeout_count: c_int,
+    pub orig_buffer_size: c_int,
+    pub written_output_size: i64,
 }
 
 #[repr(C)]
@@ -668,6 +718,10 @@ pub struct Ffi {
     pub av_frame_unref: unsafe extern "C" fn(Vp),
     pub av_strerror: unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int,
     pub av_log_set_level: unsafe extern "C" fn(c_int),
+    pub av_log_set_callback: unsafe extern "C" fn(Option<AvLogCallback>),
+    pub av_log_format_line2: unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void, *mut c_char, c_int, *mut c_int) -> c_int,
+    pub av_log_default_callback: unsafe extern "C" fn(*mut c_void, c_int, *const c_char, *mut c_void),
+    pub avio_size: unsafe extern "C" fn(Vp) -> i64,
     pub avio_enum_protocols: unsafe extern "C" fn(*mut Vp, c_int) -> *const c_char,
     pub av_demuxer_iterate: unsafe extern "C" fn(*mut Vp) -> Vp,
     pub av_version_info: unsafe extern "C" fn() -> *const c_char,
@@ -778,6 +832,10 @@ impl Ffi {
             av_frame_unref: sym(util, "av_frame_unref")?,
             av_strerror: sym(util, "av_strerror")?,
             av_log_set_level: sym(util, "av_log_set_level")?,
+            av_log_set_callback: sym(util, "av_log_set_callback")?,
+            av_log_format_line2: sym(util, "av_log_format_line2")?,
+            av_log_default_callback: sym(util, "av_log_default_callback")?,
+            avio_size: sym(format, "avio_size")?,
             avio_enum_protocols: sym(format, "avio_enum_protocols")?,
             av_demuxer_iterate: sym(format, "av_demuxer_iterate")?,
             av_version_info: sym(util, "av_version_info")?,

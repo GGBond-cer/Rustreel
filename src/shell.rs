@@ -3672,6 +3672,7 @@ struct CandReq {
     gear: String,
     source: String,
     expect_short: i32,
+    keep_from_us: i64,
 }
 
 struct OpenReq {
@@ -3927,6 +3928,15 @@ unsafe fn decode_first_frame(
     sess: &Session,
     cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<(Vec<OpenFrame>, Vec<OpenAudio>), String> {
+    decode_first_frame_min(f, sess, cancel, i64::MIN)
+}
+
+unsafe fn decode_first_frame_min(
+    f: &Ffi,
+    sess: &Session,
+    cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
+    min_pts_us: i64,
+) -> Result<(Vec<OpenFrame>, Vec<OpenAudio>), String> {
     let target = predecode_target();
     let pkt = (f.av_packet_alloc)();
     if pkt.is_null() {
@@ -3982,6 +3992,12 @@ unsafe fn decode_first_frame(
                     continue;
                 }
                 let pts_us = (pts as f64 * sess.tb() * 1e6) as i64;
+                if pts_us < min_pts_us {
+                    (f.av_frame_unref)(frm);
+                    let mut p = frm;
+                    (f.av_frame_free)(&mut p);
+                    continue;
+                }
                 frames.push(OpenFrame { frm, pts_us, fmt, fw, fh, cs, cr, trc, prim });
                 if frames.len() >= target {
                     (f.av_packet_unref)(pkt);
@@ -4009,6 +4025,12 @@ unsafe fn decode_first_frame(
                 let mut apts = crate::ffi::frame(af).pts;
                 if apts == i64::MIN { apts = crate::ffi::frame(af).best_effort_timestamp; }
                 let pts_us = if apts == i64::MIN { 0 } else { (apts as f64 * sess.atb() * 1e6) as i64 };
+                if pts_us < min_pts_us {
+                    (f.av_frame_unref)(af);
+                    let mut p = af;
+                    (f.av_frame_free)(&mut p);
+                    continue;
+                }
                 let mut pcm: Vec<f32> = Vec::new();
                 let (ns, _, _, _) = audio_frame_to_stereo(af, &mut pcm);
                 if ns > 0 {
@@ -4101,17 +4123,13 @@ fn av_error_code_from_str(e: &str) -> Option<i32> {
     inner[l + 1..].trim().parse::<i32>().ok()
 }
 
-fn decide_read_end(is_eof: bool, err_code: Option<i32>, demux_max_s: f64, dur_s: f64) -> ReadEndDecision {
+fn decide_read_end(is_eof: bool, demux_max_s: f64, dur_s: f64) -> ReadEndDecision {
     let dur_known = dur_s.is_finite() && dur_s > 0.0;
     let tail = dur_known && demux_max_s.is_finite() && demux_max_s >= dur_s - TAIL_DRAIN_MARGIN_S;
-    if is_eof {
-        if tail {
-            ReadEndDecision::TailDrain
-        } else {
-            ReadEndDecision::EarlyEofReconnect
-        }
-    } else if err_code == Some(AVERROR_EIO) && tail {
+    if is_eof && tail {
         ReadEndDecision::TailDrain
+    } else if is_eof {
+        ReadEndDecision::EarlyEofReconnect
     } else {
         ReadEndDecision::StallRetry
     }
@@ -4224,40 +4242,40 @@ mod tail_read_end_tests {
     }
 
     #[test]
-    fn eio_near_tail_uses_tail_drain() {
+    fn eio_never_uses_tail_drain() {
         assert_eq!(TAIL_DRAIN_MARGIN_S, 0.5);
-        assert_eq!(decide_read_end(false, Some(-5), 59.96, 60.0), ReadEndDecision::TailDrain);
-        assert_eq!(decide_read_end(false, Some(-5), 59.50, 60.0), ReadEndDecision::TailDrain);
-        assert_eq!(decide_read_end(false, Some(-5), 59.49, 60.0), ReadEndDecision::StallRetry);
-        assert_eq!(decide_read_end(false, Some(-5), 58.80, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 59.96, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 59.50, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 59.49, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 58.80, 60.0), ReadEndDecision::StallRetry);
     }
 
     #[test]
     fn eio_mid_stream_keeps_stall_retry() {
-        assert_eq!(decide_read_end(false, Some(-5), 15.4, 60.0), ReadEndDecision::StallRetry);
-        assert_eq!(decide_read_end(false, Some(-5), 4.2, 15.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 15.4, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 4.2, 15.0), ReadEndDecision::StallRetry);
     }
 
     #[test]
     fn non_eio_error_at_tail_is_not_swallowed() {
-        assert_eq!(decide_read_end(false, Some(-10054), 59.99, 60.0), ReadEndDecision::StallRetry);
-        assert_eq!(decide_read_end(false, None, 59.99, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 59.99, 60.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 59.99, 60.0), ReadEndDecision::StallRetry);
     }
 
     #[test]
     fn unknown_duration_keeps_original_paths() {
-        assert_eq!(decide_read_end(false, Some(-5), 59.99, 0.0), ReadEndDecision::StallRetry);
-        assert_eq!(decide_read_end(false, Some(-5), 59.99, f64::NAN), ReadEndDecision::StallRetry);
-        assert_eq!(decide_read_end(true, None, 59.99, 0.0), ReadEndDecision::EarlyEofReconnect);
-        assert_eq!(decide_read_end(true, None, 59.99, f64::NAN), ReadEndDecision::EarlyEofReconnect);
+        assert_eq!(decide_read_end(false, 59.99, 0.0), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(false, 59.99, f64::NAN), ReadEndDecision::StallRetry);
+        assert_eq!(decide_read_end(true, 59.99, 0.0), ReadEndDecision::EarlyEofReconnect);
+        assert_eq!(decide_read_end(true, 59.99, f64::NAN), ReadEndDecision::EarlyEofReconnect);
     }
 
     #[test]
     fn normal_eof_uses_demux_read_max_not_presented_pos() {
-        assert_eq!(decide_read_end(true, None, 60.0, 60.0), ReadEndDecision::TailDrain);
-        assert_eq!(decide_read_end(true, None, 59.50, 60.0), ReadEndDecision::TailDrain);
-        assert_eq!(decide_read_end(true, None, 59.48, 60.0), ReadEndDecision::EarlyEofReconnect);
-        assert_eq!(decide_read_end(true, None, 41.0, 60.0), ReadEndDecision::EarlyEofReconnect);
+        assert_eq!(decide_read_end(true, 60.0, 60.0), ReadEndDecision::TailDrain);
+        assert_eq!(decide_read_end(true, 59.50, 60.0), ReadEndDecision::TailDrain);
+        assert_eq!(decide_read_end(true, 59.48, 60.0), ReadEndDecision::EarlyEofReconnect);
+        assert_eq!(decide_read_end(true, 41.0, 60.0), ReadEndDecision::EarlyEofReconnect);
     }
 }
 
@@ -4532,7 +4550,7 @@ struct Demux {
 }
 
 impl Demux {
-    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>) -> Demux {
+    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>, req0: u32, status0: i32, opened_at: Instant) -> Demux {
         let (ctx, crx) = mpsc::channel::<DemuxCmd>();
         let (otx, orx) = mpsc::channel::<DemuxMsg>();
         let fptr = f as *const Ffi as usize;
@@ -4558,6 +4576,7 @@ impl Demux {
             .spawn(move || {
                 let f = &*(fptr as *const Ffi);
                 let ic = icp as Vp;
+                crate::session::diag_bind_session(ic, req0, status0, opened_at);
                 let mut gen: u32 = 0;
                 crate::logln!("[demux] spawn epoch={} ic=0x{:x}", epoch, icp);
                 'outer: loop {
@@ -4761,6 +4780,29 @@ impl Demux {
                                     }
                                 }
                             }
+                        }
+                        if r == AVERROR_EIO {
+                            let (bytes_read, total_bytes, avio_pos, avio_err, avio_seeks) = crate::session::avio_diag(ic, f);
+                            let dg = crate::session::diag_snapshot();
+                            crate::logln!(
+                                "[demux] eio_diag epoch={} err={} bytes_read={} total_bytes={} avio_pos={} avio_err={} avio_seeks={} conn_age_ms={} http_requests={} conn_reused={} http_status={} req_age_ms={} premature_at={} premature_end={} max_pts_us={} ff_msg=\"{}\"",
+                                epoch,
+                                r,
+                                bytes_read,
+                                total_bytes,
+                                avio_pos,
+                                avio_err,
+                                avio_seeks,
+                                opened_at.elapsed().as_millis(),
+                                dg.requests,
+                                if dg.requests > 1 { 1 } else { 0 },
+                                dg.http_status,
+                                dg.req_age_ms,
+                                dg.premature_at,
+                                dg.premature_end,
+                                mp.load(Ordering::Relaxed),
+                                jesc(&dg.last_err)
+                            );
                         }
                         let _ = otx.send(DemuxMsg::Err(f.err_str(r)));
                         // Terminal state: stop reading until a Seek resets the demuxer (reconnect)
@@ -5343,7 +5385,11 @@ unsafe fn open_one_candidate(
             }
             let dff_res = {
                 let _cancel_scope = crate::session::OpenCancelScope::new(&sess, Some(cancel.clone()));
-                decode_first_frame(f, &sess, Some(cancel.as_ref()))
+                if cand.keep_from_us > 0 {
+                    decode_first_frame_min(f, &sess, Some(cancel.as_ref()), cand.keep_from_us)
+                } else {
+                    decode_first_frame(f, &sess, Some(cancel.as_ref()))
+                }
             };
             match dff_res {
                 Ok((frames, audio)) => {
@@ -5899,6 +5945,7 @@ mod open_worker_guard_tests {
                 gear: "normal_1080_0".into(),
                 source: "test".into(),
                 expect_short: 0,
+                keep_from_us: 0,
             }],
             resume_us: 0,
             hedged: true,
@@ -7302,6 +7349,46 @@ const LIVE_RECONNECT_STABLE_RESET_SECS: u64 = 3;
 const LIVE_READ_STALL_MS: u64 = 800;
 const LIVE_READ_STALL_ERR: &str = "live read stall";
 const LIVE_RECONNECT_INFLIGHT_TIMEOUT_MS: u64 = RECONNECT_OPEN_TIMEOUT_MS as u64 * 2 + 1500;
+
+#[derive(Clone)]
+struct StallSplice {
+    id: u64,
+    idx: usize,
+    aweme_id: String,
+    resume_us: i64,
+    old_epoch: u64,
+    started: Instant,
+    demux_max_s: f64,
+    pos_s: f64,
+    attempt: u32,
+}
+
+#[derive(Clone, Copy)]
+struct StallSpliceTrack {
+    resume_us: i64,
+    installed_at: Instant,
+    started: Instant,
+}
+
+struct PendingSpliceSwap {
+    id: u64,
+    resume_us: i64,
+    old_epoch: u64,
+    started: Instant,
+    open_done_at: Instant,
+    open_elapsed_ms: f64,
+    demux_max_s: f64,
+    pos_s: f64,
+    attempt: u32,
+    sess: Session,
+    frames: Vec<OpenFrame>,
+    audio: Vec<OpenAudio>,
+    url: String,
+    label: String,
+    gear: String,
+    source: String,
+    seek_rc: i32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ReadErrorAction {
@@ -8986,6 +9073,11 @@ struct Shell {
     stall_detected_at: Option<Instant>,
     /// 本次停滞恢复的续播位置（µs，用于恢复日志核对）。
     stall_resume_us: i64,
+    stall_splice: Option<StallSplice>,
+    stall_splice_track: Option<StallSpliceTrack>,
+    splice_swap: Option<PendingSpliceSwap>,
+    eio_splice_failed: bool,
+    last_present_wall: Option<(i64, Instant)>,
     /// 直播非 403 读错/早 EOF 有限重连状态（与 VOD stall 看门狗隔离）。
     live_read_err_streak: u32,
     live_reconnect_at: Option<Instant>,
@@ -13609,6 +13701,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 gear: gear.to_string(),
                 source: source.to_string(),
                 expect_short,
+                keep_from_us: 0,
             });
         };
         for p in picks {
@@ -14417,6 +14510,15 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     }
                     Self::drop_resp(resp);
                 }
+                continue;
+            }
+            let splice_hit = self
+                .stall_splice
+                .as_ref()
+                .map(|sp| sp.id == resp.id && sp.idx == resp.idx && sp.aweme_id == resp.aweme_id)
+                .unwrap_or(false);
+            if splice_hit {
+                self.handle_stall_splice_resp(resp);
                 continue;
             }
             let matches = self
@@ -17219,6 +17321,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         self.eof_time = None;
         self.eof_pending = false;
+        self.demux_eof = false;
         if !self.apply_prearmed_loop(0.0) {
             self.pending_seek = Some(0.0);
         }
@@ -17612,6 +17715,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         gear: "rebuild".into(),
                         source: "gear_url_rebuild(video_id+file_id)".into(),
                         expect_short: 0,
+                        keep_from_us: 0,
                     });
                 }
             }
@@ -17623,6 +17727,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     gear: "persistent".into(),
                     source: "persistent_url".into(),
                     expect_short: 0,
+                    keep_from_us: 0,
                 });
             }
         }
@@ -17722,6 +17827,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                             gear: pick.gear.clone(),
                             source: "feed_by_aweme_id".into(),
                             expect_short: pick.expect_short,
+                            keep_from_us: 0,
                         });
                     }
                     for c in cands {
@@ -17817,8 +17923,39 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         true
     }
 
+    fn cancel_stall_splice(&mut self, why: &str) {
+        let took = self.stall_splice.take();
+        self.stall_splice_track = None;
+        if let Some(sp) = took {
+            self.switch_mb.cancel_id(sp.id);
+            SWITCH_SUPERSEDE_BEFORE.fetch_max(sp.id, Ordering::Relaxed);
+            crate::logln!(
+                "[watchdog] {{\"ev\":\"stall_splice_canceled\",\"id\":{},\"resume_s\":{:.3},\"why\":\"{}\"}}",
+                sp.id,
+                sp.resume_us as f64 / 1e6,
+                why
+            );
+        }
+        if let Some(sw) = self.splice_swap.take() {
+            let mut frames = Vec::new();
+            for fr in sw.frames {
+                frames.push(fr.frm);
+            }
+            let job = ReapJob { frames, sess: Some(sw.sess), demux: None, barrier: None, delay_ms: 0 };
+            let _ = REAP_TX.get().and_then(|tx| tx.lock().ok().and_then(|g| g.send(job).ok()));
+            crate::logln!(
+                "[watchdog] {{\"ev\":\"stall_splice_canceled\",\"id\":{},\"resume_s\":{:.3},\"why\":\"{}\",\"stage\":\"ready\"}}",
+                sw.id,
+                sw.resume_us as f64 / 1e6,
+                why
+            );
+        }
+    }
+
     /// 用户动作（切条/暂停/seek/离开页面等）打断停滞恢复：清状态与连续失败计数。
     fn reset_stall_state(&mut self, why: &str) {
+        self.cancel_stall_splice(why);
+        self.eio_splice_failed = false;
         self.stall_recover_track = StallRecoverTrack::default();
         if self.stall_phase == StallPhase::Idle && self.stall_fail_count == 0 {
             return;
@@ -17906,6 +18043,315 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.begin_switch(idx, "stall_retry");
     }
 
+    unsafe fn try_start_stall_splice(&mut self, dur: f64, demux_max_s: f64, pos_s: f64) -> bool {
+        if self.paused
+            || self.ended
+            || self.stall_live_context()
+            || self.stall_splice.is_some()
+            || self.eof_pending
+            || self.demux_eof
+            || !self.stall_context_ok()
+        {
+            return false;
+        }
+        let action = decide_non403_read_error(false, true, self.stall_phase, 0);
+        if action != ReadErrorAction::StartStallRetry || !stall_can_auto_retry(self.stall_fail_count) {
+            return false;
+        }
+        if self.pending_switch.is_some() || self.pending_seek.is_some() || self.image_view.is_some() {
+            return false;
+        }
+        let Some(idx) = self.current else { return false };
+        let Some(v) = self.videos.get(idx) else { return false };
+        if v.is_live || !v.live_room_id.is_empty() || self.active_url.is_empty() {
+            return false;
+        }
+        let (ic_ok, dur_s) = match self.s.as_ref() {
+            Some(s) => (!s.ic.is_null(), s.duration_s),
+            None => return false,
+        };
+        if !ic_ok || self.demux.is_none() {
+            return false;
+        }
+        if !(dur.is_finite() && dur > 0.0) || !demux_max_s.is_finite() {
+            return false;
+        }
+        let worker_max = self.demux.as_ref().map(|d| d.max_pts_us.load(Ordering::Relaxed)).unwrap_or(0);
+        let mut resume_us = worker_max.max(self.demux_max_pts_us).max(0) + 1;
+        if dur_s > 0.5 {
+            let max_us = ((dur_s - 0.15).max(0.0) * 1e6) as i64;
+            resume_us = resume_us.min(max_us);
+        }
+        if resume_us <= 1 {
+            return false;
+        }
+        let now = Instant::now();
+        self.stall_fail_count += 1;
+        let attempt = self.stall_fail_count;
+        self.stall_resume_us = resume_us;
+        self.stall_detected_at.get_or_insert(now);
+        self.stall_phase = StallPhase::Retrying { started: now };
+        self.stall_recover_track = StallRecoverTrack::default();
+        self.stall_progress_at = now;
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.open_seq += 1;
+        let id = self.open_seq;
+        let old_epoch = self.demux.as_ref().map(|d| d.epoch).unwrap_or(0);
+        let aweme_id = v.aweme_id.clone();
+        let (gear, source) = match self.current_gear.split_once('@') {
+            Some((g, so)) => (g.to_string(), so.to_string()),
+            None => (
+                if self.current_gear.is_empty() { "splice".to_string() } else { self.current_gear.clone() },
+                "splice".to_string(),
+            ),
+        };
+        let label = if self.quality_label.is_empty() { "default".to_string() } else { self.quality_label.clone() };
+        let cand = CandReq { url: self.active_url.clone(), label, gear, source, expect_short: 0, keep_from_us: resume_us };
+        let req = OpenReq {
+            id,
+            idx,
+            aweme_id: aweme_id.clone(),
+            kind: OpenKind::Switch,
+            candidates: vec![cand],
+            resume_us,
+            hedged: false,
+        };
+        self.stall_splice = Some(StallSplice {
+            id,
+            idx,
+            aweme_id,
+            resume_us,
+            old_epoch,
+            started: now,
+            demux_max_s,
+            pos_s,
+            attempt,
+        });
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_splice_start\",\"id\":{},\"attempt\":{},\"resume_s\":{:.3},\"demux_max_s\":{:.2},\"pos_s\":{:.2},\"old_epoch\":{},\"play_continues\":1}}",
+            id,
+            attempt,
+            resume_us as f64 / 1e6,
+            demux_max_s,
+            pos_s,
+            old_epoch
+        );
+        self.switch_mb.submit(req);
+        true
+    }
+
+    unsafe fn on_stall_splice_open_failed(&mut self, sp: StallSplice, err: &str, elapsed_ms: f64) {
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_splice_failed\",\"id\":{},\"attempt\":{},\"resume_s\":{:.3},\"elapsed_ms\":{:.0},\"err\":\"{}\"}}",
+            sp.id,
+            sp.attempt,
+            sp.resume_us as f64 / 1e6,
+            elapsed_ms,
+            jesc(err)
+        );
+        self.stall_splice_track = None;
+        let now = Instant::now();
+        if !self.stall_context_ok() {
+            self.reset_stall_state("splice_failed_context_invalid");
+            return;
+        }
+        if stall_can_auto_retry(self.stall_fail_count) {
+            self.start_stall_retry(now, false);
+        } else {
+            self.stall_give_up(now, err);
+        }
+    }
+
+    unsafe fn handle_stall_splice_resp(&mut self, resp: OpenResp) {
+        let Some(sp) = self.stall_splice.take() else {
+            Self::drop_resp(resp);
+            return;
+        };
+        if resp.id != sp.id || resp.idx != sp.idx || resp.aweme_id != sp.aweme_id {
+            self.stall_splice = Some(sp);
+            self.drop_stale_open(resp, "splice ticket mismatch");
+            return;
+        }
+        if !self.stall_context_ok() || self.current != Some(sp.idx) {
+            Self::drop_resp(resp);
+            return;
+        }
+        let elapsed_ms = resp.elapsed_ms;
+        let canceled = resp.canceled;
+        match resp.ready {
+            Ok(ready) if !canceled => self.install_stall_splice(elapsed_ms, sp, ready),
+            Ok(ready) => {
+                Self::reap_ready(ready);
+                self.on_stall_splice_open_failed(sp, "canceled", elapsed_ms);
+            }
+            Err(e) => self.on_stall_splice_open_failed(sp, e.as_str(), elapsed_ms),
+        }
+    }
+
+    unsafe fn install_stall_splice(&mut self, open_elapsed_ms: f64, sp: StallSplice, ready: OpenReady) {
+        let now = Instant::now();
+        let ready_label = ready.label.clone();
+        let frames_pre = ready.frames.len();
+        let audio_pre = ready.audio.len();
+        let seek_rc = ready.seek_rc;
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_splice_ready\",\"id\":{},\"attempt\":{},\"old_epoch\":{},\"resume_s\":{:.3},\"seek_rc\":{},\"open_ms\":{:.0},\"since_start_ms\":{:.0},\"frames_pre\":{},\"audio_pre\":{},\"vq\":{},\"vpkts\":{}}}",
+            sp.id,
+            sp.attempt,
+            sp.old_epoch,
+            sp.resume_us as f64 / 1e6,
+            seek_rc,
+            open_elapsed_ms,
+            now.saturating_duration_since(sp.started).as_secs_f64() * 1000.0,
+            frames_pre,
+            audio_pre,
+            self.vq.len(),
+            self.vpkts.len()
+        );
+        self.splice_swap = Some(PendingSpliceSwap {
+            id: sp.id,
+            resume_us: sp.resume_us,
+            old_epoch: sp.old_epoch,
+            started: sp.started,
+            open_done_at: now,
+            open_elapsed_ms,
+            demux_max_s: sp.demux_max_s,
+            pos_s: sp.pos_s,
+            attempt: sp.attempt,
+            sess: ready.sess.0,
+            frames: ready.frames,
+            audio: ready.audio,
+            url: ready.url,
+            label: ready_label,
+            gear: ready.gear,
+            source: ready.source,
+            seek_rc,
+        });
+    }
+
+    unsafe fn activate_splice_swap(&mut self) {
+        let Some(sw) = self.splice_swap.take() else { return };
+        let now = Instant::now();
+        let resume_us = sw.resume_us;
+        let vq_before = self.vq.len();
+        let frames_pre = sw.frames.len();
+        let audio_pre = sw.audio.len();
+        let old_demux = self.demux.take();
+        let old_sess = self.s.take();
+        if old_sess.is_some() || old_demux.is_some() {
+            let job = ReapJob { frames: Vec::new(), sess: old_sess, demux: old_demux, barrier: None, delay_ms: 0 };
+            let sent = match REAP_TX.get() {
+                Some(tx) => tx.lock().ok().and_then(|g| g.send(job).ok()),
+                None => None,
+            };
+            if sent.is_none() {
+                crate::logln!("[watchdog] splice reaper unavailable");
+            }
+        }
+        while let Some(mut p) = self.vpkts.pop_front() {
+            (self.f.av_packet_free)(&mut p);
+        }
+        while let Some(mut p) = self.apakts.pop_front() {
+            (self.f.av_packet_free)(&mut p);
+        }
+        self.vpkts_bytes = 0;
+        self.apakts_bytes = 0;
+        self.s = Some(sw.sess);
+        self.refresh_interp_target_hint();
+        self.demux_max_pts_us = 0;
+        self.spawn_demux_inner(true);
+        let new_epoch = self.demux.as_ref().map(|d| d.epoch).unwrap_or(0);
+        self.active_url = sw.url.clone();
+        self.good_url = sw.url.clone();
+        self.current_gear = format!("{}@{}", sw.gear, sw.source);
+        self.quality_label = sw.label.clone();
+        let mut v_kept = 0usize;
+        let mut v_drop = 0usize;
+        for fr in sw.frames {
+            if fr.pts_us < resume_us {
+                (self.f.av_frame_unref)(fr.frm);
+                let mut p = fr.frm;
+                (self.f.av_frame_free)(&mut p);
+                v_drop += 1;
+                continue;
+            }
+            self.vq.push_back(QFrame {
+                frm: fr.frm,
+                pts_us: fr.pts_us,
+                fmt: fr.fmt,
+                fw: fr.fw,
+                fh: fr.fh,
+                cs: fr.cs,
+                cr: fr.cr,
+                trc: fr.trc,
+                prim: fr.prim,
+            });
+            v_kept += 1;
+        }
+        let sr_now = self.s.as_ref().map(|s| s.a_sample_rate).unwrap_or(48000).max(8000) as u32;
+        let sr_hz = sr_now as f64;
+        let mut audio_dropped = 0usize;
+        let mut audio_trimmed = 0usize;
+        let mut audio_kept = 0usize;
+        for chunk in sw.audio {
+            let frames = (chunk.pcm.len() / 2) as i64;
+            let Some((chunk_pts_us, skip)) = align_predecoded_audio(chunk.pts_us, frames, sr_hz, resume_us) else {
+                audio_dropped += 1;
+                continue;
+            };
+            if skip > 0 {
+                audio_trimmed += 1;
+            }
+            audio_kept += 1;
+            let pcm: &[f32] = &chunk.pcm[skip * 2..];
+            if let Some(a) = &self.audio {
+                a.push(pcm, chunk_pts_us);
+            }
+        }
+        self.drop_v_before_us = None;
+        self.drop_a_before_us = None;
+        self.wc_base = None;
+        self.last_master = None;
+        self.master_prev = None;
+        self.eof_time = None;
+        self.eof_pending = false;
+        self.demux_eof = false;
+        self.ended = false;
+        self.decode_wait_since = None;
+        self.audio_was_rebuffering = false;
+        self.stall_resume_us = resume_us;
+        self.stall_progress_at = now;
+        self.stall_phase = StallPhase::Recovering { started: now };
+        let mut track = StallRecoverTrack::default();
+        track.base_pts_us = resume_us;
+        self.stall_recover_track = track;
+        self.stall_splice_track = Some(StallSpliceTrack { resume_us, installed_at: now, started: sw.started });
+        crate::logln!(
+            "[watchdog] {{\"ev\":\"stall_splice_installed\",\"id\":{},\"attempt\":{},\"old_epoch\":{},\"new_epoch\":{},\"resume_s\":{:.3},\"seek_rc\":{},\"open_ms\":{:.0},\"since_start_ms\":{:.0},\"waited_ms\":{:.0},\"demux_max_s\":{:.2},\"pos_s\":{:.2},\"vq_before\":{},\"vq_kept\":{},\"vq_drop\":{},\"frames_pre\":{},\"audio_pre\":{},\"audio_kept\":{},\"audio_trimmed\":{},\"audio_dropped\":{},\"audio_queue_ms\":{}}}",
+            sw.id,
+            sw.attempt,
+            sw.old_epoch,
+            new_epoch,
+            resume_us as f64 / 1e6,
+            sw.seek_rc,
+            sw.open_elapsed_ms,
+            now.saturating_duration_since(sw.started).as_secs_f64() * 1000.0,
+            now.saturating_duration_since(sw.open_done_at).as_secs_f64() * 1000.0,
+            sw.demux_max_s,
+            sw.pos_s,
+            vq_before,
+            v_kept,
+            v_drop,
+            frames_pre,
+            audio_pre,
+            audio_kept,
+            audio_trimmed,
+            audio_dropped,
+            self.audio.as_ref().map(|a| a.ring_ms() as i64).unwrap_or(0)
+        );
+    }
+
     /// 一次停滞重连失败（打开失败 / 超时 / 重连后仍无新包）：退避后再试或停止自动重连。
     unsafe fn on_stall_attempt_failed(&mut self, now: Instant, err: &str) {
         let fails = self.stall_fail_count;
@@ -17930,19 +18376,64 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     /// 连续 3 次自动重连失败：停止后台自动重连，界面切到可手动重试的错误态（ErrorRetry）。
     unsafe fn stall_give_up(&mut self, now: Instant, err: &str) {
         let fails = self.stall_fail_count.max(1);
-        self.stall_phase = StallPhase::GaveUp;
+        let fallback = self.eio_splice_failed
+            && !self.stall_live_context()
+            && (self.auto_replay || self.auto_next);
         self.pending_switch = None;
         self.coalesced_switch = None;
         self.loading_since = None;
         self.switch_t0 = None;
         self.await_first_for_switch = false;
-        // 释放最后一次失败尝试留下的会话/阻塞读，不再在后台保留连接。
         if let Some(d) = self.demux.as_mut() {
             d.stop();
         }
         self.drop_queue();
         self.retire_current_session();
         set_paused_audio(&self.audio, true);
+        if fallback {
+            let action = if self.follow_page.open && self.auto_next {
+                "next"
+            } else if self.auto_replay {
+                "replay"
+            } else {
+                "next"
+            };
+            crate::logln!(
+                "[play] eio_fault_fallback attempts={} action={} err=\"{}\" fault_fallback=1",
+                fails,
+                action,
+                jesc(err)
+            );
+            self.stall_phase = StallPhase::Idle;
+            self.stall_fail_count = 0;
+            self.stall_detected_at = None;
+            self.stall_resume_us = 0;
+            self.stall_recover_track = StallRecoverTrack::default();
+            self.eio_splice_failed = false;
+            self.play_error = None;
+            self.play_error_skip = false;
+            self.ended = false;
+            self.ui_dirty = true;
+            if action == "replay" {
+                self.paused = false;
+                if let Some(a) = &self.audio {
+                    a.set_paused(false);
+                }
+                if let Some(idx) = self.current {
+                    self.begin_switch(idx, "eio_fallback_replay");
+                }
+            } else if self.follow_page.open && self.auto_next {
+                self.paused = false;
+                self.follow_switch_card(1);
+            } else {
+                self.paused = false;
+                if !self.try_mix_next() {
+                    self.request_switch(1, "eio_fallback_next");
+                }
+            }
+            return;
+        }
+        self.stall_phase = StallPhase::GaveUp;
         self.play_error = Some(format!("视频播放停滞，已自动重连 {} 次仍未恢复，请点击重试", fails));
         self.play_error_skip = false;
         self.ui_dirty = true;
@@ -18029,6 +18520,20 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     self.reset_stall_state("retrying_context_invalid");
                     return;
                 }
+                if self.stall_splice.is_some() {
+                    if now.saturating_duration_since(started) > Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS) {
+                        self.cancel_stall_splice("splice attempt timeout");
+                        self.on_stall_attempt_failed(now, "splice attempt timeout");
+                    }
+                    return;
+                }
+                if self.splice_swap.is_some() {
+                    if now.saturating_duration_since(started) > Duration::from_millis(STALL_RETRY_ATTEMPT_TIMEOUT_MS) {
+                        self.cancel_stall_splice("splice swap timeout");
+                        self.on_stall_attempt_failed(now, "splice swap timeout");
+                    }
+                    return;
+                }
                 if self.pending_switch.is_none() {
                     self.on_stall_attempt_failed(now, "pending switch cleared");
                     return;
@@ -18044,6 +18549,16 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 }
             }
             StallPhase::Recovering { started } => {
+                if let Some(tr) = self.stall_splice_track {
+                    let crossed = self.last_presented_pts_us.map(|p| p >= tr.resume_us).unwrap_or(false);
+                    if !crossed {
+                        self.stall_phase = StallPhase::Recovering { started: now };
+                        let mut track = StallRecoverTrack::default();
+                        track.base_pts_us = tr.resume_us;
+                        self.stall_recover_track = track;
+                        return;
+                    }
+                }
                 stall_recover_observe_present(&mut self.stall_recover_track, now, self.last_presented_pts_us);
                 let decision = stall_recover_tick_decision(
                     now,
@@ -18082,6 +18597,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         );
                         self.stall_fail_count = 0;
                         self.stall_detected_at = None;
+                        self.eio_splice_failed = false;
                         self.stall_phase = StallPhase::Watching;
                         self.stall_progress_at = now;
                         let pcm = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
@@ -23916,12 +24432,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// Start the blocking-read worker for the current session (no-op when already running).
     unsafe fn spawn_demux(&mut self) {
-        self.clear_demux_queues();
+        self.spawn_demux_inner(false);
+    }
+
+    unsafe fn spawn_demux_inner(&mut self, preserve_queues: bool) {
+        if !preserve_queues {
+            self.clear_demux_queues();
+        }
         if self.demux.is_some() {
             return;
         }
-        let (interrupt, vidx, aidx, vtb, atb) = match self.s.as_ref() {
-            Some(s) => (s.interrupt.clone(), s.vidx, s.aidx, s.tb(), s.atb()),
+        let (interrupt, vidx, aidx, vtb, atb, ic, req0, status0, opened_at) = match self.s.as_ref() {
+            Some(s) => (s.interrupt.clone(), s.vidx, s.aidx, s.tb(), s.atb(), s.ic, s.http_reqs, s.http_status, s.opened_at),
             None => return,
         };
         let read_watch = if self.stall_live_context() {
@@ -23933,7 +24455,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         } else {
             None
         };
-        self.demux = Some(Demux::spawn(&self.f, self.s.as_ref().unwrap().ic, vidx, aidx, vtb, atb, interrupt, read_watch));
+        self.demux = Some(Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at));
     }
 
     /// Hand the current session (and its demux worker) to the reaper. Never blocks the caller:
@@ -24343,13 +24865,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             let dur = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
             let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
             let demux_max_s = self.demux_read_max_s();
-            let decision = decide_read_end(true, None, demux_max_s, dur);
+            let decision = decide_read_end(true, demux_max_s, dur);
             crate::logln!(
                 "[play] read_end kind=eof code=0 pos_s={:.2} demux_max_s={:.2} dur_s={:.1} decision={}",
                 pos_s, demux_max_s, dur, decision.label()
             );
             if decision == ReadEndDecision::TailDrain {
-                // v1.0.82：EOF 到达但队列可能还有尾部帧，先排空播完再结束。
                 if !self.eof_pending {
                     self.eof_pending = true;
                     crate::logln!("[play] EOF drain start at {:.2}s / {:.1}s vq={}", pos_s, dur, self.vq.len());
@@ -24367,19 +24888,20 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             let dur = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
             let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
             let demux_max_s = self.demux_read_max_s();
-            let decision = decide_read_end(false, code, demux_max_s, dur);
+            let decision = decide_read_end(false, demux_max_s, dur);
             let kind = if code == Some(AVERROR_EIO) { "eio" } else { "error" };
             let code_s = code.map(|c| c.to_string()).unwrap_or_else(|| "?".to_string());
             crate::logln!(
                 "[play] read_end kind={} code={} pos_s={:.2} demux_max_s={:.2} dur_s={:.1} decision={}",
                 kind, code_s, pos_s, demux_max_s, dur, decision.label()
             );
-            if decision == ReadEndDecision::TailDrain {
-                self.demux_eof = true;
-                crate::logln!(
-                    "[play] tail_drain armed at {:.2}s / {:.1}s demux_max_s={:.2}",
-                    pos_s, dur, demux_max_s
-                );
+            if code == Some(AVERROR_EIO) {
+                self.eio_splice_failed = true;
+                if self.try_start_stall_splice(dur, demux_max_s, pos_s) {
+                    self.errs = self.errs.saturating_sub(1);
+                } else {
+                    self.handle_playback_error(&e);
+                }
             } else {
                 self.handle_playback_error(&e);
             }
@@ -35433,6 +35955,28 @@ unsafe fn submit_search(&mut self) {
     /// Record the PTS actually presented; resolve the pending seek snapshot once
     /// the decoder reaches the target (or a safety timeout fires).
     fn note_presented_pts(&mut self, pts_us: i64) {
+        let prev_pts = self.last_presented_pts_us;
+        let wall_now = Instant::now();
+        if let Some(tr) = self.stall_splice_track {
+            let crossed = prev_pts.map(|p| p < tr.resume_us).unwrap_or(true) && pts_us >= tr.resume_us;
+            if crossed {
+                let wall_gap_ms = self
+                    .last_present_wall
+                    .filter(|(p, _)| *p < tr.resume_us)
+                    .map(|(_, t)| wall_now.saturating_duration_since(t).as_secs_f64() * 1000.0)
+                    .unwrap_or(-1.0);
+                crate::logln!(
+                    "[watchdog] {{\"ev\":\"stall_splice_resumed\",\"resume_s\":{:.3},\"pts_s\":{:.3},\"wall_gap_ms\":{:.1},\"since_installed_ms\":{:.0},\"since_start_ms\":{:.0}}}",
+                    tr.resume_us as f64 / 1e6,
+                    pts_us as f64 / 1e6,
+                    wall_gap_ms,
+                    wall_now.saturating_duration_since(tr.installed_at).as_secs_f64() * 1000.0,
+                    wall_now.saturating_duration_since(tr.started).as_secs_f64() * 1000.0
+                );
+                self.stall_splice_track = None;
+            }
+        }
+        self.last_present_wall = Some((pts_us, wall_now));
         let first_after_retry = self.last_presented_pts_us.is_none() && self.stall_resume_us > 0;
         self.last_presented_pts_us = Some(pts_us);
         if first_after_retry {
@@ -35496,6 +36040,9 @@ unsafe fn submit_search(&mut self) {
         self.paused = !self.paused;
         if self.paused {
             self.drop_reopen_kept("pause");
+            if self.splice_swap.is_some() || self.stall_splice.is_some() {
+                self.cancel_stall_splice("pause");
+            }
             // 暂停期间不保留邻片预取会话/预解帧（2 路 D3D11VA 解码池+帧缓冲是暂停显存大头）；
             // 当前视频会话、解码队列与音频位置保持不动，恢复播放依旧原地秒续。
             // 暂停不清零恢复尝试计数、不退出恢复相位（交由看门狗冻结计时并在恢复播放后续跑）；
@@ -39948,6 +40495,14 @@ unsafe fn submit_search(&mut self) {
         self.eof_pending = false;
                 self.ui_dirty = true;
             }
+            if self.splice_swap.is_some()
+                && !self.paused
+                && !self.ended
+                && self.vq.is_empty()
+                && self.vpkts.is_empty()
+            {
+                self.activate_splice_swap();
+            }
 
             // P2-2: decode-wait bucket = time playback is active with an empty video queue
             // until the next decoded frame actually arrives. Cleared across pause/switch/seek.
@@ -41469,6 +42024,11 @@ pub fn cmd_shell(
             stall_pause_began: None,
             stall_detected_at: None,
             stall_resume_us: 0,
+            stall_splice: None,
+            stall_splice_track: None,
+            splice_swap: None,
+            eio_splice_failed: false,
+            last_present_wall: None,
             live_read_err_streak: 0,
             live_reconnect_at: None,
             live_reconnect_ok_at: None,
