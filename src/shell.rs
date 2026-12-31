@@ -9698,6 +9698,7 @@ struct Shell {
     settings_scroll_target: f32,
     /// 确认弹窗状态（清理全部 / 单项 / 搜索历史 / 举报记录）
     settings_confirm: Option<SettingsConfirm>,
+    about_link_press: Option<u8>,
     /// 设置中心用的缓存快照（打开设置/切到存储 Tab/清理后重扫）
     cache_ui: crate::ui::SettingsCacheUi,
     cache_snap_at: Option<Instant>,
@@ -33467,6 +33468,14 @@ unsafe fn submit_search(&mut self) {
                     }
                     if self.settings_open && !self.stage_full() && !self.login_ui.modal && !self.help_open {
                         let hit = self.hit_here(cw, ch, x as f32, y as f32);
+                        if let ui::UiHit::SettingsButton(id) = hit {
+                            if ui::is_about_link_button(id) {
+                                self.about_link_press = Some(id);
+                                self.ui_dirty = true;
+                                continue;
+                            }
+                        }
+                        self.about_link_press = None;
                         self.handle_settings_hit(hit);
                         continue;
                     }
@@ -35791,6 +35800,16 @@ unsafe fn submit_search(&mut self) {
                     self.ui_dirty = true;
                 }
                 MouseEv::LUp(x, y) => {
+                    if let Some(pressed) = self.about_link_press.take() {
+                        if self.settings_open && !self.stage_full() && !self.login_ui.modal && !self.help_open {
+                            let hit = self.hit_here(cw, ch, x as f32, y as f32);
+                            if ui::about_link_release_matches(pressed, hit) {
+                                self.settings_button_action(pressed);
+                            }
+                        }
+                        self.ui_dirty = true;
+                        continue;
+                    }
                     if let Some(drag) = self.scroll_drag.take() {
                         let _ = ReleaseCapture();
                         if let Some(g) = ui::scrollbar_geom(drag.id) {
@@ -38745,6 +38764,7 @@ unsafe fn submit_search(&mut self) {
         self.settings_open = false;
         self.settings_dropdown = 0;
         self.settings_confirm = None;
+        self.about_link_press = None;
         self.upd_notes_open = false;
         self.settings_scroll = 0.0; self.settings_scroll_target = 0.0;
         self.ui_dirty = true;
@@ -39531,9 +39551,17 @@ unsafe fn submit_search(&mut self) {
                 }
             }
             ui::ST_BTN_DIAGNOSTIC => self.export_diagnostic_log(),
-            ui::ST_BTN_OPEN_PROJECT_URL => {
-                self.open_external(ui::PROJECT_URL, "已在浏览器打开项目地址");
-                self.log_ctl("\"ev\":\"about_open_project_url\"");
+            ui::ST_BTN_ABOUT_GITHUB | ui::ST_BTN_ABOUT_STAR => {
+                self.open_external(ui::PROJECT_URL, "已在浏览器打开 GitHub 仓库");
+                self.log_ctl("\"ev\":\"about_open_github\"");
+            }
+            ui::ST_BTN_ABOUT_ISSUES => {
+                self.open_external(ui::ISSUES_URL, "已在浏览器打开问题反馈");
+                self.log_ctl("\"ev\":\"about_open_issues\"");
+            }
+            ui::ST_BTN_ABOUT_RELEASES => {
+                self.open_external(ui::RELEASES_URL, "已在浏览器打开发行版");
+                self.log_ctl("\"ev\":\"about_open_releases\"");
             }
             _ if id >= ui::ST_BTN_CLEAR_ITEM_BASE && id < ui::ST_BTN_CLEAR_ITEM_BASE + 7 => {
                 let i = (id - ui::ST_BTN_CLEAR_ITEM_BASE) as usize;
@@ -42932,6 +42960,7 @@ pub fn cmd_shell(
             settings_scroll: 0.0,
             settings_scroll_target: 0.0,
             settings_confirm: None,
+            about_link_press: None,
             cache_ui: crate::ui::SettingsCacheUi::default(),
             cache_snap_at: None,
             settings_target_opts: Vec::new(),

@@ -1936,6 +1936,8 @@ pub const SETTINGS_TAB_MAX: u8 = 5;
 pub const SETTINGS_TAB_ORDER: [u8; SETTINGS_TAB_COUNT] = [0, 1, 2, 3, 5, 4];
 /// 关于页展示并在浏览器打开的项目仓库地址。
 pub const PROJECT_URL: &str = "https://github.com/GGBond-cer/Rustreel";
+pub const ISSUES_URL: &str = "https://github.com/GGBond-cer/Rustreel/issues";
+pub const RELEASES_URL: &str = "https://github.com/GGBond-cer/Rustreel/releases";
 pub const SETTINGS_TAB_NAMES: [&str; 6] = ["基本设置", "播放与画质", "存储与缓存", "快捷键", "关于", "更新"];
 pub const SETTINGS_TAB_SUBS: [&str; 6] = [
     "窗口行为与本地记录",
@@ -1998,8 +2000,22 @@ pub const ST_BTN_UPDATE_CHECK: u8 = 70;
 pub const ST_BTN_WHATS_NEW: u8 = 71;
 /// 设置 → 关于：「诊断日志」按钮（在桌面生成脱敏诊断日志并复制到剪贴板）
 pub const ST_BTN_DIAGNOSTIC: u8 = 72;
-/// 设置 → 关于：「项目地址」链接行（点击在浏览器打开 GitHub 仓库）
-pub const ST_BTN_OPEN_PROJECT_URL: u8 = 73;
+pub const ST_BTN_ABOUT_GITHUB: u8 = 73;
+pub const ST_BTN_ABOUT_ISSUES: u8 = 74;
+pub const ST_BTN_ABOUT_RELEASES: u8 = 75;
+pub const ST_BTN_ABOUT_STAR: u8 = 76;
+
+pub fn is_about_link_button(id: u8) -> bool {
+    matches!(
+        id,
+        ST_BTN_ABOUT_GITHUB | ST_BTN_ABOUT_ISSUES | ST_BTN_ABOUT_RELEASES | ST_BTN_ABOUT_STAR
+    )
+}
+
+pub fn about_link_release_matches(pressed: u8, release_hit: UiHit) -> bool {
+    is_about_link_button(pressed)
+        && matches!(release_hit, UiHit::SettingsButton(id) if id == pressed)
+}
 pub const ST_FONT_ROWS: [(&str, &str); 5] = [
     ("界面文字", "设置、面板与通用界面文字"),
     ("评论文字", "评论、回复与评论输入框"),
@@ -2461,6 +2477,35 @@ fn st_diag_h() -> f32 {
 fn st_storage_hero_h() -> f32 {
     216.0 * st_scale()
 }
+pub const ABOUT_GITHUB_TOP_H: f32 = 72.0;
+pub const ABOUT_GITHUB_SEP_H: f32 = 1.0;
+pub const ABOUT_GITHUB_BOTTOM_H: f32 = 44.0;
+pub const ABOUT_STAR_H: f32 = 76.0;
+pub const ABOUT_CARD_GAP: f32 = 12.0;
+#[inline]
+fn st_about_gh_top_h() -> f32 {
+    ABOUT_GITHUB_TOP_H * st_scale()
+}
+#[inline]
+fn st_about_gh_sep_h() -> f32 {
+    ABOUT_GITHUB_SEP_H * st_scale()
+}
+#[inline]
+fn st_about_gh_bottom_h() -> f32 {
+    ABOUT_GITHUB_BOTTOM_H * st_scale()
+}
+#[inline]
+fn st_about_gh_h() -> f32 {
+    st_about_gh_top_h() + st_about_gh_sep_h() + st_about_gh_bottom_h()
+}
+#[inline]
+fn st_about_star_h() -> f32 {
+    ABOUT_STAR_H * st_scale()
+}
+#[inline]
+fn st_about_gap() -> f32 {
+    ABOUT_CARD_GAP * st_scale()
+}
 
 /// 设置中心交互布局：绘制与命中测试共用同一份几何（保证 1:1 对齐）。
 pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
@@ -2689,18 +2734,38 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
         }
         4 => {
             // 关于 Rustreel：字标、版本号、免责声明、「版本信息」卡片、「项目地址」链接卡片与「问题反馈（诊断日志）」卡片
-            // （去掉运行环境 / 配置与缓存目录 / 键盘快捷键入口三项）
             let wm_w = ABOUT_WORDMARK_W.min((bw - 40.0).max(120.0));
             let wm_h = wm_w / WORDMARK_ASPECT;
             let group_y = 16.0 + wm_h + (56.0 + 24.0) * fs;
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_COPY_VERSION), group_y, st_row_h());
-            let proj_y = group_y + st_row_h() + 12.0 * fs;
+            let gh_y = group_y + st_row_h() + st_about_gap();
+            let gh_top_h = st_about_gh_top_h();
+            let gh_sep_h = st_about_gh_sep_h();
+            let gh_bot_h = st_about_gh_bottom_h();
             st_push_body!(
                 lay.elems,
-                SettingsHit::Button(ST_BTN_OPEN_PROJECT_URL),
-                (bx, body_top + proj_y - scroll, bw, st_row_h())
+                SettingsHit::Button(ST_BTN_ABOUT_GITHUB),
+                (bx, body_top + gh_y - scroll, bw, gh_top_h)
             );
-            let diag_y = proj_y + st_row_h() + 12.0 * fs;
+            let gh_bot_y = gh_y + gh_top_h + gh_sep_h;
+            let half = bw * 0.5;
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Button(ST_BTN_ABOUT_ISSUES),
+                (bx, body_top + gh_bot_y - scroll, half, gh_bot_h)
+            );
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Button(ST_BTN_ABOUT_RELEASES),
+                (bx + half, body_top + gh_bot_y - scroll, bw - half, gh_bot_h)
+            );
+            let star_y = gh_bot_y + gh_bot_h + st_about_gap();
+            st_push_body!(
+                lay.elems,
+                SettingsHit::Button(ST_BTN_ABOUT_STAR),
+                (bx, body_top + star_y - scroll, bw, st_about_star_h())
+            );
+            let diag_y = star_y + st_about_star_h() + st_about_gap();
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_DIAGNOSTIC), diag_y, st_diag_h());
             content_h = diag_y + st_diag_h() + (14.0 + 24.0) * fs;
         }
@@ -11377,6 +11442,10 @@ struct Icons {
     chev_right: d2d::ID2D1PathGeometry,
     chev_left: d2d::ID2D1PathGeometry,
     popout: d2d::ID2D1PathGeometry,
+    github_mark: d2d::ID2D1PathGeometry,
+    issue_circle: d2d::ID2D1PathGeometry,
+    tag: d2d::ID2D1PathGeometry,
+    star_line: d2d::ID2D1PathGeometry,
     folder: d2d::ID2D1PathGeometry,
     smile: d2d::ID2D1PathGeometry,
     send_arrow: d2d::ID2D1PathGeometry,
@@ -11451,6 +11520,26 @@ const S_INFO: &[Seg] = &[
     Seg::L(12.0, 8.0),
 ];
 const S_CHEV_RIGHT: &[Seg] = &[Seg::M(9.5, 6.5), Seg::L(15.0, 12.0), Seg::L(9.5, 17.5)];
+const S_ISSUE_CIRCLE: &[Seg] = &[
+    Seg::M(20.6, 12.0),
+    Seg::C(20.6, 16.7, 16.7, 20.6, 12.0, 20.6),
+    Seg::C(7.3, 20.6, 3.4, 16.7, 3.4, 12.0),
+    Seg::C(3.4, 7.3, 7.3, 3.4, 12.0, 3.4),
+    Seg::C(16.7, 3.4, 20.6, 7.3, 20.6, 12.0),
+    Seg::Z,
+    Seg::M(12.0, 11.55),
+    Seg::L(12.0, 12.45),
+];
+const S_TAG: &[Seg] = &[
+    Seg::M(3.2, 12.3),
+    Seg::L(3.2, 3.2),
+    Seg::L(12.3, 3.2),
+    Seg::L(20.8, 11.7),
+    Seg::L(11.7, 20.8),
+    Seg::Z,
+    Seg::M(7.35, 7.35),
+    Seg::L(7.55, 7.35),
+];
 
 const S_SHARE: &[Seg] = &[
     Seg::M(13.5, 5.0),
@@ -11676,6 +11765,38 @@ const STAR: &[Seg] = &[
     Seg::L(7.3, 14.1),
     Seg::L(2.2, 9.15),
     Seg::L(9.15, 8.2),
+    Seg::Z,
+];
+const S_GITHUB_MARK: &[Seg] = &[
+    Seg::M(10.149, 16.992),
+    Seg::C(7.054, 16.617, 4.875, 14.391, 4.875, 11.508),
+    Seg::C(4.875, 10.336, 5.296, 9.07, 6.0, 8.226),
+    Seg::C(5.696, 7.453, 5.742, 5.812, 6.095, 5.133),
+    Seg::C(7.032, 5.016, 8.296, 5.508, 9.046, 6.187),
+    Seg::C(9.938, 5.907, 10.875, 5.766, 12.024, 5.766),
+    Seg::C(13.172, 5.766, 14.109, 5.907, 14.953, 6.163),
+    Seg::C(15.679, 5.508, 16.969, 5.016, 17.907, 5.133),
+    Seg::C(18.234, 5.766, 18.282, 7.405, 17.976, 8.203),
+    Seg::C(18.726, 9.093, 19.125, 10.288, 19.125, 11.508),
+    Seg::C(19.125, 14.391, 16.945, 16.57, 13.804, 16.968),
+    Seg::C(14.601, 17.484, 15.139, 18.609, 15.139, 19.899),
+    Seg::L(15.139, 22.336),
+    Seg::C(15.139, 23.038, 15.726, 23.437, 16.429, 23.157),
+    Seg::C(20.672, 21.538, 24.0, 17.295, 24.0, 12.045),
+    Seg::C(24.0, 5.415, 18.609, 0.0, 11.976, 0.0),
+    Seg::C(5.345, 0.0, 0.0, 5.415, 0.0, 12.047),
+    Seg::C(-0.014, 17.02, 3.087, 21.47, 7.758, 23.179),
+    Seg::C(8.391, 23.413, 9.0, 22.992, 9.0, 22.359),
+    Seg::L(9.0, 20.484),
+    Seg::C(8.671, 20.625, 8.25, 20.718, 7.875, 20.718),
+    Seg::C(6.329, 20.718, 5.415, 19.875, 4.758, 18.304),
+    Seg::C(4.5, 17.671, 4.218, 17.296, 3.68, 17.226),
+    Seg::C(3.399, 17.203, 3.305, 17.087, 3.305, 16.946),
+    Seg::C(3.305, 16.663, 3.774, 16.454, 4.242, 16.454),
+    Seg::C(4.921, 16.454, 5.508, 16.875, 6.117, 17.744),
+    Seg::C(6.587, 18.422, 7.077, 18.726, 7.663, 18.726),
+    Seg::C(8.25, 18.726, 8.625, 18.516, 9.163, 17.976),
+    Seg::C(9.562, 17.578, 9.868, 17.226, 10.149, 16.992),
     Seg::Z,
 ];
 const NEEDLE: &[Seg] = &[
@@ -11978,6 +12099,10 @@ impl Icons {
                 Seg::L(3.0, 17.5), Seg::C(3.0, 19.2, 4.3, 20.5, 6.0, 20.5),
                 Seg::L(15.5, 20.5), Seg::C(17.2, 20.5, 18.5, 19.2, 18.5, 17.5), Seg::L(18.5, 14.5),
             ], false),
+            github_mark: build_geom(&factory, S_GITHUB_MARK, true),
+            issue_circle: build_geom(&factory, S_ISSUE_CIRCLE, false),
+            tag: build_geom(&factory, S_TAG, false),
+            star_line: build_geom(&factory, STAR, false),
             folder: build_geom(&factory, &[
                 Seg::M(3.0, 7.0), Seg::C(3.0, 5.9, 3.9, 5.0, 5.0, 5.0), Seg::L(9.2, 5.0),
                 Seg::L(11.3, 7.4), Seg::L(19.0, 7.4), Seg::C(20.1, 7.4, 21.0, 8.3, 21.0, 9.4),
@@ -12514,6 +12639,8 @@ pub struct Ui {
     /// 悬停高亮淡入淡出（AnimKey::Hover）；hov_drawn_t 记录上一次动态合成时的取值。
     anims: AnimStore,
     hov_drawn_t: f32,
+    about_hover_btn: u8,
+    about_hover: AnimStore,
     qr_bmp: RefCell<Option<(String, d2d::ID2D1Bitmap1)>>,
     /// 内嵌 Rustreel 艺术字位图缓存：None=未加载，Some(None)=解码/创建失败，Some(Some)=可用。
     wordmark_bmp: RefCell<Option<Option<d2d::ID2D1Bitmap1>>>,
@@ -12658,6 +12785,8 @@ impl Ui {
             hov_hit: UiHit::None,
             anims: AnimStore::new(),
             hov_drawn_t: 0.0,
+            about_hover_btn: 0,
+            about_hover: AnimStore::new(),
             qr_bmp: RefCell::new(None),
             wordmark_bmp: RefCell::new(None),
             nav_pill: RefCell::new(NavPillAnim::new()),
@@ -13589,6 +13718,7 @@ impl Ui {
         // ---- 1.0.9 hover: hand/arrow cursor + fade state (advanced once per draw call)
         let now = std::time::Instant::now();
         self.anims.advance(now);
+        self.about_hover.advance(now);
         // 左导航悬停进度：仅当导航实际可见且悬停项不是当前选中项时生效；
         // 每帧在此推进/收口，导航隐藏或切换页面后自动回落 0，不残留。
         let nav_lay = nav_layout(
@@ -13637,10 +13767,32 @@ impl Ui {
                 let target = if clickable && Self::hover_painted(self.hov_hit) { 1.0 } else { 0.0 };
                 let dur = if target > 0.5 { 0.11 } else { 0.10 };
                 self.anims.set_target(AnimKey::Hover, target, dur);
+                let about_id = match (model.settings_open, hit) {
+                    (true, UiHit::SettingsButton(id)) if is_about_link_button(id) => id,
+                    _ => 0,
+                };
+                if about_id != 0 {
+                    if self.about_hover_btn != about_id {
+                        self.about_hover.snap(AnimKey::Hover, 0.0);
+                        self.about_hover_btn = about_id;
+                    }
+                    self.about_hover.set_target(AnimKey::Hover, 1.0, 0.11);
+                } else if self.about_hover_btn != 0 {
+                    self.about_hover.set_target(AnimKey::Hover, 0.0, 0.10);
+                    if self.about_hover.value(AnimKey::Hover) <= 0.001 {
+                        self.about_hover_btn = 0;
+                    }
+                }
             }
             None => {
                 self.anims.snap(AnimKey::Hover, 0.0);
                 self.hov_hit = UiHit::None;
+                if self.about_hover_btn != 0 {
+                    self.about_hover.set_target(AnimKey::Hover, 0.0, 0.10);
+                    if self.about_hover.value(AnimKey::Hover) <= 0.001 {
+                        self.about_hover_btn = 0;
+                    }
+                }
                 crate::render::set_zoom_cursor(false);
                 crate::render::set_hand_cursor(false);
                 crate::render::set_resize_cursor(model.comment_resizing || model.live_panel_resizing || model.side_panel_resizing);
@@ -17056,6 +17208,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     pub fn anim_active(&self) -> bool {
         self.anims.is_animating(AnimKey::Hover)
             || (self.anims.value(AnimKey::Hover) - self.hov_drawn_t).abs() > 0.0005
+            || self.about_hover.is_animating(AnimKey::Hover)
+            || self.about_hover.value(AnimKey::Hover) > 0.0005
             || self.nav_pill.borrow().active
             || self.nav_hover_anim.borrow().any_active()
     }
@@ -17070,9 +17224,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     pub fn anim_wait(&self) -> Option<std::time::Duration> {
         let now = std::time::Instant::now();
         let hover = self.anims.next_deadline().map(|d| d.saturating_duration_since(now));
+        let about_hover = self.about_hover.next_deadline().map(|d| d.saturating_duration_since(now));
         let nav = self.nav_pill.borrow().remaining(now);
         let nav_hover = self.nav_hover_anim.borrow().remaining(now);
-        [hover, nav, nav_hover].into_iter().flatten().min()
+        [hover, about_hover, nav, nav_hover].into_iter().flatten().min()
     }
 
     fn hit_under(&self, model: &UiModel, cw: f32, ch: f32, mx: f32, my: f32) -> UiHit {
@@ -20635,29 +20790,113 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 draw_pill(cp, "复制", true);
                 self.text(s.version, 12.5, 500, 2, 1, false, cp.0 - 8.0 * fs - 64.0 * fs, sy(g0), 64.0 * fs, st_row_h(), &t1);
 
-                // 「项目地址」卡片：整行可点，在浏览器打开 GitHub 仓库
-                let g_proj = g0 + st_row_h() + 12.0 * fs;
-                group(g_proj, st_row_h(), &[st_row_h()]);
-                let pr = find(SettingsHit::Button(ST_BTN_OPEN_PROJECT_URL))
-                    .unwrap_or((bx, sy(g_proj), bw, st_row_h()));
-                let proj_hot = hover(model.mouse, pr);
-                if proj_hot {
-                    self.fill_rr(bx, sy(g_proj), bw, st_row_h(), 12.0, &row_hover);
-                    stroke_rr(bx + 0.5, sy(g_proj) + 0.5, bw - 1.0, st_row_h() - 1.0, 12.0, &card_edge, 1.0);
-                }
-                let link_brush = if proj_hot { &white } else { &link_col };
-                let proj_avail = (bw - 32.0 - 118.0 * fs).max(120.0);
-                self.text("项目地址", 13.6, 500, 0, 0, false, bx + 16.0, sy(g_proj) + 9.5 * fs, proj_avail, 19.0 * fs, &t0);
-                self.text(PROJECT_URL, 11.5, 400, 0, 0, false, bx + 16.0, sy(g_proj) + 29.0 * fs, proj_avail, 17.0 * fs, link_brush);
-                let open_label = "打开链接";
-                let olw = est_text_w(open_label, 12.5) + 2.0;
-                let icon_x = right - 16.0 - 14.0 * fs;
-                self.text(open_label, 12.5, 500, 0, 1, false, icon_x - 5.0 * fs - olw, sy(g_proj), olw, st_row_h(), link_brush);
-                self.icon(&self.icons.chev_right, icon_x, sy(g_proj) + (st_row_h() - 14.0 * fs) * 0.5, 14.0 * fs, link_brush, 1.6);
+                let about_t = |id: u8| -> f32 {
+                    if self.about_hover_btn == id {
+                        self.about_hover.value(AnimKey::Hover).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                };
+                let fill_hover_clip = |clip: (f32, f32, f32, f32), rad: f32, r: (f32, f32, f32, f32), a: f32| {
+                    if a <= 0.001 {
+                        return;
+                    }
+                    let factory: d2d::ID2D1Factory = match self.ctx.GetFactory() {
+                        Ok(f) => f,
+                        Err(_) => return,
+                    };
+                    let rr = d2d::D2D1_ROUNDED_RECT {
+                        rect: d2dc::D2D_RECT_F { left: clip.0, top: clip.1, right: clip.0 + clip.2, bottom: clip.1 + clip.3 },
+                        radiusX: rad,
+                        radiusY: rad,
+                    };
+                    let geom = match factory.CreateRoundedRectangleGeometry(&rr) {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    let geom: d2d::ID2D1Geometry = match geom.cast() {
+                        Ok(g) => g,
+                        Err(_) => return,
+                    };
+                    let params = d2d::D2D1_LAYER_PARAMETERS1 {
+                        contentBounds: d2dc::D2D_RECT_F { left: clip.0, top: clip.1, right: clip.0 + clip.2, bottom: clip.1 + clip.3 },
+                        geometricMask: std::mem::ManuallyDrop::new(Some(geom)),
+                        maskAntialiasMode: d2d::D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                        maskTransform: Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: 0.0, M32: 0.0 },
+                        opacity: 1.0,
+                        opacityBrush: std::mem::ManuallyDrop::new(None),
+                        layerOptions: d2d::D2D1_LAYER_OPTIONS1_NONE,
+                    };
+                    let _ = self.ctx.PushLayer(&params, None::<&d2d::ID2D1Layer>);
+                    self.fill_r(r.0, r.1, r.2, r.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.045 * a));
+                    let _ = self.ctx.PopLayer();
+                };
+
+                let g_gh = g0 + st_row_h() + st_about_gap();
+                let gh_top_h = st_about_gh_top_h();
+                let gh_sep_h = st_about_gh_sep_h();
+                let gh_bot_h = st_about_gh_bottom_h();
+                let gh_h = st_about_gh_h();
+                let gh_y = sy(g_gh);
+                let gh_hover = (bx, gh_y, bw, gh_top_h);
+                let gh_bot_y = gh_y + gh_top_h + gh_sep_h;
+                let gh_half = bw * 0.5;
+                let issues_hover = (bx, gh_bot_y, gh_half, gh_bot_h);
+                let releases_hover = (bx + gh_half, gh_bot_y, bw - gh_half, gh_bot_h);
+                self.fill_rr(bx, gh_y, bw, gh_h, 12.0, &card);
+                fill_hover_clip((bx, gh_y, bw, gh_h), 12.0, gh_hover, about_t(ST_BTN_ABOUT_GITHUB));
+                fill_hover_clip((bx, gh_y, bw, gh_h), 12.0, issues_hover, about_t(ST_BTN_ABOUT_ISSUES));
+                fill_hover_clip((bx, gh_y, bw, gh_h), 12.0, releases_hover, about_t(ST_BTN_ABOUT_RELEASES));
+                self.fill_r(bx + 16.0 * fs, gh_y + gh_top_h, bw - 32.0 * fs, gh_sep_h, &sep);
+                stroke_rr(bx + 0.5, gh_y + 0.5, bw - 1.0, gh_h - 1.0, 12.0, &card_edge, 1.0);
+                let icon_box = 44.0 * fs;
+                let icon_rad = 11.0 * fs;
+                let gh_ix = bx + 16.0 * fs;
+                let gh_iy = gh_y + (gh_top_h - icon_box) * 0.5;
+                self.fill_rr(gh_ix, gh_iy, icon_box, icon_box, icon_rad, &white);
+                let gh_mark = 27.0 * fs;
+                self.icon_fill(&self.icons.github_mark, gh_ix + (icon_box - gh_mark) * 0.5, gh_iy + (icon_box - gh_mark) * 0.5, gh_mark, &solid(&self.ctx, 0.0, 0.0, 0.0, 1.0));
+                let gh_tx = gh_ix + icon_box + 14.0 * fs;
+                let ext_size = 16.0 * fs;
+                let gh_ex = right - 16.0 * fs - ext_size;
+                let gh_avail = (gh_ex - 10.0 * fs - gh_tx).max(80.0);
+                self.text("GitHub 仓库", 15.5, 600, 0, 0, false, gh_tx, gh_y + 15.0 * fs, gh_avail, 22.0 * fs, &t0);
+                let gh_url = fit_text_ellipsis(PROJECT_URL, 12.5, gh_avail);
+                self.text(&gh_url, 12.5, 400, 0, 0, false, gh_tx, gh_y + 39.0 * fs, gh_avail, 18.0 * fs, &t2);
+                self.icon(&self.icons.popout, gh_ex, gh_y + (gh_top_h - ext_size) * 0.5, ext_size, &t2, 1.8);
+                let draw_about_cell = |r: (f32, f32, f32, f32), icon: &d2d::ID2D1PathGeometry, label: &str| {
+                    let isz = 16.0 * fs;
+                    let gap = 7.0 * fs;
+                    let lw = est_text_w(label, 13.5) + 2.0;
+                    let gx = r.0 + (r.2 - (isz + gap + lw)) * 0.5;
+                    self.icon(icon, gx, r.1 + (r.3 - isz) * 0.5, isz, &t1, 1.8);
+                    self.text(label, 13.5, 500, 0, 1, false, gx + isz + gap, r.1, lw, r.3, &t1);
+                };
+                draw_about_cell(issues_hover, &self.icons.issue_circle, "问题反馈");
+                draw_about_cell(releases_hover, &self.icons.tag, "发行版");
+
+                let g_star = g_gh + gh_h + st_about_gap();
+                let star_h = st_about_star_h();
+                let star_y = sy(g_star);
+                let star_rect = (bx, star_y, bw, star_h);
+                self.fill_rr(bx, star_y, bw, star_h, 12.0, &card);
+                fill_hover_clip(star_rect, 12.0, star_rect, about_t(ST_BTN_ABOUT_STAR));
+                stroke_rr(bx + 0.5, star_y + 0.5, bw - 1.0, star_h - 1.0, 12.0, &card_edge, 1.0);
+                let star_ix = bx + 16.0 * fs;
+                let star_iy = star_y + (star_h - icon_box) * 0.5;
+                self.fill_rr(star_ix, star_iy, icon_box, icon_box, icon_rad, &solid(&self.ctx, 185.0 / 255.0, 122.0 / 255.0, 28.0 / 255.0, 1.0));
+                let star_isz = 22.0 * fs;
+                self.icon(&self.icons.star_line, star_ix + (icon_box - star_isz) * 0.5, star_iy + (icon_box - star_isz) * 0.5, star_isz, &white, 1.8);
+                let star_tx = star_ix + icon_box + 14.0 * fs;
+                let star_ex = right - 16.0 * fs - ext_size;
+                let star_avail = (star_ex - 10.0 * fs - star_tx).max(80.0);
+                self.text("给仓库点个 Star", 15.5, 600, 0, 0, false, star_tx, star_y + 17.0 * fs, star_avail, 22.0 * fs, &t0);
+                self.text("在 GitHub 上支持一下", 12.5, 400, 0, 0, false, star_tx, star_y + 41.0 * fs, star_avail, 18.0 * fs, &t2);
+                self.icon(&self.icons.popout, star_ex, star_y + (star_h - ext_size) * 0.5, ext_size, &t2, 1.8);
 
                 // 「问题反馈」卡片：诊断日志（不与「更新」放在一起；点击后在桌面生成日志并复制）
                 let diag_h = st_diag_h();
-                let g1 = g_proj + st_row_h() + 12.0 * fs;
+                let g1 = g_gh + gh_h + st_about_gap() + star_h + st_about_gap();
                 group(g1, diag_h, &[diag_h]);
                 row_text(
                     g1,
@@ -28419,25 +28658,122 @@ fn settings_ui_size_five_levels_and_layout() {
         let l4 = settings_layout(1440.0, 900.0, &s4);
         let has_btn = |lay: &SettingsLayout, id: u8| lay.elems.iter().any(|e| e.hit == SettingsHit::Button(id));
         assert!(has_btn(&l4, ST_BTN_COPY_VERSION));
-        assert!(has_btn(&l4, ST_BTN_OPEN_PROJECT_URL));
+        assert!(has_btn(&l4, ST_BTN_ABOUT_GITHUB));
+        assert!(has_btn(&l4, ST_BTN_ABOUT_ISSUES));
+        assert!(has_btn(&l4, ST_BTN_ABOUT_RELEASES));
+        assert!(has_btn(&l4, ST_BTN_ABOUT_STAR));
         assert!(has_btn(&l4, ST_BTN_DIAGNOSTIC));
         assert!(!has_btn(&l4, ST_BTN_OPEN_STATE_DIR));
         // 诊断日志 / 项目地址只在关于页（tab 4），不在更新页（tab 5）
         let s5 = SettingsUi { tab: 5, ..base_s };
         let l5 = settings_layout(1440.0, 900.0, &s5);
         assert!(!has_btn(&l5, ST_BTN_DIAGNOSTIC));
-        assert!(!has_btn(&l5, ST_BTN_OPEN_PROJECT_URL));
+        assert!(!has_btn(&l5, ST_BTN_ABOUT_GITHUB));
+        assert!(!has_btn(&l5, ST_BTN_ABOUT_ISSUES));
+        assert!(!has_btn(&l5, ST_BTN_ABOUT_RELEASES));
+        assert!(!has_btn(&l5, ST_BTN_ABOUT_STAR));
         // 关于页三个可点热区互不重叠、按从上到下顺序排列
-        let hits: Vec<_> = l4.elems.iter().filter(|e| matches!(e.hit, SettingsHit::Button(ST_BTN_COPY_VERSION) | SettingsHit::Button(ST_BTN_OPEN_PROJECT_URL) | SettingsHit::Button(ST_BTN_DIAGNOSTIC))).collect();
-        assert_eq!(hits.len(), 3);
-        assert!(hits[0].rect.1 + hits[0].rect.3 <= hits[1].rect.1 + 0.01);
-        assert!(hits[1].rect.1 + hits[1].rect.3 <= hits[2].rect.1 + 0.01);
+        let rect_of = |lay: &SettingsLayout, id: u8| lay.elems.iter().find(|e| e.hit == SettingsHit::Button(id)).unwrap().rect;
+        let copy_r = rect_of(&l4, ST_BTN_COPY_VERSION);
+        let gh_r = rect_of(&l4, ST_BTN_ABOUT_GITHUB);
+        let issues_r = rect_of(&l4, ST_BTN_ABOUT_ISSUES);
+        let releases_r = rect_of(&l4, ST_BTN_ABOUT_RELEASES);
+        let star_r = rect_of(&l4, ST_BTN_ABOUT_STAR);
+        let diag_r = rect_of(&l4, ST_BTN_DIAGNOSTIC);
+        let version_row_top = copy_r.1 - (st_row_h() - st_action_h()) * 0.5;
+        assert!((gh_r.1 - (version_row_top + st_row_h() + 12.0)).abs() < 0.01, "版本信息到 GitHub 卡间距应为 12: {}", gh_r.1 - (version_row_top + st_row_h()));
+        assert!((gh_r.3 - 72.0).abs() < 0.01, "GitHub 卡上段高应为 72: {}", gh_r.3);
+        assert!((issues_r.3 - 44.0).abs() < 0.01 && (releases_r.3 - 44.0).abs() < 0.01, "下段两格高应为 44");
+        assert!((issues_r.1 - (gh_r.1 + gh_r.3 + 1.0)).abs() < 0.01, "下段两格应在 1px 分隔线下方");
+        assert!((issues_r.0 - gh_r.0).abs() < 0.01 && (issues_r.2 - releases_r.2).abs() < 0.01, "下段两格应等宽两等分");
+        assert!((releases_r.0 - (issues_r.0 + issues_r.2)).abs() < 0.01, "下段两格应左右紧邻");
+        assert!((star_r.1 - (issues_r.1 + issues_r.3 + 12.0)).abs() < 0.01, "两张卡间距应为 12: {}", star_r.1 - (issues_r.1 + issues_r.3));
+        assert!((star_r.3 - 76.0).abs() < 0.01, "Star 卡高应为 76: {}", star_r.3);
+        assert!((star_r.0 - gh_r.0).abs() < 0.01 && (star_r.2 - gh_r.2).abs() < 0.01, "两张卡应同宽整行");
+        let diag_row_top = diag_r.1 - (st_diag_h() - st_action_h()) * 0.5;
+        assert!((diag_row_top - (star_r.1 + star_r.3 + 12.0)).abs() < 0.01, "Star 卡到诊断日志间距应为 12: {}", diag_row_top - (star_r.1 + star_r.3));
         // 侧栏显示顺序：更新(5)在关于(4)上方
         let tab_y = |id: u8| l4.elems.iter().find(|e| e.hit == SettingsHit::Tab(id)).unwrap().rect.1;
         assert!(tab_y(5) < tab_y(4), "更新应排在关于上方");
         assert!(l4.content_h <= l4.body.3, "关于页内容不应超出可视区：{} > {}", l4.content_h, l4.body.3);
         assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_KEYS)));
         assert!(!l4.elems.iter().any(|e| e.hit == SettingsHit::Row(ST_ROW_STORAGE)));
+    }
+
+    #[test]
+    fn about_github_links_hit_regions_and_urls() {
+        let cache = SettingsCacheUi {
+            rows: Vec::new(), total_clearable: 0, session_bytes: 0, search_history_count: 0,
+            reports_count: 0, downloads_count: 0, downloads_bytes: 0,
+            cache_dir: String::new(), downloads_dir: String::new(),
+        };
+        let s4 = SettingsUi {
+            tab: 4, scroll: 0.0, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
+            cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
+            remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
+            interp_runtime_quality: 0, interp_occlusion: false, perf_hud: false,
+            target_choice: 0, cas_level: 0, deband: 0, fsr_easu: false, volume_normalize: true, download_quality: 0,
+            target_opts: &[], interp_out_text: "", version: "test",
+            ui_size: 1, font_ui: 1, font_comment: 1, font_nav: 1, font_danmaku: 1, font_detail: 1,
+            font_group_collapsed: true, comment_avatar: 1, rail_item: 1, live_hide_lottery: false, live_hide_enter: false,
+            update: SettingsUpdateUi::default(),
+        };
+        let l4 = settings_layout(1440.0, 900.0, &s4);
+        let rect_of = |id: u8| l4.elems.iter().find(|e| e.hit == SettingsHit::Button(id)).unwrap().rect;
+        let gh = rect_of(ST_BTN_ABOUT_GITHUB);
+        let issues = rect_of(ST_BTN_ABOUT_ISSUES);
+        let releases = rect_of(ST_BTN_ABOUT_RELEASES);
+        let star = rect_of(ST_BTN_ABOUT_STAR);
+        let hit = |x: f32, y: f32| settings_layout_hit_at(1440.0, 900.0, &s4, x, y);
+        let hit_btn = |x: f32, y: f32| match hit(x, y) {
+            Some(UiHit::SettingsButton(id)) if is_about_link_button(id) => Some(id),
+            _ => None,
+        };
+
+        assert_eq!(hit_btn(gh.0 + 1.0, gh.1 + 1.0), Some(ST_BTN_ABOUT_GITHUB));
+        assert_eq!(hit_btn(gh.0 + gh.2 - 1.0, gh.1 + 1.0), Some(ST_BTN_ABOUT_GITHUB));
+        assert_eq!(hit_btn(gh.0 + 1.0, gh.1 + gh.3 - 1.0), Some(ST_BTN_ABOUT_GITHUB));
+        assert_eq!(hit_btn(gh.0 + gh.2 - 1.0, gh.1 + gh.3 - 1.0), Some(ST_BTN_ABOUT_GITHUB));
+        assert_eq!(hit_btn(gh.0 + gh.2 * 0.5, gh.1 + gh.3 * 0.5), Some(ST_BTN_ABOUT_GITHUB));
+
+        assert_eq!(hit_btn(issues.0 + 1.0, issues.1 + 1.0), Some(ST_BTN_ABOUT_ISSUES));
+        assert_eq!(hit_btn(issues.0 + issues.2 - 1.0, issues.1 + issues.3 - 1.0), Some(ST_BTN_ABOUT_ISSUES));
+        assert_eq!(hit_btn(issues.0 + issues.2 * 0.5, issues.1 + issues.3 * 0.5), Some(ST_BTN_ABOUT_ISSUES));
+        assert_eq!(hit_btn(releases.0 + 1.0, releases.1 + 1.0), Some(ST_BTN_ABOUT_RELEASES));
+        assert_eq!(hit_btn(releases.0 + releases.2 - 1.0, releases.1 + releases.3 - 1.0), Some(ST_BTN_ABOUT_RELEASES));
+        assert_eq!(hit_btn(releases.0 + releases.2 * 0.5, releases.1 + releases.3 * 0.5), Some(ST_BTN_ABOUT_RELEASES));
+
+        assert_eq!(hit_btn(star.0 + 1.0, star.1 + 1.0), Some(ST_BTN_ABOUT_STAR));
+        assert_eq!(hit_btn(star.0 + star.2 - 1.0, star.1 + 1.0), Some(ST_BTN_ABOUT_STAR));
+        assert_eq!(hit_btn(star.0 + 1.0, star.1 + star.3 - 1.0), Some(ST_BTN_ABOUT_STAR));
+        assert_eq!(hit_btn(star.0 + star.2 - 1.0, star.1 + star.3 - 1.0), Some(ST_BTN_ABOUT_STAR));
+        assert_eq!(hit_btn(star.0 + star.2 * 0.5, star.1 + star.3 * 0.5), Some(ST_BTN_ABOUT_STAR));
+
+        assert_eq!(hit_btn(gh.0 + gh.2 * 0.5, gh.1 + gh.3 + 0.5), None, "分隔线上不应触发");
+        assert_eq!(hit_btn(gh.0 + 20.0, gh.1 + gh.3 + 0.5), None, "分隔线上不应触发");
+        assert_eq!(hit_btn(gh.0 + gh.2 * 0.5, issues.1 + issues.3 + 6.0), None, "两卡间距不应触发");
+        assert_eq!(hit_btn(gh.0 - 2.0, gh.1 + 20.0), None, "卡片左侧外不应触发");
+        assert_eq!(hit_btn(gh.0 + gh.2 + 2.0, gh.1 + 20.0), None, "卡片右侧外不应触发");
+        assert_eq!(hit_btn(gh.0 + 20.0, gh.1 - 2.0), None, "卡片上方不应触发");
+        assert_eq!(hit_btn(star.0 + 20.0, star.1 + star.3 + 2.0), None, "Star 卡下方不应触发");
+
+        assert_eq!(PROJECT_URL, "https://github.com/GGBond-cer/Rustreel");
+        assert_eq!(ISSUES_URL, "https://github.com/GGBond-cer/Rustreel/issues");
+        assert_eq!(RELEASES_URL, "https://github.com/GGBond-cer/Rustreel/releases");
+        assert!(ISSUES_URL.starts_with(PROJECT_URL) && RELEASES_URL.starts_with(PROJECT_URL));
+        for id in [ST_BTN_ABOUT_GITHUB, ST_BTN_ABOUT_ISSUES, ST_BTN_ABOUT_RELEASES, ST_BTN_ABOUT_STAR] {
+            assert!(is_about_link_button(id));
+        }
+        assert!(!is_about_link_button(ST_BTN_COPY_VERSION));
+        assert!(!is_about_link_button(ST_BTN_DIAGNOSTIC));
+        assert!(about_link_release_matches(ST_BTN_ABOUT_GITHUB, UiHit::SettingsButton(ST_BTN_ABOUT_GITHUB)));
+        assert!(about_link_release_matches(ST_BTN_ABOUT_ISSUES, UiHit::SettingsButton(ST_BTN_ABOUT_ISSUES)));
+        assert!(about_link_release_matches(ST_BTN_ABOUT_RELEASES, UiHit::SettingsButton(ST_BTN_ABOUT_RELEASES)));
+        assert!(about_link_release_matches(ST_BTN_ABOUT_STAR, UiHit::SettingsButton(ST_BTN_ABOUT_STAR)));
+        assert!(!about_link_release_matches(ST_BTN_ABOUT_GITHUB, UiHit::SettingsButton(ST_BTN_ABOUT_ISSUES)));
+        assert!(!about_link_release_matches(ST_BTN_ABOUT_GITHUB, UiHit::SettingsModalSwallow));
+        assert!(!about_link_release_matches(ST_BTN_ABOUT_GITHUB, UiHit::None));
+        assert!(!about_link_release_matches(ST_BTN_COPY_VERSION, UiHit::SettingsButton(ST_BTN_COPY_VERSION)));
     }
 
     #[test]
