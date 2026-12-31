@@ -5,6 +5,7 @@
 //! 与单屏直播间主播放器完全解耦：不碰 seek/插帧/预取/音量均衡/弹幕等状态。
 //! 资源上限：4 路，`extra_hw_frames = 6`（1080p 帧池约 22 片 ≈ 66 MiB/路）。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -20,13 +21,14 @@ pub const STATE_PLAYING: u8 = 1;
 pub const STATE_RECONNECTING: u8 = 2;
 pub const STATE_STOPPED: u8 = 3;
 
-/// 多屏 pane 的帧池额外帧数：1080p 时 16+6=22 片 NV12 ≈ 66 MiB/路（主播放器是 16+16=32 片）。
-pub const PANE_EXTRA_HW_FRAMES: i32 = 6;
+/// 多屏 pane 的帧池额外帧数：1080p 时 16+10=26 片 NV12 ≈ 78 MiB/路（主播放器是 16+16=32 片）。
+pub const PANE_EXTRA_HW_FRAMES: i32 = 10;
+const PANE_QUEUE_CAP: usize = 4;
 /// 连续多久没有新视频帧判定为冻结并重连。
 const FREEZE_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// 一帧已解码的硬件画面（带自己的 AVFrame 容器，持有 D3D11VA texture 引用）。
-/// 所有权在 worker 与 UI 之间交接：worker 接收 → shared.latest → UI take → draw → give_back → shared.recycle。
+/// 所有权在 worker 与 UI 之间交接：worker 接收 → shared.queue → UI take → draw → give_back → shared.recycle。
 pub struct PaneFrame {
     pub frm: Vp,
     pub data0: Vp,
@@ -42,16 +44,43 @@ pub struct PaneFrame {
 // AVFrame 容器只由当前持有者访问；D3D11 设备已 SetMultithreadProtected。
 unsafe impl Send for PaneFrame {}
 
+pub struct PaneDiagMeta {
+    pub proto: String,
+    pub codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f32,
+}
+
+impl Default for PaneDiagMeta {
+    fn default() -> Self {
+        Self {
+            proto: "-".into(),
+            codec: "-".into(),
+            width: 0,
+            height: 0,
+            fps: 0.0,
+        }
+    }
+}
+
 pub struct PaneShared {
     stop: AtomicBool,
     audio_on: AtomicBool,
     volume_bits: AtomicU32,
     state: AtomicU8,
     frames: AtomicU64,
+    presented: AtomicU64,
+    audio_pushed: AtomicU64,
+    overwritten: AtomicU64,
+    bytes: AtomicU64,
+    read_gap_max_us: AtomicU64,
+    last_read_ms: AtomicU64,
     last_frame_ms: AtomicU64,
     err: Mutex<String>,
-    latest: Mutex<Option<PaneFrame>>,
+    queue: Mutex<VecDeque<PaneFrame>>,
     recycle: Mutex<Vec<PaneFrame>>,
+    meta: Mutex<PaneDiagMeta>,
 }
 
 impl PaneShared {
@@ -62,11 +91,57 @@ impl PaneShared {
             volume_bits: AtomicU32::new(0.8f32.to_bits()),
             state: AtomicU8::new(STATE_OPENING),
             frames: AtomicU64::new(0),
+            presented: AtomicU64::new(0),
+            audio_pushed: AtomicU64::new(0),
+            overwritten: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            read_gap_max_us: AtomicU64::new(0),
+            last_read_ms: AtomicU64::new(0),
             last_frame_ms: AtomicU64::new(0),
             err: Mutex::new(String::new()),
-            latest: Mutex::new(None),
+            queue: Mutex::new(VecDeque::with_capacity(PANE_QUEUE_CAP)),
             recycle: Mutex::new(Vec::new()),
+            meta: Mutex::new(PaneDiagMeta::default()),
         })
+    }
+    pub fn stats(&self) -> (u64, u64, u64, u64) {
+        (
+            self.frames.load(Ordering::Relaxed),
+            self.presented.load(Ordering::Relaxed),
+            self.overwritten.load(Ordering::Relaxed),
+            self.bytes.load(Ordering::Relaxed),
+        )
+    }
+    pub fn note_presented(&self) {
+        self.presented.fetch_add(1, Ordering::Relaxed);
+    }
+    pub fn audio_pushed(&self) -> u64 {
+        self.audio_pushed.load(Ordering::Relaxed)
+    }
+    pub fn queue_depth(&self) -> usize {
+        self.queue.lock().map(|g| g.len()).unwrap_or(0)
+    }
+    pub fn take_read_gap_max_ms(&self, now_ms: u64) -> f64 {
+        let mut max_us = self.read_gap_max_us.swap(0, Ordering::Relaxed);
+        let last = self.last_read_ms.load(Ordering::Relaxed);
+        if last > 0 && now_ms > last {
+            max_us = max_us.max(now_ms.saturating_sub(last).saturating_mul(1000));
+        }
+        max_us as f64 / 1000.0
+    }
+    pub fn meta(&self) -> PaneDiagMeta {
+        self.meta.lock().map(|g| PaneDiagMeta {
+            proto: g.proto.clone(),
+            codec: g.codec.clone(),
+            width: g.width,
+            height: g.height,
+            fps: g.fps,
+        }).unwrap_or_default()
+    }
+    fn set_meta(&self, m: PaneDiagMeta) {
+        if let Ok(mut g) = self.meta.lock() {
+            *g = m;
+        }
     }
     pub fn state(&self) -> u8 {
         self.state.load(Ordering::Acquire)
@@ -101,6 +176,7 @@ impl PaneShared {
 /// 避免阻塞在网络读/打开超时上）。
 pub struct LivePane {
     pub shared: Arc<PaneShared>,
+    f: &'static Ffi,
     th: Option<JoinHandle<()>>,
 }
 
@@ -134,14 +210,17 @@ impl LivePane {
                 pane_worker(f, sh, hw_addr as Vp, urls);
             })
             .map_err(|e| format!("spawn live-pane: {}", e))?;
-        Ok(LivePane { shared, th: Some(th), })
+        Ok(LivePane { shared, f, th: Some(th), })
     }
 
     pub fn take_frame(&self) -> Option<PaneFrame> {
-        self.shared.latest.lock().unwrap_or_else(|e| e.into_inner()).take()
+        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
     }
 
     pub fn give_back(&self, fr: PaneFrame) {
+        unsafe {
+            (self.f.av_frame_unref)(fr.frm);
+        }
         self.shared.recycle.lock().unwrap_or_else(|e| e.into_inner()).push(fr);
     }
 
@@ -227,6 +306,26 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
                 url_idx = url_idx.wrapping_add(1);
                 continue;
             }
+            let path = url.split('?').next().unwrap_or("").to_ascii_lowercase();
+            let proto = if path.contains(".m3u8") { "HLS" } else { "FLV" };
+            let vc = sess.vcodec_name.to_ascii_lowercase();
+            let codec = match vc.as_str() {
+                "h264" | "avc" | "avc1" => "H264".to_string(),
+                "hevc" | "h265" => "HEVC".to_string(),
+                other => other.to_ascii_uppercase(),
+            };
+            let fps = if sess.fps_num > 0 && sess.fps_den > 0 {
+                sess.fps_num as f32 / sess.fps_den as f32
+            } else {
+                0.0
+            };
+            shared.set_meta(PaneDiagMeta {
+                proto: proto.to_string(),
+                codec,
+                width: sess.width.max(0) as u32,
+                height: sess.height.max(0) as u32,
+                fps,
+            });
             ever_played = true;
             shared.set_err("");
             shared.state.store(STATE_PLAYING, Ordering::Release);
@@ -251,10 +350,7 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
             url_idx = url_idx.wrapping_add(1);
         }
         // 清理 shared 里尚未被 UI 拿走的帧容器
-        let mut left: Vec<PaneFrame> = Vec::new();
-        if let Some(fr) = shared.latest.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            left.push(fr);
-        }
+        let mut left: Vec<PaneFrame> = shared.queue.lock().unwrap_or_else(|e| e.into_inner()).drain(..).collect();
         left.extend(shared.recycle.lock().unwrap_or_else(|e| e.into_inner()).drain(..));
         for mut fr in left {
             (f.av_frame_unref)(fr.frm);
@@ -282,7 +378,7 @@ unsafe fn take_container(f: &'static Ffi, shared: &Arc<PaneShared>, spare: &mut 
     (f.av_frame_alloc)()
 }
 
-/// 排空视频解码器：每解出一帧就放进 shared.latest（旧的未消费帧会被回收复用，等价于只保留最新帧）。
+/// 排空视频解码器：每解出一帧就放进 shared.queue（4 帧环形队列，队列满丢最旧并计入 overwrite_drop）。
 unsafe fn drain_video(
     f: &'static Ffi,
     shared: &Arc<PaneShared>,
@@ -314,14 +410,16 @@ unsafe fn drain_video(
             cs: fr.colorspace,
             cr: fr.color_range,
         };
-        {
-            let mut lg = shared.latest.lock().unwrap_or_else(|e| e.into_inner());
-            // 正常不会覆盖未消费帧（take_container 已先取走）；双保险：旧帧交回复用池。
-            if let Some(old) = lg.take() {
-                (f.av_frame_unref)(old.frm);
-                shared.recycle.lock().unwrap_or_else(|e| e.into_inner()).push(old);
-            }
-            *lg = Some(pf);
+        let dropped = {
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            let old = if q.len() >= PANE_QUEUE_CAP { q.pop_front() } else { None };
+            q.push_back(pf);
+            old
+        };
+        if let Some(old) = dropped {
+            shared.overwritten.fetch_add(1, Ordering::Relaxed);
+            (f.av_frame_unref)(old.frm);
+            shared.recycle.lock().unwrap_or_else(|e| e.into_inner()).push(old);
         }
         shared.frames.fetch_add(1, Ordering::Relaxed);
         shared.touch_frame();
@@ -331,6 +429,7 @@ unsafe fn drain_video(
 
 unsafe fn drain_audio(
     f: &'static Ffi,
+    shared: &PaneShared,
     actx: Vp,
     afrm: Vp,
     pcm: &mut Vec<f32>,
@@ -350,6 +449,7 @@ unsafe fn drain_audio(
             if let Some(e) = engine.as_ref() {
                 if e.ring_ms() < 1500.0 {
                     e.push(pcm, *audio_pts_us);
+                    shared.audio_pushed.fetch_add(1, Ordering::Relaxed);
                 }
                 *audio_pts_us += (ns as i64) * 1_000_000 / (sr.max(1) as i64);
             }
@@ -379,6 +479,7 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
     let mut applied_vol: u32 = shared.volume_bits.load(Ordering::Acquire);
     let mut audio_pts_us: i64 = 0;
     let mut last_vid = Instant::now();
+    let mut last_pkt_at: Option<Instant> = None;
     let mut last_audio_check = Instant::now();
     let mut aud_err_logged = false;
 
@@ -393,6 +494,18 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
             }
             break Err(format!("读流失败: {}", f.err_str(r)));
         }
+        let pkt_at = Instant::now();
+        if let Some(prev) = last_pkt_at {
+            let gap_us = pkt_at.duration_since(prev).as_micros().min(u64::MAX as u128) as u64;
+            shared.read_gap_max_us.fetch_max(gap_us, Ordering::Relaxed);
+        }
+        last_pkt_at = Some(pkt_at);
+        let pkt_bytes = packet(pkt).size.max(0) as u64;
+        if pkt_bytes > 0 {
+            shared.bytes.fetch_add(pkt_bytes, Ordering::Relaxed);
+        }
+        let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+        shared.last_read_ms.store(now_ms, Ordering::Relaxed);
         let pi = packet(pkt).stream_index;
         if pi == vidx {
             let mut sr = (f.avcodec_send_packet)(vctx, pkt);
@@ -413,11 +526,11 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
             if want {
                 let mut sr = (f.avcodec_send_packet)(actx, pkt);
                 if sr == AVERROR_AGAIN {
-                    drain_audio(f, actx, afrm, &mut pcm, &mut engine, &mut audio_pts_us);
+                    drain_audio(f, shared, actx, afrm, &mut pcm, &mut engine, &mut audio_pts_us);
                     sr = (f.avcodec_send_packet)(actx, pkt);
                 }
                 let _ = sr;
-                drain_audio(f, actx, afrm, &mut pcm, &mut engine, &mut audio_pts_us);
+                drain_audio(f, shared, actx, afrm, &mut pcm, &mut engine, &mut audio_pts_us);
             }
         }
         (f.av_packet_unref)(pkt);
@@ -432,6 +545,7 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
                     Ok(e) => {
                         applied_vol = shared.volume_bits.load(Ordering::Acquire);
                         e.set_volume(f32::from_bits(applied_vol));
+                        logln!("[live_multi] audio engine started rate={}", sample_rate);
                         engine = Some(e);
                         audio_pts_us = 0;
                         aud_err_logged = false;

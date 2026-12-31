@@ -14003,12 +14003,7 @@ impl Ui {
         // 此前动态层默认 1.0，导致多数动态页面既不跟随设置里的字号，又与静态层/命中几何作用域不一致；
         // 各组件仍可在内部覆盖：评论用评论档、直播间/多屏/设置/弹幕各自处理。
         let _fg_dyn = font_scope(model.font_ui_level);
-        // 测试版：多屏直播间页面独占整个窗口（自绘顶栏/卡片角标/候选面板），不画任何标准播放器 chrome。
         if model.live_multi.open {
-            self.draw_live_multi(model, cw, ch);
-            if let Some(t) = model.top_bubble {
-                self.draw_top_bubble(t, cw, ch);
-            }
             return;
         }
         if !model.follow_page.open && !model.mine_open && !model.live_room.open && (model.browse_page == BROWSE_NONE || model.browse_detail) {
@@ -23769,8 +23764,11 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
         let full = model.fullscreen;
         // D19：直播间全宽沉浸页 / 关注页三栏为整页自绘布局，接管正文绘制（共享浮层仍由 draw_dynamic 绘制）。
         // 直播间全屏同样沿用直播间布局（视频铺满舞台、无右侧操作栏、保留评论区折叠/展开入口）；小窗除外。
-        // 测试版：多屏直播间页面整页画在动态层（draw_dynamic），静态层保持透明。
         if model.live_multi.open && !model.mini {
+            self.draw_live_multi(model, cw, ch);
+            if let Some(t) = model.top_bubble {
+                self.draw_top_bubble(t, cw, ch);
+            }
             return;
         }
         if model.live_room.open && !model.mini {

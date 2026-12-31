@@ -6776,6 +6776,8 @@ struct LiveMultiPane {
     volume: f32,
     /// 该格手选画质档位 id（None = 按屏数上限自动选档）
     quality: Option<String>,
+    diag_prev: (u64, u64, u64, u64),
+    diag_audio_prev: u64,
 }
 
 impl LiveMultiPane {
@@ -6799,6 +6801,8 @@ impl LiveMultiPane {
             muted: true,
             volume: 1.0,
             quality: None,
+            diag_prev: (0, 0, 0, 0),
+            diag_audio_prev: 0,
         }
     }
     fn has_room(&self) -> bool {
@@ -6859,6 +6863,13 @@ fn load_live_recent(state_dir: &std::path::Path) -> Vec<LiveRecent> {
 /// 选房面板「常看主播」最多展示条数（与候选合并后总行数仍受 ui::LIVE_MULTI_PICK_MAX_ROWS 限制）。
 const LIVE_MULTI_PICK_RECENT_MAX: usize = 4;
 
+struct LiveMultiFixture {
+    script: Vec<(f64, String)>,
+    next: usize,
+    switch_idx: usize,
+    dy_pool: Vec<VideoItem>,
+}
+
 struct LiveMulti {
     /// 2 / 3 / 4
     layout: u8,
@@ -6902,6 +6913,15 @@ struct LiveMulti {
     maximized: Option<usize>,
     /// 进入最大化前的各格静音状态（返回多屏时还原非最大化格）
     pre_max_mute: [bool; 4],
+    diag_last: Option<Instant>,
+    diag_ticks: u32,
+    diag_rebuilds: u32,
+    diag_dirty_n: u32,
+    diag_fp_n: u32,
+    diag_ms_ui: f64,
+    diag_ms_draw: f64,
+    diag_ms_comp: f64,
+    diag_ms_pres: f64,
 }
 
 impl LiveMulti {
@@ -6933,6 +6953,15 @@ impl LiveMulti {
             vol_drag: None,
             maximized: None,
             pre_max_mute: [true; 4],
+            diag_last: Some(Instant::now()),
+            diag_ticks: 0,
+            diag_rebuilds: 0,
+            diag_dirty_n: 0,
+            diag_fp_n: 0,
+            diag_ms_ui: 0.0,
+            diag_ms_draw: 0.0,
+            diag_ms_comp: 0.0,
+            diag_ms_pres: 0.0,
         }
     }
 
@@ -9913,6 +9942,8 @@ struct Shell {
     live_return: Option<LiveReturnCtx>,
     /// 测试版：直播间多屏同看（2/3/4 屏）。Some 时窗口由多屏页面独占。
     live_multi: Option<LiveMulti>,
+    live_multi_ui_fp: Option<u64>,
+    live_fixture: Option<LiveMultiFixture>,
     /// 退出多屏回单屏时复用原 live_return（不要用当前空状态覆盖来路快照）。
     live_reenter_keep_return: bool,
     /// 常看主播本地统计（按观看次数 + 最近时间排序；state_dir/live_recent.json）。
@@ -28731,6 +28762,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             lm.panes[1].room_id
         );
         self.live_multi = Some(lm);
+        self.live_multi_ui_fp = None;
         self.ui_dirty = true;
     }
 
@@ -28770,6 +28802,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         // 多屏期间吞掉过滚轮：退出时清空累计量，避免回到单屏/推荐流后残留滚轮触发切条。
         self.wheel_accum = 0;
         self.last_wheel_ev = None;
+        self.live_multi_ui_fp = None;
         self.ui_dirty = true;
     }
 
@@ -29784,11 +29817,125 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
-    /// 多屏渲染一帧：取各格最新帧 → D3D 底层画 4:3 卡片画面 → D2D 叠加层（顶栏/角标/候选面板）→ Present。
-    unsafe fn tick_live_multi(&mut self) {
-        if self.live_multi.is_none() {
-            return;
+    fn live_multi_static_fp(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        let (cw, ch) = self.logical_size();
+        cw.to_bits().hash(&mut h);
+        ch.to_bits().hash(&mut h);
+        ui::ui_scale().to_bits().hash(&mut h);
+        self.font_ui_level.min(ui::FONT_LEVEL_MAX).hash(&mut h);
+        self.stage_full().hash(&mut h);
+        crate::render::is_maximized(self.hwnd).hash(&mut h);
+        self.muted.hash(&mut h);
+        if let Some((mx, my)) = self.mouse {
+            true.hash(&mut h);
+            mx.to_bits().hash(&mut h);
+            my.to_bits().hash(&mut h);
+        } else {
+            false.hash(&mut h);
         }
+        if let Some(t) = self.single_instance_bubble_at {
+            (t.elapsed() < Duration::from_millis(SINGLE_INSTANCE_BUBBLE_MS)).hash(&mut h);
+        } else {
+            false.hash(&mut h);
+        }
+        if let Some(lm) = self.live_multi.as_ref() {
+            lm.layout.hash(&mut h);
+            lm.maximized.hash(&mut h);
+            lm.focus.hash(&mut h);
+            lm.picker_open.hash(&mut h);
+            lm.picker_target.hash(&mut h);
+            lm.quality_menu.hash(&mut h);
+            lm.volume_menu.hash(&mut h);
+            lm.volume_menu_pinned.hash(&mut h);
+            lm.minimized.hash(&mut h);
+            lm.search_text.hash(&mut h);
+            lm.search_kw.hash(&mut h);
+            lm.search_loading.hash(&mut h);
+            lm.search_error.hash(&mut h);
+            self.focused(ui::InputFieldId::LiveMultiSearch).hash(&mut h);
+            for i in 0..4 {
+                let p = &lm.panes[i];
+                p.has_room().hash(&mut h);
+                if !p.has_room() {
+                    continue;
+                }
+                lm.pane_phase(i).hash(&mut h);
+                p.room_id.hash(&mut h);
+                p.nickname.hash(&mut h);
+                p.title.hash(&mut h);
+                p.avatar.hash(&mut h);
+                p.online.hash(&mut h);
+                p.err.hash(&mut h);
+                p.muted.hash(&mut h);
+                p.volume.to_bits().hash(&mut h);
+                p.quality.hash(&mut h);
+                p.resolving.hash(&mut h);
+                p.detail_fetched.hash(&mut h);
+                lm.pane_tier_index(i).hash(&mut h);
+                if let Some(it) = p.item.as_ref() {
+                    it.live_tiers.len().hash(&mut h);
+                    for t in &it.live_tiers {
+                        t.id.hash(&mut h);
+                        t.name.hash(&mut h);
+                    }
+                }
+            }
+            if lm.picker_open {
+                let in_use = |v: &VideoItem| lm.panes.iter().any(|p| p.has_room() && p.room_id == live_room_key_of(v));
+                if lm.search_kw.is_empty() {
+                    for v in lm.picker_recent.iter() {
+                        v.author.hash(&mut h);
+                        v.desc.hash(&mut h);
+                        v.live_online.hash(&mut h);
+                        v.author_avatar.hash(&mut h);
+                        v.is_live.hash(&mut h);
+                        let st: u8 = match lm.recent_live.get(&live_room_key_of(v)) {
+                            None => 0,
+                            Some(None) => 1,
+                            Some(Some(true)) => 2,
+                            Some(Some(false)) => 3,
+                        };
+                        st.hash(&mut h);
+                        in_use(v).hash(&mut h);
+                    }
+                    for v in lm.picker_rows.iter() {
+                        v.author.hash(&mut h);
+                        v.desc.hash(&mut h);
+                        v.live_online.hash(&mut h);
+                        v.author_avatar.hash(&mut h);
+                        v.is_live.hash(&mut h);
+                        in_use(v).hash(&mut h);
+                    }
+                } else {
+                    for v in lm.search_rows.iter() {
+                        v.author.hash(&mut h);
+                        v.desc.hash(&mut h);
+                        v.live_online.hash(&mut h);
+                        v.author_avatar.hash(&mut h);
+                        v.is_live.hash(&mut h);
+                        in_use(v).hash(&mut h);
+                    }
+                }
+            }
+            if let Some((s, t)) = lm.flash.as_ref() {
+                let act = t.elapsed() < Duration::from_millis(3200);
+                act.hash(&mut h);
+                if act {
+                    s.hash(&mut h);
+                }
+            }
+        }
+        h.finish()
+    }
+
+    unsafe fn tick_live_multi(&mut self) -> bool {
+        if self.live_multi.is_none() {
+            return false;
+        }
+        let mut fresh = [false; 4];
+        let mut any_fresh = false;
         if let Some(lm) = self.live_multi.as_mut() {
             static FIRST_LOG: [std::sync::atomic::AtomicBool; 4] = [
                 std::sync::atomic::AtomicBool::new(false),
@@ -29799,6 +29946,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             for (pi, p) in lm.panes.iter_mut().enumerate() {
                 let Some(pane) = p.pane.as_ref() else { continue };
                 if let Some(fr) = pane.take_frame() {
+                    fresh[pi] = true;
+                    any_fresh = true;
                     if !FIRST_LOG[pi.min(3)].swap(true, std::sync::atomic::Ordering::Relaxed) {
                         crate::logln!(
                             "[live_multi] first frame pane={} {}x{} slice={} tex={}x{}",
@@ -29811,6 +29960,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
         }
+        let fp = self.live_multi_static_fp();
+        let dirty0 = self.ui_dirty;
+        let fp_mismatch = self.live_multi_ui_fp != Some(fp);
+        let need_ui = dirty0 || fp_mismatch;
+        if !any_fresh && !need_ui {
+            if let Some(lm) = self.live_multi.as_mut() {
+                lm.diag_ticks += 1;
+            }
+            self.live_multi_log_diag();
+            return false;
+        }
+        let t_draw = Instant::now();
         let (cw, ch) = self.logical_size();
         let s = ui::ui_scale();
         let mut draw_err: Option<String> = None;
@@ -29833,7 +29994,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         ui::live_multi_pane_rect(cw, ch, layout, i)
                     };
                     let (params, _, _) = crate::session::color_params(fr.cs, fr.cr, fr.fh as i32);
-                    if let Err(e) = rr.draw_pane_video(
+                    match rr.draw_pane_video(
                         fr.data0,
                         fr.slice,
                         fr.fw as i32,
@@ -29845,10 +30006,19 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         y * s,
                         w * s,
                         h * s,
-                        0, // contain：直播画面完整显示（等比缩放 + 居中留黑边），不裁切遮挡
+                        0,
                     ) {
-                        if draw_err.is_none() {
-                            draw_err = Some(e);
+                        Ok(()) => {
+                            if fresh[i] {
+                                if let Some(pane) = p.pane.as_ref() {
+                                    pane.shared.note_presented();
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if draw_err.is_none() {
+                                draw_err = Some(e);
+                            }
                         }
                     }
                 }
@@ -29860,11 +30030,359 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 crate::logln!("[live_multi] draw pane: {}", e);
             }
         }
-        self.ui_dirty = true;
-        self.draw_ui_overlay();
+        let draw_ms = t_draw.elapsed().as_secs_f64() * 1000.0;
+        let mut ui_ms = 0.0;
+        let mut comp_ms = 0.0;
+        if need_ui {
+            let t_ui = Instant::now();
+            self.ui_dirty = true;
+            self.draw_ui_overlay();
+            ui_ms = t_ui.elapsed().as_secs_f64() * 1000.0;
+            if self.rend.is_some() && self.ui.overlay_srv().is_some() {
+                self.live_multi_ui_fp = Some(fp);
+            }
+        } else if let (Some(rr), Some(ssrv), Some(dsrv)) = (self.rend.as_mut(), self.ui.overlay_srv(), self.ui.comp_srv()) {
+            let t_c = Instant::now();
+            let _ = rr.composite_overlay(&ssrv, &dsrv);
+            comp_ms = t_c.elapsed().as_secs_f64() * 1000.0;
+        }
+        let t_pres = Instant::now();
         if let Some(rr) = self.rend.as_mut() {
             let _ = rr.present();
         }
+        let pres_ms = t_pres.elapsed().as_secs_f64() * 1000.0;
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.diag_ticks += 1;
+            if need_ui {
+                lm.diag_rebuilds += 1;
+            }
+            if dirty0 {
+                lm.diag_dirty_n += 1;
+            }
+            if fp_mismatch {
+                lm.diag_fp_n += 1;
+            }
+            lm.diag_ms_ui += ui_ms;
+            lm.diag_ms_draw += draw_ms;
+            lm.diag_ms_comp += comp_ms;
+            lm.diag_ms_pres += pres_ms;
+        }
+        self.live_multi_log_diag();
+        true
+    }
+
+    fn live_multi_log_diag(&mut self) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        let now = Instant::now();
+        let last = lm.diag_last.unwrap_or(now);
+        if now.duration_since(last) < Duration::from_secs(5) {
+            return;
+        }
+        let elapsed_ms = now.duration_since(last).as_millis().max(1) as u64;
+        lm.diag_last = Some(now);
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let tk = lm.diag_ticks.max(1) as f64;
+        crate::logln!(
+            "[live_multi] diag_tick ticks={} rebuilds={} dirty_n={} fpmiss_n={} ui_ms={:.1} draw_ms={:.1} comp_ms={:.1} pres_ms={:.1}",
+            lm.diag_ticks,
+            lm.diag_rebuilds,
+            lm.diag_dirty_n,
+            lm.diag_fp_n,
+            lm.diag_ms_ui / tk,
+            lm.diag_ms_draw / tk,
+            lm.diag_ms_comp / tk,
+            lm.diag_ms_pres / tk
+        );
+        lm.diag_ticks = 0;
+        lm.diag_rebuilds = 0;
+        lm.diag_dirty_n = 0;
+        lm.diag_fp_n = 0;
+        lm.diag_ms_ui = 0.0;
+        lm.diag_ms_draw = 0.0;
+        lm.diag_ms_comp = 0.0;
+        lm.diag_ms_pres = 0.0;
+        for pi in 0..4 {
+            if !lm.panes[pi].has_room() {
+                continue;
+            }
+            let tier_name = lm
+                .pane_tier_index(pi)
+                .and_then(|k| lm.panes[pi].item.as_ref().and_then(|v| v.live_tiers.get(k)).map(|t| t.name.clone()))
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| lm.panes[pi].item.as_ref().map(|v| v.live_quality_name.clone()))
+                .unwrap_or_default();
+            let tier: String = tier_name.chars().filter(|c| !c.is_whitespace()).collect();
+            let tier = if tier.is_empty() { "-".to_string() } else { tier };
+            let info = lm.panes[pi].pane.as_ref().map(|pane| {
+                let (dec, pres, over, bytes) = pane.shared.stats();
+                let meta = pane.shared.meta();
+                let qd = pane.shared.queue_depth();
+                let gap_ms = pane.shared.take_read_gap_max_ms(now_ms);
+                (dec, pres, over, bytes, meta, qd, gap_ms)
+            });
+            match info {
+                Some((dec, pres, over, bytes, meta, qd, gap_ms)) => {
+                    let (pdec, ppres, pover, pbytes) = lm.panes[pi].diag_prev;
+                    let dd = dec.saturating_sub(pdec);
+                    let pd = pres.saturating_sub(ppres);
+                    let od = over.saturating_sub(pover);
+                    let bd = bytes.saturating_sub(pbytes);
+                    let kbps = (bd as f64 * 8.0 / elapsed_ms as f64).round() as u64;
+                    lm.panes[pi].diag_prev = (dec, pres, over, bytes);
+                    crate::logln!(
+                        "[live_multi] diag pane={} platform=douyin proto={} codec={} res={}x{} src_fps={:.2} tier={} bitrate_kbps={} dec5s={} present5s={} overwrite_drop={} read_gap_max_ms={:.0} queue_depth={}",
+                        pi, meta.proto, meta.codec, meta.width, meta.height, meta.fps, tier, kbps, dd, pd, od, gap_ms, qd
+                    );
+                    if let Some(pane) = lm.panes[pi].pane.as_ref() {
+                        let aud = pane.shared.audio_pushed();
+                        let da = aud.saturating_sub(lm.panes[pi].diag_audio_prev);
+                        lm.panes[pi].diag_audio_prev = aud;
+                        crate::logln!("[live_multi] audio pane={} pushed5s={}", pi, da);
+                    }
+                }
+                None => {
+                    lm.panes[pi].diag_prev = (0, 0, 0, 0);
+                    crate::logln!(
+                        "[live_multi] diag pane={} platform=douyin proto=- codec=- res=0x0 src_fps=0.00 tier={} bitrate_kbps=0 dec5s=0 present5s=0 overwrite_drop=0 read_gap_max_ms=0 queue_depth=0",
+                        pi, tier
+                    );
+                }
+            }
+        }
+    }
+
+    fn fixture_url_item(pane: usize, url: &str) -> VideoItem {
+        let h = {
+            use std::hash::{Hash, Hasher};
+            let mut s = std::collections::hash_map::DefaultHasher::new();
+            url.hash(&mut s);
+            s.finish()
+        };
+        let rid = format!("fixture_url_{}_{}", pane, h % 1000000);
+        VideoItem::from_value(&serde_json::json!({
+            "aweme_id": format!("live_{}", rid),
+            "desc": "本地测试流",
+            "author": "本地源",
+            "live_room": true,
+            "live_room_id": rid,
+            "live_online": 0,
+            "live_quality_name": "原画60P",
+            "play_url": url,
+            "live_tiers": [{"id": "uhd", "name": "原画 60P", "url": url, "codec": "h264", "alt": ""}],
+        })).expect("fixture url item")
+    }
+
+    fn live_multi_fixture_start(&mut self) {
+        let spec = match std::env::var("RUSTREEL_FIXTURE_MULTI_SPEC") {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => return,
+        };
+        let tokens: Vec<String> = spec.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
+        let mut dy_pool: Vec<VideoItem> = Vec::new();
+        if tokens.iter().any(|t| t.starts_with("douyin")) {
+            if let Some(rx) = self.dispatch_live_fetch(0) {
+                match rx.recv_timeout(Duration::from_secs(20)) {
+                    Ok(Ok(page)) => {
+                        for v in &page.videos {
+                            if let Some(it) = VideoItem::from_value(v) {
+                                if it.is_live && !live_room_key_of(&it).is_empty() {
+                                    dy_pool.push(it);
+                                    if dy_pool.len() >= 12 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => crate::logln!("[fixture] diag douyin feed err={}", e.chars().take(120).collect::<String>()),
+                    Err(_) => crate::logln!("[fixture] diag douyin feed timeout"),
+                }
+            }
+            if dy_pool.is_empty() {
+                for v in &self.follow_live_items {
+                    if v.is_live && !live_room_key_of(v).is_empty() {
+                        dy_pool.push(v.clone());
+                    }
+                }
+            }
+            crate::logln!("[fixture] diag douyin items={}", dy_pool.len());
+        }
+        let mut lm = LiveMulti::new();
+        lm.layout = tokens.len().clamp(1, 4).max(2) as u8;
+        for (i, tok) in tokens.iter().enumerate().take(4) {
+            if tok == "douyin" || tok.starts_with("douyin:") {
+                let idx = tok.split_once(':').and_then(|(_, a)| a.parse::<usize>().ok()).unwrap_or(i);
+                if let Some(it) = dy_pool.get(idx).cloned().or_else(|| dy_pool.first().cloned()) {
+                    let rid = live_room_key_of(&it);
+                    let p = &mut lm.panes[i];
+                    p.room_id = rid.clone();
+                    p.nickname = it.author.clone();
+                    p.title = it.desc.clone();
+                    p.avatar = it.author_avatar.clone();
+                    p.online = it.live_online;
+                    p.item = Some(it);
+                    p.volume = if i == 0 { 0.6 } else { 0.0 };
+                    p.muted = i != 0;
+                    lm.enqueue(i);
+                    crate::logln!("[fixture] diag pane={} platform=douyin room={}", i, rid);
+                } else {
+                    crate::logln!("[fixture] diag douyin missing idx={}", idx);
+                }
+            } else if let Some(arg) = tok.strip_prefix("douyin_id:") {
+                let (rid_raw, q_id) = match arg.split_once('@') {
+                    Some((r, q)) => (r.trim(), Some(q.trim().to_string())),
+                    None => (arg.trim(), None),
+                };
+                let (tx, rx) = mpsc::channel();
+                let mut got = None;
+                if self.cmd_tx.send(FeedCmd::FetchLiveRoom { room_id: rid_raw.to_string(), reply: tx }).is_ok() {
+                    got = rx.recv_timeout(Duration::from_secs(20)).ok();
+                }
+                let item = got.and_then(|r| r.ok()).and_then(|v| VideoItem::from_value(&v));
+                if let Some(it) = item {
+                    let rr = live_room_key_of(&it);
+                    let tiers_n = it.live_tiers.len();
+                    let tier_names: Vec<String> = it.live_tiers.iter().map(|t| format!("{}:{}", t.id, t.name)).collect();
+                    let p = &mut lm.panes[i];
+                    p.room_id = rr.clone();
+                    p.nickname = it.author.clone();
+                    p.title = it.desc.clone();
+                    p.avatar = it.author_avatar.clone();
+                    p.online = it.live_online;
+                    p.item = Some(it);
+                    p.quality = q_id;
+                    p.detail_fetched = true;
+                    p.volume = if i == 0 { 0.6 } else { 0.0 };
+                    p.muted = i != 0;
+                    lm.enqueue(i);
+                    crate::logln!("[fixture] diag pane={} platform=douyin room={} tiers={} list={:?}", i, rr, tiers_n, tier_names);
+                } else {
+                    crate::logln!("[fixture] diag douyin_id fetch failed room={}", rid_raw);
+                }
+            } else if let Some(u) = tok.strip_prefix("url:") {
+                let it = Self::fixture_url_item(i, u);
+                let p = &mut lm.panes[i];
+                p.room_id = live_room_key_of(&it);
+                p.nickname = it.author.clone();
+                p.title = it.desc.clone();
+                p.online = 0;
+                p.item = Some(it);
+                p.detail_fetched = true;
+                p.volume = if i == 0 { 0.6 } else { 0.0 };
+                p.muted = i != 0;
+                lm.enqueue(i);
+                crate::logln!("[fixture] diag pane={} platform=douyin local_url=1", i);
+            }
+        }
+        lm.focus = 0;
+        let mut script: Vec<(f64, String)> = std::env::var("RUSTREEL_FIXTURE_SCRIPT")
+            .unwrap_or_default()
+            .split(';')
+            .filter_map(|item| {
+                let (t, a) = item.trim().split_once(':')?;
+                Some((t.trim().parse::<f64>().ok()?, a.trim().to_string()))
+            })
+            .collect();
+        script.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        self.live_fixture = Some(LiveMultiFixture { script, next: 0, switch_idx: 0, dy_pool });
+        self.live_multi = Some(lm);
+        self.ui_dirty = true;
+    }
+
+    unsafe fn live_multi_fixture_tick(&mut self) {
+        if self.live_fixture.is_none() {
+            return;
+        }
+        let now_s = self.t_start.elapsed().as_secs_f64();
+        loop {
+            let act = {
+                let fx = self.live_fixture.as_mut().unwrap();
+                if fx.next >= fx.script.len() || fx.script[fx.next].0 > now_s {
+                    break;
+                }
+                let a = fx.script[fx.next].1.clone();
+                fx.next += 1;
+                a
+            };
+            self.live_multi_fixture_action(&act);
+        }
+    }
+
+    unsafe fn live_multi_fixture_action(&mut self, act: &str) {
+        let parts: Vec<&str> = act.split(':').collect();
+        let verb = parts.first().copied().unwrap_or("");
+        let pidx = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
+        match verb {
+            "switch_dy" => {
+                let mut chosen: Option<VideoItem> = None;
+                if let Some(fx) = self.live_fixture.as_mut() {
+                    let used: Vec<String> = self.live_multi.as_ref().map(|lm| lm.panes.iter().map(|p| p.room_id.clone()).collect()).unwrap_or_default();
+                    for _ in 0..fx.dy_pool.len().max(1) {
+                        let it = match fx.dy_pool.get(fx.switch_idx % fx.dy_pool.len().max(1)) {
+                            Some(v) => v.clone(),
+                            None => break,
+                        };
+                        fx.switch_idx += 1;
+                        if !used.contains(&live_room_key_of(&it)) {
+                            chosen = Some(it);
+                            break;
+                        }
+                    }
+                }
+                if let Some(it) = chosen {
+                    crate::logln!("[fixture] action switch_dy pane={} room={}", pidx, live_room_key_of(&it));
+                    self.live_multi_assign_room(pidx.min(3), it);
+                } else {
+                    crate::logln!("[fixture] action switch_dy no candidate");
+                }
+            }
+            "switch_url" => {
+                if let Some(u) = act.splitn(3, ':').nth(2) {
+                    let it = Self::fixture_url_item(pidx.min(3), u);
+                    let rid = live_room_key_of(&it);
+                    self.live_multi_assign_room(pidx.min(3), it);
+                    if let Some(lm) = self.live_multi.as_mut() {
+                        lm.panes[pidx.min(3)].detail_fetched = true;
+                    }
+                    crate::logln!("[fixture] action switch_url pane={} rid={}", pidx, rid);
+                }
+            }
+            "retry" => {
+                crate::logln!("[fixture] action retry pane={}", pidx);
+                self.live_multi_retry_pane(pidx.min(3));
+            }
+            "mute" => {
+                self.live_multi_toggle_mute(pidx.min(3));
+                let m = self.live_multi.as_ref().and_then(|lm| lm.panes.get(pidx.min(3))).map(|p| p.muted).unwrap_or(true);
+                crate::logln!("[fixture] action mute pane={} muted={}", pidx, m);
+            }
+            "focus" => {
+                crate::logln!("[fixture] action focus pane={}", pidx);
+                self.live_multi_focus(pidx.min(3));
+            }
+            "max" => {
+                crate::logln!("[fixture] action max pane={}", pidx);
+                self.live_multi_toggle_maximize(pidx.min(3));
+            }
+            "layout" => {
+                let n = pidx.clamp(2, 4) as u8;
+                crate::logln!("[fixture] action layout={}", n);
+                self.live_multi_set_layout(n);
+            }
+            "exit_single" => {
+                crate::logln!("[fixture] action exit_single");
+                self.exit_live_multi(true);
+            }
+            "exit_grid" => {
+                crate::logln!("[fixture] action exit_grid");
+                self.exit_live_multi(false);
+            }
+            _ => {}
+        }
+        self.ui_dirty = true;
     }
 
     /// 最小化：释放所有多屏解码器并暂停队列（恢复后重新解析入队）。
@@ -37568,6 +38086,7 @@ unsafe fn submit_search(&mut self) {
         // 搜索 / 精选 / 直播广场 / 直播间 / 关注页 / 我的页为静态浏览页（无需视频会话）：从直播间返回广场、
         // 或搜索页尚未起播任何视频时 s 与 current 均为空，不得回落到启动页。
         let static_page_ctx = self.live_room.is_some()
+            || self.live_multi.is_some()
             || self.follow_page.open
             || self.mine.open
             || self.browse_page_kind() != ui::BROWSE_NONE;
@@ -37576,6 +38095,7 @@ unsafe fn submit_search(&mut self) {
         // 否则运行期离开直播间 / 直播广场切回推荐 / 退出浏览页时，新旧播放会话交替空窗
         // （s 与 current 短暂同时为 None）会误命中 splash_loading，闪回启动页艺术字。
         let splash_now = !self.splash_done
+            && self.live_multi.is_none()
             && (splash_hold || splash_loading)
             && !self.settings_open
             && !self.help_open
@@ -40167,7 +40687,7 @@ unsafe fn submit_search(&mut self) {
             .unwrap_or(self.interp_flow_ms);
         h.interp_e_static = self.interp_e_static;
         h.interp_ghost_pct = self.interp_ghost_pct;
-        if self.paused || self.ended || self.s.is_none() || self.pending_switch.is_some() {
+        if (self.paused || self.ended || self.s.is_none() || self.pending_switch.is_some()) && self.live_multi.is_none() {
             self.ui_dirty = true;
         }
     }
@@ -40854,6 +41374,7 @@ unsafe fn submit_search(&mut self) {
             self.sync_focus_ime();
             self.tick_anims();
             self.tick_plaza_preview();
+            self.live_multi_fixture_tick();
             if self.live_multi.is_some() {
                 let (cw, ch) = self.logical_size();
                 self.live_multi_sync_volume_hover(cw, ch);
@@ -41002,8 +41523,15 @@ unsafe fn submit_search(&mut self) {
             if self.s.is_none() {
                 // 测试版：多屏直播间页面独立驱动（各格轻量解码帧 + 自绘 UI），不走主播放管线。
                 if self.live_multi.is_some() {
-                    self.tick_live_multi();
-                    std::thread::sleep(Duration::from_millis(8));
+                    let presented = self.tick_live_multi();
+                    if !shown {
+                        shown = true;
+                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                            self.hwnd,
+                            windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
+                        );
+                    }
+                    std::thread::sleep(Duration::from_millis(if presented { 1 } else { 2 }));
                     continue;
                 }
                 let now = Instant::now();
@@ -43126,6 +43654,8 @@ pub fn cmd_shell(
             live_room: None,
             live_return: None,
             live_multi: None,
+            live_multi_ui_fp: None,
+            live_fixture: None,
             live_reenter_keep_return: false,
             live_recent: Vec::new(),
             last_ui_has_video: None,
@@ -43239,6 +43769,7 @@ pub fn cmd_shell(
         shell.request_feed_more(true);
         shell.schedule_picks_prefetch(PICKS_PREFETCH_DELAY_MS);
         shell.schedule_live_prefetch(LIVE_PREFETCH_DELAY_MS);
+        shell.live_multi_fixture_start();
         let run_res = shell.run();
         let elapsed = shell.t_start.elapsed().as_secs_f64();
         let sv = shell.stats_value();
