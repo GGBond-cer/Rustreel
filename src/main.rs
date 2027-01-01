@@ -7,6 +7,7 @@
 //! (audio clock is the master clock), EOF/403 reconnect with resume-at-breakpoint,
 //! pinned-version check, pause/seek/volume/fullscreen/resize.
 mod anim;
+mod accounts;
 mod audio;
 mod cache;
 mod diagnostic;
@@ -34,6 +35,7 @@ mod interp_selftest;
 mod login;
 mod live;
 mod live_danmaku;
+mod live_ext;
 mod png;
 mod prefs;
 mod probe_p010;

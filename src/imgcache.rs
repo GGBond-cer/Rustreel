@@ -197,6 +197,7 @@ pub fn is_allowed_host(url: &str) -> bool {
         }
         _ => return false,
     };
+    let hl = host_part.to_ascii_lowercase();
     host_part == "douyinpic.com"
         || host_part.ends_with(".douyinpic.com")
         || host_part == "douyin.com"
@@ -205,6 +206,10 @@ pub fn is_allowed_host(url: &str) -> bool {
         || host_part.ends_with(".byteimg.com")
         || host_part == "bytedance.com"
         || host_part.ends_with(".bytedance.com")
+        || hl == "i0.hdslb.com"
+        || hl == "i1.hdslb.com"
+        || hl == "apic.douyucdn.cn"
+        || hl == "rpic.douyucdn.cn"
 }
 
 fn cache_dir() -> PathBuf {
@@ -600,10 +605,13 @@ fn fetch_decode(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u64) -
 
 fn fetch_decode_one(agent: &ureq::Agent, url: &str, max_side: u32, max_bytes: u64) -> Result<(u32, u32, Vec<u8>), String> {
     if !is_allowed_host(url) { return Err("image host not allowed".into()); }
+    let is_bili = host_of(url).map(|h| h.eq_ignore_ascii_case("i0.hdslb.com") || h.eq_ignore_ascii_case("i1.hdslb.com")).unwrap_or(false);
+    let referer = if is_bili { "https://live.bilibili.com/" } else { "https://www.douyin.com/" };
+    let origin = if is_bili { "https://live.bilibili.com" } else { "https://www.douyin.com" };
     let resp = agent
         .get(url)
-        .set("Referer", "https://www.douyin.com/")
-        .set("Origin", "https://www.douyin.com")
+        .set("Referer", referer)
+        .set("Origin", origin)
         .set("Accept", "image/webp,image/apng,image/*,*/*;q=0.8")
         .call()
         .map_err(|e| match e {
@@ -990,6 +998,20 @@ mod p207_authority_tests {
             assert!(is_allowed_host(u), "normal CDN URL must stay allowed");
         }
         assert_eq!(host_of("https://p3.douyinpic.com:8443/a.jpg"), Some("p3.douyinpic.com"));
+    }
+
+    #[test]
+    fn bili_hdslb_image_hosts_strict_https_only() {
+        assert!(is_allowed_host("https://i0.hdslb.com/bfs/face/a.jpg"));
+        assert!(is_allowed_host("https://i1.hdslb.com/bfs/face/b.jpg"));
+        assert!(is_allowed_host("https://i0.hdslb.com:443/bfs/face/a.jpg"));
+        assert!(!is_allowed_host("http://i0.hdslb.com/bfs/face/a.jpg"));
+        assert!(!is_allowed_host("https://i2.hdslb.com/bfs/face/a.jpg"));
+        assert!(!is_allowed_host("https://i0.hdslb.com.evil.com/a.jpg"));
+        assert!(!is_allowed_host("https://i0.hdslb.com@evil.com/a.jpg"));
+        assert!(!is_allowed_host("https://i0.hdslb.com:8443/a.jpg"));
+        assert!(!is_allowed_host("https://a.hdslb.com/a.jpg"));
+        assert_eq!(candidate_urls("https://i0.hdslb.com/bfs/face/a.jpg"), vec!["https://i0.hdslb.com/bfs/face/a.jpg".to_string()]);
     }
 
     #[test]

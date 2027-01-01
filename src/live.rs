@@ -6,8 +6,6 @@
 //! 3) 抖音直播弹幕 WebSocket 客户端：协议移植自本地 dy-live 项目 `douyin_live/danmaku.py`
 //!    （地址/QUERY 参数/X-Bogus `x_bogus`+`signature`/心跳 10s/静默 45s/单帧 4MB/缓冲 8MB/
 //!    needAck 回执/gzip PushFrame → Response → Message 解析逻辑一致）。
-//!
-//! 对应任务单 `D:\下载\D19关注页直播间任务单.md` 阶段 1 接口层。
 
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
@@ -895,7 +893,7 @@ pub fn danmaku_url(room_id: &str, visitor_id: &str, now_ms: u128, r1: u8, r2: u8
 
 // ───────────────────────────── WebSocket 帧编解码 ─────────────────────────────
 
-fn ws_encode(payload: &[u8], opcode: u8) -> Vec<u8> {
+pub(crate) fn ws_encode(payload: &[u8], opcode: u8) -> Vec<u8> {
     let mask = rand_bytes(4);
     let mut out = Vec::with_capacity(payload.len() + 14);
     out.push(0x80 | (opcode & 0x0F));
@@ -917,7 +915,7 @@ fn ws_encode(payload: &[u8], opcode: u8) -> Vec<u8> {
 }
 
 /// 从缓冲取一帧（对应 danmaku.py `take_frame`）：数据不足返回 Ok(None)；单帧 > 4MB 报错。
-fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
+pub(crate) fn take_frame(buffer: &mut Vec<u8>) -> Result<Option<(bool, u8, Vec<u8>)>, String> {
     let (fin, opcode, data, consumed) = {
         let b = &buffer[..];
         if b.len() < 2 {
@@ -999,6 +997,7 @@ pub struct LiveRankGroup {
 /// 解析 paygrade_seats（1000贡献用户 seats_type=2 / 高等级用户 seats_type=1）。
 /// 响应结构：`data.stalls[].{stall_desc, stall_audience_num, online, seats[]}`。
 /// 席位条目字段官方未固定文档，这里按 `seat.user` / `seat.audience` / seat 本体三级兜底取昵称与 UID。
+#[allow(dead_code)]
 pub fn parse_paygrade_seats(v: &Value, seats_type: u8) -> Vec<LiveRankGroup> {
     let mut out: Vec<LiveRankGroup> = Vec::new();
     let stalls = match v.pointer("/data/stalls").and_then(|x| x.as_array()) {
@@ -1060,12 +1059,12 @@ pub fn parse_paygrade_seats(v: &Value, seats_type: u8) -> Vec<LiveRankGroup> {
 }
 
 /// 榜单分档合计人数（各档 stall_audience_num 之和）。
+#[allow(dead_code)]
 pub fn rank_groups_total(groups: &[LiveRankGroup]) -> u64 {
     groups.iter().map(|g| g.count).sum()
 }
 
 /// 解析 `/webcast/ranklist/audience/`（rank_type=30 贡献榜）：`data.ranks[].user`。
-#[cfg(test)]
 pub fn parse_audience_rank_json(v: &Value) -> Vec<AudienceRank> {
     let mut out: Vec<AudienceRank> = Vec::new();
     if let Some(arr) = v.pointer("/data/ranks").and_then(|x| x.as_array()) {
@@ -1190,6 +1189,7 @@ fn parse_room_user_seq(payload: &[u8]) -> Option<LiveEvent> {
         } else if f.n == 2 && !f.raw.is_empty() {
             if let Ok(rf) = crate::feed::pb_fields(&f.raw) {
                 let mut rank = 0u64;
+                let mut score = 0u64;
                 let mut uid = String::new();
                 let mut nickname = String::new();
                 let mut avatar = String::new();
@@ -1199,12 +1199,14 @@ fn parse_room_user_seq(payload: &[u8]) -> Option<LiveEvent> {
                         uid = u;
                         nickname = n;
                         avatar = if av.is_empty() { String::new() } else { crate::imgcache::canonical_avatar_url(&av) };
+                    } else if r.n == 1 {
+                        score = r.v;
                     } else if r.n == 3 {
                         rank = r.v;
                     }
                 }
                 if rank > 0 && !nickname.is_empty() {
-                    ranks.push(AudienceRank { rank, uid, nickname, avatar, level: 0, score: 0 });
+                    ranks.push(AudienceRank { rank, uid, nickname, avatar, level: 0, score });
                 }
             }
         }
@@ -1215,11 +1217,169 @@ fn parse_room_user_seq(payload: &[u8]) -> Option<LiveEvent> {
 
 // ───────────────────────────── 弹幕 WebSocket 客户端 ─────────────────────────────
 
-pub struct DanmakuClient {
+pub(crate) struct WsClient {
     stream: rustls::StreamOwned<rustls::ClientConnection, TcpStream>,
     buffer: Vec<u8>,
     pieces: Vec<u8>,
     frag_opcode: u8,
+    close_err: Option<String>,
+}
+
+impl WsClient {
+    pub(crate) fn connect(
+        host: &str,
+        port: u16,
+        path_query: &str,
+        extra_headers: &[(&str, String)],
+        handshake_timeout: Duration,
+        write_timeout: Duration,
+    ) -> Result<Self, String> {
+        use std::net::ToSocketAddrs;
+        let addrs: Vec<_> = (host, port).to_socket_addrs().map_err(|e| format!("WebSocket域名解析失败: {}", e))?.collect();
+        if addrs.is_empty() {
+            return Err("WebSocket域名无可用地址".into());
+        }
+        let mut last_err: Option<String> = None;
+        let mut tcp_opt: Option<TcpStream> = None;
+        for a in addrs {
+            match TcpStream::connect_timeout(&a, handshake_timeout) {
+                Ok(t) => {
+                    tcp_opt = Some(t);
+                    break;
+                }
+                Err(e) => last_err = Some(e.to_string()),
+            }
+        }
+        let tcp = tcp_opt.ok_or_else(|| format!("WebSocket TCP连接失败: {}", last_err.unwrap_or_default()))?;
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(handshake_timeout));
+        let _ = tcp.set_write_timeout(Some(write_timeout));
+
+        let cfg = tls_config()?;
+        let server_name = rustls::pki_types::ServerName::try_from(host.to_string()).map_err(|e| format!("WebSocket域名无效: {}", e))?;
+        let conn = rustls::ClientConnection::new(Arc::new(cfg), server_name).map_err(|e| format!("WebSocket TLS初始化失败: {}", e))?;
+        let mut stream = rustls::StreamOwned::new(conn, tcp);
+
+        use base64::Engine as _;
+        let key = base64::engine::general_purpose::STANDARD.encode(rand_bytes(16));
+        let host_header = if port == 443 { host.to_string() } else { format!("{}:{}", host, port) };
+        let mut req = String::new();
+        req.push_str(&format!("GET {} HTTP/1.1\r\n", path_query));
+        req.push_str(&format!("Host: {}\r\n", host_header));
+        req.push_str("Upgrade: websocket\r\n");
+        req.push_str("Connection: Upgrade\r\n");
+        req.push_str("Pragma: no-cache\r\n");
+        req.push_str("Cache-Control: no-cache\r\n");
+        req.push_str(&format!("Sec-WebSocket-Key: {}\r\n", key));
+        req.push_str("Sec-WebSocket-Version: 13\r\n");
+        for (k, v) in extra_headers {
+            req.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        req.push_str("\r\n");
+        stream.write_all(req.as_bytes()).map_err(|e| format!("WebSocket握手发送失败: {}", e))?;
+        stream.flush().ok();
+
+        let mut raw: Vec<u8> = Vec::new();
+        let mut tmp = [0u8; 8192];
+        let header_end;
+        loop {
+            let n = stream.read(&mut tmp).map_err(|e| format!("WebSocket握手读取失败: {}", e))?;
+            if n == 0 {
+                return Err("WebSocket握手被服务器关闭".into());
+            }
+            raw.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                header_end = pos + 4;
+                break;
+            }
+            if raw.len() > 64 * 1024 {
+                return Err("WebSocket握手响应头过大".into());
+            }
+        }
+        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+        let status_line = head.lines().next().unwrap_or("");
+        if !status_line.contains(" 101") {
+            return Err(format!("WebSocket握手失败: {}", status_line.chars().take(120).collect::<String>()));
+        }
+        let buffer: Vec<u8> = raw[header_end..].to_vec();
+        if buffer.len() > MAX_BUFFER {
+            return Err("WebSocket缓冲超过上限".into());
+        }
+        let _ = stream.sock.set_read_timeout(Some(Duration::from_millis(300)));
+        Ok(WsClient { stream, buffer, pieces: Vec::new(), frag_opcode: 0, close_err: None })
+    }
+
+    pub(crate) fn send(&mut self, payload: &[u8], opcode: u8) -> Result<(), String> {
+        let frame = ws_encode(payload, opcode);
+        self.stream.write_all(&frame).map_err(|e| format!("WebSocket发送失败: {}", e))?;
+        self.stream.flush().ok();
+        Ok(())
+    }
+
+    pub(crate) fn poll(&mut self, wait: Duration) -> Result<Vec<(u8, Vec<u8>)>, String> {
+        if let Some(e) = self.close_err.take() {
+            return Err(e);
+        }
+        let _ = self.stream.sock.set_read_timeout(Some(wait));
+        let mut tmp = [0u8; 65536];
+        match self.stream.read(&mut tmp) {
+            Ok(0) => return Err("WebSocket服务器关闭了连接".into()),
+            Ok(n) => {
+                self.buffer.extend_from_slice(&tmp[..n]);
+                if self.buffer.len() > MAX_BUFFER {
+                    return Err("WebSocket缓冲超过上限(8MB)".into());
+                }
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(e) => return Err(format!("WebSocket读取失败: {}", e)),
+        }
+        let mut out: Vec<(u8, Vec<u8>)> = Vec::new();
+        loop {
+            let Some((fin, opcode, data)) = take_frame(&mut self.buffer)? else { break };
+            match opcode {
+                9 => {
+                    self.send(&data, 10)?;
+                }
+                8 => {
+                    self.close_err = Some("WebSocket服务器关闭了连接(close frame)".into());
+                    break;
+                }
+                0 | 1 | 2 => {
+                    if opcode != 0 {
+                        self.frag_opcode = opcode;
+                    }
+                    self.pieces.extend_from_slice(&data);
+                    if self.pieces.len() > MAX_FRAME {
+                        return Err("WebSocket单帧超过上限(4MB)".into());
+                    }
+                    if fin {
+                        let op = self.frag_opcode;
+                        let payload = std::mem::take(&mut self.pieces);
+                        self.frag_opcode = 0;
+                        if op == 1 || op == 2 {
+                            out.push((op, payload));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if out.is_empty() {
+            if let Some(e) = self.close_err.take() {
+                return Err(e);
+            }
+        }
+        Ok(out)
+    }
+
+    pub(crate) fn close(&mut self) {
+        let _ = self.send(&[], 8);
+        let _ = self.stream.sock.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+pub struct DanmakuClient {
+    ws: WsClient,
     pub visitor_id: String,
     /// 收到的各 method 计数（诊断用；业务解析出的只有 Chat/Enter/Audience）
     pub methods: BTreeMap<String, u64>,
@@ -1233,7 +1393,7 @@ fn now_ms() -> u128 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
-fn tls_config() -> Result<rustls::ClientConfig, String> {
+pub(crate) fn tls_config() -> Result<rustls::ClientConfig, String> {
     // rustls 0.23 需要进程级默认 CryptoProvider；ureq 可能已装过，重复 install 返回 Err 忽略。
     let _ = rustls::crypto::ring::default_provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
@@ -1255,71 +1415,19 @@ impl DanmakuClient {
         let r1 = rb[0];
         let r2 = rb[1].min(254);
         let url = danmaku_url(room_id, &visitor, now_ms(), r1, r2);
-
-        let tcp = TcpStream::connect((DANMAKU_HOST, 443u16)).map_err(|e| format!("弹幕 TCP 连接失败: {}", e))?;
-        let _ = tcp.set_nodelay(true);
-        let _ = tcp.set_read_timeout(Some(Duration::from_secs(10)));
-        let _ = tcp.set_write_timeout(Some(Duration::from_secs(10)));
-
-        let cfg = tls_config()?;
-        let server_name = rustls::pki_types::ServerName::try_from(DANMAKU_HOST.to_string()).map_err(|e| format!("弹幕域名无效: {}", e))?;
-        let conn = rustls::ClientConnection::new(Arc::new(cfg), server_name).map_err(|e| format!("弹幕 TLS 初始化失败: {}", e))?;
-        let mut stream = rustls::StreamOwned::new(conn, tcp);
-
-        use base64::Engine as _;
-        let key = base64::engine::general_purpose::STANDARD.encode(rand_bytes(16));
-        let mut req = String::new();
-        req.push_str(&format!("GET {}?{} HTTP/1.1\r\n", DANMAKU_PATH, url.split_once('?').map(|x| x.1).unwrap_or("")));
-        req.push_str(&format!("Host: {}\r\n", DANMAKU_HOST));
-        req.push_str("Upgrade: websocket\r\n");
-        req.push_str("Connection: Upgrade\r\n");
-        req.push_str("Pragma: no-cache\r\n");
-        req.push_str("Cache-Control: no-cache\r\n");
-        req.push_str(&format!("Sec-WebSocket-Key: {}\r\n", key));
-        req.push_str("Sec-WebSocket-Version: 13\r\n");
-        req.push_str(&format!("User-Agent: {}\r\n", DANMAKU_UA));
-        req.push_str("Origin: https://live.douyin.com\r\n");
+        let path_query = format!("{}?{}", DANMAKU_PATH, url.split_once('?').map(|x| x.1).unwrap_or(""));
+        let mut headers: Vec<(&str, String)> = vec![
+            ("User-Agent", DANMAKU_UA.to_string()),
+            ("Origin", "https://live.douyin.com".to_string()),
+        ];
         if !ttwid.is_empty() {
-            req.push_str(&format!("Cookie: ttwid={}\r\n", ttwid));
+            headers.push(("Cookie", format!("ttwid={}", ttwid)));
         }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).map_err(|e| format!("弹幕握手发送失败: {}", e))?;
-        stream.flush().ok();
-
-        // 读 HTTP 响应头
-        let mut raw: Vec<u8> = Vec::new();
-        let mut tmp = [0u8; 8192];
-        let header_end;
-        loop {
-            let n = stream.read(&mut tmp).map_err(|e| format!("弹幕握手读取失败: {}", e))?;
-            if n == 0 {
-                return Err("弹幕握手被服务器关闭".into());
-            }
-            raw.extend_from_slice(&tmp[..n]);
-            if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-                header_end = pos + 4;
-                break;
-            }
-            if raw.len() > 64 * 1024 {
-                return Err("弹幕握手响应头过大".into());
-            }
-        }
-        let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
-        let status_line = head.lines().next().unwrap_or("");
-        if !status_line.contains(" 101") {
-            return Err(format!("弹幕握手失败: {}", status_line.chars().take(120).collect::<String>()));
-        }
-        let mut buffer: Vec<u8> = raw[header_end..].to_vec();
-        if buffer.len() > MAX_BUFFER {
-            return Err("弹幕缓冲超过上限".into());
-        }
-
+        let ws = WsClient::connect(DANMAKU_HOST, 443u16, &path_query, &headers, Duration::from_secs(10), Duration::from_secs(10))
+            .map_err(|e| e.replace("WebSocket", "弹幕"))?;
         let now = Instant::now();
         let mut c = DanmakuClient {
-            stream,
-            buffer: Vec::new(),
-            pieces: Vec::new(),
-            frag_opcode: 0,
+            ws,
             visitor_id: visitor,
             methods: BTreeMap::new(),
             heartbeats: 0,
@@ -1327,17 +1435,13 @@ impl DanmakuClient {
             last_sent_hb: now,
             last_heard: now,
         };
-        std::mem::swap(&mut c.buffer, &mut buffer);
         c.send_frame(&heartbeat_payload(), 2)?;
         c.heartbeats += 1;
         Ok(c)
     }
 
     fn send_frame(&mut self, payload: &[u8], opcode: u8) -> Result<(), String> {
-        let frame = ws_encode(payload, opcode);
-        self.stream.write_all(&frame).map_err(|e| format!("弹幕发送失败: {}", e))?;
-        self.stream.flush().ok();
-        Ok(())
+        self.ws.send(payload, opcode)
     }
 
 
@@ -1347,52 +1451,15 @@ impl DanmakuClient {
     /// - 心跳：距上次发送 ≥ 10s 自动发 `put(7, "hb")`；
     /// - 静默：距上次收到二进制消息 > 45s 返回 Err（上层重连）。
     pub fn poll(&mut self, wait: Duration) -> Result<Vec<LiveEvent>, String> {
-        let _ = self.stream.sock.set_read_timeout(Some(wait));
-        let mut tmp = [0u8; 65536];
-        match self.stream.read(&mut tmp) {
-            Ok(0) => return Err("弹幕服务器关闭了连接".into()),
-            Ok(n) => {
-                self.buffer.extend_from_slice(&tmp[..n]);
-                if self.buffer.len() > MAX_BUFFER {
-                    return Err("弹幕缓冲超过上限(8MB)".into());
-                }
-            }
-            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
-            Err(e) => return Err(format!("弹幕读取失败: {}", e)),
-        }
-
+        let msgs = self.ws.poll(wait).map_err(|e| e.replace("WebSocket", "弹幕"))?;
         let mut events: Vec<LiveEvent> = Vec::new();
-        loop {
-            let Some((fin, opcode, data)) = take_frame(&mut self.buffer)? else { break };
-            match opcode {
-                9 => {
-                    // ping → pong（带上原 payload）
-                    self.send_frame(&data, 10)?;
-                }
-                8 => return Err("弹幕服务器关闭了连接(close frame)".into()),
-                0 | 1 | 2 => {
-                    if opcode != 0 {
-                        self.frag_opcode = opcode;
-                    }
-                    self.pieces.extend_from_slice(&data);
-                    if self.pieces.len() > MAX_FRAME {
-                        return Err("弹幕单帧超过上限(4MB)".into());
-                    }
-                    if fin {
-                        let op = self.frag_opcode;
-                        let payload = std::mem::take(&mut self.pieces);
-                        self.frag_opcode = 0;
-                        if op == 2 {
-                            self.last_heard = Instant::now();
-                            self.frames += 1;
-                            events.extend(self.on_push(&payload)?);
-                        }
-                    }
-                }
-                _ => {}
+        for (op, payload) in msgs {
+            if op == 2 {
+                self.last_heard = Instant::now();
+                self.frames += 1;
+                events.extend(self.on_push(&payload)?);
             }
         }
-
         let now = Instant::now();
         if now.duration_since(self.last_sent_hb) >= Duration::from_secs(HEARTBEAT_S) {
             self.send_frame(&heartbeat_payload(), 2)?;
@@ -1587,7 +1654,8 @@ mod tests {
         let mut user = fv(1, 12345);
         user.extend(fb(3, "榜一".as_bytes()));
         user.extend(fb(9, &img));
-        let mut rank = fb(2, &user);
+        let mut rank = fv(1, 4321);
+        rank.extend(fb(2, &user));
         rank.extend(fv(3, 1));
         let mut payload = fv(3, 117);
         payload.extend(fv(7, 999));
@@ -1601,6 +1669,8 @@ mod tests {
                 assert_eq!(ranks[0].uid, "12345");
                 assert_eq!(ranks[0].nickname, "榜一");
                 assert_eq!(ranks[0].avatar, "https://p3-pc.douyinpic.com/aweme/100x100/aweme-avatar/u.jpeg");
+                assert_eq!(ranks[0].rank, 1);
+                assert_eq!(ranks[0].score, 4321);
             }
             _ => panic!("unexpected event"),
         }

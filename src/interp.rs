@@ -17,15 +17,11 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 
 const CS_NV12_RGB: &[u8] = include_bytes!("../shaders/nv12_rgb.cso");
 const CS_Y_DOWN: &[u8] = include_bytes!("../shaders/y_down.cso");
-const CS_FLOW_PREDICT: &[u8] = include_bytes!("../shaders/flow_predict.cso");
 const CS_PYR_DOWN: &[u8] = include_bytes!("../shaders/pyr_down.cso");
 const CS_BM_COARSE: &[u8] = include_bytes!("../shaders/bm_coarse.cso");
 const CS_BM_REFINE: &[u8] = include_bytes!("../shaders/bm_refine.cso");
 // v1.0.68 方案A：refine 编译期特化（常量半径全展开）。R=2 供 q0/q1，R=3 供 q2。
 const CS_FLOW_SMOOTH: &[u8] = include_bytes!("../shaders/flow_smooth.cso");
-const CS_OCCL_MASK: &[u8] = include_bytes!("../shaders/occl_mask.cso");
-const CS_OCCL_BLUR: &[u8] = include_bytes!("../shaders/occl_blur.cso");
-const CS_BLEND: &[u8] = include_bytes!("../shaders/blend.cso");
 const CS_BLEND_Q: &[u8] = include_bytes!("../shaders/blend_q.cso");
 const CS_CUT: &[u8] = include_bytes!("../shaders/cut.cso");
 const CS_DIFF: &[u8] = include_bytes!("../shaders/diff.cso");
@@ -199,14 +195,10 @@ impl DisVrTex {
 pub struct Interp {
     cs_nv12: ID3D11ComputeShader,
     cs_down: ID3D11ComputeShader,
-    cs_predict: ID3D11ComputeShader,
     cs_pyr_down: ID3D11ComputeShader,
     cs_bm_coarse: ID3D11ComputeShader,
     cs_bm_refine: ID3D11ComputeShader,
     cs_smooth: ID3D11ComputeShader,
-    cs_occl_mask: ID3D11ComputeShader,
-    cs_occl_blur: ID3D11ComputeShader,
-    cs_blend: ID3D11ComputeShader,
     cs_blend_q: ID3D11ComputeShader,
     cs_cut: ID3D11ComputeShader,
     cs_diff: ID3D11ComputeShader,
@@ -336,14 +328,10 @@ impl Interp {
         };
         let cs_nv12 = load("nv12_rgb.cso", CS_NV12_RGB)?;
         let cs_down = load("y_down.cso", CS_Y_DOWN)?;
-        let cs_predict = load("flow_predict.cso", CS_FLOW_PREDICT)?;
         let cs_pyr_down = load("pyr_down.cso", CS_PYR_DOWN)?;
         let cs_bm_coarse = load("bm_coarse.cso", CS_BM_COARSE)?;
         let cs_bm_refine = load("bm_refine.cso", CS_BM_REFINE)?;
         let cs_smooth = load("flow_smooth.cso", CS_FLOW_SMOOTH)?;
-        let cs_occl_mask = load("occl_mask.cso", CS_OCCL_MASK)?;
-        let cs_occl_blur = load("occl_blur.cso", CS_OCCL_BLUR)?;
-        let cs_blend = load("blend.cso", CS_BLEND)?;
         let cs_blend_q = load("blend_q.cso", CS_BLEND_Q)?;
         let cs_cut = load("cut.cso", CS_CUT)?;
         let cs_diff = load("diff.cso", CS_DIFF)?;
@@ -447,14 +435,10 @@ impl Interp {
         Ok(Interp {
             cs_nv12,
             cs_down,
-            cs_predict,
             cs_pyr_down,
             cs_bm_coarse,
             cs_bm_refine,
             cs_smooth,
-            cs_occl_mask,
-            cs_occl_blur,
-            cs_blend,
             cs_blend_q,
             cs_cut,
             cs_diff,
@@ -1124,7 +1108,7 @@ impl Interp {
         }
 
         // cb 基向量
-        let mut cb = [0.0f32; 20];
+        let mut cb: [f32; 20];
 
         for l in (finest_l..=coarsest_l).rev() {
             let (lw, lh) = (self.dis_luma[l][0].w, self.dis_luma[l][0].h);

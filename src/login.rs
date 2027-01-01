@@ -131,6 +131,46 @@ pub fn has_session_cookie(cookies: &[(String, String)]) -> bool {
     })
 }
 
+pub fn merge_set_cookie_headers(cookies: &mut Vec<(String, String)>, headers: &[String]) -> usize {
+    let mut changed = 0usize;
+    for raw in headers {
+        let mut segs = raw.split(';');
+        let Some(first) = segs.next() else { continue };
+        let Some((name, value)) = first.trim().split_once('=') else { continue };
+        let name = name.trim();
+        let value = value.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let mut delete = value.is_empty();
+        for a in segs {
+            let lower = a.trim().to_ascii_lowercase();
+            if let Some(rest) = lower.strip_prefix("max-age=") {
+                if rest.trim().parse::<i64>().map(|n| n <= 0).unwrap_or(false) {
+                    delete = true;
+                }
+            } else if lower.starts_with("expires=") && (lower.contains("1970") || lower.contains("1969")) {
+                delete = true;
+            }
+        }
+        if delete {
+            if let Some(pos) = cookies.iter().position(|(k, _)| k == name) {
+                cookies.remove(pos);
+                changed += 1;
+            }
+        } else if let Some(slot) = cookies.iter_mut().find(|(k, _)| k == name) {
+            if slot.1 != value {
+                slot.1 = value.to_string();
+                changed += 1;
+            }
+        } else {
+            cookies.push((name.to_string(), value.to_string()));
+            changed += 1;
+        }
+    }
+    changed
+}
+
 /// 进程内共享 Cookie 罐：主信息流线程、评论线程与 UI 共用同一份登录 Cookie。
 /// 浏览器能长期保持登录的关键不是“关掉时存一次”，而是每次响应都接收服务端
 /// 下发的 `Set-Cookie`（续期/轮换 `sessionid`、`ttwid`、`UIFID`、`msToken` 等）
@@ -619,6 +659,7 @@ pub struct ProfileInfo {
     pub avatar_url: String,
     pub unique_id: String,
     pub uid: String,
+    pub set_cookies: Vec<String>,
 }
 
 /// Read the logged-in user's profile from the web API with the WebView2 session cookies.
@@ -663,6 +704,7 @@ pub fn fetch_profile(cookies: &[(String, String)]) -> Result<ProfileInfo, String
         Err(ureq::Error::Status(code, _)) => return Err(format!("profile HTTP {}", code)),
         Err(e) => return Err(format!("profile transport: {:?}", e.kind())),
     };
+    let set_cookies: Vec<String> = resp.all("set-cookie").into_iter().map(|s| s.to_string()).collect();
     let body = resp.into_string().map_err(|e| format!("profile read: {}", e))?;
     let v: Value = serde_json::from_str(&body).map_err(|e| format!("profile bad JSON: {}", e))?;
     let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
@@ -696,7 +738,7 @@ pub fn fetch_profile(cookies: &[(String, String)]) -> Result<ProfileInfo, String
         .unwrap_or("")
         .to_string();
     let uid = u.get("uid").and_then(|x| x.as_str()).unwrap_or("").to_string();
-    Ok(ProfileInfo { nickname, avatar_url, unique_id, uid })
+    Ok(ProfileInfo { nickname, avatar_url, unique_id, uid, set_cookies })
 }
 
 #[cfg(test)]

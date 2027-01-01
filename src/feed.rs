@@ -1224,7 +1224,6 @@ pub struct SearchPageData {
 pub struct PicksPageData {
     pub videos: Vec<Value>,
     pub has_more: bool,
-    pub raw_count: usize,
     pub ads_skipped: u32,
     pub skip_fields: Vec<(String, u32)>,
 }
@@ -3343,8 +3342,77 @@ impl FeedState {
         Ok((status, text))
     }
 
+    fn guest_cookie_header(&self) -> String {
+        let full = self.cookie_header();
+        full.split(';')
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .filter(|p| {
+                let name = p.split('=').next().unwrap_or("");
+                !matches!(
+                    name,
+                    "sessionid"
+                        | "sessionid_ss"
+                        | "sid_tt"
+                        | "sid_guard"
+                        | "uid_tt"
+                        | "uid_tt_ss"
+                        | "sid_ucp_v1"
+                        | "ssid_ucp_v1"
+                        | "session_tlb_tag"
+                        | "passport_csrf_token"
+                        | "passport_csrf_token_default"
+                        | "bd_ticket_guard_cookie"
+                        | "bd_ticket_guard_ticket"
+                        | "bd_ticket_guard_client_data"
+                        | "IsDouyinActive"
+                        | "login_time"
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ")
+    }
+
+    pub fn fetch_live_audience_rank(&mut self, room_id: &str, anchor_id: &str, sec_anchor_id: &str, use_login: bool) -> Result<Vec<crate::live::AudienceRank>, String> {
+        let rid = room_id.trim().trim_start_matches("live_");
+        if rid.is_empty() {
+            return Err("缺少房间号".into());
+        }
+        self.sync_from_jar();
+        let mut extra = format!("webcast_sdk_version=2450&room_id={}&rank_type=30", query_escape(rid));
+        if !anchor_id.trim().is_empty() {
+            extra.push_str(&format!("&anchor_id={}", query_escape(anchor_id.trim())));
+        }
+        if !sec_anchor_id.trim().is_empty() {
+            extra.push_str(&format!("&sec_anchor_id={}", query_escape(sec_anchor_id.trim())));
+        }
+        let query = live_signed_query(&mut self.signer, &mut self.rng, &extra);
+        let url = format!("{}/webcast/ranklist/audience/?{}", LIVE_HOST, query);
+        let cookie = if use_login { self.cookie_header() } else { self.guest_cookie_header() };
+        let headers = [
+            ("User-Agent", UA),
+            ("Referer", "https://live.douyin.com/"),
+            ("Cookie", cookie.as_str()),
+        ];
+        let (status, resp) = self.http.get(&url, &headers)?;
+        let text = resp.into_string().unwrap_or_default();
+        if status != 200 {
+            return Err(format!("audience_rank HTTP {} body={}", status, text.chars().take(140).collect::<String>()));
+        }
+        if text.is_empty() {
+            return Err("audience_rank empty 200 (signature refused)".into());
+        }
+        let v: Value = serde_json::from_str(&text).map_err(|e| format!("audience_rank bad JSON: {}", e))?;
+        let code = v.get("status_code").and_then(|x| x.as_i64()).unwrap_or(0);
+        if code != 0 {
+            return Err(format!("audience_rank status_code={} body={}", code, text.chars().take(140).collect::<String>()));
+        }
+        Ok(crate::live::parse_audience_rank_json(&v))
+    }
+
     /// v1.0.85 U07f：观众分榜——`/webcast/ranklist/paygrade_seats/`。
     /// seats_type=2 → 「1000贡献用户」；seats_type=1 → 「高等级用户」（51级及以上 / 41–50级 / 31–40级观众）。
+    #[allow(dead_code)]
     pub fn fetch_live_paygrade_seats(&mut self, room_id: &str, seats_type: u8) -> Result<Vec<crate::live::LiveRankGroup>, String> {
         let rid = room_id.trim().trim_start_matches("live_");
         if rid.is_empty() {
@@ -4375,7 +4443,7 @@ fn fetch_search(&mut self, keyword: &str, offset: u64, sort_type: u8) -> Result<
             tag, refresh_index, raw_count, videos.len(), ads_skipped, skip_fields, page.has_more,
             t0.elapsed().as_secs_f64() * 1000.0
         );
-        Ok(PicksPageData { videos, has_more: page.has_more, raw_count, ads_skipped, skip_fields })
+        Ok(PicksPageData { videos, has_more: page.has_more, ads_skipped, skip_fields })
     }
 
     /// "我的" page sources (login required): 0 = 作品, 1 = 喜欢, 2 = 收藏, 3 = 观看历史.

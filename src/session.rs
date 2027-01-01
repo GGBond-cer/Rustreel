@@ -491,6 +491,25 @@ mod gate_permit_release_tests {
     use super::*;
 
     #[test]
+    fn default_douyin_stream_headers_values_unchanged() {
+        let h = default_stream_headers();
+        assert_eq!(
+            h.user_agent,
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        );
+        assert_eq!(h.referer.as_deref(), Some("https://www.douyin.com/"));
+        assert_eq!(h.origin, None);
+        let custom = StreamHeaders {
+            user_agent: "UA-X".into(),
+            referer: None,
+            origin: Some("https://live.bilibili.com".into()),
+        };
+        assert_eq!(custom.user_agent, "UA-X");
+        assert!(custom.referer.is_none());
+        assert_eq!(custom.origin.as_deref(), Some("https://live.bilibili.com"));
+    }
+
+    #[test]
     fn holding_gate_through_playback_blocks_fourth_high_and_low_while_release_at_open_end_frees_them() {
         // 对照修前行为模型：分屏把 permit 一直握在 read_loop 整个生命周期里。
         let mut held_for_playback = OpenGateState::default();
@@ -575,6 +594,21 @@ pub struct Session {
     pub http_status: i32,
 }
 
+#[derive(Clone, Debug)]
+pub struct StreamHeaders {
+    pub user_agent: String,
+    pub referer: Option<String>,
+    pub origin: Option<String>,
+}
+
+pub fn default_stream_headers() -> StreamHeaders {
+    StreamHeaders {
+        user_agent: "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36".to_string(),
+        referer: Some("https://www.douyin.com/".to_string()),
+        origin: None,
+    }
+}
+
 impl Session {
     /// Open url. `hwdev_in`: reuse an existing D3D11VA AVBufferRef (switching / reconnect).
     pub unsafe fn open(
@@ -614,7 +648,7 @@ impl Session {
         attempts: u32,
         timeout_ms: u32,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, None, None) // 0 = auto: HEVC Main10 -> P010, else NV12
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, None, None, None)
     }
 
     /// 与 `open_retries_timeout` 相同，但额外支持：
@@ -633,7 +667,23 @@ impl Session {
         prio: Option<OpenPrio>,
         cancel: Option<OpenCancelArc>,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, None)
+    }
+
+    pub unsafe fn open_retries_timeout_cancel_headers(
+        f: &Ffi,
+        url: &str,
+        hw: bool,
+        extra_hw_frames: i32,
+        threads: i32,
+        hwdev_in: Option<Vp>,
+        attempts: u32,
+        timeout_ms: u32,
+        prio: Option<OpenPrio>,
+        cancel: Option<OpenCancelArc>,
+        headers: Option<&StreamHeaders>,
+    ) -> Result<Session, String> {
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, headers)
     }
 
     /// Stage 0：探针用的同一打开路径，但 hw frames 池的 `sw_format` 由调用方指定
@@ -649,7 +699,7 @@ impl Session {
         timeout_ms: u32,
         sw_format: i32,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, sw_format, None, None)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, sw_format, None, None, None)
     }
 
     unsafe fn open_inner(
@@ -664,6 +714,7 @@ impl Session {
         sw_format: i32,
         prio: Option<OpenPrio>,
         cancel: Option<OpenCancelArc>,
+        headers: Option<&StreamHeaders>,
     ) -> Result<Session, String> {
         diag_init(f);
         diag_begin_open();
@@ -682,12 +733,21 @@ impl Session {
         let is_http = url.starts_with("http://") || url.starts_with("https://");
         let mut opts: Vp = std::ptr::null_mut();
         if is_http {
+            let default_h = default_stream_headers();
+            let h = headers.unwrap_or(&default_h);
             let k_ua = CString::new("user_agent").unwrap();
-            let v_ua = CString::new("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36").unwrap();
-            let k_ref = CString::new("referer").unwrap();
-            let v_ref = CString::new("https://www.douyin.com/").unwrap();
+            let v_ua = CString::new(h.user_agent.as_str()).unwrap();
             (f.av_dict_set)(&mut opts, k_ua.as_ptr(), v_ua.as_ptr(), 0);
-            (f.av_dict_set)(&mut opts, k_ref.as_ptr(), v_ref.as_ptr(), 0);
+            let v_ref = h.referer.as_deref().filter(|s| !s.is_empty()).map(|r| CString::new(r).unwrap());
+            if let Some(vr) = v_ref.as_ref() {
+                let k_ref = CString::new("referer").unwrap();
+                (f.av_dict_set)(&mut opts, k_ref.as_ptr(), vr.as_ptr(), 0);
+            }
+            let v_org = h.origin.as_deref().filter(|s| !s.is_empty()).map(|s| CString::new(s).unwrap());
+            if let Some(vo) = v_org.as_ref() {
+                let k_org = CString::new("origin").unwrap();
+                (f.av_dict_set)(&mut opts, k_org.as_ptr(), vo.as_ptr(), 0);
+            }
             if timeout_ms > 0 {
                 let tv = CString::new((timeout_ms as u64 * 1000).to_string()).unwrap();
                 let k_rw = CString::new("rw_timeout").unwrap();

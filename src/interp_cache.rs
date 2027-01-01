@@ -20,12 +20,7 @@ const CACHE_FILE: &str = "interp_flow_cache.json";
 const EMA_ALPHA: f32 = 0.30;
 const MIN_SANE_MS: f32 = 0.01;
 const MAX_SANE_MS: f32 = 2000.0;
-/// 1.0.39 预检滞回阈值；v1.0.68 方案C 在运行期 1.20 基础上再放宽 5% 容差（=1.26）。
-/// 预检读的是缓存 EMA 历史值，存在测量噪声：60fps 画质档缓存 8.00–8.04ms 仅超
-/// severe 线（8.00ms）约 0.5%，旧版立即降档属误判。加 5% 容差后 8.04<8.40 不再误降；
-/// 90fps 竖屏 5.79ms 仍高于 5.60ms 容差线，真实不达标继续保护。运行期 severe 仍 1.20。
 const PREFLIGHT_SEVERE_OVERRUN_FACTOR: f32 = 1.26;
-
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct FlowSample {
     pub flow_ms: f32,
@@ -221,12 +216,6 @@ impl InterpFlowCache {
         }
     }
 
-    /// Pick the starting tier for this source/window budget. Only ever steps
-    /// *down* at most one tier from the current tier, and only when the cached
-    /// EMA measurement exceeds the slot budget by more than 20%
-    /// (`PREFLIGHT_SEVERE_OVERRUN_FACTOR`). Small boundary overruns (e.g.
-    /// 4.11ms vs 4.00ms) do not trigger a preflight downgrade; unknown tiers are
-    /// left to the runtime hysteresis path. Never upgrades above `requested`.
     pub fn choose_quality(
         &self,
         gpu: &str,

@@ -7,13 +7,13 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::audio::AudioEngine;
 use crate::ffi::{frame, packet, Ffi, Vp, AVERROR_AGAIN, AVERROR_EOF};
-use crate::session::{OpenPrio, Session};
+use crate::session::{OpenPrio, Session, StreamHeaders};
 use crate::logln;
 
 pub const STATE_OPENING: u8 = 0;
@@ -23,7 +23,8 @@ pub const STATE_STOPPED: u8 = 3;
 
 /// 多屏 pane 的帧池额外帧数：1080p 时 16+10=26 片 NV12 ≈ 78 MiB/路（主播放器是 16+16=32 片）。
 pub const PANE_EXTRA_HW_FRAMES: i32 = 10;
-const PANE_QUEUE_CAP: usize = 4;
+const PANE_QUEUE_CAP: usize = 8;
+const PANE_QUEUE_TARGET: usize = 3;
 /// 连续多久没有新视频帧判定为冻结并重连。
 const FREEZE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -39,6 +40,7 @@ pub struct PaneFrame {
     pub tex_h: u32,
     pub cs: i32,
     pub cr: i32,
+    pub pts_us: i64,
 }
 
 // AVFrame 容器只由当前持有者访问；D3D11 设备已 SetMultithreadProtected。
@@ -47,6 +49,7 @@ unsafe impl Send for PaneFrame {}
 pub struct PaneDiagMeta {
     pub proto: String,
     pub codec: String,
+    pub profile: i32,
     pub width: u32,
     pub height: u32,
     pub fps: f32,
@@ -57,6 +60,7 @@ impl Default for PaneDiagMeta {
         Self {
             proto: "-".into(),
             codec: "-".into(),
+            profile: 0,
             width: 0,
             height: 0,
             fps: 0.0,
@@ -73,12 +77,22 @@ pub struct PaneShared {
     presented: AtomicU64,
     audio_pushed: AtomicU64,
     overwritten: AtomicU64,
+    decode_errs: AtomicU64,
     bytes: AtomicU64,
     read_gap_max_us: AtomicU64,
+    decode_us_total: AtomicU64,
+    decode_us_max: AtomicU64,
+    decode_pkts: AtomicU64,
+    audio_underruns: AtomicU64,
+    q_obs_n: AtomicU64,
+    q_obs_sum: AtomicU64,
+    q_obs_max: AtomicU64,
     last_read_ms: AtomicU64,
     last_frame_ms: AtomicU64,
     err: Mutex<String>,
     queue: Mutex<VecDeque<PaneFrame>>,
+    queue_cv: Condvar,
+    queue_cap: AtomicU32,
     recycle: Mutex<Vec<PaneFrame>>,
     meta: Mutex<PaneDiagMeta>,
 }
@@ -94,12 +108,22 @@ impl PaneShared {
             presented: AtomicU64::new(0),
             audio_pushed: AtomicU64::new(0),
             overwritten: AtomicU64::new(0),
+            decode_errs: AtomicU64::new(0),
             bytes: AtomicU64::new(0),
             read_gap_max_us: AtomicU64::new(0),
+            decode_us_total: AtomicU64::new(0),
+            decode_us_max: AtomicU64::new(0),
+            decode_pkts: AtomicU64::new(0),
+            audio_underruns: AtomicU64::new(0),
+            q_obs_n: AtomicU64::new(0),
+            q_obs_sum: AtomicU64::new(0),
+            q_obs_max: AtomicU64::new(0),
             last_read_ms: AtomicU64::new(0),
             last_frame_ms: AtomicU64::new(0),
             err: Mutex::new(String::new()),
             queue: Mutex::new(VecDeque::with_capacity(PANE_QUEUE_CAP)),
+            queue_cv: Condvar::new(),
+            queue_cap: AtomicU32::new(PANE_QUEUE_CAP as u32),
             recycle: Mutex::new(Vec::new()),
             meta: Mutex::new(PaneDiagMeta::default()),
         })
@@ -121,6 +145,28 @@ impl PaneShared {
     pub fn queue_depth(&self) -> usize {
         self.queue.lock().map(|g| g.len()).unwrap_or(0)
     }
+    pub fn decode_errors(&self) -> u64 {
+        self.decode_errs.load(Ordering::Relaxed)
+    }
+    pub fn decode_timing_ms(&self) -> (f64, f64) {
+        let n = self.decode_pkts.load(Ordering::Relaxed);
+        let avg = if n > 0 {
+            self.decode_us_total.load(Ordering::Relaxed) as f64 / n as f64 / 1000.0
+        } else {
+            0.0
+        };
+        (avg, self.decode_us_max.load(Ordering::Relaxed) as f64 / 1000.0)
+    }
+    pub fn audio_underruns(&self) -> u64 {
+        self.audio_underruns.load(Ordering::Relaxed)
+    }
+    pub fn take_queue_stats(&self) -> (f64, u64) {
+        let n = self.q_obs_n.swap(0, Ordering::Relaxed);
+        let sum = self.q_obs_sum.swap(0, Ordering::Relaxed);
+        let max = self.q_obs_max.swap(0, Ordering::Relaxed);
+        let avg = if n > 0 { sum as f64 / n as f64 } else { 0.0 };
+        (avg, max)
+    }
     pub fn take_read_gap_max_ms(&self, now_ms: u64) -> f64 {
         let mut max_us = self.read_gap_max_us.swap(0, Ordering::Relaxed);
         let last = self.last_read_ms.load(Ordering::Relaxed);
@@ -133,12 +179,14 @@ impl PaneShared {
         self.meta.lock().map(|g| PaneDiagMeta {
             proto: g.proto.clone(),
             codec: g.codec.clone(),
+            profile: g.profile,
             width: g.width,
             height: g.height,
             fps: g.fps,
         }).unwrap_or_default()
     }
     fn set_meta(&self, m: PaneDiagMeta) {
+        self.queue_cap.store(PANE_QUEUE_CAP as u32, Ordering::Relaxed);
         if let Ok(mut g) = self.meta.lock() {
             *g = m;
         }
@@ -158,14 +206,6 @@ impl PaneShared {
             g.push_str(s);
         }
     }
-    pub fn last_frame_age(&self) -> Duration {
-        let ms = self.last_frame_ms.load(Ordering::Relaxed);
-        if ms == 0 {
-            return Duration::from_secs(999);
-        }
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
-        Duration::from_millis(now.saturating_sub(ms))
-    }
     fn touch_frame(&self) {
         let ms = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
         self.last_frame_ms.store(ms, Ordering::Release);
@@ -181,13 +221,35 @@ pub struct LivePane {
 }
 
 impl LivePane {
-    /// 启动一路轻量直播解码。`urls[0]` 为首选地址，其余为断流重连的轮换备用地址。
     pub fn start(
         f: &'static Ffi,
         urls: Vec<String>,
         master_hw: Vp,
         audio_on: bool,
         volume: f32,
+    ) -> Result<LivePane, String> {
+        Self::start_with_headers_mode(f, urls, master_hw, audio_on, volume, None, false)
+    }
+
+    pub fn start_with_headers_ext(
+        f: &'static Ffi,
+        urls: Vec<String>,
+        master_hw: Vp,
+        audio_on: bool,
+        volume: f32,
+        headers: Option<StreamHeaders>,
+    ) -> Result<LivePane, String> {
+        Self::start_with_headers_mode(f, urls, master_hw, audio_on, volume, headers, true)
+    }
+
+    fn start_with_headers_mode(
+        f: &'static Ffi,
+        urls: Vec<String>,
+        master_hw: Vp,
+        audio_on: bool,
+        volume: f32,
+        headers: Option<StreamHeaders>,
+        ext_mode: bool,
     ) -> Result<LivePane, String> {
         let mut urls: Vec<String> = urls.into_iter().filter(|u| !u.trim().is_empty()).collect();
         // 去重保序
@@ -207,14 +269,40 @@ impl LivePane {
             .name("live-pane".into())
             .spawn(move || {
                 let f: &'static Ffi = unsafe { &*(f_addr as *const Ffi) };
-                pane_worker(f, sh, hw_addr as Vp, urls);
+                pane_worker(f, sh, hw_addr as Vp, urls, headers, ext_mode);
             })
             .map_err(|e| format!("spawn live-pane: {}", e))?;
         Ok(LivePane { shared, f, th: Some(th), })
     }
 
+    pub fn stats(&self) -> (u64, u64, u64, u64) {
+        self.shared.stats()
+    }
+
+    pub fn queue_depth(&self) -> usize {
+        self.shared.queue_depth()
+    }
+
+    pub fn meta(&self) -> PaneDiagMeta {
+        self.shared.meta()
+    }
+
     pub fn take_frame(&self) -> Option<PaneFrame> {
-        self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()
+        let f = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        if f.is_some() {
+            self.shared.queue_cv.notify_one();
+        }
+        f
+    }
+    pub fn front_pts_us(&self) -> Option<i64> {
+        let (front, len) = {
+            let q = self.shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            (q.front().map(|f| f.pts_us), q.len())
+        };
+        self.shared.q_obs_n.fetch_add(1, Ordering::Relaxed);
+        self.shared.q_obs_sum.fetch_add(len as u64, Ordering::Relaxed);
+        self.shared.q_obs_max.fetch_max(len as u64, Ordering::Relaxed);
+        front
     }
 
     pub fn give_back(&self, fr: PaneFrame) {
@@ -234,6 +322,7 @@ impl LivePane {
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
         let _ = self.shared.audio_on.swap(false, Ordering::AcqRel);
+        self.shared.queue_cv.notify_all();
         if let Some(th) = self.th.take() {
             let _ = std::thread::Builder::new()
                 .name("live-pane-reap".into())
@@ -259,17 +348,27 @@ fn sleep_checked(shared: &PaneShared, d: Duration) {
     }
 }
 
-fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Vec<String>) {
+fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Vec<String>, headers: Option<StreamHeaders>, ext_mode: bool) {
     unsafe {
         let mut attempt: u32 = 0;
         let mut url_idx: usize = 0;
         let mut ever_played = false;
+        let mut tries: usize = 0;
+        let max_tries: usize = if ext_mode { urls.len().min(2).max(1) } else { usize::MAX };
         while !shared.stop.load(Ordering::Relaxed) {
+            if tries >= max_tries {
+                let cur = shared.error();
+                if cur.is_empty() {
+                    shared.set_err("直播流地址失效");
+                }
+                break;
+            }
+            tries += 1;
             let url = urls[url_idx % urls.len()].clone();
             shared.state.store(if ever_played { STATE_RECONNECTING } else { STATE_OPENING }, Ordering::Release);
             let sh_ref = shared.clone();
             let cancel: crate::session::OpenCancelArc = std::sync::Arc::new(move || sh_ref.stop.load(Ordering::Relaxed));
-            let opened = Session::open_retries_timeout_cancel(
+            let opened = Session::open_retries_timeout_cancel_headers(
                 f,
                 &url,
                 true,
@@ -280,6 +379,7 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
                 6000,
                 Some(OpenPrio::High),
                 Some(cancel),
+                headers.as_ref(),
             );
             let mut sess = match opened {
                 Ok(s) => s,
@@ -288,8 +388,11 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
                         break;
                     }
                     shared.set_err(&e);
-                    logln!("[live_multi] open fail attempt={} err={}", attempt, e);
-                    sleep_checked(&shared, backoff(attempt));
+                    logln!("[live_multi] open fail attempt={}", attempt);
+                    if tries >= max_tries {
+                        break;
+                    }
+                    sleep_checked(&shared, backoff(if ext_mode { 0 } else { attempt }));
                     attempt = attempt.saturating_add(1);
                     url_idx = url_idx.wrapping_add(1);
                     continue;
@@ -301,7 +404,10 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
             if sess.vidx < 0 || sess.vctx.is_null() {
                 shared.set_err("无视频流");
                 sess.close();
-                sleep_checked(&shared, backoff(attempt));
+                if tries >= max_tries {
+                    break;
+                }
+                sleep_checked(&shared, backoff(if ext_mode { 0 } else { attempt }));
                 attempt = attempt.saturating_add(1);
                 url_idx = url_idx.wrapping_add(1);
                 continue;
@@ -322,6 +428,7 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
             shared.set_meta(PaneDiagMeta {
                 proto: proto.to_string(),
                 codec,
+                profile: sess.profile,
                 width: sess.width.max(0) as u32,
                 height: sess.height.max(0) as u32,
                 fps,
@@ -330,6 +437,13 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
             shared.set_err("");
             shared.state.store(STATE_PLAYING, Ordering::Release);
             let frames_before = shared.frames.load(Ordering::Relaxed);
+            shared.decode_errs.store(0, Ordering::Relaxed);
+            shared.decode_us_total.store(0, Ordering::Relaxed);
+            shared.decode_us_max.store(0, Ordering::Relaxed);
+            shared.decode_pkts.store(0, Ordering::Relaxed);
+            shared.q_obs_n.store(0, Ordering::Relaxed);
+            shared.q_obs_sum.store(0, Ordering::Relaxed);
+            shared.q_obs_max.store(0, Ordering::Relaxed);
             let reason = read_loop(f, &shared, &mut sess);
             let got = shared.frames.load(Ordering::Relaxed).saturating_sub(frames_before);
             sess.close();
@@ -340,6 +454,14 @@ fn pane_worker(f: &'static Ffi, shared: Arc<PaneShared>, master_hw: Vp, urls: Ve
             shared.set_err(&reason);
             shared.state.store(STATE_RECONNECTING, Ordering::Release);
             logln!("[live_multi] reconnect reason={} frames={}", reason, got);
+            if ext_mode {
+                if tries >= max_tries {
+                    break;
+                }
+                sleep_checked(&shared, backoff(0));
+                url_idx = url_idx.wrapping_add(1);
+                continue;
+            }
             // 出过帧后短退避；连续失败则指数退避（上限 8s）
             if got >= 10 {
                 attempt = 1;
@@ -385,36 +507,75 @@ unsafe fn drain_video(
     vctx: Vp,
     tex_w: u32,
     tex_h: u32,
+    tb_num: i32,
+    tb_den: i32,
     spare: &mut Vp,
     last_vid: &mut Instant,
+    last_pts: &mut i64,
+    fps_fallback: f32,
+    dec_us: &mut u64,
 ) -> Result<(), String> {
     loop {
         let c = take_container(f, shared, spare);
         if c.is_null() {
             return Err("av_frame_alloc failed".into());
         }
+        let t_recv = Instant::now();
         let gr = (f.avcodec_receive_frame)(vctx, c);
+        *dec_us = dec_us.saturating_add(t_recv.elapsed().as_micros().min(u64::MAX as u128) as u64);
         if gr < 0 {
             *spare = c;
+            if gr != AVERROR_AGAIN {
+                shared.decode_errs.fetch_add(1, Ordering::Relaxed);
+            }
             return Ok(());
         }
         let fr = frame(c);
+        let fw = fr.width.max(0) as u32;
+        let fh = fr.height.max(0) as u32;
+        let bad = fr.data[0].is_null() || fw == 0 || fh == 0 || fw > tex_w || fh > tex_h || fr.decode_error_flags != 0;
+        if bad {
+            shared.decode_errs.fetch_add(1, Ordering::Relaxed);
+            (f.av_frame_unref)(c);
+            *spare = c;
+            continue;
+        }
+        let ts = fr.best_effort_timestamp;
+        let pts_us = if ts != i64::MIN && tb_num > 0 && tb_den > 0 {
+            ((ts as i128) * (tb_num as i128) * 1_000_000i128 / (tb_den as i128)) as i64
+        } else {
+            let step = if fps_fallback > 1.0 { (1_000_000.0 / fps_fallback) as i64 } else { 40_000 };
+            *last_pts + step
+        };
+        *last_pts = pts_us;
         let pf = PaneFrame {
             frm: c,
             data0: fr.data[0] as Vp,
             slice: fr.data[1] as usize as i64 as u32,
-            fw: fr.width.max(0) as u32,
-            fh: fr.height.max(0) as u32,
+            fw,
+            fh,
             tex_w,
             tex_h,
             cs: fr.colorspace,
             cr: fr.color_range,
+            pts_us,
         };
-        let dropped = {
+        let cap = shared.queue_cap.load(Ordering::Relaxed).max(1) as usize;
+        let mut waited_ms: u64 = 0;
+        let dropped = loop {
             let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
-            let old = if q.len() >= PANE_QUEUE_CAP { q.pop_front() } else { None };
-            q.push_back(pf);
-            old
+            if q.len() < cap {
+                q.push_back(pf);
+                break None;
+            }
+            if waited_ms >= 240 || shared.stop.load(Ordering::Relaxed) {
+                let old = q.pop_front();
+                q.push_back(pf);
+                break old;
+            }
+            drop(q);
+            std::thread::sleep(Duration::from_millis(1));
+            waited_ms += 1;
         };
         if let Some(old) = dropped {
             shared.overwritten.fetch_add(1, Ordering::Relaxed);
@@ -466,6 +627,9 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
     let vidx = s.vidx;
     let tex_w = s.tex_w.max(1) as u32;
     let tex_h = s.tex_h.max(1) as u32;
+    let tb_num = s.tb_num;
+    let tb_den = s.tb_den;
+    let fps_fallback = if s.fps_num > 0 && s.fps_den > 0 { s.fps_num as f32 / s.fps_den as f32 } else { 30.0 };
     let sample_rate = s.a_sample_rate.max(8000) as u32;
 
     let mut pkt = (f.av_packet_alloc)();
@@ -479,6 +643,7 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
     let mut applied_vol: u32 = shared.volume_bits.load(Ordering::Acquire);
     let mut audio_pts_us: i64 = 0;
     let mut last_vid = Instant::now();
+    let mut last_pts: i64 = 0;
     let mut last_pkt_at: Option<Instant> = None;
     let mut last_audio_check = Instant::now();
     let mut aud_err_logged = false;
@@ -486,6 +651,16 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
     let res: Result<(), String> = loop {
         if shared.stop.load(Ordering::Relaxed) {
             break Ok(());
+        }
+        {
+            let mut q = shared.queue.lock().unwrap_or_else(|e| e.into_inner());
+            while q.len() > PANE_QUEUE_TARGET && !shared.stop.load(Ordering::Relaxed) {
+                let waited = shared.queue_cv.wait_timeout(q, Duration::from_millis(50));
+                q = match waited {
+                    Ok((g, _)) => g,
+                    Err(e) => e.into_inner().0,
+                };
+            }
         }
         let r = (f.av_read_frame)(pctx, pkt);
         if r < 0 {
@@ -508,19 +683,29 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
         shared.last_read_ms.store(now_ms, Ordering::Relaxed);
         let pi = packet(pkt).stream_index;
         if pi == vidx {
+            let mut dec_us: u64 = 0;
+            let t_send = Instant::now();
             let mut sr = (f.avcodec_send_packet)(vctx, pkt);
+            dec_us = dec_us.saturating_add(t_send.elapsed().as_micros().min(u64::MAX as u128) as u64);
             if sr == AVERROR_AGAIN {
-                if let Err(e) = drain_video(f, shared, vctx, tex_w, tex_h, &mut spare_v, &mut last_vid) {
+                if let Err(e) = drain_video(f, shared, vctx, tex_w, tex_h, tb_num, tb_den, &mut spare_v, &mut last_vid, &mut last_pts, fps_fallback, &mut dec_us) {
                     (f.av_packet_unref)(pkt);
                     break Err(e);
                 }
+                let t_send = Instant::now();
                 sr = (f.avcodec_send_packet)(vctx, pkt);
+                dec_us = dec_us.saturating_add(t_send.elapsed().as_micros().min(u64::MAX as u128) as u64);
             }
-            let _ = sr;
-            if let Err(e) = drain_video(f, shared, vctx, tex_w, tex_h, &mut spare_v, &mut last_vid) {
+            if sr < 0 && sr != AVERROR_AGAIN {
+                shared.decode_errs.fetch_add(1, Ordering::Relaxed);
+            }
+            if let Err(e) = drain_video(f, shared, vctx, tex_w, tex_h, tb_num, tb_den, &mut spare_v, &mut last_vid, &mut last_pts, fps_fallback, &mut dec_us) {
                 (f.av_packet_unref)(pkt);
                 break Err(e);
             }
+            shared.decode_us_total.fetch_add(dec_us, Ordering::Relaxed);
+            shared.decode_us_max.fetch_max(dec_us, Ordering::Relaxed);
+            shared.decode_pkts.fetch_add(1, Ordering::Relaxed);
         } else if pi == aidx && !actx.is_null() {
             let want = shared.audio_on.load(Ordering::Relaxed);
             if want {
@@ -547,6 +732,7 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
                         e.set_volume(f32::from_bits(applied_vol));
                         logln!("[live_multi] audio engine started rate={}", sample_rate);
                         engine = Some(e);
+                        shared.audio_underruns.store(0, Ordering::Relaxed);
                         audio_pts_us = 0;
                         aud_err_logged = false;
                     }
@@ -568,7 +754,11 @@ unsafe fn read_loop(f: &'static Ffi, shared: &Arc<PaneShared>, s: &mut Session) 
                     applied_vol = vb;
                     e.set_volume(f32::from_bits(vb));
                 }
+                shared.audio_underruns.store(e.shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
             }
+        }
+        if let Some(e) = engine.as_ref() {
+            shared.audio_underruns.store(e.shared.underruns.load(Ordering::Relaxed), Ordering::Relaxed);
         }
         if last_vid.elapsed() >= FREEZE_TIMEOUT {
             break Err("画面冻结（8s 无新帧）".into());

@@ -358,8 +358,6 @@ pub enum FeedCmd {
     FetchFollowingList { max_time: u64, count: u32, reply: Sender<Result<crate::live::FollowingPage, String>> },
     /// D19：房间详情 reflow → 可播直播 item
     FetchLiveRoom { room_id: String, reply: Sender<Result<Value, String>> },
-    /// v1.0.85 U07f：观众分榜（paygrade_seats：seats_type=2 → 1000贡献用户；seats_type=1 → 高等级用户）
-    FetchLiveRank { room_id: String, seats_type: u8, reply: Sender<Result<(u8, Vec<crate::live::LiveRankGroup>), String>> },
     /// D19：弹幕 WS 握手 ttwid
     GetTtwid { reply: Sender<Result<String, String>> },
     FetchHotSearch { reply: Sender<Result<Vec<String>, String>> },
@@ -372,6 +370,7 @@ pub enum FeedCmd {
     FetchLiveSearch { keyword: String, offset: i64, search_id: String, include_offline: bool, reply: Sender<Result<feed::LiveSearchPage, String>> },
     /// 多屏选房「常看主播」开播状态检测：按 sec_uid 查用户主页实时 room_id（在播 → 直播间条目，未开播 → None）。
     FetchUserLiveStatus { sec_uid: String, reply: Sender<Result<Option<Value>, String>> },
+    FetchLiveRank { room_id: String, anchor_id: String, sec_anchor_id: String, use_login: bool, reply: Sender<Result<Vec<crate::live::AudienceRank>, String>> },
     /// 搜索「用户」主页视图：他人主页资料 user/profile/other（只读）。
     FetchUserHomeProfile { sec_uid: String, reply: Sender<Result<Value, String>> },
     /// v1.0.72 U09：合集列表（mix/aweme）。
@@ -1247,23 +1246,6 @@ fn spawn_feed_worker(state_dir: PathBuf, jar: crate::login::CookieJar) -> (Sende
                                 o.remove("follow_status");
                             }
                             Ok(item)
-                        })();
-                        let _ = reply.send(r);
-                    }
-                    FeedCmd::FetchLiveRank { room_id, seats_type, reply } => {
-                        let r: Result<(u8, Vec<crate::live::LiveRankGroup>), String> = (|| {
-                            if st.is_none() {
-                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
-                                if !login_cookie.trim().is_empty() {
-                                    s.set_login_cookie(login_cookie.clone());
-                                }
-                                if !login_uid.trim().is_empty() {
-                                    s.set_login_uid(login_uid.clone());
-                                }
-                                st = Some(s);
-                            }
-                            let groups = st.as_mut().unwrap().fetch_live_paygrade_seats(&room_id, seats_type)?;
-                            Ok((seats_type, groups))
                         })();
                         let _ = reply.send(r);
                     }
@@ -2676,6 +2658,28 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar, lates
                         })();
                         let _ = reply.send(r);
                     }
+                    FeedCmd::FetchLiveRank { room_id, anchor_id, sec_anchor_id, use_login, reply } => {
+                        let r: Result<Vec<crate::live::AudienceRank>, String> = (|| {
+                            if st.is_none() {
+                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
+                                if !login_cookie.trim().is_empty() {
+                                    s.set_login_cookie(login_cookie.clone());
+                                }
+                                if !login_uid.trim().is_empty() {
+                                    s.set_login_uid(login_uid.clone());
+                                }
+                                st = Some(s);
+                            }
+                            st.as_mut().unwrap().fetch_live_audience_rank(&room_id, &anchor_id, &sec_anchor_id, use_login)
+                        })();
+                        crate::logln!(
+                            "[live_ranks] response platform=douyin source=api mode={} ok={} count={}",
+                            if use_login { "login" } else { "guest" },
+                            r.is_ok(),
+                            r.as_ref().map(|v| v.len()).unwrap_or(0)
+                        );
+                        let _ = reply.send(r);
+                    }
                     FeedCmd::FetchUserHomeProfile { sec_uid, reply } => {
                         let r: Result<Value, String> = (|| {
                             if st.is_none() {
@@ -3050,6 +3054,14 @@ struct LiveTier {
     url: String,
     codec: String,
     alt: String,
+    platform: String,
+    current_qn: u32,
+    requested_qn: u32,
+    width: u32,
+    height: u32,
+    fallback: bool,
+    need_login: bool,
+    requested_name: String,
 }
 
 /// v1.0.72 U04：评论里已插入的 @ 好友（start/end 为 comment_input 的字符下标，区间含 `@昵称`）。
@@ -3184,6 +3196,7 @@ fn live_plaza_match(v: &VideoItem, chan: usize, sub: usize) -> bool {
 
 #[derive(Clone, Debug)]
 struct VideoItem {
+    platform: String,
     aweme_id: String,
     desc: String,
     author: String,
@@ -3216,6 +3229,7 @@ struct VideoItem {
     live_room_id: String,
     live_online: u64,
     live_quality_name: String,
+    live_category: String,
     /// v1.0.72 U07d：当前档位 id + 全部可选档位（id/name/url）。
     live_quality_id: String,
     live_tiers: Vec<LiveTier>,
@@ -3309,7 +3323,9 @@ impl VideoItem {
             .and_then(|x| x.as_array())
             .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
             .unwrap_or_default();
+        let platform = v.get("platform").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).unwrap_or("douyin").to_string();
         Some(VideoItem {
+            platform,
             aweme_id,
             desc: v.get("desc").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             author: v.get("author").and_then(|x| x.as_str()).unwrap_or("").to_string(),
@@ -3347,6 +3363,7 @@ impl VideoItem {
             live_room_id: v.get("live_room_id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             live_online: v.get("live_online").and_then(|x| x.as_u64()).unwrap_or(0),
             live_quality_name: v.get("live_quality_name").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            live_category: v.get("live_category").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             live_quality_id: v
                 .get("live_quality_id")
                 .or_else(|| v.get("live_quality"))
@@ -3364,7 +3381,15 @@ impl VideoItem {
                             let url = t.get("url").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let codec = t.get("codec").and_then(|x| x.as_str()).unwrap_or("").to_string();
                             let alt = t.get("alt").and_then(|x| x.as_str()).unwrap_or("").to_string();
-                            if url.is_empty() || name.is_empty() { None } else { Some(LiveTier { id, name, url, codec, alt }) }
+                            let platform = t.get("platform").and_then(|x| x.as_str()).unwrap_or("douyin").to_string();
+                            let current_qn = t.get("current_qn").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let requested_qn = t.get("requested_qn").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let width = t.get("width").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let height = t.get("height").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+                            let fallback = t.get("fallback").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let need_login = t.get("need_login").and_then(|x| x.as_bool()).unwrap_or(false);
+                            let requested_name = t.get("requested_name").and_then(|x| x.as_str()).unwrap_or("").to_string();
+                            if name.is_empty() || (url.is_empty() && platform == "douyin") { None } else { Some(LiveTier { id, name, url, codec, alt, platform, current_qn, requested_qn, width, height, fallback, need_login, requested_name }) }
                         })
                         .collect()
                 })
@@ -3399,7 +3424,13 @@ impl VideoItem {
         };
         if self.is_live {
             if !self.default_play_url.is_empty() {
-                add(Pick { url: self.default_play_url.clone(), label: "直播流".into(), gear: "live_primary".into(), expect_short: 0 }, &mut out);
+                let default_is_hevc = self.live_tiers.iter().any(|t| t.codec == "hevc" && t.url == self.default_play_url);
+                add(Pick {
+                    url: self.default_play_url.clone(),
+                    label: if default_is_hevc { "直播 HEVC".into() } else { "直播流".into() },
+                    gear: "live_primary".into(),
+                    expect_short: 0,
+                }, &mut out);
             }
             let cur_tier = self
                 .live_tiers
@@ -3415,10 +3446,20 @@ impl VideoItem {
             if let Some(ci) = cur_tier {
                 let t = &self.live_tiers[ci];
                 if self.default_play_url.is_empty() {
-                    add(Pick { url: t.url.clone(), label: "直播流".into(), gear: "live_primary".into(), expect_short: 0 }, &mut out);
+                    add(Pick {
+                        url: t.url.clone(),
+                        label: if t.codec == "hevc" { "直播 HEVC".into() } else { "直播流".into() },
+                        gear: "live_primary".into(),
+                        expect_short: 0,
+                    }, &mut out);
                 }
                 if !t.alt.is_empty() {
-                    add(Pick { url: t.alt.clone(), label: "直播 H.264 同档".into(), gear: "live_alt".into(), expect_short: 0 }, &mut out);
+                    let (label, gear) = if t.codec == "hevc" {
+                        ("直播 AVC 回落", "live_avc_fallback")
+                    } else {
+                        ("直播 H.264 同档", "live_alt")
+                    };
+                    add(Pick { url: t.alt.clone(), label: label.into(), gear: gear.into(), expect_short: 0 }, &mut out);
                 }
                 for (k, tj) in self.live_tiers.iter().enumerate().skip(ci + 1) {
                     add(Pick { url: tj.url.clone(), label: "直播备用档".into(), gear: format!("live_tier_{}", k), expect_short: 0 }, &mut out);
@@ -4239,6 +4280,7 @@ const LOOP_FLAG_RUSH: u8 = 4;
 const VPKTS_BYTES_CAP: usize = 12 * 1024 * 1024;
 /// 分流压缩音频包字节上限（2MB，AAC 下约 60~120s 音频；稳态正常播放通常只维持几十~几百 KB）。
 const APKTS_BYTES_CAP: usize = 2 * 1024 * 1024;
+const APKTS_MAX_PKTS: usize = 240;
 
 /// 单轮喂包泵结果：区分「已投喂进度」「暂无可投喂（需退避等待）」「读包 EOF/错误」，
 /// 防止 demux 通道瞬时为空或门控瞬态关闭时主循环零休眠热轮询 `try_recv`。
@@ -5502,9 +5544,10 @@ unsafe fn open_one_candidate(
     let tc = Instant::now();
     // Stage 1 ③: 16 base + 8 extra slices so decoding up to 3 pre-decode frames on the open/prefetch
 // worker never starves the pool (NV12 1080p ≈ +6 MB vs old 6-extra; P010 ≈ +12 MB per session).
-    match Session::open_retries_timeout_cancel(
+    let stream_hdrs = ext_headers_for_url(&cand.url);
+    match Session::open_retries_timeout_cancel_headers(
         f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms,
-        Some(open_prio_for(kind)), Some(cancel.clone()),
+        Some(open_prio_for(kind)), Some(cancel.clone()), stream_hdrs.as_ref(),
     ) {
         Ok(mut sess) => {
             // 名额随候选存活到本次 open_one_candidate 返回（含解码首帧）；返回即释放，
@@ -5581,9 +5624,11 @@ unsafe fn open_one_candidate(
                         sess.close();
                         return (Err(format!("low quality stream {}x{} (expected short side >= {})", actual_w, actual_h, cand.expect_short)), logs, ms);
                     }
+                    let sw_name = crate::ffi::cstr((f.av_get_pix_fmt_name)(sess.sw_format));
+                    let vcodec_name = sess.vcodec_name.clone();
                     logs.push(format!(
-                        "[switch] worker open ok idx={} kind={:?} quality={} gear={} src={} ms={:.0} predecode_v={} predecode_a={} pool_slices={} sw={}",
-                        idx, kind, cand.label, cand.gear, cand.source, ms, frames.len(), audio.len(), sess.pool_slices, sess.sw_format
+                        "[switch] worker open ok idx={} kind={:?} quality={} gear={} src={} ms={:.0} predecode_v={} predecode_a={} pool_slices={} sw={} sw_pix={} vcodec={}",
+                        idx, kind, cand.label, cand.gear, cand.source, ms, frames.len(), audio.len(), sess.pool_slices, sess.sw_format, sw_name, vcodec_name
                     ));
                     (
                         Ok(OpenReady {
@@ -5958,10 +6003,21 @@ unsafe fn run_open_req(
         start_idx = max_cands;
     }
 
+    let mut prev_fail_reason: Option<&'static str> = None;
     for (ci, cand) in req.candidates.iter().enumerate().skip(start_idx) {
         if superseded() {
             logs.push(format!("[race] canceled superseded idx={} id={} (fallback)", req.idx, req.id));
             return canceled(logs);
+        }
+        if cand.gear == "live_avc_fallback" {
+            if let Some(reason) = prev_fail_reason {
+                let line = format!(
+                    "[live] hevc fallback codec=avc reason={} idx={} quality={} gear={}",
+                    reason, req.idx, cand.label, cand.gear
+                );
+                crate::logln!("{}", line);
+                logs.push(line);
+            }
         }
         let timeout_ms = if start_idx > 0 {
             M5_FALLBACK_TIMEOUT_MS
@@ -5975,6 +6031,8 @@ unsafe fn run_open_req(
         let (res, clogs, _ms) = open_one_candidate_bounded(
             ffi_addr, hwdev_addr, req.idx, req.kind, req.resume_us, cand, timeout_ms, &superseded
         );
+        let first_frame_failed = clogs.iter().any(|l| l.contains("[switch] first-frame decode failed"));
+        let open_timed_out = clogs.iter().any(|l| l.contains("[switch] open timeout"));
         logs.extend(clogs);
         match res {
             Ok(ready) => {
@@ -5989,7 +6047,16 @@ unsafe fn run_open_req(
                     canceled: false,
                 };
             }
-            Err(e) => last_err = e,
+            Err(e) => {
+                prev_fail_reason = Some(if first_frame_failed {
+                    "first_frame_decode_failed"
+                } else if open_timed_out {
+                    "open_timeout"
+                } else {
+                    "open_failed"
+                });
+                last_err = e;
+            }
         }
     }
     let was_canceled = superseded();
@@ -6207,6 +6274,32 @@ struct LoginQrPix {
     px: Vec<u8>,
 }
 
+struct QrLoginState {
+    platform: usize,
+    gen: u64,
+    qr: Option<crate::qr::QrCode>,
+    started: Instant,
+    expires: Duration,
+    status: String,
+    status_bad: bool,
+    busy: bool,
+    expired: bool,
+    done: bool,
+}
+
+enum QrMsg {
+    Ready { gen: u64, platform: usize, qr: crate::qr::QrCode, status: String, expires: Duration },
+    Status { gen: u64, status: String, bad: bool, expired: bool },
+    Success { gen: u64, platform: usize, account: crate::accounts::StoredAccount, saved_expired_reason: Option<String> },
+    Failed { gen: u64, msg: String },
+}
+
+struct AccountCheckMsg {
+    platform: usize,
+    result: Result<Option<crate::accounts::StoredAccount>, String>,
+    set_cookies: Vec<String>,
+}
+
 struct LoginUi {
     logged_in: bool,
     /// Saved session exists but the server now answers status_code=8 (用户未登录): prompt re-login.
@@ -6244,7 +6337,7 @@ struct LoginUi {
     guard_pending_cookies: Option<Vec<(String, String)>>,
     guard_started_at: Option<Instant>,
     // 异步会话有效性探测（避免单个接口 status_code=8 就误判整段登录过期）
-    expiry_check: Option<Receiver<bool>>,
+    expiry_check: Option<Receiver<(bool, Vec<String>)>>,
     expiry_src: String,
     profile_backfill: Option<Receiver<Result<crate::login::ProfileInfo, String>>>,
     profile_backfill_last: Option<Instant>,
@@ -6566,6 +6659,20 @@ fn live_chat_hidden(c: &LiveChatLine, hide_enter: bool, hide_lottery: bool) -> b
     (hide_enter && c.enter) || (hide_lottery && c.lottery)
 }
 
+fn live_chats_for_ui<'a>(l: &'a LiveRoomState, hide_enter: bool, hide_lottery: bool) -> Vec<ui::LiveChatUi<'a>> {
+    let mut v = Vec::new();
+    if l.platform != "douyin" && l.ext_danmu_gave_up {
+        v.push(ui::LiveChatUi { user: "", text: "弹幕连接已断开" });
+    }
+    v.extend(
+        l.chats
+            .iter()
+            .filter(|c| !live_chat_hidden(c, hide_enter, hide_lottery))
+            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() }),
+    );
+    v
+}
+
 /// D19：直播间全宽沉浸页状态（弹幕 WS 子线程 + 在线观众榜单 + 输入/面板）。
 const LIVE_UI_FLUSH_INTERVAL: Duration = Duration::from_millis(100);
 const LIVE_DM_MENU_CLOSE_GRACE: Duration = Duration::from_millis(260);
@@ -6631,6 +6738,67 @@ fn live_lottery_password_detect_and_hide_unit() {
     assert!(!live_chat_hidden(&enter, false, true));
 }
 
+const DOUYU_REFRESH_WAIT_TIMEOUT: Duration = Duration::from_secs(4);
+
+#[derive(Clone, Debug)]
+struct DouyuFetchWait {
+    room_id: String,
+    req: u32,
+    deadline: Instant,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DouyuAuthPlan {
+    Login,
+    Guest(&'static str),
+    WaitRefresh,
+}
+
+fn choose_douyu_fetch_auth(
+    has_account: bool,
+    expired: bool,
+    refresh_active: bool,
+    session_failed: bool,
+    wait_timed_out: bool,
+) -> DouyuAuthPlan {
+    if !has_account {
+        return DouyuAuthPlan::Guest("no_account");
+    }
+    if expired {
+        return DouyuAuthPlan::Guest("refresh_failed");
+    }
+    if session_failed {
+        return DouyuAuthPlan::Guest("session_login_failed");
+    }
+    if refresh_active {
+        if wait_timed_out {
+            return DouyuAuthPlan::Guest("refresh_wait_timeout");
+        }
+        return DouyuAuthPlan::WaitRefresh;
+    }
+    DouyuAuthPlan::Login
+}
+
+fn douyu_session_mark_failed(flag: &mut bool) -> bool {
+    let newly = !*flag;
+    *flag = true;
+    newly
+}
+
+fn douyu_session_clear(flag: &mut bool) {
+    *flag = false;
+}
+
+fn should_douyu_guest_fallback(platform: &str, auth_login: bool, fallback_tried: bool, err: &str) -> bool {
+    platform == "douyu" && auth_login && !fallback_tried && err.contains("HTTP 403")
+}
+
+fn douyu_guest_request_rate(platform: &str, requested: u32) -> u32 {
+    if platform == "douyu" { 4 } else { requested }
+}
+
+const LIVE_RANK_REFRESH_SECS: u64 = 300;
+
 struct LiveRoomState {
     /// 在 follow_live / follow_live_items 中的序号
     idx: usize,
@@ -6641,11 +6809,13 @@ struct LiveRoomState {
     error: Option<String>,
     chats: VecDeque<LiveChatLine>,
     ranks: Vec<crate::live::AudienceRank>,
-    /// v1.0.85 U07f：分榜缓存 [0]=1000贡献用户(seats_type=2) / [1]=高等级用户(seats_type=1)
-    rank_groups: [Option<Vec<crate::live::LiveRankGroup>>; 2],
-    rank_loading: bool,
-    rank_err: Option<String>,
-    rank_rx: Option<Receiver<Result<(u8, Vec<crate::live::LiveRankGroup>), String>>>,
+    rank_pending: bool,
+    rank_next_refresh: Option<Instant>,
+    douyin_rank_rx: Option<Receiver<Result<Vec<crate::live::AudienceRank>, String>>>,
+    rank_pending_login: bool,
+    rank_use_login: bool,
+    anchor_uid: String,
+    anchor_sec_uid: String,
     entries: u32,
     online: u64,
     like_total: u64,
@@ -6658,7 +6828,6 @@ struct LiveRoomState {
     chat_pending_text: String,
     chat_rx: Option<Receiver<Result<Value, String>>>,
     panel_open: bool,
-    panel_tab: u8,
     lottery_recent: VecDeque<(Instant, String, String)>,
     lottery_phrases: Vec<String>,
     input: String,
@@ -6676,6 +6845,21 @@ struct LiveRoomState {
     ttwid_rx: Option<Receiver<Result<String, String>>>,
     room_rx: Option<Receiver<Result<Value, String>>>,
     follow_rx: Option<Receiver<Result<Value, String>>>,
+    platform: String,
+    ext_rx: Option<Receiver<Result<crate::live_ext::ExtResolved, String>>>,
+    ext_fetching: bool,
+    ext_request: u32,
+    ext_play_at: Option<Instant>,
+    ext_last_refetch: Option<Instant>,
+    ext_refetch_fail: u8,
+    ext_auth_login: bool,
+    ext_auth_reason: String,
+    ext_fallback_tried: bool,
+    ext_login_error: Option<String>,
+    ext_uid: String,
+    ext_danmu: Option<std::sync::Arc<crate::live_ext::danmu::ExtDanmuShared>>,
+    ext_danmu_gave_up: bool,
+    danmu_online_locked: bool,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -6690,10 +6874,13 @@ impl LiveRoomState {
             error: None,
             chats: VecDeque::new(),
             ranks: Vec::new(),
-            rank_groups: [None, None],
-            rank_loading: false,
-            rank_err: None,
-            rank_rx: None,
+            rank_pending: false,
+            rank_next_refresh: None,
+            douyin_rank_rx: None,
+            rank_pending_login: false,
+            rank_use_login: false,
+            anchor_uid: String::new(),
+            anchor_sec_uid: String::new(),
             entries: 0,
             online: 0,
             like_total: 0,
@@ -6704,7 +6891,6 @@ impl LiveRoomState {
             chat_pending_text: String::new(),
             chat_rx: None,
             panel_open: true,
-            panel_tab: 0,
             lottery_recent: VecDeque::new(),
             lottery_phrases: Vec::new(),
             input: String::new(),
@@ -6720,6 +6906,21 @@ impl LiveRoomState {
             ttwid_rx: None,
             room_rx: None,
             follow_rx: None,
+            platform: "douyin".into(),
+            ext_rx: None,
+            ext_fetching: false,
+            ext_request: 0,
+            ext_play_at: None,
+            ext_last_refetch: None,
+            ext_refetch_fail: 0,
+            ext_auth_login: false,
+            ext_auth_reason: String::new(),
+            ext_fallback_tried: false,
+            ext_login_error: None,
+            ext_uid: String::new(),
+            ext_danmu: None,
+            ext_danmu_gave_up: false,
+            danmu_online_locked: false,
             stop: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -6749,6 +6950,7 @@ const LIVE_MULTI_START_TIMEOUT: Duration = Duration::from_secs(12);
 struct LiveMultiPane {
     /// 完整房间条目（FetchLiveRoom 回包解析，含 live_tiers / play_url）；空位为 None
     item: Option<VideoItem>,
+    platform: String,
     room_id: String,
     nickname: String,
     title: String,
@@ -6757,6 +6959,19 @@ struct LiveMultiPane {
     /// 正在等待 FetchLiveRoom 回包
     resolving: bool,
     resolve_rx: Option<Receiver<Result<Value, String>>>,
+    ext_rx: Option<Receiver<Result<crate::live_ext::ExtResolved, String>>>,
+    ext_request_qn: Option<u32>,
+    ext_need_fetch: bool,
+    ext_alt_tried: bool,
+    ext_use_alt: bool,
+    ext_refetch_streak: u8,
+    ext_refetch_window: Option<Instant>,
+    ext_refetch_window_count: u8,
+    ext_cooldown_until: Option<Instant>,
+    ext_wait_since: Option<Instant>,
+    ext_auth_login: bool,
+    ext_fallback_tried: bool,
+    ext_login_error: String,
     /// 当前 item 是否已经过 FetchLiveRoom 房间详情（reflow）解析/确认：
     /// 直播广场/推荐候选条目只带「流畅 240P/360P」预览单档流，需补拉一次完整分档；
     /// 补拉过（含详情失败回退预览 / 房间本身只有单档 H.264）后不再重复请求，避免死循环。
@@ -6777,13 +6992,28 @@ struct LiveMultiPane {
     /// 该格手选画质档位 id（None = 按屏数上限自动选档）
     quality: Option<String>,
     diag_prev: (u64, u64, u64, u64),
+    diag_err_prev: u64,
     diag_audio_prev: u64,
+    perf_on: bool,
+    perf_at: Option<Instant>,
+    perf_prev: (u64, u64, u64),
+    perf_hist: VecDeque<(Instant, u64)>,
+    perf_vals: [String; 7],
+    perf_kinds: [u8; 7],
+    perf_present_fps: f32,
+    perf_target_fps: f32,
+    perf_intervals: Vec<f32>,
+    perf_last_pres: Option<Instant>,
+    perf_off: Option<(f32, f32)>,
+    pace_pts0: Option<i64>,
+    pace_t0: Option<Instant>,
 }
 
 impl LiveMultiPane {
     fn empty() -> Self {
         LiveMultiPane {
             item: None,
+            platform: "douyin".into(),
             room_id: String::new(),
             nickname: String::new(),
             title: String::new(),
@@ -6791,6 +7021,19 @@ impl LiveMultiPane {
             online: 0,
             resolving: false,
             resolve_rx: None,
+            ext_rx: None,
+            ext_request_qn: None,
+            ext_need_fetch: false,
+            ext_alt_tried: false,
+            ext_use_alt: false,
+            ext_refetch_streak: 0,
+            ext_refetch_window: None,
+            ext_refetch_window_count: 0,
+            ext_cooldown_until: None,
+            ext_wait_since: None,
+            ext_auth_login: false,
+            ext_fallback_tried: false,
+            ext_login_error: String::new(),
             detail_fetched: false,
             pane: None,
             started: None,
@@ -6802,26 +7045,84 @@ impl LiveMultiPane {
             volume: 1.0,
             quality: None,
             diag_prev: (0, 0, 0, 0),
+            diag_err_prev: 0,
             diag_audio_prev: 0,
+            perf_on: false,
+            perf_at: None,
+            perf_prev: (0, 0, 0),
+            perf_hist: VecDeque::new(),
+            perf_vals: std::array::from_fn(|_| String::new()),
+            perf_kinds: [0; 7],
+            perf_present_fps: 0.0,
+            perf_target_fps: 0.0,
+            perf_intervals: Vec::new(),
+            perf_last_pres: None,
+            perf_off: None,
+            pace_pts0: None,
+            pace_t0: None,
         }
+    }
+    fn reset_perf(&mut self) {
+        self.perf_on = false;
+        self.perf_at = None;
+        self.perf_prev = (0, 0, 0);
+        self.perf_hist.clear();
+        for v in self.perf_vals.iter_mut() {
+            v.clear();
+        }
+        self.perf_kinds = [0; 7];
+        self.perf_present_fps = 0.0;
+        self.perf_target_fps = 0.0;
+        self.perf_intervals.clear();
+        self.perf_last_pres = None;
+        self.perf_off = None;
+        self.pace_pts0 = None;
+        self.pace_t0 = None;
     }
     fn has_room(&self) -> bool {
         !self.room_id.is_empty()
+    }
+    fn is_ext(&self) -> bool {
+        self.platform != "douyin"
     }
 }
 
 /// 常看主播（本地观看统计：次数 + 最近观看时间；持久化到 state_dir/live_recent.json）。
 #[derive(Clone)]
 struct LiveRecent {
+    platform: String,
     room_id: String,
     nickname: String,
     avatar: String,
     title: String,
+    category: String,
     online: u64,
-    /// 主播 sec_uid（用于打开选房面板时按用户主页查实时开播状态；老记录为空）
     sec_uid: String,
     count: u32,
     last_ts: u64,
+    pinned: bool,
+}
+
+fn live_recent_sort(v: &mut Vec<LiveRecent>) {
+    v.sort_by(|a, b| {
+        b.pinned
+            .cmp(&a.pinned)
+            .then(b.last_ts.cmp(&a.last_ts))
+            .then(b.count.cmp(&a.count))
+    });
+}
+
+fn live_recent_cap_platform(v: &mut Vec<LiveRecent>, platform: &str) {
+    let mut kept = 0usize;
+    v.retain(|r| {
+        if r.platform == platform {
+            if kept >= LIVE_MULTI_RECENT_MAX {
+                return false;
+            }
+            kept += 1;
+        }
+        true
+    });
 }
 
 fn live_recent_path(state_dir: &std::path::Path) -> std::path::PathBuf {
@@ -6834,41 +7135,116 @@ fn load_live_recent(state_dir: &std::path::Path) -> Vec<LiveRecent> {
     let Some(arr) = v.as_array() else { return Vec::new() };
     let mut out: Vec<LiveRecent> = Vec::new();
     for it in arr {
-        let room_id = it
+        let platform = it.get("platform").and_then(|x| x.as_str()).filter(|s| !s.is_empty()).unwrap_or("douyin").to_string();
+        let rid = it
             .get("room_id")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .trim()
             .trim_start_matches("live_")
             .to_string();
-        if room_id.is_empty() || out.iter().any(|r| r.room_id == room_id) {
+        if rid.is_empty() || out.iter().any(|r: &LiveRecent| r.platform == platform && r.room_id == rid) {
             continue;
         }
         out.push(LiveRecent {
-            room_id,
+            platform,
+            room_id: rid,
             nickname: it.get("nickname").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             avatar: it.get("avatar").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             title: it.get("title").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+            category: it.get("category").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             online: it.get("online").and_then(|x| x.as_u64()).unwrap_or(0),
             sec_uid: it.get("sec_uid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             count: it.get("count").and_then(|x| x.as_u64()).unwrap_or(1).clamp(1, u32::MAX as u64) as u32,
             last_ts: it.get("last_ts").and_then(|x| x.as_u64()).unwrap_or(0),
+            pinned: it.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
         });
     }
-    out.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_ts.cmp(&a.last_ts)));
-    out.truncate(40);
+    live_recent_sort(&mut out);
+    live_recent_cap_platform(&mut out, "douyin");
+    live_recent_cap_platform(&mut out, "bilibili");
+    live_recent_cap_platform(&mut out, "douyu");
     out
 }
 
-/// 选房面板「常看主播」最多展示条数（与候选合并后总行数仍受 ui::LIVE_MULTI_PICK_MAX_ROWS 限制）。
-const LIVE_MULTI_PICK_RECENT_MAX: usize = 4;
+const LIVE_MULTI_RECENT_MAX: usize = 15;
+const LIVE_MULTI_PICKER_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
 
-struct LiveMultiFixture {
-    script: Vec<(f64, String)>,
-    next: usize,
-    switch_idx: usize,
-    dy_pool: Vec<VideoItem>,
+#[derive(Clone)]
+enum PickerLiveState {
+    Pending,
+    Live(VideoItem),
+    Offline,
+    Unknown,
 }
+
+#[derive(Clone)]
+struct LiveMultiPickRow {
+    kind: u8,
+    platform: String,
+    room_id: String,
+    nickname: String,
+    title: String,
+    category: String,
+    avatar: String,
+    online: u64,
+    text: String,
+    live_now: bool,
+    in_use_pane: u8,
+    pinned: bool,
+    can_pin: bool,
+    can_remove: bool,
+    offline_count: usize,
+    expanded: bool,
+    error: bool,
+    item: Option<VideoItem>,
+}
+
+impl LiveMultiPickRow {
+    fn blank(kind: u8) -> Self {
+        LiveMultiPickRow {
+            kind,
+            platform: String::new(),
+            room_id: String::new(),
+            nickname: String::new(),
+            title: String::new(),
+            category: String::new(),
+            avatar: String::new(),
+            online: 0,
+            text: String::new(),
+            live_now: false,
+            in_use_pane: 0,
+            pinned: false,
+            can_pin: false,
+            can_remove: false,
+            offline_count: 0,
+            expanded: false,
+            error: false,
+            item: None,
+        }
+    }
+    fn header(kind: u8, text: impl Into<String>) -> Self {
+        let mut r = Self::blank(kind);
+        r.text = text.into();
+        r
+    }
+    fn placeholder(text: impl Into<String>) -> Self {
+        let mut r = Self::blank(9);
+        r.text = text.into();
+        r
+    }
+}
+
+const PICKER_ROW_HEADER: u8 = 0;
+const PICKER_ROW_RECENT_LIVE: u8 = 1;
+const PICKER_ROW_RECOMMEND_HEADER: u8 = 2;
+const PICKER_ROW_RECOMMEND_LIVE: u8 = 3;
+const PICKER_ROW_OFFLINE_FOLD: u8 = 4;
+const PICKER_ROW_OFFLINE_ROOM: u8 = 5;
+const PICKER_ROW_SEARCH_HEADER: u8 = 6;
+const PICKER_ROW_SEARCH_LIVE: u8 = 7;
+const PICKER_ROW_SKELETON: u8 = 8;
+const PICKER_ROW_PLACEHOLDER: u8 = 9;
 
 struct LiveMulti {
     /// 2 / 3 / 4
@@ -6881,21 +7257,35 @@ struct LiveMulti {
     last_start: Option<Instant>,
     picker_open: bool,
     picker_target: usize,
-    /// 默认视图：关注直播 + 已加载直播条目（不含常看主播）
-    picker_rows: Vec<VideoItem>,
-    /// 默认视图顶部「常看主播」（本地统计，已排除多屏中房间）
-    picker_recent: Vec<VideoItem>,
-    /// 常看主播开播状态检测：room_id → None 检测中 / Some(true) 在播 / Some(false) 未开播（缺省 = 状态未知）
-    recent_live: std::collections::HashMap<String, Option<bool>>,
-    /// 常看主播开播状态检测回包队列（room_id, Ok(Some(直播间条目))=在播 / Ok(None)=未开播 / Err）
-    recent_rx: Option<Receiver<(String, Result<Option<VideoItem>, String>)>>,
-    /// 选房面板搜索：输入文本 / 已提交关键词（非空即处于搜索结果视图）/ 结果 / 状态
+    picker_tab: u8,
+    picker_display: Vec<LiveMultiPickRow>,
+    picker_douyin_follow: Vec<VideoItem>,
+    picker_douyin_rec: Vec<VideoItem>,
+    picker_bili_rec: Vec<VideoItem>,
+    picker_bili_rec_loading: bool,
+    picker_bili_rec_error: Option<String>,
+    picker_bili_rec_rx: Option<Receiver<Result<Vec<crate::live_ext::LiveExtRoom>, String>>>,
+    picker_status: std::collections::HashMap<String, PickerLiveState>,
+    picker_status_rx: Option<Receiver<(u64, String, String, Result<Option<VideoItem>, String>)>>,
+    picker_status_pending: usize,
+    picker_status_epoch: u64,
+    picker_status_loading: bool,
+    picker_status_deadline: Option<Instant>,
+    picker_status_cancel: Option<Arc<AtomicBool>>,
+    picker_offline_expanded: bool,
+    picker_recent_collapsed: bool,
+    picker_recommend_collapsed: bool,
+    picker_scroll: f32,
     search_text: String,
     search_kw: String,
     search_rows: Vec<VideoItem>,
     search_loading: bool,
     search_error: Option<String>,
     search_rx: Option<Receiver<Result<feed::LiveSearchPage, String>>>,
+    ext_search_rx: Option<Receiver<(u64, String, Result<Vec<VideoItem>, String>)>>,
+    search_platform: String,
+    search_seq: u64,
+    idle_wait_ms: u32,
     flash: Option<(String, Instant)>,
     /// 窗口最小化：已释放所有 pane、暂停取流队列；恢复后重新入队
     minimized: bool,
@@ -6934,16 +7324,35 @@ impl LiveMulti {
             last_start: None,
             picker_open: false,
             picker_target: 0,
-            picker_rows: Vec::new(),
-            picker_recent: Vec::new(),
-            recent_live: std::collections::HashMap::new(),
-            recent_rx: None,
+            picker_tab: 0,
+            picker_display: Vec::new(),
+            picker_douyin_follow: Vec::new(),
+            picker_douyin_rec: Vec::new(),
+            picker_bili_rec: Vec::new(),
+            picker_bili_rec_loading: false,
+            picker_bili_rec_error: None,
+            picker_bili_rec_rx: None,
+            picker_status: std::collections::HashMap::new(),
+            picker_status_rx: None,
+            picker_status_pending: 0,
+            picker_status_epoch: 0,
+            picker_status_loading: false,
+            picker_status_deadline: None,
+            picker_status_cancel: None,
+            picker_offline_expanded: false,
+            picker_recent_collapsed: false,
+            picker_recommend_collapsed: false,
+            picker_scroll: 0.0,
             search_text: String::new(),
             search_kw: String::new(),
             search_rows: Vec::new(),
             search_loading: false,
             search_error: None,
             search_rx: None,
+            ext_search_rx: None,
+            search_platform: String::new(),
+            search_seq: 0,
+            idle_wait_ms: 0,
             flash: None,
             minimized: false,
             halted: None,
@@ -6965,41 +7374,195 @@ impl LiveMulti {
         }
     }
 
-    /// 面板当前可见行 → 对应直播条目（与 UI 视图的行顺序一致：默认 = 常看 + 候选；搜索 = 搜索结果）。
-    fn picker_view_item(&self, row: usize) -> Option<&VideoItem> {
-        if self.search_kw.is_empty() {
-            if row < self.picker_recent.len() {
-                self.picker_recent.get(row)
-            } else {
-                self.picker_rows.get(row - self.picker_recent.len())
+    fn tick_perf(&mut self, now: Instant) -> bool {
+        let mut changed = false;
+        for i in 0..4usize {
+            let due = {
+                let p = &self.panes[i];
+                p.perf_on && p.perf_at.map(|t| now.duration_since(t) >= Duration::from_millis(950)).unwrap_or(true)
+            };
+            if !due {
+                continue;
             }
-        } else {
-            self.search_rows.get(row)
+            let tier = self.pane_tier_label(i);
+            let p = &mut self.panes[i];
+            let (w, h, codec_raw, target_fps) = p.pane.as_ref().map(|pp| {
+                let m = pp.meta();
+                (m.width, m.height, m.codec.clone(), m.fps)
+            }).unwrap_or((0, 0, String::new(), 0.0));
+            let res = if w > 0 && h > 0 { format!("{}x{}", w, h) } else { String::new() };
+            let codec_upper = codec_raw.trim().to_uppercase();
+            let codec = if codec_upper.is_empty() {
+                "-".to_string()
+            } else if codec_upper.contains("HEVC") || codec_upper.contains("H265") || codec_upper.contains("HEV") {
+                "HEVC".to_string()
+            } else if codec_upper.contains("264") || codec_upper.contains("AVC") {
+                "H264".to_string()
+            } else {
+                codec_upper
+            };
+            let tier_show = if tier.trim().is_empty() { "-" } else { tier.trim() };
+            let (dec, pres, over) = match p.pane.as_ref() {
+                Some(pp) => {
+                    let s = pp.stats();
+                    (s.0, s.1, s.2)
+                }
+                None => (0, 0, 0),
+            };
+            let qd = p.pane.as_ref().map(|pp| pp.queue_depth()).unwrap_or(0);
+            let (dec_ms, dec_max_ms) = p.pane.as_ref().map(|pp| pp.shared.decode_timing_ms()).unwrap_or((0.0, 0.0));
+            let underruns = p.pane.as_ref().map(|pp| pp.shared.audio_underruns()).unwrap_or(0);
+            let muted = p.muted;
+            let dt = p.perf_at.map(|t| now.duration_since(t).as_secs_f64()).unwrap_or(1.0).clamp(0.2, 5.0);
+            let d_dec = dec.saturating_sub(p.perf_prev.0);
+            let d_pres = pres.saturating_sub(p.perf_prev.1);
+            let dec_fps = d_dec as f64 / dt;
+            let pres_fps = d_pres as f64 / dt;
+            p.perf_hist.push_back((now, over));
+            while p.perf_hist.len() > 2 && p.perf_hist.front().map(|(t, _)| now.duration_since(*t) > Duration::from_millis(5500)).unwrap_or(false) {
+                p.perf_hist.pop_front();
+            }
+            let base_over = p.perf_hist.front().map(|(_, o)| *o).unwrap_or(over);
+            let drop5 = over.saturating_sub(base_over);
+            let mut sorted = p.perf_intervals.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+            let pct = |q: f32| -> f32 {
+                if sorted.is_empty() {
+                    0.0
+                } else {
+                    let idx = ((sorted.len() as f32 * q).ceil() as usize).saturating_sub(1).min(sorted.len() - 1);
+                    sorted[idx]
+                }
+            };
+            let gap_p50 = pct(0.5);
+            let gap_p95 = pct(0.95);
+            let gap_max = sorted.last().copied().unwrap_or(0.0);
+            let target = if target_fps > 1.0 { target_fps } else { 30.0 };
+            let period = 1000.0 / target;
+            let amber_ms = (period * 1.55).max(55.0);
+            let red_ms = (period * 2.4).max(95.0);
+            let flow = if w > 0 && h > 0 { format!("{} {} {}", res, codec, tier_show) } else { "-".to_string() };
+            let vals = [
+                format!("{:.1} fps", dec_fps),
+                format!("vq {} / 8", qd),
+                format!("p50 {:.0}  p95 {:.0}  max {:.0} ms", gap_p50, gap_p95, gap_max),
+                format!("{} / 5s", drop5),
+                if p.pane.is_some() { format!("{:.2} ms   峰值 {:.2} ms", dec_ms, dec_max_ms) } else { "-".to_string() },
+                if muted { "静音".to_string() } else { format!("欠载 {}", underruns) },
+                flow,
+            ];
+            let kinds = [
+                0u8,
+                0u8,
+                if gap_p95 > red_ms { 3 } else if gap_p95 > amber_ms { 2 } else { 0 },
+                if drop5 > 0 { 2 } else { 0 },
+                if dec_max_ms > 25.0 { 2 } else { 0 },
+                if !muted && underruns > 0 { 2 } else { 0 },
+                0u8,
+            ];
+            if p.perf_vals != vals
+                || p.perf_kinds != kinds
+                || p.perf_present_fps.to_bits() != (pres_fps as f32).to_bits()
+                || p.perf_target_fps.to_bits() != target.to_bits()
+            {
+                p.perf_vals = vals;
+                p.perf_kinds = kinds;
+                p.perf_present_fps = pres_fps as f32;
+                p.perf_target_fps = target;
+            }
+            changed = true;
+            p.perf_at = Some(now);
+            p.perf_prev = (dec, pres, over);
         }
+        changed
+    }
+
+    fn pane_tier_label(&self, i: usize) -> String {
+        let p = &self.panes[i];
+        let tiers: &[LiveTier] = p.item.as_ref().map(|v| v.live_tiers.as_slice()).unwrap_or(&[]);
+        if let Some(t) = self.pane_tier_index(i).and_then(|k| tiers.get(k)) {
+            if !t.name.trim().is_empty() {
+                return t.name.trim().to_string();
+            }
+        }
+        p.item.as_ref().map(|v| v.live_quality_name.trim().to_string()).filter(|s| !s.is_empty()).unwrap_or_default()
+    }
+
+    fn has_active_stream(&self) -> bool {
+        (0..4usize).any(|i| {
+            if !self.pane_active(i) {
+                return false;
+            }
+            let p = &self.panes[i];
+            p.has_room() && p.pane.is_some() && !p.given_up && p.err.is_empty()
+        })
+    }
+
+    fn picker_cancel_status_refresh(&mut self) {
+        if let Some(flag) = self.picker_status_cancel.take() {
+            flag.store(true, Ordering::Relaxed);
+        }
+        self.picker_status_epoch = self.picker_status_epoch.wrapping_add(1);
+        self.picker_status_rx = None;
+        self.picker_status_pending = 0;
+        self.picker_status_loading = false;
+        self.picker_status_deadline = None;
+    }
+
+    fn picker_status_mark_pending_unknown(&mut self) {
+        for v in self.picker_status.values_mut() {
+            if matches!(v, PickerLiveState::Pending) {
+                *v = PickerLiveState::Unknown;
+            }
+        }
+        self.picker_status_pending = 0;
+    }
+
+    fn picker_status_finish(&mut self) {
+        self.picker_status_rx = None;
+        self.picker_status_pending = 0;
+        self.picker_status_loading = false;
+        self.picker_status_deadline = None;
+        self.picker_status_cancel = None;
     }
 
     /// 关闭并重置选房面板（含搜索状态）。
     fn picker_reset(&mut self) {
+        self.picker_cancel_status_refresh();
         self.picker_open = false;
-        self.picker_rows.clear();
-        self.picker_recent.clear();
-        self.recent_live.clear();
-        self.recent_rx = None;
+        self.picker_tab = 0;
+        self.picker_display.clear();
+        self.picker_douyin_follow.clear();
+        self.picker_douyin_rec.clear();
+        self.picker_bili_rec.clear();
+        self.picker_bili_rec_loading = false;
+        self.picker_bili_rec_error = None;
+        self.picker_bili_rec_rx = None;
+        self.picker_status.clear();
+        self.picker_offline_expanded = false;
+        self.picker_recent_collapsed = false;
+        self.picker_recommend_collapsed = false;
+        self.picker_scroll = 0.0;
         self.search_text.clear();
         self.search_kw.clear();
         self.search_rows.clear();
         self.search_loading = false;
         self.search_error = None;
         self.search_rx = None;
+        self.ext_search_rx = None;
+        self.search_platform.clear();
     }
 
     /// 退出搜索结果视图，回到默认候选列表（保留输入框文本）。
     fn search_reset_mode(&mut self) {
+        self.search_seq = self.search_seq.wrapping_add(1);
         self.search_kw.clear();
         self.search_rows.clear();
         self.search_error = None;
         self.search_loading = false;
         self.search_rx = None;
+        self.ext_search_rx = None;
+        self.search_platform.clear();
     }
 
     /// 供 UI 显示的单格阶段：0=空位 1=等待/连接中 2=播放中 3=失败可重试
@@ -7050,6 +7613,11 @@ impl LiveMulti {
             p.started = None;
             p.resolving = false;
             p.resolve_rx = None;
+            p.ext_rx = None;
+            p.diag_prev = (0, 0, 0, 0);
+            p.diag_err_prev = 0;
+            p.pace_pts0 = None;
+            p.pace_t0 = None;
             if clear_room {
                 *p = LiveMultiPane::empty();
             }
@@ -7084,6 +7652,13 @@ impl LiveMulti {
         let tiers = p.item.as_ref().map(|v| v.live_tiers.as_slice()).unwrap_or(&[]);
         if tiers.is_empty() {
             return None;
+        }
+        if p.is_ext() {
+            let actual = p.item.as_ref().map(|v| v.live_quality_id.as_str()).unwrap_or("");
+            if let Some(idx) = tiers.iter().position(|t| t.id == actual) {
+                return Some(idx);
+            }
+            return Some(0);
         }
         if let Some(q) = p.quality.as_deref() {
             if !q.is_empty() {
@@ -7237,9 +7812,13 @@ fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_
             .and_then(|k| tiers.get(k))
             .map(|t| {
                 let n = t.name.trim();
-                match n.find(' ') {
-                    Some(pos) => &n[..pos],
-                    None => n,
+                if p.platform == "bilibili" {
+                    n
+                } else {
+                    match n.find(' ') {
+                        Some(pos) => &n[..pos],
+                        None => n,
+                    }
                 }
             })
             .unwrap_or("");
@@ -7252,9 +7831,16 @@ fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_
             error: p.err.as_str(),
             focused: audible,
             muted: !audible,
-            quality_on: active && tiers.len() > 1,
+            quality_on: active && (tiers.len() > 1 || (p.is_ext() && !qlabel.is_empty())),
             quality_label: qlabel,
             volume: p.volume.clamp(0.0, 1.0),
+            perf_on: active && p.has_room() && p.perf_on,
+            perf_vals: p.perf_vals.as_slice(),
+            perf_kinds: p.perf_kinds.as_slice(),
+            perf_present_fps: p.perf_present_fps,
+            perf_target_fps: p.perf_target_fps,
+            perf_intervals: p.perf_intervals.as_slice(),
+            perf_off: p.perf_off,
         });
     }
     // 画质上拉菜单项（仅当前展开的格，且该格仍在显示位置）
@@ -7265,71 +7851,43 @@ fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_
                 if let Some(it) = p.item.as_ref() {
                     let cur = lm.pane_tier_index(qi);
                     for (k, t) in it.live_tiers.iter().enumerate() {
-                        quality_menu_items.push(ui::LiveMultiQualityUi { label: t.name.as_str(), current: cur == Some(k) });
+                        quality_menu_items.push(ui::LiveMultiQualityUi { label: t.name.as_str(), current: cur == Some(k), need_login: t.need_login });
                     }
                 }
             }
         }
     }
-    let quality_menu_pane = if quality_menu_items.len() > 1 { lm.quality_menu } else { None };
+    let quality_menu_pane = if !quality_menu_items.is_empty() { lm.quality_menu } else { None };
     // 音量弹层：仅当该格仍在显示位置且可交互时有效
     let volume_menu_pane = lm.volume_menu.filter(|&vi| {
         vi < layout
             && maxi.map(|m| m == vi).unwrap_or(true)
             && lm.panes.get(vi).map(|p| p.has_room() && lm.pane_phase(vi) != 3).unwrap_or(false)
     });
-    let mut picker_rows: Vec<ui::LiveMultiPickUi<'a>> = Vec::new();
-    if lm.picker_open {
-        let in_use = |v: &VideoItem| lm.panes.iter().any(|p| p.has_room() && p.room_id == live_room_key_of(v));
-        if lm.search_kw.is_empty() {
-            for v in lm.picker_recent.iter() {
-                // 开播状态：缺 key = 老记录/未知（沿用旧行为，可点）；None = 检测中；Some(true/false) = 在播/未开播
-                let st = lm.recent_live.get(&live_room_key_of(v));
-                let (live_now, checking) = match st {
-                    None => (v.is_live, false),
-                    Some(None) => (false, true),
-                    Some(Some(true)) => (true, false),
-                    Some(Some(false)) => (false, false),
-                };
-                picker_rows.push(ui::LiveMultiPickUi {
-                    nickname: v.author.as_str(),
-                    title: v.desc.as_str(),
-                    online: v.live_online,
-                    avatar: v.author_avatar.as_str(),
-                    live_now,
-                    checking,
-                    in_use: in_use(v),
-                    section: 0,
-                });
-            }
-            for v in lm.picker_rows.iter() {
-                picker_rows.push(ui::LiveMultiPickUi {
-                    nickname: v.author.as_str(),
-                    title: v.desc.as_str(),
-                    online: v.live_online,
-                    avatar: v.author_avatar.as_str(),
-                    live_now: v.is_live,
-                    checking: false,
-                    in_use: in_use(v),
-                    section: 1,
-                });
-            }
-        } else {
-            for v in lm.search_rows.iter() {
-                picker_rows.push(ui::LiveMultiPickUi {
-                    nickname: v.author.as_str(),
-                    title: v.desc.as_str(),
-                    online: v.live_online,
-                    avatar: v.author_avatar.as_str(),
-                    live_now: v.is_live,
-                    checking: false,
-                    in_use: in_use(v),
-                    section: 2,
-                });
-            }
-        }
-        picker_rows.truncate(ui::LIVE_MULTI_PICK_MAX_ROWS);
-    }
+    let picker_rows: Vec<ui::LiveMultiPickUi<'a>> = if lm.picker_open {
+        lm.picker_display
+            .iter()
+            .map(|r| ui::LiveMultiPickUi {
+                kind: r.kind,
+                nickname: r.nickname.as_str(),
+                title: r.title.as_str(),
+                category: r.category.as_str(),
+                online: r.online,
+                avatar: r.avatar.as_str(),
+                text: r.text.as_str(),
+                live_now: r.live_now,
+                in_use_pane: r.in_use_pane,
+                pinned: r.pinned,
+                can_pin: r.can_pin,
+                can_remove: r.can_remove,
+                offline_count: r.offline_count,
+                expanded: r.expanded,
+                error: r.error,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let flash_str: Option<&'a str> = lm
         .flash
         .as_ref()
@@ -7342,9 +7900,10 @@ fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_
         picker_open: lm.picker_open,
         picker_target: lm.picker_target,
         picker_rows,
+        picker_tab: lm.picker_tab,
+        picker_scroll: lm.picker_scroll,
         picker_search_text: lm.search_text.as_str(),
         picker_search_focus: search_focus && lm.picker_open,
-        picker_search_mode: !lm.search_kw.is_empty(),
         picker_loading: lm.search_loading,
         picker_error: lm.search_error.as_deref(),
         flash: flash_str,
@@ -7362,6 +7921,350 @@ fn live_room_key_of(item: &VideoItem) -> String {
         return id.to_string();
     }
     item.aweme_id.trim().trim_start_matches("live_").to_string()
+}
+
+fn live_item_platform(item: &VideoItem) -> &str {
+    if item.platform.is_empty() { "douyin" } else { item.platform.as_str() }
+}
+
+fn live_platform_key(platform: &str, room_id: &str) -> String {
+    format!("{}:{}", platform, room_id)
+}
+
+fn live_item_key(item: &VideoItem) -> String {
+    live_platform_key(live_item_platform(item), &live_room_key_of(item))
+}
+
+fn live_multi_pane_match(lm: &LiveMulti, platform: &str, room_id: &str) -> u8 {
+    let rid = room_id.trim().trim_start_matches("live_");
+    lm.panes
+        .iter()
+        .position(|p| p.has_room() && p.platform == platform && p.room_id.trim().trim_start_matches("live_") == rid)
+        .map(|i| i as u8 + 1)
+        .unwrap_or(0)
+}
+
+fn picker_recent_bucket(state: Option<&PickerLiveState>, in_use_pane: u8, refreshing: bool) -> u8 {
+    if in_use_pane > 0 {
+        return 1;
+    }
+    match state {
+        Some(PickerLiveState::Live(_)) => 1,
+        Some(PickerLiveState::Offline) => 2,
+        Some(PickerLiveState::Pending) if refreshing => 3,
+        _ => 0,
+    }
+}
+
+fn live_multi_picker_apply_status(
+    lm: &mut LiveMulti,
+    epoch: u64,
+    platform: &str,
+    rid: &str,
+    res: Result<Option<VideoItem>, String>,
+) -> u8 {
+    if epoch != lm.picker_status_epoch {
+        return 0;
+    }
+    let key = live_platform_key(platform, rid);
+    let in_use = live_multi_pane_match(lm, platform, rid) > 0;
+    lm.picker_status_pending = lm.picker_status_pending.saturating_sub(1);
+    let code = if in_use {
+        4
+    } else {
+        match res {
+            Ok(Some(mut item)) => {
+                item.is_live = true;
+                item.platform = platform.to_string();
+                if live_room_key_of(&item).is_empty() {
+                    item.live_room_id = rid.to_string();
+                }
+                lm.picker_status.insert(key, PickerLiveState::Live(item));
+                1
+            }
+            Ok(None) => {
+                lm.picker_status.insert(key, PickerLiveState::Offline);
+                2
+            }
+            Err(_) => {
+                lm.picker_status.insert(key, PickerLiveState::Unknown);
+                3
+            }
+        }
+    };
+    if lm.picker_status_pending == 0 {
+        lm.picker_status_finish();
+    }
+    code
+}
+
+fn live_multi_picker_timeout(lm: &mut LiveMulti, now: Instant) -> bool {
+    if !lm.picker_status_loading || lm.picker_status_deadline.map(|d| now < d).unwrap_or(false) {
+        return false;
+    }
+    lm.picker_status_mark_pending_unknown();
+    if let Some(flag) = lm.picker_status_cancel.take() {
+        flag.store(true, Ordering::Relaxed);
+    }
+    lm.picker_status_finish();
+    true
+}
+
+fn picker_synth_live_item(
+    platform: &str,
+    room_id: &str,
+    nickname: &str,
+    avatar: &str,
+    title: &str,
+    category: &str,
+    online: u64,
+    item: Option<&VideoItem>,
+) -> VideoItem {
+    let mut it = item.cloned().unwrap_or_else(|| Shell::live_multi_fallback_item(room_id, nickname, avatar, title));
+    it.platform = platform.to_string();
+    it.live_room_id = room_id.to_string();
+    it.aweme_id = format!("live_{}", room_id);
+    it.is_live = true;
+    if it.author.trim().is_empty() {
+        it.author = nickname.to_string();
+    }
+    if it.author_avatar.is_empty() {
+        it.author_avatar = avatar.to_string();
+    }
+    if it.desc.trim().is_empty() {
+        it.desc = title.to_string();
+    }
+    if it.live_online == 0 {
+        it.live_online = online;
+    }
+    if it.live_category.trim().is_empty() {
+        it.live_category = category.to_string();
+    }
+    it
+}
+
+fn bili_default_qn(layout: u8) -> u32 {
+    match layout {
+        0..=2 => 10000,
+        3 => 400,
+        _ => 250,
+    }
+}
+
+fn bili_login_max_qn() -> u32 {
+    10000
+}
+
+fn ext_default_request(platform: &str, layout: u8, logged_in: bool) -> u32 {
+    match platform {
+        "douyu" => {
+            if logged_in {
+                0
+            } else {
+                4
+            }
+        }
+        "bilibili" => {
+            if logged_in {
+                bili_login_max_qn()
+            } else {
+                bili_default_qn(layout)
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn ext_request_from_tier_id(platform: &str, id: &str) -> Option<u32> {
+    if platform == "bilibili" {
+        id.strip_prefix("qn_").and_then(|s| s.parse::<u32>().ok())
+    } else if platform == "douyu" {
+        id.strip_prefix("rate_").and_then(|s| s.parse::<u32>().ok())
+    } else {
+        None
+    }
+}
+
+fn shell_bili_buvid(state_dir: &std::path::Path) -> String {
+    crate::live_ext::bilibili::load_or_create_buvid(state_dir)
+}
+
+fn video_item_from_ext_room(r: &crate::live_ext::LiveExtRoom) -> VideoItem {
+    let title = if r.title.trim().is_empty() {
+        format!("{} 正在直播", if r.nickname.trim().is_empty() { "主播" } else { r.nickname.as_str() })
+    } else {
+        r.title.clone()
+    };
+    let cover = if r.cover.is_empty() { r.avatar.clone() } else { r.cover.clone() };
+    let mut it = VideoItem::from_value(&serde_json::json!({
+        "platform": r.platform,
+        "aweme_id": format!("live_{}", r.room_id),
+        "desc": title,
+        "author": r.nickname,
+        "author_avatar": r.avatar,
+        "author_uid": r.uid,
+        "cover": cover,
+        "live_room": true,
+        "live_room_id": r.room_id,
+        "live_online": r.online,
+        "live_category": r.category,
+        "music_title": "直播",
+    }))
+    .unwrap_or_else(|| VideoItem::from_value(&serde_json::json!({"aweme_id": format!("live_{}", r.room_id)})).expect("video item"));
+    it.is_live = true;
+    it.platform = r.platform.clone();
+    it.live_online = r.online;
+    it.live_category = r.category.clone();
+    it
+}
+
+fn video_item_uses_bili_hevc(v: &VideoItem) -> bool {
+    v.platform == "bilibili" && v.live_tiers.iter().any(|t| t.codec == "hevc" && t.url == v.default_play_url)
+}
+
+fn video_item_from_bili_play(room: &crate::live_ext::LiveExtRoom, play: &crate::live_ext::BiliPlayInfo) -> VideoItem {
+    let mut it = video_item_from_ext_room(room);
+    it.platform = "bilibili".into();
+    it.live_quality_name = play.quality_name.clone();
+    it.live_quality_id = format!("qn_{}", play.current_qn);
+    let bili_codec = if play.codec == "hevc" { "hevc" } else { "avc" };
+    let primary_url = play.urls.first().cloned().unwrap_or_default();
+    let avc_fallback_url = if bili_codec == "hevc" {
+        play.fallback_urls.first().cloned().unwrap_or_default()
+    } else {
+        play.urls.get(1).cloned().unwrap_or_default()
+    };
+    it.default_play_url = primary_url.clone();
+    let req_name = play
+        .available
+        .iter()
+        .find(|(q, _)| *q == play.requested_qn)
+        .map(|(_, n)| n.clone())
+        .unwrap_or_else(|| play.quality_name.clone());
+    let mut tiers: Vec<LiveTier> = Vec::new();
+    let src: Vec<(u32, String, bool)> = if play.tiers.is_empty() {
+        play.available.iter().map(|(q, n)| (*q, n.clone(), !play.logged_in && *q > play.current_qn)).collect()
+    } else {
+        play.tiers.iter().map(|t| (t.qn, t.name.clone(), t.need_login)).collect()
+    };
+    for (qn, name, need_login) in src {
+        let cur = qn == play.current_qn;
+        tiers.push(LiveTier {
+            id: format!("qn_{}", qn),
+            name,
+            url: if cur { primary_url.clone() } else { String::new() },
+            codec: if cur { bili_codec.to_string() } else { "avc".into() },
+            alt: if cur { avc_fallback_url.clone() } else { String::new() },
+            platform: "bilibili".into(),
+            current_qn: if cur { play.current_qn } else { 0 },
+            requested_qn: play.requested_qn,
+            width: if cur { play.width } else { 0 },
+            height: if cur { play.height } else { 0 },
+            fallback: cur && play.fallback,
+            need_login,
+            requested_name: if cur { req_name.clone() } else { String::new() },
+        });
+    }
+    if tiers.is_empty() {
+        tiers.push(LiveTier {
+            id: format!("qn_{}", play.current_qn),
+            name: play.quality_name.clone(),
+            url: primary_url,
+            codec: bili_codec.into(),
+            alt: avc_fallback_url,
+            platform: "bilibili".into(),
+            current_qn: play.current_qn,
+            requested_qn: play.requested_qn,
+            width: play.width,
+            height: play.height,
+            fallback: play.fallback,
+            need_login: false,
+            requested_name: req_name,
+        });
+    }
+    it.live_tiers = tiers;
+    it
+}
+
+fn video_item_from_douyu_play(room: &crate::live_ext::LiveExtRoom, play: &crate::live_ext::DouyuPlayInfo) -> VideoItem {
+    let mut it = video_item_from_ext_room(room);
+    it.platform = "douyu".into();
+    it.live_quality_name = play.quality_name.clone();
+    it.live_quality_id = format!("rate_{}", play.current_rate);
+    it.default_play_url = play.urls.first().cloned().unwrap_or_default();
+    let req_name = play
+        .available
+        .iter()
+        .find(|t| t.rate == play.requested_rate)
+        .map(|t| t.name.clone())
+        .unwrap_or_else(|| play.quality_name.clone());
+    let mut tiers: Vec<LiveTier> = Vec::new();
+    let src: Vec<(u32, String, bool)> = if play.available.is_empty() {
+        vec![(play.current_rate, play.quality_name.clone(), crate::live_ext::douyu::need_login_rate_auth(play.current_rate, play.logged_in))]
+    } else {
+        play.available.iter().map(|t| (t.rate, t.name.clone(), t.need_login)).collect()
+    };
+    for (rate, name, need_login) in src {
+        let cur = rate == play.current_rate;
+        tiers.push(LiveTier {
+            id: format!("rate_{}", rate),
+            name,
+            url: if cur { play.urls.first().cloned().unwrap_or_default() } else { String::new() },
+            codec: "flv".into(),
+            alt: String::new(),
+            platform: "douyu".into(),
+            current_qn: if cur { play.current_rate } else { 0 },
+            requested_qn: play.requested_rate,
+            width: 0,
+            height: 0,
+            fallback: cur && play.fallback,
+            need_login,
+            requested_name: if cur { req_name.clone() } else { String::new() },
+        });
+    }
+    it.live_tiers = tiers;
+    it
+}
+
+fn ext_play_item_from_resolved(res: &crate::live_ext::ExtResolved) -> VideoItem {
+    match &res.play {
+        crate::live_ext::ExtPlayInfo::Bili(p) => video_item_from_bili_play(&res.room, p),
+        crate::live_ext::ExtPlayInfo::Douyu(p) => video_item_from_douyu_play(&res.room, p),
+    }
+}
+
+fn live_ext_headers(platform: &str) -> Option<crate::session::StreamHeaders> {
+    if platform == "bilibili" {
+        Some(crate::session::StreamHeaders {
+            user_agent: crate::live_ext::bilibili::WEB_UA.to_string(),
+            referer: Some(crate::live_ext::bilibili::LIVE_REFERER.to_string()),
+            origin: Some(crate::live_ext::bilibili::BILI_ORIGIN.to_string()),
+        })
+    } else if platform == "douyu" {
+        Some(crate::session::StreamHeaders {
+            user_agent: crate::live_ext::douyu::WEB_UA.to_string(),
+            referer: Some(crate::live_ext::douyu::LIVE_REFERER.to_string()),
+            origin: None,
+        })
+    } else {
+        None
+    }
+}
+
+fn ext_platform_for_url(url: &str) -> Option<&'static str> {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("").split(':').next().unwrap_or("").to_ascii_lowercase();
+    if host.ends_with("bilivideo.com") || host.ends_with("bilivideo.cn") || host.ends_with("hdslb.com") {
+        Some("bilibili")
+    } else if host.ends_with("douyucdn.cn") || host.ends_with("douyucdn2.cn") {
+        Some("douyu")
+    } else {
+        None
+    }
+}
+
+fn ext_headers_for_url(url: &str) -> Option<crate::session::StreamHeaders> {
+    ext_platform_for_url(url).and_then(live_ext_headers)
 }
 
 /// D19：弹幕 WS 子线程（独立重连；事件经 channel 回主线程，只传解析后的 LiveEvent）。
@@ -7532,8 +8435,10 @@ impl LiveChatSel {
 /// 重连后音频环开工前的最小预缓冲（ms）：与 main.rs `RECONNECT_AUDIO_PREBUFFER_MS` 同口径
 /// （新连接音频比同内容视频早到 L_a≈240–350ms，450ms 留出安全边际），详见 main.rs 注释。
 const RECONNECT_AUDIO_PREBUFFER_MS: i64 = 450;
-/// 预缓冲等待上限（ms）：新连接持续没有足够数据时放弃等待、恢复入队。
-const RECONNECT_PREBUFFER_MAX_WAIT_MS: u64 = 4000;
+const RECONNECT_PREBUFFER_MAX_WAIT_MS: u64 = 2000;
+const RECONNECT_AUDIO_RESET_WAIT_MS: u64 = 1000;
+const LIVE_AUDIO_STALL_LIMIT_MS: u64 = 2000;
+const LIVE_AUDIO_STALL_GROWTH_IDLE_MS: u64 = 1000;
 /// 重连后的 late-drop 宽限窗口（ms）：窗口内「晚到但不超过 500ms」的帧先送显，不丢。
 const RECONNECT_GRACE_MS: u64 = 2000;
 const RECONNECT_GRACE_MAX_LATE_US: i64 = 500_000;
@@ -7546,6 +8451,112 @@ const LIVE_RECONNECT_STABLE_RESET_SECS: u64 = 3;
 const LIVE_READ_STALL_MS: u64 = 800;
 const LIVE_READ_STALL_ERR: &str = "live read stall";
 const LIVE_RECONNECT_INFLIGHT_TIMEOUT_MS: u64 = RECONNECT_OPEN_TIMEOUT_MS as u64 * 2 + 1500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectGateAction {
+    KeepWaiting,
+    ClearAnchored,
+    ResetAudioOnce,
+    FailReconnect,
+}
+
+fn reconnect_gate_action(anchored: bool, expired: bool, audio_reset_done: bool) -> ReconnectGateAction {
+    if anchored {
+        ReconnectGateAction::ClearAnchored
+    } else if !expired {
+        ReconnectGateAction::KeepWaiting
+    } else if !audio_reset_done {
+        ReconnectGateAction::ResetAudioOnce
+    } else {
+        ReconnectGateAction::FailReconnect
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AudioStallWatchAction {
+    Wait,
+    ResetOnce,
+    Reconnect,
+}
+
+fn audio_stall_watch_action(elapsed_ms: u64, reset_used: bool) -> AudioStallWatchAction {
+    if elapsed_ms < LIVE_AUDIO_STALL_LIMIT_MS {
+        AudioStallWatchAction::Wait
+    } else if reset_used {
+        AudioStallWatchAction::Reconnect
+    } else {
+        AudioStallWatchAction::ResetOnce
+    }
+}
+
+fn live_read_watchdog_expired(elapsed_ms: u64, limit_ms: u64) -> bool {
+    limit_ms > 0 && elapsed_ms >= limit_ms
+}
+
+fn reconnect_video_decode_allowed(allow_video: bool, reconnect_prebuffer_wait: bool) -> bool {
+    allow_video && !reconnect_prebuffer_wait
+}
+
+fn apakts_overflow(len: usize, bytes: usize) -> bool {
+    len > APKTS_MAX_PKTS || bytes > APKTS_BYTES_CAP
+}
+
+#[cfg(test)]
+mod reconnect_audio_watchdog_tests {
+    use super::*;
+
+    #[test]
+    fn reconnect_gate_never_releases_video_before_anchor() {
+        assert_eq!(reconnect_gate_action(false, false, false), ReconnectGateAction::KeepWaiting);
+        assert_eq!(reconnect_gate_action(false, true, false), ReconnectGateAction::ResetAudioOnce);
+        assert_eq!(reconnect_gate_action(false, false, true), ReconnectGateAction::KeepWaiting);
+        assert_eq!(reconnect_gate_action(false, true, true), ReconnectGateAction::FailReconnect);
+        assert_eq!(reconnect_gate_action(true, false, false), ReconnectGateAction::ClearAnchored);
+        assert_eq!(reconnect_gate_action(true, true, true), ReconnectGateAction::ClearAnchored);
+    }
+
+    #[test]
+    fn audio_stall_watchdog_resets_once_then_reconnects() {
+        assert_eq!(audio_stall_watch_action(1999, false), AudioStallWatchAction::Wait);
+        assert_eq!(audio_stall_watch_action(2000, false), AudioStallWatchAction::ResetOnce);
+        assert_eq!(audio_stall_watch_action(2000, true), AudioStallWatchAction::Reconnect);
+        assert_eq!(audio_stall_watch_action(500, true), AudioStallWatchAction::Wait);
+    }
+
+    #[test]
+    fn live_read_watchdog_rearms_fresh_and_expires_at_limit() {
+        assert!(!live_read_watchdog_expired(799, 800));
+        assert!(live_read_watchdog_expired(800, 800));
+        assert!(live_read_watchdog_expired(3000, 800));
+        assert!(!live_read_watchdog_expired(3000, 0));
+    }
+
+    #[test]
+    fn reconnect_gate_pauses_video_decode() {
+        assert!(reconnect_video_decode_allowed(true, false));
+        assert!(!reconnect_video_decode_allowed(true, true));
+        assert!(!reconnect_video_decode_allowed(false, false));
+    }
+
+    #[test]
+    fn apakts_queue_cap_drops_oldest_when_over_limit() {
+        assert!(!apakts_overflow(APKTS_MAX_PKTS, APKTS_BYTES_CAP));
+        assert!(apakts_overflow(APKTS_MAX_PKTS + 1, 1));
+        assert!(apakts_overflow(1, APKTS_BYTES_CAP + 1));
+        let mut q: Vec<usize> = Vec::new();
+        let mut drops = 0u64;
+        for i in 0..(APKTS_MAX_PKTS + 37) {
+            q.push(i);
+            while apakts_overflow(q.len(), 1) {
+                q.remove(0);
+                drops += 1;
+            }
+        }
+        assert_eq!(q.len(), APKTS_MAX_PKTS);
+        assert_eq!(q.first().copied(), Some(37));
+        assert_eq!(drops, 37);
+    }
+}
 
 #[derive(Clone)]
 struct StallSplice {
@@ -8721,6 +9732,7 @@ enum ConfirmKind {
     ClearItem(&'static str),
     ClearSearchHistory,
     ClearReports,
+    ClearAccounts,
 }
 
 #[derive(Clone, Debug)]
@@ -8884,6 +9896,50 @@ struct ScrollDrag {
 const SINGLE_INSTANCE_BUBBLE_MS: u64 = 2000;
 const SINGLE_INSTANCE_BUBBLE_TEXT: &str = "Rustreel 已在运行";
 
+#[derive(Default)]
+struct LivePlazaExtTab {
+    items: Vec<crate::live_ext::LiveExtRoom>,
+    loading: bool,
+    loaded: bool,
+    error: Option<String>,
+    rx: Option<(u64, Receiver<(u64, Result<crate::live_ext::ExtRoomPage, String>)>)>,
+    gen: u64,
+    page: u32,
+    has_more: bool,
+    loading_more: bool,
+    more_error: bool,
+    more_rx: Option<(u64, u32, Receiver<(u64, u32, Result<crate::live_ext::ExtRoomPage, String>)>)>,
+    search_rx: Option<(u64, Receiver<(u64, Result<Vec<crate::live_ext::LiveExtRoom>, String>)>)>,
+    search_seq: u64,
+    search_loading: bool,
+    search_error: Option<String>,
+    search_results: Option<Vec<crate::live_ext::LiveExtRoom>>,
+    search_query: String,
+    query: String,
+}
+
+#[derive(Clone, Default)]
+struct ExtPlatformFollow {
+    platform: usize,
+    logged_in: bool,
+    rows: Vec<ui::FollowLiveUi>,
+    rooms: Vec<crate::live_ext::LiveExtRoom>,
+}
+
+fn ext_follow_ref(follows: &[ExtPlatformFollow; 2], platform: usize) -> Option<&ExtPlatformFollow> {
+    let idx = Shell::ext_follow_idx(platform)?;
+    follows.get(idx).filter(|f| f.platform == platform)
+}
+
+struct RecommendReturn {
+    videos: Vec<VideoItem>,
+    seen: HashSet<String>,
+    current: Option<usize>,
+    pos_us: i64,
+    paused: bool,
+    ended: bool,
+}
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -8903,6 +9959,7 @@ struct Shell {
     apakts: VecDeque<Vp>,
     vpkts_bytes: usize,
     apakts_bytes: usize,
+    apakts_dropped: u64,
     /// 当前 demux 会话已读到 EOF：等 `vpkts`/`apakts` 全部送入解码器后再上报 `__eof__`，不丢尾部压缩包。
     demux_eof: bool,
     demux_loop_rc: Option<i32>,
@@ -8963,6 +10020,20 @@ struct Shell {
     picks_switch_started: Option<(i64, Instant)>,
     feed_log: Vec<String>,
     login_ui: LoginUi,
+    account_store: crate::accounts::AccountStore,
+    account_rows_ui: Vec<crate::ui::AccountRowUi>,
+    account_expanded: Option<u8>,
+    account_checking: [bool; 3],
+    account_expired: [bool; 3],
+    account_check_rx: Option<Receiver<AccountCheckMsg>>,
+    qr_login: Option<QrLoginState>,
+    qr_rx: Option<Receiver<QrMsg>>,
+    qr_cancel: Option<Arc<AtomicBool>>,
+    qr_gen: u64,
+    douyu_refresh_rx: Option<Receiver<Result<crate::accounts::StoredAccount, String>>>,
+    douyu_login_fetch_failed: bool,
+    douyu_fetch_wait: Option<DouyuFetchWait>,
+    last_douyin_logged: bool,
     /// Shared cookie jar (Set-Cookie 续期) shared by feed/comment workers and UI.
     jar: crate::login::CookieJar,
     cookie_rev_saved: u64,
@@ -9120,6 +10191,14 @@ struct Shell {
     /// 直播广场（「直播」tab = BROWSE_LIVE）：顶部频道 tab / 「更多直播」子标签（0=全部）。
     live_chan: usize,
     live_sub: usize,
+    live_platform: usize,
+    live_ext_tabs: [LivePlazaExtTab; 2],
+    ext_follows: [ExtPlatformFollow; 2],
+    ext_follow_rx: [Option<Receiver<(u64, String, Result<crate::live_ext::ExtFollowPage, crate::live_ext::ExtFollowError>)>>; 2],
+    ext_follow_gen: [u64; 2],
+    ext_follow_last_at: [Option<Instant>; 2],
+    ext_follow_error_at: [Option<Instant>; 2],
+    live_viewers: crate::live_ext::viewers::LiveViewerHub,
     /// 直播广场悬停预览：鼠标在卡片上停留 1.5s 后静音播放该直播间画面，移开/滚动即停。
     /// (卡片 hit 下标, 开始悬停时刻, 悬停时鼠标位置, 是否已提交预热)
     plaza_hover: Option<(usize, Instant, (f32, f32), bool)>,
@@ -9161,6 +10240,7 @@ struct Shell {
     hud: ui::PerfHudUi,
     /// 拖动性能监测小窗时的抓取偏移（鼠标 - 小窗左上角），松手后清空
     perf_hud_drag: Option<(f32, f32)>,
+    live_multi_perf_drag: Option<(usize, f32, f32)>,
     ui_size_level: u8,
     font_ui_level: u8,
     font_comment_level: u8,
@@ -9261,6 +10341,19 @@ struct Shell {
     reconnect_grace_until: Option<Instant>,
     reconnect_prebuffer_wait: bool,
     reconnect_prebuffer_until: Option<Instant>,
+    reconnect_audio_decoder_new: bool,
+    reconnect_audio_engine_rebuilt: bool,
+    reconnect_audio_first_pkt_us: Option<i64>,
+    reconnect_audio_arm: bool,
+    reconnect_audio_reset_done: bool,
+    live_audio_stall_pcm_seen: u64,
+    live_audio_stall_apakts_seen: usize,
+    live_audio_stall_since: Option<Instant>,
+    live_audio_stall_last_growth: Option<Instant>,
+    live_audio_stall_reset_used: bool,
+    live_demux_watch_epoch: u64,
+    live_demux_watch_pkts: u64,
+    live_demux_watch_since: Option<Instant>,
     /// P0 读包停滞看门狗状态机（见 tick_stall_watchdog）。
     stall_phase: StallPhase,
     /// 看门狗进度基线：布防/重试时重置，旧进度/旧帧不计入新一回合计时。
@@ -9882,6 +10975,7 @@ struct Shell {
     /// P0-B：设备丢失自动恢复现场（启动时从 device_resume.json 载入）
     resume_override_us: Option<i64>,
     resume_pause_override: bool,
+    recommend_return: Option<RecommendReturn>,
     device_recover_count: u32,
     pref_failed: HashSet<(usize, String)>,
     /// Signed gear URLs already answered 403 for this aweme: skip the ~1.8 s signed race
@@ -9926,6 +11020,8 @@ struct Shell {
     t_start: Instant,
     // M8
     context_menu: Option<(f32, f32)>,
+    ctx_multi_pane: Option<usize>,
+    live_multi_hover: ui::UiHit,
     /// 轻量浮层栈：打开即压栈顶（重复打开会提到栈顶）；Esc / 点击外部从栈顶弹出。
     overlays: Vec<Overlay>,
     /// 倍速上拉菜单展开时刻（仅用于 120ms 淡入 + 上移动效；关闭即清空，无关闭动画）。
@@ -9943,7 +11039,6 @@ struct Shell {
     /// 测试版：直播间多屏同看（2/3/4 屏）。Some 时窗口由多屏页面独占。
     live_multi: Option<LiveMulti>,
     live_multi_ui_fp: Option<u64>,
-    live_fixture: Option<LiveMultiFixture>,
     /// 退出多屏回单屏时复用原 live_return（不要用当前空状态覆盖来路快照）。
     live_reenter_keep_return: bool,
     /// 常看主播本地统计（按观看次数 + 最近时间排序；state_dir/live_recent.json）。
@@ -10474,7 +11569,7 @@ fn note_video_presented(&mut self, now: Instant) {
         let drop_late_d = self.dropped_late.saturating_sub(self.playstat_drop_late);
         let read_ms_avg = if calls_d > 0 { ns_d as f64 / calls_d as f64 / 1e6 } else { 0.0 };
         crate::logln!(
-            "[playstat] t_s={:.2} demux_epoch={} demux_pkts_s={:.1} demux_kbps={:.1} read_ms_avg={:.1} read_ms_max={:.1} ring_ms={:.1} vq={} vpkts={} apakts={} pcm_ms={:.0} drop_late_delta={} drop_late_total={} underrun_ms={}",
+            "[playstat] t_s={:.2} demux_epoch={} demux_pkts_s={:.1} demux_kbps={:.1} read_ms_avg={:.1} read_ms_max={:.1} ring_ms={:.1} vq={} vpkts={} apakts={} apakts_drop_total={} pcm_ms={:.0} drop_late_delta={} drop_late_total={} underrun_ms={} decoded_total={} presented_total={} dropped_skip_total={}",
             self.t_start.elapsed().as_secs_f64(),
             epoch,
             pkts_d as f64 / dt,
@@ -10485,10 +11580,14 @@ fn note_video_presented(&mut self, now: Instant) {
             self.vq.len(),
             self.vpkts.len(),
             self.apakts.len(),
+            self.apakts_dropped,
             pcm_d as f64 * 1000.0 / stream_rate as f64,
             drop_late_d,
             self.dropped_late,
-            underrun_ms
+            underrun_ms,
+            self.decoded,
+            self.presented,
+            self.dropped_skip
         );
         self.last_playstat_log = Some(now);
         self.playstat_demux_epoch = epoch;
@@ -14484,7 +15583,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
 
         // P0-B：设备丢失恢复后的首个切换：带恢复点位置 + 原暂停态，并且跳过 0 秒起的预取缓存
         // （预取会话没有按恢复点 seek，不能直接拿来续播）；stall_retry 同理从停滞位置续播。
-        let (resume_us, resume_paused) = if reason == "device_recover" || reason == "stall_retry" {
+        let (resume_us, resume_paused) = if reason == "device_recover" || reason == "stall_retry" || reason == "live_return_resume" {
             (
                 self.resume_override_us.take().unwrap_or(0).max(0),
                 std::mem::take(&mut self.resume_pause_override),
@@ -15051,8 +16150,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             OpenKind::Switch => {
                 let dur_ms = self.videos.get(pend.idx).map(|v| v.duration_ms).unwrap_or(0);
                 crate::logln!(
-                    "[switch] install idx={} aweme_id={} reason={} quality={} gear={} url_src={} dur_ms={}",
-                    pend.idx, pend.aweme_id, pend.reason, self.quality_label, ready.gear, ready.source, dur_ms
+                    "[switch] install idx={} aweme_id={} reason={} quality={} gear={} url_src={} dur_ms={} vcodec={}",
+                    pend.idx, pend.aweme_id, pend.reason, self.quality_label, ready.gear, ready.source, dur_ms, ready_vcodec
                 );
             }
             OpenKind::Quality => {
@@ -15186,7 +16285,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     return;
                 }
                 if self.s.is_none() {
-                    if pend.kind == OpenKind::Switch && !self.open_auto_retried && pend.idx < self.videos.len() {
+                    let bili_hevc_no_retry = pend.idx < self.videos.len() && video_item_uses_bili_hevc(&self.videos[pend.idx]);
+                    if pend.kind == OpenKind::Switch && !self.open_auto_retried && !bili_hevc_no_retry && pend.idx < self.videos.len() {
                         self.open_auto_retried = true;
                         self.play_error = None;
                         self.loading_since = Some(Instant::now());
@@ -16988,7 +18088,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     self.comments_cursor = page.cursor;
                     self.comments_has_more = page.has_more;
                     let mut merge_stats = CommentPageMergeStats::default();
-                    let mut prefetch_indices: Vec<usize> = Vec::new();
+                    let prefetch_indices: Vec<usize>;
                     if first_page {
                         // v1.0.74：网络成功首页入缓存；缓存命中交付不重复入缓存（TTL 以原始抓取时间为准）。
                         if !from_cache {
@@ -19059,17 +20159,46 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         self.drop_v_before_us = None;
         self.drop_a_before_us = None;
+        let (rate, has_acodec) = match &self.s {
+            Some(s) => (s.a_sample_rate, !s.actx.is_null()),
+            None => (0, false),
+        };
+        let engine_rebuilt = match &self.audio {
+            Some(a) => rate <= 0 || a.shared.stream_rate != rate as u32 || a.error().is_some(),
+            None => true,
+        };
+        self.start_or_reuse_audio();
+        let mut prebuffer_ms = 0i64;
         if let Some(a) = &self.audio {
-            a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
-            a.notify_seek_loudness();
-            self.reconnect_prebuffer_wait = true;
-            self.reconnect_prebuffer_until = Some(
-                Instant::now() + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS),
-            );
+            if self.opts.audio && has_acodec && rate > 0 {
+                a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
+                a.notify_seek_loudness();
+                a.set_speed(self.play_speed);
+                a.set_paused(self.paused || self.ended);
+                prebuffer_ms = RECONNECT_AUDIO_PREBUFFER_MS;
+                self.reconnect_prebuffer_wait = true;
+                self.reconnect_prebuffer_until = Some(
+                    Instant::now() + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS),
+                );
+            } else {
+                self.reconnect_prebuffer_wait = false;
+                self.reconnect_prebuffer_until = None;
+            }
         } else {
             self.reconnect_prebuffer_wait = false;
             self.reconnect_prebuffer_until = None;
         }
+        self.reconnect_audio_decoder_new = has_acodec;
+        self.reconnect_audio_engine_rebuilt = engine_rebuilt;
+        self.reconnect_audio_first_pkt_us = None;
+        self.reconnect_audio_arm = has_acodec && self.audio.is_some();
+        self.reconnect_audio_reset_done = false;
+        self.live_audio_stall_pcm_seen = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+        self.live_audio_stall_apakts_seen = self.apakts.len();
+        self.live_audio_stall_since = None;
+        self.live_audio_stall_last_growth = None;
+        self.live_audio_stall_reset_used = false;
+        self.live_demux_watch_since = None;
         self.wc_base = None;
         self.last_master = None;
         self.eof_time = None;
@@ -19078,12 +20207,242 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.master_prev = None;
         self.audio_was_rebuffering = false;
         self.reconnect_grace_until = Some(Instant::now() + Duration::from_millis(RECONNECT_GRACE_MS));
+        crate::logln!(
+            "[reconnect] audio install decoder_new={} engine_rebuilt={} rate={} prebuffer_ms={} paused={}",
+            has_acodec,
+            engine_rebuilt,
+            rate,
+            prebuffer_ms,
+            self.audio.as_ref().map(|a| a.is_paused()).unwrap_or(true)
+        );
         let msg = format!(
-            "reconnect ok reason={} resume_s={:.3} prebuffer_ms={} grace_ms={} live_seek=skipped",
-            reason, resume_us as f64 / 1e6, RECONNECT_AUDIO_PREBUFFER_MS, RECONNECT_GRACE_MS
+            "reconnect ok reason={} resume_s={:.3} prebuffer_ms={} grace_ms={} live_seek=skipped audio_decoder_new={} audio_engine_rebuilt={} apakts_drop_total={}",
+            reason, resume_us as f64 / 1e6, prebuffer_ms, RECONNECT_GRACE_MS, has_acodec, engine_rebuilt, self.apakts_dropped
         );
         crate::logln!("[reconnect] {}", msg);
         self.reconnect_log.push(msg);
+    }
+
+    unsafe fn reset_audio_pipeline_now(&mut self, why: &str) {
+        if let Some(s) = &self.s {
+            if !s.actx.is_null() {
+                (self.f.avcodec_flush_buffers)(s.actx);
+            }
+        }
+        self.drop_a_before_us = None;
+        self.restart_audio(why);
+        if let Some(a) = &self.audio {
+            a.set_paused(self.paused || self.ended);
+            a.set_prebuffer_ms(0);
+        }
+        self.last_master = None;
+        self.none_since = None;
+        self.wc_base = None;
+        self.audio_was_rebuffering = false;
+    }
+
+    unsafe fn fail_live_reconnect_audio_gate(&mut self, now: Instant, why: &str) {
+        self.reconnect_prebuffer_wait = false;
+        self.reconnect_prebuffer_until = None;
+        self.reconnect_audio_arm = false;
+        if let Some(d) = self.demux.as_mut() {
+            d.stop();
+        }
+        self.drop_queue();
+        self.retire_current_session();
+        set_paused_audio(&self.audio, true);
+        if stall_can_auto_retry(self.live_read_err_streak) {
+            let attempt = self.live_read_err_streak + 1;
+            self.schedule_live_reconnect(now, attempt, 0, why);
+        } else {
+            self.live_reconnect_at = None;
+            self.live_reconnect_ok_at = None;
+            let fails = self.live_read_err_streak.max(1);
+            self.play_error = Some(format!("直播连接中断，已自动重连 {} 次仍未恢复，请点击重试", fails));
+            self.play_error_skip = false;
+            self.loading_since = None;
+            self.ui_dirty = true;
+            crate::logln!("[live] unrecoverable reconnect audio gate failure after {} attempts: {}", fails, why);
+        }
+    }
+
+    unsafe fn trigger_live_reconnect_from_audio_watchdog(&mut self, now: Instant) {
+        if !self.stall_live_context() || self.s.is_none() {
+            return;
+        }
+        if self.live_reconnect_rx.is_some() || self.live_reconnect_at.is_some() {
+            return;
+        }
+        if !stall_can_auto_retry(self.live_read_err_streak) {
+            if let Some(d) = self.demux.as_mut() {
+                d.stop();
+            }
+            self.drop_queue();
+            self.retire_current_session();
+            set_paused_audio(&self.audio, true);
+            let fails = self.live_read_err_streak.max(1);
+            self.play_error = Some(format!("直播连接中断，已自动重连 {} 次仍未恢复，请点击重试", fails));
+            self.play_error_skip = false;
+            self.loading_since = None;
+            self.ui_dirty = true;
+            crate::logln!("[live] audio stall watchdog gave up after {} attempts", fails);
+            return;
+        }
+        let attempt = self.live_read_err_streak + 1;
+        crate::logln!(
+            "[live] audio stall watchdog triggering live reconnect attempt={} reason=audio_pcm_zero_stall",
+            attempt
+        );
+        self.schedule_live_reconnect(now, attempt, 0, "audio_pcm_zero_stall");
+    }
+
+    unsafe fn tick_live_audio_stall_watchdog(&mut self, now: Instant) {
+        let eligible = self.stall_live_context()
+            && self.s.is_some()
+            && self.demux.is_some()
+            && self.audio.is_some()
+            && !self.paused
+            && !self.ended
+            && self.pending_switch.is_none()
+            && self.pending_seek.is_none()
+            && self.slide.is_none()
+            && !self.await_first_for_switch
+            && !self.reconnect_prebuffer_wait
+            && self.play_error.is_none()
+            && !render::is_minimized()
+            && !self.audio.as_ref().map(|a| a.is_rebuffering()).unwrap_or(false)
+            && self.live_reconnect_at.is_none()
+            && self.live_reconnect_rx.is_none();
+        if !eligible {
+            self.live_audio_stall_pcm_seen = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+            self.live_audio_stall_apakts_seen = self.apakts.len();
+            self.live_audio_stall_since = None;
+            self.live_audio_stall_last_growth = None;
+            self.live_audio_stall_reset_used = false;
+            return;
+        }
+        let (pcm, ap, ring_ms) = match self.audio.as_ref() {
+            Some(a) => (a.real_pcm_frames(), self.apakts.len(), a.ring_ms()),
+            None => return,
+        };
+        if pcm != self.live_audio_stall_pcm_seen {
+            self.live_audio_stall_pcm_seen = pcm;
+            self.live_audio_stall_apakts_seen = ap;
+            self.live_audio_stall_since = None;
+            self.live_audio_stall_last_growth = None;
+            self.live_audio_stall_reset_used = false;
+            return;
+        }
+        let ap_grew = ap > self.live_audio_stall_apakts_seen;
+        if ap < self.live_audio_stall_apakts_seen {
+            self.live_audio_stall_since = None;
+            self.live_audio_stall_last_growth = None;
+        } else if ap_grew && self.live_audio_stall_since.is_some() {
+            self.live_audio_stall_last_growth = Some(now);
+        }
+        self.live_audio_stall_apakts_seen = ap;
+        if self.live_audio_stall_since.is_none() {
+            if ap_grew {
+                self.live_audio_stall_since = Some(now);
+                self.live_audio_stall_last_growth = Some(now);
+            }
+            return;
+        }
+        if let Some(lg) = self.live_audio_stall_last_growth {
+            if now.saturating_duration_since(lg) >= Duration::from_millis(LIVE_AUDIO_STALL_GROWTH_IDLE_MS) {
+                self.live_audio_stall_since = None;
+                self.live_audio_stall_last_growth = None;
+                return;
+            }
+        }
+        let elapsed_ms = now
+            .saturating_duration_since(self.live_audio_stall_since.unwrap())
+            .as_millis() as u64;
+        match audio_stall_watch_action(elapsed_ms, self.live_audio_stall_reset_used) {
+            AudioStallWatchAction::Wait => {}
+            AudioStallWatchAction::ResetOnce => {
+                self.live_audio_stall_reset_used = true;
+                crate::logln!(
+                    "[audio] watchdog: pcm stalled apakts growing elapsed_ms={} apakts={} ring_ms={:.1} -> reset audio pipeline once",
+                    elapsed_ms, ap, ring_ms
+                );
+                self.reset_audio_pipeline_now("live audio watchdog pcm=0 apakts_growing");
+                self.live_audio_stall_pcm_seen = self.audio.as_ref().map(|a| a.real_pcm_frames()).unwrap_or(0);
+                self.live_audio_stall_apakts_seen = self.apakts.len();
+                self.live_audio_stall_since = Some(now);
+                self.live_audio_stall_last_growth = Some(now);
+                crate::logln!(
+                    "[audio] watchdog: pipeline reset done ok={} apakts={}",
+                    self.audio.is_some(),
+                    self.live_audio_stall_apakts_seen
+                );
+            }
+            AudioStallWatchAction::Reconnect => {
+                crate::logln!(
+                    "[audio] watchdog: pcm still stalled after reset elapsed_ms={} apakts={} -> trigger whole reconnect",
+                    elapsed_ms, ap
+                );
+                self.live_audio_stall_since = None;
+                self.live_audio_stall_last_growth = None;
+                self.live_audio_stall_reset_used = false;
+                self.trigger_live_reconnect_from_audio_watchdog(now);
+            }
+        }
+    }
+
+    unsafe fn tick_live_read_stall_watchdog(&mut self, now: Instant) {
+        let eligible = self.stall_live_context()
+            && self.s.is_some()
+            && self.demux.is_some()
+            && !self.paused
+            && !self.ended
+            && self.pending_switch.is_none()
+            && self.pending_seek.is_none()
+            && self.slide.is_none()
+            && !self.await_first_for_switch
+            && !self.reconnect_prebuffer_wait
+            && self.play_error.is_none()
+            && !render::is_minimized()
+            && self.live_reconnect_at.is_none()
+            && self.live_reconnect_rx.is_none();
+        if !eligible {
+            self.live_demux_watch_since = None;
+            return;
+        }
+        let (epoch, pkts, outstanding) = match self.demux.as_ref() {
+            Some(d) => (
+                d.epoch,
+                d.stats.pkts.load(Ordering::Relaxed),
+                d.outstanding.load(Ordering::Relaxed),
+            ),
+            None => {
+                self.live_demux_watch_since = None;
+                return;
+            }
+        };
+        if self.live_demux_watch_since.is_none()
+            || self.live_demux_watch_epoch != epoch
+            || self.live_demux_watch_pkts != pkts
+        {
+            self.live_demux_watch_epoch = epoch;
+            self.live_demux_watch_pkts = pkts;
+            self.live_demux_watch_since = Some(now);
+            return;
+        }
+        let quiet_ms = now
+            .saturating_duration_since(self.live_demux_watch_since.unwrap())
+            .as_millis() as u64;
+        if live_read_watchdog_expired(quiet_ms, LIVE_READ_STALL_MS) {
+            crate::logln!(
+                "[live] read stall watchdog fired epoch={} quiet_ms={} limit_ms={} pkts={} outstanding={}",
+                epoch, quiet_ms, LIVE_READ_STALL_MS, pkts, outstanding
+            );
+            self.live_demux_watch_since = None;
+            self.handle_playback_error(&format!(
+                "{} quiet={}ms watchdog=main",
+                LIVE_READ_STALL_ERR, quiet_ms
+            ));
+        }
     }
 
     unsafe fn reap_session(sess: Session) {
@@ -19280,7 +20639,20 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if let Some(d) = self.demux.as_mut() {
             d.stop();
         }
+        let old_vpkts = self.vpkts.len();
+        let old_apakts = self.apakts.len();
         self.drop_queue();
+        if old_vpkts > 0 || old_apakts > 0 {
+            crate::logln!(
+                "[audio] reconnect cleared old queues vpkts={} apakts={} apakts_bytes={} apakts_drop_total={}",
+                old_vpkts, old_apakts, self.apakts_bytes, self.apakts_dropped
+            );
+        }
+        self.reconnect_audio_arm = false;
+        self.reconnect_audio_first_pkt_us = None;
+        self.reconnect_prebuffer_wait = false;
+        self.reconnect_prebuffer_until = None;
+        self.live_demux_watch_since = None;
         self.retire_current_session();
         set_paused_audio(&self.audio, true);
         self.live_read_err_streak = attempt;
@@ -19331,6 +20703,48 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     }
 
     unsafe fn handle_playback_error(&mut self, reason: &str) {
+        if self.live_room.as_ref().map(|l| l.platform != "douyin").unwrap_or(false) {
+            if self.paused {
+                return;
+            }
+            let now = Instant::now();
+            let info = self.live_room.as_ref().map(|l| (l.room_id.clone(), l.platform.clone(), l.ext_request, l.ext_last_refetch));
+            if let Some((room_id, platform, req, last)) = info {
+                let too_soon = last.map(|t| now.duration_since(t) < Duration::from_secs(8)).unwrap_or(false);
+                if too_soon {
+                    let fails = self.live_room.as_ref().map(|l| l.ext_refetch_fail.saturating_add(1)).unwrap_or(1);
+                    if let Some(l) = self.live_room.as_mut() {
+                        l.ext_refetch_fail = fails;
+                        l.ext_last_refetch = Some(now);
+                    }
+                    if fails >= 3 {
+                        self.play_error = Some("直播流连续重取失败，请点击重试".into());
+                        self.play_error_skip = false;
+                        self.loading_since = None;
+                        self.ui_dirty = true;
+                        crate::logln!("[live] ext refetch failed too often platform={} room={}", platform, room_id);
+                        return;
+                    }
+                } else if let Some(l) = self.live_room.as_mut() {
+                    l.ext_last_refetch = Some(now);
+                    l.ext_refetch_fail = 0;
+                }
+                self.live_reconnect_at = None;
+                self.play_error = None;
+                self.play_error_skip = false;
+                if let Some(d) = self.demux.as_mut() {
+                    d.stop();
+                }
+                self.drop_queue();
+                self.retire_current_session();
+                set_paused_audio(&self.audio, true);
+                self.loading_since = Some(now);
+                crate::logln!("[live] ext error refetch platform={} room={} req={} reason={}", platform, room_id, req, reason.chars().take(60).collect::<String>());
+                self.log_ctl(&format!("\"ev\":\"live_ext_refetch\",\"platform\":\"{}\",\"reason\":\"{}\"", platform, reason.replace('"', "'")));
+                self.start_ext_live_fetch(room_id, platform, req);
+            }
+            return;
+        }
         if is_403_msg(reason) {
             if let Err(e) = self.refresh_after_403(reason, None) {
                 crate::logln!("[play] unrecoverable 403: {}", e);
@@ -19469,7 +20883,93 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             ui::InputFieldId::FollowSearch => self.follow_page.open.then_some(f),
             ui::InputFieldId::LiveInput => self.live_room.is_some().then_some(f),
             ui::InputFieldId::LiveMultiSearch => self.live_multi.as_ref().map(|l| l.picker_open).unwrap_or(false).then_some(f),
+            ui::InputFieldId::LivePlazaSearch => {
+                (self.browse_page_visible() == ui::BROWSE_LIVE_EXT
+                    && self.live_platform > 0
+                    && !self.fullscreen
+                    && self.side_panel == ui::PANEL_NONE)
+                    .then_some(f)
+            }
             ui::InputFieldId::Search | ui::InputFieldId::Comment | ui::InputFieldId::Danmaku => Some(f),
+        }
+    }
+
+    fn live_ext_tab(&self) -> Option<&LivePlazaExtTab> {
+        if self.live_platform == 1 {
+            self.live_ext_tabs.first()
+        } else if self.live_platform == 2 {
+            self.live_ext_tabs.get(1)
+        } else {
+            None
+        }
+    }
+
+    fn live_ext_tab_mut(&mut self) -> Option<&mut LivePlazaExtTab> {
+        if self.live_platform == 1 {
+            self.live_ext_tabs.first_mut()
+        } else if self.live_platform == 2 {
+            self.live_ext_tabs.get_mut(1)
+        } else {
+            None
+        }
+    }
+
+    fn live_ext_tab_for(&mut self, platform: usize) -> Option<&mut LivePlazaExtTab> {
+        if platform == 1 {
+            self.live_ext_tabs.first_mut()
+        } else if platform == 2 {
+            self.live_ext_tabs.get_mut(1)
+        } else {
+            None
+        }
+    }
+
+    fn ext_follow_idx(platform: usize) -> Option<usize> {
+        match platform {
+            1 => Some(0),
+            2 => Some(1),
+            _ => None,
+        }
+    }
+
+    fn ext_follow_for(&self, platform: usize) -> Option<&ExtPlatformFollow> {
+        ext_follow_ref(&self.ext_follows, platform)
+    }
+
+    fn ext_follow_for_mut(&mut self, platform: usize) -> Option<&mut ExtPlatformFollow> {
+        Self::ext_follow_idx(platform)
+            .and_then(|i| self.ext_follows.get_mut(i))
+            .filter(|f| f.platform == platform)
+    }
+
+    fn live_plaza_ext_display(&self, platform: usize) -> Vec<crate::live_ext::LiveExtRoom> {
+        let idx = match platform {
+            1 => 0usize,
+            2 => 1usize,
+            _ => return Vec::new(),
+        };
+        let Some(tab) = self.live_ext_tabs.get(idx) else { return Vec::new() };
+        let q = tab.query.trim();
+        if q.is_empty() {
+            tab.items.iter().filter(|r| r.is_live).cloned().collect()
+        } else if platform == 2 {
+            if crate::live_ext::douyu::parse_douyu_input(q).is_ok() {
+                tab.search_results.as_ref().map(|v| v.iter().filter(|r| r.is_live).cloned().collect()).unwrap_or_default()
+            } else {
+                let ql = q.to_lowercase();
+                tab.items
+                    .iter()
+                    .filter(|r| {
+                        r.is_live
+                            && (r.nickname.to_lowercase().contains(&ql)
+                                || r.title.to_lowercase().contains(&ql)
+                                || r.category.to_lowercase().contains(&ql))
+                    })
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            tab.search_results.as_ref().map(|v| v.iter().filter(|r| r.is_live).cloned().collect()).unwrap_or_default()
         }
     }
 
@@ -19550,6 +21050,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             ui::InputFieldId::ImInput => &self.im_input,
             ui::InputFieldId::LiveInput => self.live_room.as_ref().map(|l| l.input.as_str()).unwrap_or(""),
             ui::InputFieldId::LiveMultiSearch => self.live_multi.as_ref().map(|l| l.search_text.as_str()).unwrap_or(""),
+            ui::InputFieldId::LivePlazaSearch => self.live_ext_tab().map(|t| t.query.as_str()).unwrap_or(""),
         }
     }
 
@@ -19568,6 +21069,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             ui::InputFieldId::FollowSearch => 40,
             ui::InputFieldId::LiveInput => 60,
             ui::InputFieldId::LiveMultiSearch => 40,
+            ui::InputFieldId::LivePlazaSearch => 120,
         }
     }
 
@@ -19588,6 +21090,10 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             ui::InputFieldId::ImInput => Some(f(edit, &mut self.im_input, 500)),
             ui::InputFieldId::LiveInput => self.live_room.as_mut().map(|lr| f(edit, &mut lr.input, 60)),
             ui::InputFieldId::LiveMultiSearch => self.live_multi.as_mut().map(|lm| f(edit, &mut lm.search_text, 40)),
+            ui::InputFieldId::LivePlazaSearch => {
+                let idx = if self.live_platform == 1 { 0usize } else { 1usize };
+                self.live_ext_tabs.get_mut(idx).map(|t| f(edit, &mut t.query, 120))
+            }
         }
     }
 
@@ -19621,6 +21127,24 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                             lm.search_reset_mode();
                         }
                     }
+                }
+                ui::InputFieldId::LivePlazaSearch => {
+                    let now_empty = self.live_ext_tab().map(|t| t.query.trim().is_empty()).unwrap_or(true);
+                    let plat = self.live_platform;
+                    if let Some(t) = self.live_ext_tab_mut() {
+                        t.search_seq = t.search_seq.wrapping_add(1);
+                        t.search_rx = None;
+                        t.search_loading = false;
+                        if now_empty {
+                            t.search_results = None;
+                            t.search_error = None;
+                        } else if plat == 2 {
+                            t.search_results = None;
+                            t.search_error = None;
+                        }
+                    }
+                    self.browse_scroll = 0.0;
+                    self.browse_scroll_target = 0.0;
                 }
                 _ => {}
             }
@@ -20152,15 +21676,15 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if cookies.is_empty() {
             cookies = self.login_ui.cookies.clone();
         }
-        let (tx, rx) = std::sync::mpsc::channel::<bool>();
+        let (tx, rx) = std::sync::mpsc::channel::<(bool, Vec<String>)>();
         self.login_ui.expiry_check = Some(rx);
         self.login_ui.expiry_src = src.to_string();
         let spawned = std::thread::Builder::new().name("dy-session-check".into()).spawn(move || {
-            let confirmed = match crate::login::fetch_profile(&cookies) {
-                Ok(_) => false,
-                Err(e) => is_session_expired_err(&e),
+            let (confirmed, set_cookies) = match crate::login::fetch_profile(&cookies) {
+                Ok(p) => (false, p.set_cookies),
+                Err(e) => (is_session_expired_err(&e), Vec::new()),
             };
-            let _ = tx.send(confirmed);
+            let _ = tx.send((confirmed, set_cookies));
         });
         if spawned.is_err() {
             self.login_ui.expiry_check = None;
@@ -20185,6 +21709,17 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.login_ui.profile_backfill_last = Some(Instant::now());
             if let Some(Ok(p)) = res {
                 if self.login_ui.logged_in && !self.login_ui.expired {
+                    if !p.set_cookies.is_empty() {
+                        let mut merged = 0usize;
+                        for raw in &p.set_cookies {
+                            if self.jar.apply_set_cookie(raw).is_some() {
+                                merged += 1;
+                            }
+                        }
+                        if merged > 0 {
+                            crate::logln!("[login] profile backfill merged set-cookie count={}", merged);
+                        }
+                    }
                     let mut changed = false;
                     if !p.avatar_url.is_empty() {
                         let fresh_avatar = crate::imgcache::canonical_avatar_url(&p.avatar_url);
@@ -20263,17 +21798,29 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.login_ui.expiry_check = None;
             let src = self.login_ui.expiry_src.clone();
             match r {
-                Some(true) => {
-                    if self.login_ui.logged_in && !self.login_ui.expired {
-                        self.login_ui.expired = true;
-                        self.login_ui.cookies = self.jar.snapshot();
-                        self.ui_dirty = true;
-                        crate::logln!("[login] session verified expired (profile/self status_code=8) at {}; re-login required", src);
-                        self.log_ctl(&format!("\"ev\":\"session_expired\",\"src\":\"{}\"", src));
+                Some((confirmed, set_cookies)) => {
+                    if !set_cookies.is_empty() {
+                        let mut merged = 0usize;
+                        for raw in &set_cookies {
+                            if self.jar.apply_set_cookie(raw).is_some() {
+                                merged += 1;
+                            }
+                        }
+                        if merged > 0 {
+                            crate::logln!("[login] profile check merged set-cookie count={}", merged);
+                        }
                     }
-                }
-                Some(false) => {
-                    crate::logln!("[login] status_code=8 at {} was endpoint-local (profile/self still OK); session kept", src);
+                    if confirmed {
+                        if self.login_ui.logged_in && !self.login_ui.expired {
+                            self.login_ui.expired = true;
+                            self.login_ui.cookies = self.jar.snapshot();
+                            self.ui_dirty = true;
+                            crate::logln!("[login] session verified expired (profile/self status_code=8) at {}; re-login required", src);
+                            self.log_ctl(&format!("\"ev\":\"session_expired\",\"src\":\"{}\"", src));
+                        }
+                    } else {
+                        crate::logln!("[login] status_code=8 at {} was endpoint-local (profile/self still OK); session kept", src);
+                    }
                 }
                 None => {
                     crate::logln!("[login] session verify worker ended unexpectedly; session kept");
@@ -20686,7 +22233,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 crate::logln!("[login] login cancelled before finish; credentials discarded");
                 return;
             }
-            let profile = match crate::login::fetch_profile(&cookies) {
+            let mut cookies = cookies;
+            let (profile, set_cookies) = match crate::login::fetch_profile(&cookies) {
                 Ok(p) => {
                     crate::logln!(
                         "[login] profile ok nickname_len={} avatar={} unique_len={} uid_len={}",
@@ -20695,18 +22243,29 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         p.unique_id.len(),
                         p.uid.len()
                     );
-                    p
+                    let sc = p.set_cookies.clone();
+                    (p, sc)
                 }
                 Err(e) => {
                     crate::logln!("[login] profile fetch failed: {}", e);
-                    crate::login::ProfileInfo {
-                        nickname: "抖音用户".to_string(),
-                        avatar_url: String::new(),
-                        unique_id: String::new(),
-                        uid: String::new(),
-                    }
+                    (
+                        crate::login::ProfileInfo {
+                            nickname: "抖音用户".to_string(),
+                            avatar_url: String::new(),
+                            unique_id: String::new(),
+                            uid: String::new(),
+                            set_cookies: Vec::new(),
+                        },
+                        Vec::new(),
+                    )
                 }
             };
+            if !set_cookies.is_empty() {
+                let merged = crate::login::merge_set_cookie_headers(&mut cookies, &set_cookies);
+                if merged > 0 {
+                    crate::logln!("[login] profile merged set-cookie count={}", merged);
+                }
+            }
             if cancel.load(Ordering::Acquire) {
                 crate::logln!("[login] login cancelled during finish; credentials discarded");
                 return;
@@ -22094,9 +23653,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         let (cw, ch) = self.logical_size();
         let count = self.follow_live.len().max(1);
-        let r = ui::follow_live_panel_rect(cw, ch, count, layout);
+        let page = self.browse_page_visible();
+        let compact = matches!(layout, ui::NavLayout::Main { ox } if ox.abs() < 0.001) && ui::nav_compact_for_page(cw, page);
+        let r = ui::follow_live_panel_rect_compact(cw, ch, count, layout, compact);
         let in_panel = mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
-        let Some(nav) = ui::nav_item_rect_in_cw(layout, cw, 3) else { return in_panel };
+        let Some(nav) = ui::nav_item_rect_in_cw_compact(layout, cw, 3, compact) else { return in_panel };
         let in_bridge = mx >= nav.0 + nav.2 - 2.0 && mx < r.0 && my >= nav.1 && my <= nav.1 + nav.3;
         in_panel || in_bridge
     }
@@ -22132,7 +23693,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         match &self.feed_source {
             feed::FeedSource::Picks(_) if self.nav_sel == 0 => ui::BROWSE_PICKS,
             feed::FeedSource::Search(_, _) if self.nav_sel == 99 => ui::BROWSE_SEARCH,
-            feed::FeedSource::Live if self.nav_sel == 6 => ui::BROWSE_LIVE,
+            feed::FeedSource::Live if self.nav_sel == 6 => {
+                if self.live_platform > 0 {
+                    ui::BROWSE_LIVE_EXT
+                } else {
+                    ui::BROWSE_LIVE
+                }
+            }
             _ => ui::BROWSE_NONE,
         }
     }
@@ -22538,6 +24105,101 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.ui_dirty = true;
         crate::logln!("[pause] resume reason={}", reason);
         self.log_ctl(&format!("\"ev\":\"leave_resume\",\"reason\":\"{}\"", reason));
+    }
+
+    fn capture_recommend_return(&mut self) {
+        if self.recommend_return.is_some() || self.videos.is_empty() {
+            return;
+        }
+        let pos_us = (self.display_pos_s().max(0.0) * 1e6).round() as i64;
+        let n = self.videos.len();
+        let cur = self.current;
+        let paused = self.paused;
+        let ended = self.ended;
+        self.recommend_return = Some(RecommendReturn {
+            videos: self.videos.clone(),
+            seen: self.seen.clone(),
+            current: cur,
+            pos_us,
+            paused,
+            ended,
+        });
+        crate::logln!(
+            "[pause] recommend snapshot cur={:?} n={} pos_s={:.2} paused={} ended={}",
+            cur,
+            n,
+            pos_us as f64 / 1e6,
+            paused,
+            ended
+        );
+    }
+
+    unsafe fn release_main_decoder_for_plaza(&mut self, reason: &str) {
+        self.clear_pref_ready();
+        self.pref_inflight = [None, None];
+        self.pref_started = [None, None];
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+        self.pref_wait_by = None;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.drop_reopen_kept("plaza_release");
+        if let Some(a) = &self.audio {
+            a.set_paused(true);
+            a.reset();
+        }
+        self.paused = true;
+        self.ended = false;
+        self.play_error = None;
+        self.play_error_skip = false;
+        let mut reap_frames: Vec<Vp> = Vec::new();
+        if let Some(h) = self.held.take() {
+            if !h.snap && !h.frm.is_null() {
+                reap_frames.push(h.frm);
+            } else if h.snap && !h.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                    windows::core::Interface::from_raw(h.data0 as *mut std::ffi::c_void);
+                drop(t);
+            }
+        }
+        while let Some(qf) = self.vq.pop_front() {
+            reap_frames.push(qf.frm);
+        }
+        self.clear_demux_queues();
+        let old_sess = self.s.take();
+        let old_demux = self.demux.take();
+        let had_sess = old_sess.is_some();
+        let had_demux = old_demux.is_some();
+        if !reap_frames.is_empty() || had_sess || had_demux {
+            let job = ReapJob { frames: reap_frames, sess: old_sess, demux: old_demux, barrier: None, delay_ms: 0 };
+            let sent = match REAP_TX.get() {
+                Some(tx) => tx.lock().ok().and_then(|g| g.send(job).ok()),
+                None => None,
+            };
+            if sent.is_none() {
+                crate::logln!("[pause] reaper unavailable on plaza release reason={}", reason);
+            }
+        }
+        self.last_master = None;
+        self.wc_base = None;
+        self.none_since = None;
+        self.last_presented_pts_us = None;
+        self.drop_v_before_us = None;
+        self.drop_a_before_us = None;
+        self.seek_snapshot = None;
+        self.pending_seek = None;
+        if let Some(rr) = self.rend.as_mut() {
+            rr.trim();
+        }
+        crate::logln!(
+            "[pause] release decoder reason={} had_sess={} had_demux={}",
+            reason,
+            had_sess,
+            had_demux
+        );
+        self.ui_dirty = true;
     }
 
     /// 关闭作者二级页上的评论/相关推荐/合集等表面浮层；保留详情画面、会话与 `author_detail_home`。
@@ -22989,6 +24651,41 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 !k.is_empty() && self.followed.contains(&k)
             })
             .unwrap_or(false);
+        let live_quality_disabled_owned: Vec<bool> = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .filter(|v| v.is_live)
+            .map(|v| v.live_tiers.iter().map(|t| t.need_login).collect())
+            .unwrap_or_default();
+        let live_quality_note_here = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .filter(|v| v.is_live)
+            .map(|v| v.platform != "douyin")
+            .unwrap_or(false);
+        let live_ext_display_here = if bp == ui::BROWSE_LIVE_EXT { self.live_plaza_ext_display(self.live_platform) } else { Vec::new() };
+        let live_ext_query_nonempty = self.live_ext_tab().map(|t| !t.query.trim().is_empty()).unwrap_or(false);
+        let (live_ext_error_here, live_ext_more_error_here) = if bp == ui::BROWSE_LIVE_EXT {
+            let err = self
+                .live_ext_tab()
+                .map(|t| {
+                    let q = t.query.trim();
+                    if !q.is_empty() {
+                        if self.live_platform == 2 && crate::live_ext::douyu::parse_douyu_input(q).is_err() {
+                            false
+                        } else {
+                            t.search_error.is_some()
+                        }
+                    } else {
+                        t.error.is_some()
+                    }
+                })
+                .unwrap_or(false);
+            let (_, more_err, _) = self.live_plaza_ext_status_flags(self.live_platform);
+            (err, more_err)
+        } else {
+            (false, false)
+        };
         let ctx = ui::HitCtx {
             follow_live_preview: self.follow_live_preview_active(),
             fullscreen: self.stage_full(),
@@ -23029,6 +24726,10 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             login_modal: self.login_ui.modal,
             login_verify: self.login_ui.verify,
             account_menu: self.overlay_open(Overlay::AccountMenu),
+            account_expanded: self.account_expanded,
+            account_rows_len: self.account_rows_ui.len(),
+            qr_login: self.qr_login.is_some(),
+            live_ext_follow_logged_in: self.ext_follow_for(self.live_platform).map(|f| f.logged_in).unwrap_or(false),
             pick_active: pick_tabs_active(self.nav_sel, matches!(self.feed_source, feed::FeedSource::Picks(_)), bp == ui::BROWSE_NONE, self.browse_detail, self.live_room.is_some()),
             help_open: self.help_open,
             settings_open: self.settings_open,
@@ -23087,6 +24788,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 .map(|v| v.live_tiers.len())
                 .unwrap_or(0),
             live_quality_menu_open: self.overlay_open(Overlay::LiveQualityMenu),
+            live_quality_disabled: &live_quality_disabled_owned,
+            live_quality_note: live_quality_note_here,
             live_block_menu_open: self.live_room.is_some() && self.anims.target(AnimKey::ShieldMenu) > 0.5,
             live_block_btn: if self.live_room.is_some() && self.live_ctl_show {
                 let qtxt = self.live_quality_text_now();
@@ -23111,12 +24814,6 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 .as_ref()
                 .map(|l| ui::live_top_interactive(l.panel_open, self.anims.value(AnimKey::LiveTopBar)))
                 .unwrap_or(true),
-            // 直播间顶部关注胶囊命中区（未关注「关注」/ 已关注「加粉丝团」两种宽度）
-            live_follow_pill: self
-                .live_room
-                .as_ref()
-                .filter(|_| self.current.and_then(|i| self.videos.get(i)).map(|v| v.is_live).unwrap_or(false))
-                .map(|lr| ui::with_font_scale(self.font_ui_level, || ui::live_follow_pill_rect_ex(cw, lr.nickname.as_str(), live_followed_now))),
             search_users_len: self.search_users.len(),
             search_users_scroll: self.search_users_scroll,
             search_tab: self.search_tab,
@@ -23141,7 +24838,22 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             search_related: &self.search_related_words,
             live_feat_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().0.len().min(4) } else { 0 },
             live_grid_len: if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { 0 },
-            live_follows_len: if bp == ui::BROWSE_LIVE { self.follow_live.len().min(ui::LIVE_MAX_FOLLOWS) } else { 0 },
+            live_ext_len: live_ext_display_here.len(),
+            live_ext_error: live_ext_error_here,
+            live_ext_more_error: live_ext_more_error_here,
+            live_platform: self.live_platform,
+            live_ext_query_nonempty,
+            live_ext_hero: !live_ext_query_nonempty && !live_ext_display_here.is_empty(),
+            live_follows_len: if bp == ui::BROWSE_LIVE {
+                self.follow_live.len().min(ui::LIVE_MAX_FOLLOWS)
+            } else if bp == ui::BROWSE_LIVE_EXT {
+                self.ext_follow_for(self.live_platform)
+                    .filter(|f| f.logged_in)
+                    .map(|f| ui::live_ext_follow_visible_count(self.live_platform, true, f.rows.len()))
+                    .unwrap_or(0)
+            } else {
+                0
+            },
             live_multi: &live_multi_now,
         };
         ui::hit_test(cw, ch, &ctx, x, y)
@@ -23507,6 +25219,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.plaza_hover = None;
         self.stop_plaza_preview("source");
         let was_recommend = matches!(self.feed_source, feed::FeedSource::Recommend);
+        let to_live_plaza = matches!(source, feed::FeedSource::Live);
+        let to_recommend = matches!(source, feed::FeedSource::Recommend);
+        if !was_recommend && !to_live_plaza && !to_recommend {
+            self.recommend_return = None;
+        }
         // 离开正在播放的视频页面（推荐 / 朋友 / 直播流 / 精选·搜索详情等）时，先立即暂停主播放器，
         // 避免旧视频在新页面加载期间继续出声或跑帧。目标页若自带视频流会在新数据到达后自动起播；
         // 唯一例外：已在推荐页的同源刷新（如登录成功后的 login_refresh）保持当前播放不打断。
@@ -23514,8 +25231,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let keep_recommend_playback = was_recommend
             && matches!(source, feed::FeedSource::Recommend)
             && reason != "nav_refresh";
+        let leaves_recommend_to_live = was_recommend && to_live_plaza && !keep_recommend_playback;
+        if leaves_recommend_to_live {
+            self.capture_recommend_return();
+        }
         if !keep_recommend_playback {
             self.pause_main_playback(reason);
+        }
+        if leaves_recommend_to_live {
+            self.release_main_decoder_for_plaza("enter_live_plaza");
         }
         let leaves_author_detail = self.author_detail_home.is_some() && !keep_recommend_playback;
         if leaves_author_detail {
@@ -23585,6 +25309,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         };
         self.reset_on_next_page = true;
         let restore_recommend = matches!(source, feed::FeedSource::Recommend) && self.recommend_page_snapshot.is_some();
+        let mut restored_recommend = false;
         if matches!(source, feed::FeedSource::Recommend) {
             if restore_recommend {
                 self.clear_pref_ready();
@@ -23600,12 +25325,59 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.play_error = None;
                 self.play_error_skip = false;
                 self.loading_since = None;
+            } else if !was_recommend && self.recommend_return.is_some() {
+                let snap = self.recommend_return.take().unwrap();
+                self.reset_on_next_page = false;
+                self.clear_pref_ready();
+                self.pref_inflight = [None, None];
+                self.pref_started = [None, None];
+                self.pending_switch = None;
+                self.coalesced_switch = None;
+                self.pending_advance = false;
+                self.pref_wait_by = None;
+                self.loading_since = None;
+                self.switch_t0 = None;
+                self.await_first_for_switch = false;
+                self.videos = snap.videos;
+                self.seen = snap.seen;
+                self.startup_cache_ids.clear();
+                self.current = snap.current;
+                self.ended = false;
+                self.eof_time = None;
+                self.eof_pending = false;
+                self.play_error = None;
+                self.play_error_skip = false;
+                self.paused = snap.paused || snap.ended;
+                if let Some(a) = &self.audio {
+                    a.set_paused(true);
+                }
+                restored_recommend = true;
+                if let Some(cur) = snap.current {
+                    self.resume_override_us = Some(snap.pos_us.max(0));
+                    self.resume_pause_override = snap.paused || snap.ended;
+                    self.begin_switch(cur, "live_return_resume");
+                    crate::logln!(
+                        "[pause] recommend restore cur={} n={} pos_s={:.2} paused={} ended={}",
+                        cur,
+                        self.videos.len(),
+                        snap.pos_us as f64 / 1e6,
+                        snap.paused,
+                        snap.ended
+                    );
+                    self.log_ctl(&format!(
+                        "\"ev\":\"recommend_restore\",\"cur\":{},\"n\":{},\"pos_s\":{:.2}",
+                        cur,
+                        self.videos.len(),
+                        snap.pos_us as f64 / 1e6
+                    ));
+                } else {
+                    self.ui_dirty = true;
+                }
             } else {
                 let plan = recommend_switch_plan(was_recommend, reason);
                 let nav_refresh = plan.nav_refresh;
                 if was_recommend && !nav_refresh {
                     self.reset_on_next_page = plan.reset_on_next_page;
-                    // 从「我的」等页面回到推荐（队列保留、同一 feed）：恢复离开时被自动暂停的播放。
                     if resume_after_leave {
                         self.resume_main_playback("return_recommend");
                     }
@@ -23646,8 +25418,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     }
                 }
             }
-        }
-        if self.picks_autofill_failures > 0 {
+        }if self.picks_autofill_failures > 0 {
             self.log_feed(&format!(
                 "picks autofill failures reset on source switch (was={})",
                 self.picks_autofill_failures
@@ -23755,7 +25526,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 crate::logln!("[feed] following queue cleared for target page");
             }
         }
-        if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend && !restore_recommend {
+        if matches!(self.feed_source, feed::FeedSource::Recommend) && !was_recommend && !restore_recommend && !restored_recommend {
             self.seed_startup_cache();
         }
         if let feed::FeedSource::Picks(tag) = &source {
@@ -24996,7 +26767,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             Some(s) => (s.interrupt.clone(), s.vidx, s.aidx, s.tb(), s.atb(), s.ic, s.http_reqs, s.http_status, s.opened_at),
             None => return,
         };
-        let read_watch = if self.stall_live_context() {
+        let read_watch_limit = if self.stall_live_context() {
+            Some(LIVE_READ_STALL_MS)
+        } else {
+            None
+        };
+        let read_watch = if read_watch_limit.is_some() {
             let w = Arc::new(crate::session::ReadStallWatch::new(LIVE_READ_STALL_MS));
             if let Some(s) = self.s.as_ref() {
                 s.set_read_stall_watch(Some(w.clone()));
@@ -25005,7 +26781,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         } else {
             None
         };
-        self.demux = Some(Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at));
+        let d = Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at);
+        if let Some(limit_ms) = read_watch_limit {
+            crate::logln!("[live] read stall watch armed epoch={} limit_ms={}", d.epoch, limit_ms);
+        }
+        self.demux = Some(d);
     }
 
     /// Hand the current session (and its demux worker) to the reaper. Never blocks the caller:
@@ -25169,6 +26949,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if is_audio_pkt {
             self.apakts_bytes += sz;
             self.apakts.push_back(p);
+            while apakts_overflow(self.apakts.len(), self.apakts_bytes) {
+                let Some(mut old) = self.apakts.pop_front() else { break };
+                let old_sz = crate::ffi::packet(old).size.max(0) as usize;
+                self.apakts_bytes = self.apakts_bytes.saturating_sub(old_sz);
+                (self.f.av_packet_free)(&mut old);
+                self.apakts_dropped += 1;
+            }
         } else {
             self.vpkts_bytes += sz;
             self.vpkts.push_back(p);
@@ -25299,6 +27086,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 向音频解码器投递一个压缩包并排空可用 PCM 入音频环。
     unsafe fn decode_audio_packet(&mut self, mut ap: Vp) {
+        if self.reconnect_audio_arm && self.reconnect_audio_first_pkt_us.is_none() {
+            let pk = crate::ffi::packet(ap);
+            let raw = if pk.pts == i64::MIN { pk.dts } else { pk.pts };
+            if raw != i64::MIN {
+                let atb = self.s.as_ref().map(|s| s.atb()).unwrap_or(1.0);
+                if atb.is_finite() && atb > 0.0 {
+                    let pts_us = (raw as f64 * atb * 1e6) as i64;
+                    self.reconnect_audio_first_pkt_us = Some(pts_us);
+                    crate::logln!("[audio] reconnect first packet pts_s={:.3}", pts_us as f64 / 1e6);
+                }
+            }
+        }
         let actx = self.s.as_ref().unwrap().actx;
         let mut sr = (self.f.avcodec_send_packet)(actx, ap);
         if sr == AVERROR_AGAIN {
@@ -25340,6 +27139,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         };
         let has_audio = has_actx && self.audio.is_some();
         let mut did_work = false;
+        let video_allowed = reconnect_video_decode_allowed(allow_video, self.reconnect_prebuffer_wait);
 
         // ---- 1) 音频优先喂送：逐包查 ring_ms，到 1200ms 精确停（单次超调最多一个 AAC 帧约 23ms） ----
         if has_audio {
@@ -25377,7 +27177,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             let vq_cap = if audio_hungry { 16 } else { 12 };
             let audio_ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
             let gate = pump_gate(
-                allow_video,
+                video_allowed,
                 self.vq.len(),
                 vq_cap,
                 self.vq.back().map(|q| q.pts_us),
@@ -25518,7 +27318,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 当前可见直播间聊天流第 idx 条消息的合并串（「昵称：正文」，与 UI 换行/选字完全一致）。
     fn live_chat_visible_line_text(&self, idx: usize) -> Option<String> {
         let l = self.live_room.as_ref()?;
-        if !l.panel_open || l.panel_tab != 0 {
+        if !l.panel_open {
             return None;
         }
         let hide = self.live_hide_enter;
@@ -25558,17 +27358,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     fn live_chat_sel_at_now(&self, cw: f32, ch: f32, mx: f32, my: f32) -> Option<(usize, usize)> {
         let l = self.live_room.as_ref()?;
-        if !l.panel_open || l.panel_tab != 0 || self.overlay_open(Overlay::LiveShare) || self.overlay_open(Overlay::Report) || self.help_open {
+        if !l.panel_open || self.overlay_open(Overlay::LiveShare) || self.overlay_open(Overlay::Report) || self.help_open {
             return None;
         }
         let hide = self.live_hide_enter;
         let hide_l = self.live_hide_lottery;
-        let chats: Vec<ui::LiveChatUi> = l
-            .chats
-            .iter()
-            .filter(|c| !live_chat_hidden(c, hide, hide_l))
-            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
-            .collect();
+        let chats = live_chats_for_ui(l, hide, hide_l);
         ui::with_font_scale(self.font_ui_level, || {
             ui::live_chat_sel_at(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, mx, my)
         })
@@ -25578,12 +27373,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let l = self.live_room.as_ref()?;
         let hide = self.live_hide_enter;
         let hide_l = self.live_hide_lottery;
-        let chats: Vec<ui::LiveChatUi> = l
-            .chats
-            .iter()
-            .filter(|c| !live_chat_hidden(c, hide, hide_l))
-            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
-            .collect();
+        let chats = live_chats_for_ui(l, hide, hide_l);
         ui::with_font_scale(self.font_ui_level, || {
             ui::live_chat_sel_pos_clamped(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow, idx, mx, my)
         })
@@ -27731,7 +29521,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     fn close_context_menu(&mut self) {
         self.close_overlay(Overlay::ContextMenu);
-        if self.context_menu.take().is_some() {
+        let had_pane = self.ctx_multi_pane.take().is_some();
+        if self.context_menu.take().is_some() || had_pane {
             self.ui_dirty = true;
             self.log_ctl("\"ev\":\"ctx_menu\",\"open\":false");
         }
@@ -27739,6 +29530,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 静默清掉右键菜单（连同浮层栈），用于切页/重置/被其它浮层顶替的场合，不记 ctx_menu 关闭日志。
     fn clear_context_menu(&mut self) {
+        self.ctx_multi_pane = None;
         if self.context_menu.take().is_some() {
             self.close_overlay(Overlay::ContextMenu);
         }
@@ -27756,9 +29548,35 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.log_ctl(&format!("\"ev\":\"{}\",\"item\":\"{}\",\"on\":{}", ev, item, self.perf_hud_on));
     }
 
+    fn toggle_live_multi_pane_perf(&mut self, i: usize) {
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        let Some(p) = lm.panes.get_mut(i) else { return };
+        if !p.has_room() {
+            return;
+        }
+        p.perf_on = !p.perf_on;
+        p.perf_at = None;
+        p.perf_prev = (0, 0, 0);
+        p.perf_hist.clear();
+        p.perf_intervals.clear();
+        p.perf_last_pres = None;
+        let on = p.perf_on;
+        crate::logln!("[live_multi] perf pane={} on={}", i, on as u8);
+        self.ui_dirty = true;
+    }
+
     unsafe fn ctx_menu_action(&mut self, i: usize) {
+        let multi_pane = self.ctx_multi_pane.take();
         self.clear_context_menu();
         self.ui_dirty = true;
+        if self.live_multi.is_some() {
+            if i == 0 {
+                if let Some(pi) = multi_pane {
+                    self.toggle_live_multi_pane_perf(pi);
+                }
+            }
+            return;
+        }
         // 直播间右键菜单只有「性能监测」一项（索引 0），与主播放器右键菜单第 6 项走同一个开关。
         if self.live_room.is_some() {
             if i == 0 {
@@ -28355,7 +30173,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn stop_live_worker(&mut self) {
+        self.douyu_fetch_wait = None;
+        self.live_viewers.cancel_ranks();
         if let Some(l) = self.live_room.take() {
+            crate::logln!("[live_ranks] stop platform={} room={}", l.platform, l.room_id);
+            drop(l.douyin_rank_rx);
             let s = l.live_dm.borrow().stats();
             l.live_dm.borrow_mut().clear();
             if s.pushed > 0 || s.on_screen > 0 {
@@ -28370,6 +30192,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 );
             }
             l.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            if let Some(shared) = l.ext_danmu.as_ref() {
+                let updates = shared.take_bili_updates();
+                self.apply_danmu_account_updates(updates);
+            }
             drop(l.events_rx);
             drop(l.ttwid_rx);
             drop(l.room_rx);
@@ -28379,12 +30205,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// D19：进入直播间全宽沉浸页。来源：关注页「正在直播」/「我的关注」中在播用户。
     unsafe fn enter_live_room(&mut self, live_idx: usize, room_id: String, nickname: String, avatar: String, fallback_item: Option<VideoItem>) {
+        let fallback_plat = fallback_item.as_ref().map(live_item_platform).unwrap_or("douyin").to_string();
         // 首次进入直播间（非直播间内上下切换）时记录来路：退出后回到原界面。
         // 从多屏页退回单屏时保留先前已记录的来路快照，不用当前状态覆盖。
         let keep_return = std::mem::take(&mut self.live_reenter_keep_return);
         if self.live_room.is_none() && !keep_return {
             // 直播广场属于浏览网格：退出只清空画面回到广场，不恢复悬停预览的 current。
-            let from_plaza = self.browse_page_visible() == ui::BROWSE_LIVE;
+            let from_plaza = matches!(self.browse_page_visible(), ui::BROWSE_LIVE | ui::BROWSE_LIVE_EXT);
             self.live_return = Some(LiveReturnCtx {
                 prev_current: self.current,
                 prev_paused: self.paused,
@@ -28411,15 +30238,53 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.blur(ui::InputFieldId::FollowSearch);
         let room_id = room_id.trim().trim_start_matches("live_").to_string();
         let item = fallback_item.or_else(|| self.follow_live_items.get(live_idx).cloned());
+        let plat = item.as_ref().map(live_item_platform).map(|s| s.to_string()).unwrap_or(fallback_plat);
+        let is_ext = plat != "douyin";
         let room_id_for_state = if room_id.is_empty() { item.as_ref().map(|v| v.live_room_id.clone()).unwrap_or_default() } else { room_id };
         // 常看主播本地统计：每次进入直播间累计一次观看。
         let rec_avatar = if !avatar.is_empty() { avatar.clone() } else { item.as_ref().map(|v| v.author_avatar.clone()).unwrap_or_default() };
         let rec_title = item.as_ref().map(|v| v.desc.clone()).unwrap_or_default();
         let rec_online = item.as_ref().map(|v| v.live_online).unwrap_or(0);
         let rec_sec = item.as_ref().map(|v| v.author_sec_uid.clone()).unwrap_or_default();
-        self.record_live_recent(&room_id_for_state, &nickname, &rec_avatar, &rec_title, rec_online, &rec_sec);
-        let st = LiveRoomState::new(live_idx, room_id_for_state.clone(), nickname, avatar);
+        self.record_live_recent(&plat, &room_id_for_state, &nickname, &rec_avatar, &rec_title, item.as_ref().map(|v| v.live_category.as_str()).unwrap_or(""), rec_online, &rec_sec, false);
+        let ext_logged = self.ext_platform_logged_in(&plat);
+        let ext_default_req = ext_default_request(&plat, 2, ext_logged);
+        let mut st = LiveRoomState::new(live_idx, room_id_for_state.clone(), nickname, avatar);
+        st.platform = plat.clone();
+        if let Some(it) = item.as_ref() {
+            st.anchor_uid = it.author_uid.clone();
+            st.anchor_sec_uid = it.author_sec_uid.clone();
+        }
+        if is_ext {
+            st.ext_request = ext_default_req;
+            let ext_uid = item.as_ref().map(|v| v.author_uid.clone()).unwrap_or_default();
+            st.ext_uid = ext_uid.clone();
+            if !room_id_for_state.is_empty() {
+                self.live_viewers.request(&plat, &room_id_for_state, &ext_uid);
+                self.live_viewers.request_ranks(&plat, &room_id_for_state, &ext_uid);
+                st.rank_pending = true;
+                st.rank_next_refresh = None;
+                crate::logln!(
+                    "[live_ranks] request platform={} room={} reason=enter mode=guest account_cookie=0 page_size={}",
+                    plat,
+                    room_id_for_state,
+                    if plat == "bilibili" { 50 } else { 0 }
+                );
+                let shared = crate::live_ext::danmu::new_shared();
+                let bili_account = if plat == "bilibili" && !self.account_expired[1] {
+                    self.account_store.bilibili.clone()
+                } else {
+                    None
+                };
+                if crate::live_ext::danmu::start(&plat, room_id_for_state.clone(), String::new(), bili_account, shared.clone(), st.stop.clone()) {
+                    st.ext_danmu = Some(shared);
+                }
+            }
+        }
         self.live_room = Some(st);
+        if !is_ext && !room_id_for_state.is_empty() {
+            self.request_douyin_rank(&room_id_for_state, "enter", false);
+        }
         self.clear_pref_ready();
         self.pref_inflight = [None, None];
         self.pref_started = [None, None];
@@ -28430,50 +30295,313 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             a.set_paused(true);
         }
         self.paused = true;
-        let need_detail = item.as_ref().map(|v| v.default_play_url.is_empty() || v.live_tiers.len() < 2).unwrap_or(true);
-        match item.filter(|v| !v.default_play_url.is_empty()) {
-            Some(it) => {
-                self.open_live_item(it);
-                // 直播广场卡片 / 推荐卡片的房间流只有「流畅 360P/240P」预览单档，先播预览，
-                // 再后台补拉一次完整房间详情拿到全部清晰度档位；回包后 poll_live_room 会覆盖槽位并切到最高画质。
-                if need_detail && !room_id_for_state.is_empty() {
-                    let (tx, rx) = mpsc::channel();
-                    if self
-                        .cmd_tx
-                        .send(FeedCmd::FetchLiveRoom { room_id: room_id_for_state.clone(), reply: tx })
-                        .is_ok()
-                    {
+        let need_detail = if is_ext {
+            true
+        } else {
+            item.as_ref().map(|v| v.default_play_url.is_empty() || v.live_tiers.len() < 2).unwrap_or(true)
+        };
+        if is_ext {
+            match item.clone().filter(|v| !v.default_play_url.is_empty()) {
+                Some(it) => {
+                    if let Some(l) = self.live_room.as_mut() {
+                        l.ext_request = ext_default_req;
+                    }
+                    self.open_live_item(it);
+                    if let Some(l) = self.live_room.as_mut() {
+                        l.ext_play_at = Some(Instant::now());
+                        l.ext_refetch_fail = 0;
+                    }
+                    if need_detail && !room_id_for_state.is_empty() {
+                        self.start_ext_live_fetch(room_id_for_state.clone(), plat.clone(), ext_default_req);
+                    }
+                }
+                None => {
+                    if room_id_for_state.is_empty() {
                         if let Some(l) = self.live_room.as_mut() {
-                            l.room_rx = Some(rx);
+                            l.loading = false;
+                            l.error = Some("该主播暂未开播或房间信息缺失".into());
                         }
+                    } else {
+                        self.start_ext_live_fetch(room_id_for_state.clone(), plat.clone(), ext_default_req);
                     }
                 }
             }
-            None => {
-                if room_id_for_state.is_empty() {
-                    if let Some(l) = self.live_room.as_mut() {
-                        l.loading = false;
-                        l.error = Some("该主播暂未开播或房间信息缺失".into());
-                    }
-                } else {
-                    let (tx, rx) = mpsc::channel();
-                    if self.cmd_tx.send(FeedCmd::FetchLiveRoom { room_id: room_id_for_state.clone(), reply: tx }).is_ok() {
-                        if let Some(l) = self.live_room.as_mut() {
-                            l.room_rx = Some(rx);
+        } else {
+            match item.filter(|v| !v.default_play_url.is_empty()) {
+                Some(it) => {
+                    self.open_live_item(it);
+                    if need_detail && !room_id_for_state.is_empty() {
+                        let (tx, rx) = mpsc::channel();
+                        if self
+                            .cmd_tx
+                            .send(FeedCmd::FetchLiveRoom { room_id: room_id_for_state.clone(), reply: tx })
+                            .is_ok()
+                        {
+                            if let Some(l) = self.live_room.as_mut() {
+                                l.room_rx = Some(rx);
+                            }
                         }
-                    } else if let Some(l) = self.live_room.as_mut() {
-                        l.loading = false;
-                        l.error = Some("后台线程已停止".into());
+                    }
+                }
+                None => {
+                    if room_id_for_state.is_empty() {
+                        if let Some(l) = self.live_room.as_mut() {
+                            l.loading = false;
+                            l.error = Some("该主播暂未开播或房间信息缺失".into());
+                        }
+                    } else {
+                        let (tx, rx) = mpsc::channel();
+                        if self.cmd_tx.send(FeedCmd::FetchLiveRoom { room_id: room_id_for_state.clone(), reply: tx }).is_ok() {
+                            if let Some(l) = self.live_room.as_mut() {
+                                l.room_rx = Some(rx);
+                            }
+                        } else if let Some(l) = self.live_room.as_mut() {
+                            l.loading = false;
+                            l.error = Some("后台线程已停止".into());
+                        }
                     }
                 }
             }
         }
-        if !room_id_for_state.is_empty() {
+        if !room_id_for_state.is_empty() && !is_ext {
             self.start_live_danmaku(room_id_for_state);
         }
         self.ui_dirty = true;
         crate::logln!("[live] enter idx={} total={} loading={}", live_idx, self.follow_live_items.len(), self.live_room.as_ref().map(|l| l.loading).unwrap_or(false));
         self.log_ctl(&format!("\"ev\":\"live_enter\",\"idx\":{},\"total\":{}", live_idx, self.follow_live_items.len()));
+    }
+
+    fn ext_account_cookie_for(&self, platform: &str) -> Option<String> {
+        if platform == "douyu" && self.douyu_login_fetch_failed {
+            return None;
+        }
+        let acc = if platform == "bilibili" && !self.account_expired[1] {
+            self.account_store.bilibili.as_ref()
+        } else if platform == "douyu" && !self.account_expired[2] {
+            self.account_store.douyu.as_ref()
+        } else {
+            None
+        };
+        acc.map(|a| a.cookie.trim().to_string()).filter(|c| !c.is_empty())
+    }
+
+    fn ext_platform_logged_in(&self, platform: &str) -> bool {
+        match platform {
+            "bilibili" => self.account_store.bilibili.is_some() && !self.account_expired[1],
+            "douyu" => self.account_store.douyu.is_some() && !self.douyu_login_fetch_failed,
+            _ => false,
+        }
+    }
+
+    fn note_douyu_login_failed(&mut self, reason: &str, room_id: &str, req: u32) {
+        let newly = douyu_session_mark_failed(&mut self.douyu_login_fetch_failed);
+        let guest_req = douyu_guest_request_rate("douyu", req);
+        crate::logln!(
+            "[live] douyu guest fallback reason={} room={} req={} auth=guest",
+            reason,
+            room_id,
+            guest_req
+        );
+        if newly {
+            self.toast_msg("登录取流失败，已用游客画质");
+        }
+    }
+
+    unsafe fn spawn_ext_live_fetch_now(
+        &mut self,
+        room_id: String,
+        platform: String,
+        req: u32,
+        force_guest: bool,
+        fallback_tried: bool,
+        reason: &'static str,
+        reset_errors: bool,
+    ) {
+        let account_cookie = if force_guest { None } else { self.ext_account_cookie_for(&platform) };
+        let effective_req = if platform == "douyu" && account_cookie.is_none() {
+            douyu_guest_request_rate(&platform, req)
+        } else {
+            req
+        };
+        let auth_label = if account_cookie.is_some() { "login" } else { "guest" };
+        let auth_login = account_cookie.is_some();
+        let (tx, rx) = mpsc::channel();
+        let sd = self.opts.state_dir.clone();
+        let rid = room_id.clone();
+        let plat = platform.clone();
+        let spawned = std::thread::Builder::new().name("ext-live".into()).spawn(move || {
+            let buvid = if plat == "bilibili" { shell_bili_buvid(&sd) } else { String::new() };
+            let agent = crate::live_ext::bilibili::http_agent();
+            let prefer_hevc = plat == "bilibili" && crate::live::hevc_main_hw_supported();
+            let res = crate::live_ext::fetch_ext_resolved(&agent, &buvid, account_cookie.as_deref(), &plat, &rid, effective_req, prefer_hevc);
+            let _ = tx.send(res);
+        });
+        match spawned {
+            Ok(_) => {
+                if let Some(l) = self.live_room.as_mut() {
+                    if reset_errors {
+                        l.ext_fallback_tried = false;
+                        l.ext_login_error = None;
+                    } else {
+                        l.ext_fallback_tried = fallback_tried;
+                    }
+                    l.ext_rx = Some(rx);
+                    l.ext_fetching = true;
+                    l.ext_request = effective_req;
+                    l.ext_auth_login = auth_login;
+                    l.ext_auth_reason = reason.to_string();
+                    l.loading = self.current.is_none();
+                    if self.current.is_none() {
+                        l.error = None;
+                    }
+                }
+                crate::logln!(
+                    "[live] ext fetch platform={} room={} req={} auth={} reason={} fallback_tried={}",
+                    platform,
+                    room_id,
+                    effective_req,
+                    auth_label,
+                    reason,
+                    fallback_tried
+                );
+                self.log_ctl(&format!("\"ev\":\"live_ext_fetch\",\"platform\":\"{}\",\"req\":{}", platform, effective_req));
+            }
+            Err(_) => {
+                if let Some(l) = self.live_room.as_mut() {
+                    l.loading = false;
+                    l.ext_fetching = false;
+                    l.error = Some("外部平台请求线程启动失败".into());
+                }
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    unsafe fn start_ext_live_fetch(&mut self, room_id: String, platform: String, req: u32) {
+        if room_id.trim().is_empty() {
+            return;
+        }
+        if platform != "douyu" {
+            self.douyu_fetch_wait = None;
+            self.spawn_ext_live_fetch_now(room_id, platform, req, false, false, "auto", true);
+            return;
+        }
+        let now = Instant::now();
+        let room_key = room_id.trim().to_string();
+        let existing_same = self
+            .douyu_fetch_wait
+            .as_ref()
+            .is_some_and(|w| w.room_id == room_key && w.req == req);
+        let wait_timed_out = existing_same
+            && self.douyu_fetch_wait.as_ref().is_some_and(|w| now >= w.deadline);
+        let plan = choose_douyu_fetch_auth(
+            self.account_store.douyu.is_some(),
+            self.account_expired[2],
+            self.douyu_refresh_rx.is_some(),
+            self.douyu_login_fetch_failed,
+            wait_timed_out,
+        );
+        match plan {
+            DouyuAuthPlan::WaitRefresh => {
+                let deadline = self
+                    .douyu_fetch_wait
+                    .as_ref()
+                    .filter(|w| w.room_id == room_key)
+                    .map(|w| w.deadline)
+                    .unwrap_or_else(|| now + DOUYU_REFRESH_WAIT_TIMEOUT);
+                let is_new = self
+                    .douyu_fetch_wait
+                    .as_ref()
+                    .map(|w| w.room_id != room_key || w.deadline != deadline || w.req != req)
+                    .unwrap_or(true);
+                self.douyu_fetch_wait = Some(DouyuFetchWait {
+                    room_id: room_key.clone(),
+                    req,
+                    deadline,
+                });
+                if let Some(l) = self.live_room.as_mut() {
+                    if l.platform == "douyu" && l.room_id.trim() == room_key {
+                        l.ext_rx = None;
+                        l.ext_fetching = true;
+                        l.ext_request = req;
+                        l.ext_auth_login = false;
+                        l.ext_auth_reason = "wait_refresh".into();
+                        l.ext_fallback_tried = false;
+                        l.ext_login_error = None;
+                        l.loading = self.current.is_none();
+                        if self.current.is_none() {
+                            l.error = None;
+                        }
+                    }
+                }
+                if is_new {
+                    crate::logln!(
+                        "[live] douyu fetch wait refresh room={} req={} timeout_ms={}",
+                        room_key,
+                        req,
+                        DOUYU_REFRESH_WAIT_TIMEOUT.as_millis()
+                    );
+                }
+                self.ui_dirty = true;
+            }
+            DouyuAuthPlan::Guest(reason) => {
+                self.douyu_fetch_wait = None;
+                if reason == "refresh_failed" && self.account_store.douyu.is_some() {
+                    self.note_douyu_login_failed(reason, &room_key, req);
+                } else if reason == "refresh_wait_timeout" {
+                    crate::logln!(
+                        "[live] douyu guest fallback reason=refresh_wait_timeout room={} req={} auth=guest",
+                        room_key,
+                        douyu_guest_request_rate("douyu", req)
+                    );
+                    self.toast_msg("登录取流失败，已用游客画质");
+                }
+                self.spawn_ext_live_fetch_now(room_id, platform, req, true, false, reason, true);
+            }
+            DouyuAuthPlan::Login => {
+                self.douyu_fetch_wait = None;
+                self.spawn_ext_live_fetch_now(room_id, platform, req, false, false, "login", true);
+            }
+        }
+    }
+
+    unsafe fn tick_douyu_fetch_wait(&mut self) {
+        let Some(w) = self.douyu_fetch_wait.clone() else { return };
+        let Some(l) = self.live_room.as_ref() else {
+            self.douyu_fetch_wait = None;
+            return;
+        };
+        if l.platform != "douyu" || l.room_id.trim() != w.room_id {
+            self.douyu_fetch_wait = None;
+            return;
+        }
+        if l.ext_rx.is_some() {
+            self.douyu_fetch_wait = None;
+            return;
+        }
+        let expired = self.account_expired[2];
+        let refresh_active = self.douyu_refresh_rx.is_some();
+        if expired {
+            self.douyu_fetch_wait = None;
+            self.note_douyu_login_failed("refresh_failed", &w.room_id, w.req);
+            self.spawn_ext_live_fetch_now(w.room_id, "douyu".into(), 4, true, false, "refresh_failed", true);
+            return;
+        }
+        if !refresh_active {
+            self.douyu_fetch_wait = None;
+            crate::logln!("[live] douyu fetch refresh done room={} req={} auth=login", w.room_id, w.req);
+            self.spawn_ext_live_fetch_now(w.room_id, "douyu".into(), w.req, false, false, "login", true);
+            return;
+        }
+        if Instant::now() >= w.deadline {
+            self.douyu_fetch_wait = None;
+            crate::logln!(
+                "[live] douyu guest fallback reason=refresh_wait_timeout room={} req=4 auth=guest",
+                w.room_id
+            );
+            self.toast_msg("登录取流失败，已用游客画质");
+            self.spawn_ext_live_fetch_now(w.room_id, "douyu".into(), 4, true, false, "refresh_wait_timeout", true);
+        }
     }
 
     /// 直播间复用主播放器管线打开 FLV（H.264 多档）；不重置关注页 feed 队列。
@@ -28549,6 +30677,35 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         let tiers = v.live_tiers.clone();
         let Some(t) = tiers.get(tier_idx).cloned() else { return };
+        if t.need_login {
+            self.toast_msg("该清晰度档位需登录");
+            self.ui_dirty = true;
+            return;
+        }
+        if v.platform != "douyin" {
+            self.close_overlay(Overlay::LiveQualityMenu);
+            let Some(req) = ext_request_from_tier_id(&v.platform, &t.id) else {
+                self.ui_dirty = true;
+                return;
+            };
+            if t.id == v.live_quality_id && !t.fallback && !t.url.is_empty() {
+                self.ui_dirty = true;
+                return;
+            }
+            if self.live_room.as_ref().map(|l| l.ext_fetching && l.ext_request == req).unwrap_or(false) {
+                self.ui_dirty = true;
+                return;
+            }
+            let room_id = v.live_room_id.clone();
+            let platform = v.platform.clone();
+            self.start_ext_live_fetch(room_id, platform, req);
+            if let Some(l) = self.live_room.as_mut() {
+                l.ext_request = req;
+            }
+            crate::logln!("[live] quality ext request tier={} id={} req={} name_len={} tiers={}", tier_idx, t.id, req, t.name.chars().count(), tiers.len());
+            self.log_ctl(&format!("\"ev\":\"live_quality_req\",\"platform\":\"{}\",\"req\":{},\"tiers\":{}", v.platform, req, tiers.len()));
+            return;
+        }
         if t.name == v.live_quality_name && t.url == v.default_play_url {
             self.ui_dirty = true;
             return;
@@ -28673,20 +30830,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     // 测试版：直播间多屏同看（2/3/4 屏）——生命周期 / 取流队列 / 渲染驱动
     /// 多屏「选房」候选：关注直播 + 已加载到内存的直播条目（去重、排除已在多屏中的房间）。
-    fn live_multi_candidates_for(&self, lm: &LiveMulti) -> Vec<VideoItem> {
+    fn live_multi_candidates_for(&self, _lm: &LiveMulti) -> Vec<VideoItem> {
         let mut out: Vec<VideoItem> = Vec::new();
-        let mut seen: std::collections::HashSet<String> = lm
-            .panes
-            .iter()
-            .filter(|p| p.has_room())
-            .map(|p| p.room_id.clone())
-            .collect();
-        let mut push = |v: &VideoItem, out: &mut Vec<VideoItem>, seen: &mut std::collections::HashSet<String>| {
+        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let push = |v: &VideoItem, out: &mut Vec<VideoItem>, seen: &mut std::collections::HashSet<String>| {
             if !(v.is_live || !v.live_room_id.is_empty()) {
                 return;
             }
-            let rid = live_room_key_of(v);
-            if rid.is_empty() || !seen.insert(rid) {
+            let key = live_item_key(v);
+            if live_room_key_of(v).is_empty() || !seen.insert(key) {
                 return;
             }
             out.push(v.clone());
@@ -28699,9 +30851,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         for v in &self.search_live_videos {
             push(v, &mut out, &mut seen);
-        }
-        if out.len() > ui::LIVE_MULTI_PICK_MAX_ROWS {
-            out.truncate(ui::LIVE_MULTI_PICK_MAX_ROWS);
         }
         out
     }
@@ -28728,23 +30877,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let mut lm = LiveMulti::new();
         {
             let p = &mut lm.panes[0];
+            let plat = cur_item.as_ref().map(live_item_platform).unwrap_or("douyin").to_string();
+            if plat != "douyin" {
+                let logged = self.ext_platform_logged_in(&plat);
+                p.ext_request_qn = Some(ext_default_request(&plat, 2, logged));
+            }
+            p.platform = plat;
             p.item = cur_item;
             p.room_id = room_id.clone();
             p.nickname = nickname.clone();
             p.title = cur_title;
             p.avatar = avatar;
             p.online = cur_online;
-        }
-        // 第二格自动填一个不同候选直播间；没有候选时保留空位（点卡片添加）
-        if let Some(second) = self.live_multi_candidates_for(&lm).into_iter().next() {
-            let rid = live_room_key_of(&second);
-            let p = &mut lm.panes[1];
-            p.nickname = second.author.clone();
-            p.title = second.desc.clone();
-            p.avatar = second.author_avatar.clone();
-            p.online = second.live_online;
-            p.room_id = rid;
-            p.item = Some(second);
         }
         // 新进入时各格独立音量默认取当前播放器音量（避免比单屏突然变响/变轻）
         let init_vol = if self.volume > 0.001 { self.volume.clamp(0.0, 1.0) } else { 1.0 };
@@ -28773,19 +30917,29 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 退出多屏页面；`to_single=true` 时把聚焦格恢复为单屏直播间（保留最初来路快照）。
     unsafe fn exit_live_multi(&mut self, to_single: bool) {
+        self.live_multi_perf_drag = None;
         if self.focused(ui::InputFieldId::LiveMultiSearch) {
             self.blur(ui::InputFieldId::LiveMultiSearch);
+        }
+        if self.focused(ui::InputFieldId::LivePlazaSearch) {
+            self.blur(ui::InputFieldId::LivePlazaSearch);
         }
         let Some(mut lm) = self.live_multi.take() else { return };
         let layout = lm.layout.clamp(2, 4) as usize;
         let fi = lm.focus.min(layout.saturating_sub(1));
         let target: Option<(String, String, String, VideoItem)> = if to_single && lm.panes.get(fi).map(|p| p.has_room()).unwrap_or(false) {
             let p = &lm.panes[fi];
-            let item = p
+            let plat = p.platform.clone();
+            let mut item = p
                 .item
                 .clone()
                 .or_else(|| self.follow_live_items.iter().find(|v| live_room_key_of(v) == p.room_id).cloned())
                 .unwrap_or_else(|| Shell::live_multi_fallback_item(&p.room_id, &p.nickname, &p.avatar, &p.title));
+            item.platform = plat;
+            item.is_live = true;
+            if item.live_room_id.is_empty() {
+                item.live_room_id = p.room_id.clone();
+            }
             Some((p.room_id.clone(), p.nickname.clone(), p.avatar.clone(), item))
         } else {
             None
@@ -28849,6 +31003,25 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
             lm.panes[i].given_up = false;
             lm.panes[i].fails = 0;
+            if lm.panes[i].is_ext() {
+                let explicit_qn = lm.panes[i].ext_request_qn.is_some();
+                let has_pane = lm.panes[i].pane.is_some();
+                let resolving = lm.panes[i].resolving;
+                if has_pane {
+                    if explicit_qn {
+                        continue;
+                    }
+                    lm.release_pane(i, false);
+                    lm.panes[i].item = None;
+                    lm.panes[i].ext_alt_tried = false;
+                    lm.panes[i].ext_use_alt = false;
+                    lm.enqueue(i);
+                } else if !resolving {
+                    lm.panes[i].item = None;
+                    lm.enqueue(i);
+                }
+                continue;
+            }
             let has_pane = lm.panes[i].pane.is_some();
             let resolving = lm.panes[i].resolving;
             let pinned_quality = lm.panes[i].quality.is_some();
@@ -28956,7 +31129,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             return;
         }
         let n = lm.panes[i].item.as_ref().map(|v| v.live_tiers.len()).unwrap_or(0);
-        if n <= 1 {
+        if n == 0 {
             return;
         }
         let open = lm.quality_menu != Some(i);
@@ -29115,11 +31288,44 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.ui_dirty = true;
             return;
         }
-        let picked = lm.panes[pi].item.as_ref().and_then(|v| v.live_tiers.get(k)).map(|t| (t.id.clone(), t.name.clone()));
-        let Some((tid, tname)) = picked else {
+        let picked = lm.panes[pi].item.as_ref().and_then(|v| v.live_tiers.get(k)).map(|t| (t.id.clone(), t.name.clone(), t.need_login));
+        let Some((tid, tname, need_login)) = picked else {
             self.ui_dirty = true;
             return;
         };
+        if need_login {
+            lm.flash_msg("该清晰度档位需登录");
+            self.ui_dirty = true;
+            return;
+        }
+        if lm.panes[pi].is_ext() {
+            let qn = tid.trim_start_matches("qn_").trim_start_matches("rate_").parse::<u32>().unwrap_or(0);
+            if qn == 0 && !tid.trim_start_matches("qn_").trim_start_matches("rate_").starts_with('0') {
+                self.ui_dirty = true;
+                return;
+            }
+            let actual = lm.panes[pi].item.as_ref().map(|v| v.live_quality_id.clone()).unwrap_or_default();
+            if lm.panes[pi].ext_request_qn == Some(qn) && actual == tid {
+                self.ui_dirty = true;
+                return;
+            }
+            lm.panes[pi].ext_request_qn = Some(qn);
+            lm.panes[pi].ext_need_fetch = true;
+            lm.panes[pi].ext_alt_tried = false;
+            lm.panes[pi].ext_use_alt = false;
+            lm.panes[pi].ext_refetch_streak = 0;
+            lm.panes[pi].ext_cooldown_until = None;
+            lm.panes[pi].given_up = false;
+            lm.panes[pi].fails = 0;
+            lm.panes[pi].err.clear();
+            lm.halted = None;
+            lm.release_pane(pi, false);
+            lm.enqueue(pi);
+            lm.flash_msg(format!("第 {} 格画质：请求 {}", pi + 1, tname));
+            crate::logln!("[live_multi] quality ext pane={} request_qn={} name={}", pi, qn, tname);
+            self.ui_dirty = true;
+            return;
+        }
         if lm.pane_tier_index(pi) == Some(k) {
             self.ui_dirty = true;
             return;
@@ -29141,6 +31347,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 关闭某格：释放解码并清空房间（回到空位）。
     unsafe fn live_multi_close_pane(&mut self, i: usize) {
+        self.live_multi_perf_drag = None;
         let Some(lm) = self.live_multi.as_mut() else { return };
         if !lm.pane_active(i) {
             return;
@@ -29199,6 +31406,18 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if i >= 4 || !lm.pane_active(i) || !lm.panes[i].has_room() {
             return;
         }
+        if lm.panes[i].is_ext() {
+            if let Some(cd) = lm.panes[i].ext_cooldown_until {
+                let now = Instant::now();
+                if now < cd {
+                    let secs = cd.duration_since(now).as_secs().max(1);
+                    let lbl = crate::live_ext::platform_label(&lm.panes[i].platform);
+                    lm.flash_msg(format!("{}直播流自愈冷却中，{} 秒后再试", lbl, secs));
+                    self.ui_dirty = true;
+                    return;
+                }
+            }
+        }
         lm.halted = None;
         lm.quality_menu = None;
         lm.volume_menu = None;
@@ -29211,6 +31430,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             p.given_up = false;
             p.fails = 0;
             p.err.clear();
+            p.ext_need_fetch = p.is_ext();
+            p.ext_alt_tried = false;
+            p.ext_use_alt = false;
+            p.ext_refetch_streak = 0;
+            p.ext_refetch_window = None;
+            p.ext_refetch_window_count = 0;
+            p.ext_cooldown_until = None;
         }
         // 其它因风控被停队的激活格一并恢复入队
         for k in 0..lm.active_layout() {
@@ -29222,6 +31448,11 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 lm.panes[k].fails = 0;
                 lm.panes[k].err.clear();
                 lm.panes[k].item = None;
+                lm.panes[k].ext_need_fetch = lm.panes[k].is_ext();
+                lm.panes[k].ext_alt_tried = false;
+                lm.panes[k].ext_use_alt = false;
+                lm.panes[k].ext_refetch_streak = 0;
+                lm.panes[k].ext_cooldown_until = None;
                 lm.enqueue(k);
             }
         }
@@ -29230,184 +31461,1598 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
     }
 
-    /// 选房面板：常看主播候选（本地观看统计，按次数/最近排序，排除已在多屏中的房间；无流地址时由 poll 重新解析）。
-    fn live_multi_recent_for(&self, lm: &LiveMulti) -> Vec<VideoItem> {
-        let mut out: Vec<VideoItem> = Vec::new();
-        for r in &self.live_recent {
-            if lm.panes.iter().any(|p| p.has_room() && p.room_id == r.room_id) {
-                continue;
-            }
-            let title = if r.title.is_empty() {
-                format!("{} 正在直播", if r.nickname.is_empty() { "主播" } else { r.nickname.as_str() })
-            } else {
-                r.title.clone()
-            };
-            let mut it = Shell::live_multi_fallback_item(&r.room_id, &r.nickname, &r.avatar, &title);
-            it.is_live = true;
-            it.live_online = r.online;
-            out.push(it);
-            if out.len() >= LIVE_MULTI_PICK_RECENT_MAX {
-                break;
-            }
-        }
-        out
+    fn picker_live_row(
+        kind: u8,
+        item: &VideoItem,
+        platform: &str,
+        room_id: &str,
+        pinned: bool,
+        can_pin: bool,
+        can_remove: bool,
+        in_use_pane: u8,
+    ) -> LiveMultiPickRow {
+        let mut row = LiveMultiPickRow::blank(kind);
+        row.platform = platform.to_string();
+        row.room_id = room_id.to_string();
+        row.nickname = item.author.clone();
+        row.title = item.desc.clone();
+        row.category = item.live_category.clone();
+        row.avatar = item.author_avatar.clone();
+        row.online = item.live_online;
+        row.live_now = true;
+        row.in_use_pane = in_use_pane;
+        row.pinned = pinned;
+        row.can_pin = can_pin;
+        row.can_remove = can_remove;
+        row.item = Some(item.clone());
+        row
     }
 
-    /// 记录一次直播间观看，用于「常看主播」本地统计（次数累加 + 最近时间）。
-    fn record_live_recent(&mut self, room_id: &str, nickname: &str, avatar: &str, title: &str, online: u64, sec_uid: &str) {
+    fn picker_apply_section_collapse(rows: &mut Vec<LiveMultiPickRow>, recent_collapsed: bool, recommend_collapsed: bool) {
+        let Some(rec_hdr) = rows.iter().position(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER) else {
+            return;
+        };
+        let rec_end = rows[rec_hdr + 1..]
+            .iter()
+            .position(|r| r.kind == PICKER_ROW_OFFLINE_FOLD)
+            .map(|i| rec_hdr + 1 + i)
+            .unwrap_or(rows.len());
+        let rec_count = rows[rec_hdr + 1..rec_end].iter().filter(|r| r.kind == PICKER_ROW_RECOMMEND_LIVE).count();
+        rows[rec_hdr].expanded = !recommend_collapsed;
+        rows[rec_hdr].text = if recommend_collapsed {
+            format!("推荐（直播中）· {}", rec_count)
+        } else {
+            "推荐（直播中）".to_string()
+        };
+        if recommend_collapsed && rec_end > rec_hdr + 1 {
+            rows.drain(rec_hdr + 1..rec_end);
+        }
+        let Some(recent_hdr) = rows.iter().position(|r| r.kind == PICKER_ROW_HEADER) else {
+            return;
+        };
+        let Some(rec_hdr) = rows.iter().position(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER) else {
+            return;
+        };
+        let recent_count = rows[recent_hdr + 1..rec_hdr].iter().filter(|r| r.kind == PICKER_ROW_RECENT_LIVE).count();
+        rows[recent_hdr].expanded = !recent_collapsed;
+        rows[recent_hdr].text = if recent_collapsed {
+            format!("常看 · 关注（直播中）· {}", recent_count)
+        } else {
+            "常看 · 关注（直播中）".to_string()
+        };
+        if recent_collapsed && rec_hdr > recent_hdr + 1 {
+            rows.drain(recent_hdr + 1..rec_hdr);
+        }
+    }
+
+    fn live_multi_rebuild_picker_display(&mut self) {
+        let Some(lm) = self.live_multi.as_ref() else { return };
+        let tab = lm.picker_tab;
+        let search_mode = !lm.search_kw.is_empty();
+        let search_loading = lm.search_loading;
+        let search_error = lm.search_error.clone();
+        let search_rows = lm.search_rows.clone();
+        let status = lm.picker_status.clone();
+        let refreshing = lm.picker_status_loading;
+        let follow = lm.picker_douyin_follow.clone();
+        let rec_dy = lm.picker_douyin_rec.clone();
+        let rec_bili = lm.picker_bili_rec.clone();
+        let rec_loading = lm.picker_bili_rec_loading;
+        let rec_err = lm.picker_bili_rec_error.clone();
+        let offline_expanded = lm.picker_offline_expanded;
+        let recent_collapsed = lm.picker_recent_collapsed;
+        let recommend_collapsed = lm.picker_recommend_collapsed;
+        let pane_keys: Vec<(String, String)> = lm
+            .panes
+            .iter()
+            .filter(|p| p.has_room())
+            .map(|p| (p.platform.clone(), p.room_id.clone()))
+            .collect();
+        let pane_metas: Vec<(u8, String, String, String, String, String, String, u64, Option<VideoItem>)> = lm
+            .panes
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.has_room())
+            .map(|(i, p)| {
+                (
+                    i as u8 + 1,
+                    p.platform.clone(),
+                    p.room_id.clone(),
+                    p.nickname.clone(),
+                    p.avatar.clone(),
+                    p.title.clone(),
+                    p.item.as_ref().map(|v| v.live_category.clone()).unwrap_or_default(),
+                    p.online,
+                    p.item.clone(),
+                )
+            })
+            .collect();
+        let norm = |s: &str| s.trim().trim_start_matches("live_").to_string();
+        let in_use = |platform: &str, room_id: &str| -> u8 {
+            let rid = norm(room_id);
+            pane_keys
+                .iter()
+                .position(|(pl, pr)| pl == platform && norm(pr) == rid)
+                .map(|i| i as u8 + 1)
+                .unwrap_or(0)
+        };
+        let platform_str = match tab {
+            1 => "bilibili",
+            2 => "douyu",
+            _ => "douyin",
+        };
+        let mut rows: Vec<LiveMultiPickRow> = Vec::new();
+        if search_mode {
+            rows.push(LiveMultiPickRow::header(PICKER_ROW_SEARCH_HEADER, "搜索结果（直播中）"));
+            if search_loading {
+                for _ in 0..4 {
+                    rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+                }
+            } else if let Some(err) = search_error {
+                let mut r = LiveMultiPickRow::placeholder(format!("{}，点击重试", err));
+                r.error = true;
+                rows.push(r);
+            } else {
+                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                for v in search_rows.iter().filter(|v| v.is_live) {
+                    let key = live_item_key(v);
+                    if !seen.insert(key) {
+                        continue;
+                    }
+                    let pl = live_item_platform(v).to_string();
+                    let rid = live_room_key_of(v);
+                    let inu = in_use(&pl, &rid);
+                    rows.push(Self::picker_live_row(PICKER_ROW_SEARCH_LIVE, v, &pl, &rid, false, false, false, inu));
+                }
+                if rows.len() == 1 {
+                    rows.push(LiveMultiPickRow::placeholder("没有找到直播中的直播间，试试粘贴直播间链接"));
+                }
+            }
+        } else if tab == 2 {
+            rows.push(LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看（直播中）"));
+            let mut recent: Vec<LiveRecent> = self.live_recent.iter().filter(|r| r.platform == "douyu").cloned().collect();
+            live_recent_sort(&mut recent);
+            recent.truncate(LIVE_MULTI_RECENT_MAX);
+            let mut shown: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for r in &recent {
+                let rid = norm(&r.room_id);
+                let key = live_platform_key("douyu", &rid);
+                if !shown.insert(key) {
+                    continue;
+                }
+                let inu = in_use("douyu", &rid);
+                let item = picker_synth_live_item("douyu", &r.room_id, &r.nickname, &r.avatar, &r.title, &r.category, r.online, None);
+                rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, "douyu", &r.room_id, r.pinned, true, true, inu));
+            }
+            for m in pane_metas.iter().filter(|m| m.1 == "douyu") {
+                let key = live_platform_key("douyu", &norm(&m.2));
+                if !shown.insert(key) {
+                    continue;
+                }
+                let item = picker_synth_live_item("douyu", &m.2, &m.3, &m.4, &m.5, &m.6, m.7, m.8.as_ref());
+                rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, "douyu", &m.2, false, false, false, m.0));
+            }
+            if rows.len() == 1 {
+                rows.push(LiveMultiPickRow::placeholder("搜索主播名、房间号或粘贴斗鱼直播间链接"));
+            }
+            rows.push(LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"));
+            rows.push(LiveMultiPickRow::placeholder("输入关键词后点击搜索，或粘贴斗鱼直播间链接"));
+        } else {
+            rows.push(LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看 · 关注（直播中）"));
+            let mut recent: Vec<LiveRecent> = self.live_recent.iter().filter(|r| r.platform == platform_str).cloned().collect();
+            live_recent_sort(&mut recent);
+            recent.truncate(LIVE_MULTI_RECENT_MAX);
+            let mut shown_live: std::collections::HashSet<String> = std::collections::HashSet::new();
+            let mut offline_entries: Vec<LiveRecent> = Vec::new();
+            let mut skeletons = 0usize;
+            for r in &recent {
+                let key = live_platform_key(&r.platform, &r.room_id);
+                let inu = in_use(&r.platform, &r.room_id);
+                let bucket = picker_recent_bucket(status.get(&key), inu, refreshing);
+                match bucket {
+                    1 => {
+                        if inu > 0 {
+                            let meta = pane_metas.iter().find(|m| m.1 == r.platform && norm(&m.2) == norm(&r.room_id));
+                            let (nick, avatar, title, cat, online, itemref) = match meta {
+                                Some(m) => (m.3.as_str(), m.4.as_str(), m.5.as_str(), m.6.as_str(), m.7, m.8.as_ref()),
+                                None => (r.nickname.as_str(), r.avatar.as_str(), r.title.as_str(), r.category.as_str(), r.online, None),
+                            };
+                            let item = picker_synth_live_item(
+                                &r.platform,
+                                &r.room_id,
+                                if nick.is_empty() { &r.nickname } else { nick },
+                                if avatar.is_empty() { &r.avatar } else { avatar },
+                                if title.is_empty() { &r.title } else { title },
+                                if cat.is_empty() { &r.category } else { cat },
+                                if online == 0 { r.online } else { online },
+                                itemref,
+                            );
+                            rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, &r.platform, &r.room_id, r.pinned, true, true, inu));
+                        } else if let Some(PickerLiveState::Live(v)) = status.get(&key) {
+                            let mut item = v.clone();
+                            if item.author.trim().is_empty() {
+                                item.author = r.nickname.clone();
+                            }
+                            if item.author_avatar.is_empty() {
+                                item.author_avatar = r.avatar.clone();
+                            }
+                            if item.desc.trim().is_empty() {
+                                item.desc = r.title.clone();
+                            }
+                            if item.live_online == 0 {
+                                item.live_online = r.online;
+                            }
+                            if item.live_category.trim().is_empty() {
+                                item.live_category = r.category.clone();
+                            }
+                            item.platform = r.platform.clone();
+                            let rid = live_room_key_of(&item);
+                            let rid = if rid.is_empty() { r.room_id.clone() } else { rid };
+                            rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, &r.platform, &rid, r.pinned, true, true, inu));
+                        }
+                        shown_live.insert(live_platform_key(&r.platform, &norm(&r.room_id)));
+                    }
+                    2 => offline_entries.push(r.clone()),
+                    3 => {
+                        skeletons += 1;
+                        if skeletons <= 5 {
+                            rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for m in pane_metas.iter().filter(|m| m.1 == platform_str) {
+                let key = live_platform_key(&m.1, &norm(&m.2));
+                if !shown_live.insert(key) {
+                    continue;
+                }
+                let item = picker_synth_live_item(&m.1, &m.2, &m.3, &m.4, &m.5, &m.6, m.7, m.8.as_ref());
+                rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, &m.1, &m.2, false, false, false, m.0));
+            }
+            let offline_keys: std::collections::HashSet<String> = offline_entries
+                .iter()
+                .map(|r| live_platform_key(&r.platform, &norm(&r.room_id)))
+                .collect();
+            if tab == 0 {
+                for v in follow.iter().filter(|v| v.is_live) {
+                    let rid = live_room_key_of(v);
+                    let key = live_platform_key("douyin", &norm(&rid));
+                    if offline_keys.contains(&key) || !shown_live.insert(key) {
+                        continue;
+                    }
+                    let inu = in_use("douyin", &rid);
+                    let item = picker_synth_live_item("douyin", &rid, &v.author, &v.author_avatar, &v.desc, &v.live_category, v.live_online, Some(v));
+                    rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, "douyin", &rid, false, false, false, inu));
+                }
+            }
+            if rows.len() == 1 && skeletons == 0 {
+                rows.push(LiveMultiPickRow::placeholder("暂无直播中的常看主播或关注主播"));
+            }
+            rows.push(LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"));
+            let rec_start = rows.len();
+            if tab == 0 {
+                for v in rec_dy.iter().filter(|v| v.is_live) {
+                    let rid = live_room_key_of(v);
+                    let key = live_platform_key("douyin", &norm(&rid));
+                    if offline_keys.contains(&key) || !shown_live.insert(key) {
+                        continue;
+                    }
+                    let inu = in_use("douyin", &rid);
+                    let item = picker_synth_live_item("douyin", &rid, &v.author, &v.author_avatar, &v.desc, &v.live_category, v.live_online, Some(v));
+                    rows.push(Self::picker_live_row(PICKER_ROW_RECOMMEND_LIVE, &item, "douyin", &rid, false, false, false, inu));
+                }
+                if rows.len() == rec_start {
+                    rows.push(LiveMultiPickRow::placeholder("暂无直播中的推荐直播间，试试搜索主播名或房间号"));
+                }
+            } else if rec_loading {
+                for _ in 0..4 {
+                    rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+                }
+            } else if let Some(err) = rec_err {
+                let mut r = LiveMultiPickRow::placeholder(format!("{}，点击重试", err));
+                r.error = true;
+                rows.push(r);
+            } else {
+                for v in rec_bili.iter().filter(|v| v.is_live) {
+                    let rid = live_room_key_of(v);
+                    let key = live_platform_key("bilibili", &norm(&rid));
+                    if offline_keys.contains(&key) || !shown_live.insert(key) {
+                        continue;
+                    }
+                    let inu = in_use("bilibili", &rid);
+                    let item = picker_synth_live_item("bilibili", &rid, &v.author, &v.author_avatar, &v.desc, &v.live_category, v.live_online, Some(v));
+                    rows.push(Self::picker_live_row(PICKER_ROW_RECOMMEND_LIVE, &item, "bilibili", &rid, false, false, false, inu));
+                }
+                if rows.len() == rec_start {
+                    rows.push(LiveMultiPickRow::placeholder("暂无可选直播间：搜索主播名、房间号或粘贴直播间链接"));
+                }
+            }
+            let n_off = offline_entries.len();
+            let mut fold = LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_FOLD);
+            fold.text = format!("未开播（{}）", n_off);
+            fold.offline_count = n_off;
+            fold.expanded = offline_expanded && n_off > 0;
+            rows.push(fold);
+            if offline_expanded && n_off > 0 {
+                for r in offline_entries {
+                    let mut row = LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_ROOM);
+                    row.platform = r.platform.clone();
+                    row.room_id = r.room_id.clone();
+                    row.nickname = r.nickname.clone();
+                    row.avatar = r.avatar.clone();
+                    row.title = r.title.clone();
+                    row.category = r.category.clone();
+                    row.online = r.online;
+                    row.can_remove = true;
+                    rows.push(row);
+                }
+            }
+        }
+        Self::picker_apply_section_collapse(&mut rows, recent_collapsed, recommend_collapsed);
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_display = rows;
+        }
+    }
+
+    fn live_multi_refresh_statuses(&mut self, tab: u8) {
+        let platform = match tab {
+            1 => "bilibili",
+            2 => "douyu",
+            _ => "douyin",
+        };
+        let mut recent: Vec<LiveRecent> = self
+            .live_recent
+            .iter()
+            .filter(|r| r.platform == platform && !r.room_id.is_empty())
+            .cloned()
+            .collect();
+        live_recent_sort(&mut recent);
+        recent.truncate(LIVE_MULTI_RECENT_MAX);
+        let norm = |s: &str| s.trim().trim_start_matches("live_").to_string();
+        let pane_keys: Vec<(String, String)> = self
+            .live_multi
+            .as_ref()
+            .map(|lm| {
+                lm.panes
+                    .iter()
+                    .filter(|p| p.has_room())
+                    .map(|p| (p.platform.clone(), norm(&p.room_id)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let in_use = |rid: &str| -> bool {
+            let n = norm(rid);
+            pane_keys.iter().any(|(pl, pr)| pl == platform && *pr == n)
+        };
+        let mut pending_keys: Vec<String> = Vec::new();
+        let mut tasks_dy: Vec<(String, String)> = Vec::new();
+        let mut tasks_bili: Vec<(String, String, String, String)> = Vec::new();
+        let mut immediate_unknown: Vec<String> = Vec::new();
+        let mut skipped_in_use = 0usize;
+        for r in &recent {
+            let key = live_platform_key(&r.platform, &r.room_id);
+            if in_use(&r.room_id) {
+                skipped_in_use += 1;
+                continue;
+            }
+            if platform == "douyin" {
+                if r.sec_uid.trim().is_empty() {
+                    immediate_unknown.push(key);
+                } else {
+                    pending_keys.push(key);
+                    tasks_dy.push((r.room_id.clone(), r.sec_uid.clone()));
+                }
+            } else if platform == "bilibili" {
+                pending_keys.push(key);
+                tasks_bili.push((r.room_id.clone(), r.nickname.clone(), r.avatar.clone(), r.title.clone()));
+            }
+        }
+        let has_tasks = if platform == "douyin" { !tasks_dy.is_empty() } else { !tasks_bili.is_empty() };
+        let mut epoch = 0u64;
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_cancel_status_refresh();
+            epoch = lm.picker_status_epoch;
+            lm.picker_status.retain(|k, _| !k.starts_with(&format!("{}:", platform)));
+            for k in &pending_keys {
+                lm.picker_status.insert(k.clone(), PickerLiveState::Pending);
+            }
+            for k in &immediate_unknown {
+                lm.picker_status.insert(k.clone(), PickerLiveState::Unknown);
+            }
+            if has_tasks {
+                lm.picker_status_pending = pending_keys.len();
+            }
+        }
+        if has_tasks {
+            let (tx, rx) = mpsc::channel();
+            let cancel = Arc::new(AtomicBool::new(false));
+            let spawned = if platform == "douyin" {
+                let cmd_tx = self.cmt_tx.clone();
+                let cancel_worker = cancel.clone();
+                std::thread::Builder::new().name("live-recent-status".into()).spawn(move || {
+                    for (rid, sec) in tasks_dy {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let (rtx, rrx) = mpsc::channel();
+                        if cmd_tx.send(FeedCmd::FetchUserLiveStatus { sec_uid: sec, reply: rtx }).is_err() {
+                            break;
+                        }
+                        let deadline = Instant::now() + Duration::from_secs(8);
+                        let res = loop {
+                            if cancel_worker.load(Ordering::Relaxed) {
+                                break Err("已取消".into());
+                            }
+                            let now = Instant::now();
+                            if now >= deadline {
+                                break Err("查询开播状态超时".into());
+                            }
+                            let wait = (deadline - now).min(Duration::from_millis(120));
+                            match rrx.recv_timeout(wait) {
+                                Ok(Ok(Some(val))) => match VideoItem::from_value(&val) {
+                                    Some(mut it) => {
+                                        it.is_live = true;
+                                        it.platform = "douyin".into();
+                                        break Ok(Some(it));
+                                    }
+                                    None => break Ok(None),
+                                },
+                                Ok(Ok(None)) => break Ok(None),
+                                Ok(Err(e)) => break Err(e),
+                                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                                Err(mpsc::RecvTimeoutError::Disconnected) => break Err("查询通道断开".into()),
+                            }
+                        };
+                        if tx.send((epoch, "douyin".to_string(), rid, res)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            } else {
+                let state_dir = self.opts.state_dir.clone();
+                let cancel_worker = cancel.clone();
+                std::thread::Builder::new().name("bili-status".into()).spawn(move || {
+                    let buvid = shell_bili_buvid(&state_dir);
+                    let agent = crate::live_ext::bilibili::http_agent();
+                    for (rid, nick, avatar, title) in tasks_bili {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let res = match crate::live_ext::bilibili::fetch_room_status(&agent, &buvid, &rid) {
+                            Ok(Some(room)) => {
+                                let mut it = video_item_from_ext_room(&room);
+                                if it.author.trim().is_empty() {
+                                    it.author = nick;
+                                }
+                                if it.author_avatar.is_empty() {
+                                    it.author_avatar = avatar;
+                                }
+                                if it.desc.trim().is_empty() {
+                                    it.desc = title;
+                                }
+                                Ok(Some(it))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(e),
+                        };
+                        if tx.send((epoch, "bilibili".to_string(), rid, res)).is_err() {
+                            break;
+                        }
+                    }
+                })
+            };
+            let spawn_failed = spawned.is_err();
+            if let Some(lm) = self.live_multi.as_mut() {
+                if spawn_failed {
+                    lm.picker_status_mark_pending_unknown();
+                    lm.picker_status_finish();
+                } else {
+                    lm.picker_status_rx = Some(rx);
+                    lm.picker_status_loading = true;
+                    lm.picker_status_deadline = Some(Instant::now() + LIVE_MULTI_PICKER_STATUS_TIMEOUT);
+                    lm.picker_status_cancel = Some(cancel);
+                }
+            }
+        }
+        if skipped_in_use > 0 {
+            crate::logln!("[live_multi] picker status skip in_use platform={} count={}", platform, skipped_in_use);
+        }
+        if has_tasks {
+            crate::logln!(
+                "[live_multi] picker status start platform={} tasks={} skipped_in_use={} timeout_ms={}",
+                platform,
+                pending_keys.len(),
+                skipped_in_use,
+                LIVE_MULTI_PICKER_STATUS_TIMEOUT.as_millis()
+            );
+        } else {
+            crate::logln!(
+                "[live_multi] picker status done platform={} tasks=0 skipped_in_use={}",
+                platform,
+                skipped_in_use
+            );
+        }
+    }
+
+    fn live_multi_refresh_bili_rec(&mut self) {
+        let state_dir = self.opts.state_dir.clone();
+        let (tx, rx) = mpsc::channel();
+        let spawned = std::thread::Builder::new().name("bili-recommend".into()).spawn(move || {
+            let buvid = shell_bili_buvid(&state_dir);
+            let agent = crate::live_ext::bilibili::http_agent();
+            let res = crate::live_ext::bilibili::fetch_recommend(&agent, &buvid);
+            let _ = tx.send(res);
+        });
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_bili_rec.clear();
+            lm.picker_bili_rec_error = None;
+            lm.picker_bili_rec_loading = spawned.is_ok();
+            lm.picker_bili_rec_rx = if spawned.is_ok() { Some(rx) } else { None };
+            if spawned.is_err() {
+                lm.picker_bili_rec_error = Some("B站推荐加载失败，请稍后重试".into());
+            }
+        }
+    }
+
+    fn live_multi_refresh_douyin_picker_data(&mut self) {
+        let (rows, rec) = {
+            let Some(lm) = self.live_multi.as_ref() else { return };
+            (self.live_multi_candidates_for(lm), self.live_multi_candidates_for(lm))
+        };
+        let _ = rows;
+        let follow: Vec<VideoItem> = self.follow_live_items.iter().filter(|v| v.is_live).cloned().collect();
+        let rec_live: Vec<VideoItem> = rec.into_iter().filter(|v| v.is_live).collect();
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_douyin_follow = follow;
+            lm.picker_douyin_rec = rec_live;
+        }
+    }
+
+    unsafe fn live_plaza_switch_platform(&mut self, idx: usize) {
+        let idx = idx.min(2);
+        let want_page = if idx == 0 { ui::BROWSE_LIVE } else { ui::BROWSE_LIVE_EXT };
+        if self.live_platform == idx && self.browse_page_kind() == want_page {
+            return;
+        }
+        self.live_platform = idx;
+        self.browse_scroll = 0.0;
+        self.browse_scroll_target = 0.0;
+        self.plaza_hover = None;
+        self.stop_plaza_preview("plaza_platform_switch");
+        if self.s.is_some() || self.demux.is_some() || self.pending_switch.is_some() {
+            if matches!(self.feed_source, feed::FeedSource::Recommend) {
+                self.capture_recommend_return();
+            }
+            self.pause_main_playback("live_plaza_platform");
+            self.release_main_decoder_for_plaza("live_plaza_platform");
+        }
+        if idx == 0 {
+            self.blur(ui::InputFieldId::LivePlazaSearch);
+        } else {
+            self.live_plaza_ensure_ext_loaded(idx, true);
+        }
+        crate::logln!("[live_plaza] platform={} page={} scroll_reset=1", idx, self.browse_page_kind());
+        self.ui_dirty = true;
+    }
+
+    fn sync_ext_follow_accounts(&mut self) {
+        for (i, platform) in [(0usize, 1usize), (1usize, 2usize)] {
+            let logged = if platform == 1 {
+                self.account_store.bilibili.is_some() && !self.account_expired[1]
+            } else {
+                self.account_store.douyu.is_some() && !self.account_expired[2]
+            };
+            self.ext_follows[i].platform = platform;
+            if logged {
+                self.ext_follows[i].logged_in = true;
+            } else {
+                let was = self.ext_follows[i].logged_in;
+                if was || !self.ext_follows[i].rows.is_empty() || !self.ext_follows[i].rooms.is_empty() || self.ext_follow_rx[i].is_some() {
+                    self.ext_follow_gen[i] = self.ext_follow_gen[i].wrapping_add(1);
+                    self.ext_follow_rx[i] = None;
+                    self.ext_follows[i].rows.clear();
+                    self.ext_follows[i].rooms.clear();
+                }
+                self.ext_follows[i].logged_in = false;
+            }
+        }
+    }
+
+    fn refresh_ext_follow_for(&mut self, platform: usize, force: bool) {
+        let Some(idx) = Self::ext_follow_idx(platform) else { return };
+        if !force {
+            if self.ext_follow_rx[idx].is_some() {
+                return;
+            }
+            if let Some(t) = self.ext_follow_error_at[idx] {
+                if t.elapsed() < Duration::from_secs(30) {
+                    return;
+                }
+            } else if let Some(t) = self.ext_follow_last_at[idx] {
+                if t.elapsed() < Duration::from_secs(180) {
+                    return;
+                }
+            }
+        }
+        let account = if platform == 1 && !self.account_expired[1] {
+            self.account_store.bilibili.clone()
+        } else if platform == 2 && !self.account_expired[2] {
+            self.account_store.douyu.clone()
+        } else {
+            None
+        };
+        let Some(acc) = account else { return };
+        let cookie = acc.cookie.trim().to_string();
+        if cookie.is_empty() {
+            return;
+        }
+        let req_uid = acc.uid.clone();
+        self.ext_follow_gen[idx] = self.ext_follow_gen[idx].wrapping_add(1);
+        let gen = self.ext_follow_gen[idx];
+        self.ext_follow_rx[idx] = None;
+        let (tx, rx) = mpsc::channel();
+        let sd = self.opts.state_dir.clone();
+        let spawned = std::thread::Builder::new().name("ext-follow".into()).spawn(move || {
+            let buvid = if platform == 1 { shell_bili_buvid(&sd) } else { String::new() };
+            let agent = crate::live_ext::bilibili::http_agent();
+            let res = crate::live_ext::fetch_following_live(&agent, &buvid, platform, &cookie, 6);
+            let _ = tx.send((gen, req_uid, res));
+        });
+        if spawned.is_ok() {
+            self.ext_follow_rx[idx] = Some(rx);
+            self.ext_follows[idx].platform = platform;
+            self.ext_follows[idx].logged_in = true;
+            crate::logln!("[live_follow] request platform={} gen={}", platform, gen);
+        } else {
+            self.ext_follow_error_at[idx] = Some(Instant::now());
+            crate::logln!("[live_follow] spawn failed platform={}", platform);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn poll_ext_follows(&mut self) {
+        let mut changed = false;
+        for idx in 0..2 {
+            let got = match self.ext_follow_rx[idx].as_ref().map(|rx| rx.try_recv()) {
+                None => continue,
+                Some(Ok(v)) => Some(Some(v)),
+                Some(Err(std::sync::mpsc::TryRecvError::Empty)) => continue,
+                Some(Err(std::sync::mpsc::TryRecvError::Disconnected)) => Some(None),
+            };
+            self.ext_follow_rx[idx] = None;
+            let platform = idx + 1;
+            let Some(Some((gen, req_uid, res))) = got else { continue };
+            if gen != self.ext_follow_gen[idx] {
+                continue;
+            }
+            self.ext_follow_last_at[idx] = Some(Instant::now());
+            match res {
+                Ok(page) => {
+                    let set_count = page.set_cookies.len();
+                    let mut cookie_merged = false;
+                    if !page.set_cookies.is_empty() {
+                        let slot = if platform == 1 {
+                            self.account_store.bilibili.as_mut()
+                        } else {
+                            self.account_store.douyu.as_mut()
+                        };
+                        if let Some(acc) = slot {
+                            if acc.uid == req_uid {
+                                let merged = crate::accounts::merge_set_cookies(&acc.cookie, &page.set_cookies, &[]);
+                                if merged != acc.cookie {
+                                    acc.cookie = merged;
+                                    cookie_merged = true;
+                                }
+                            }
+                        }
+                    }
+                    if cookie_merged {
+                        self.save_account_store();
+                        crate::logln!("[live_follow] merged set-cookie platform={} count={}", platform, set_count);
+                    }
+                    let rooms = page.rooms;
+                    let n = rooms.len();
+                    let rows = rooms
+                        .iter()
+                        .map(|r| ui::FollowLiveUi { nickname: r.nickname.clone(), avatar: r.avatar.clone(), badge: String::new() })
+                        .collect();
+                    self.ext_follows[idx] = ExtPlatformFollow { platform, logged_in: true, rows, rooms };
+                    self.ext_follow_error_at[idx] = None;
+                    changed = true;
+                    crate::logln!("[live_follow] loaded platform={} n={}", platform, n);
+                }
+                Err(err) => {
+                    self.ext_follow_error_at[idx] = Some(Instant::now());
+                    crate::logln!(
+                        "[live_follow] failed platform={} auth_expired={} msg={}",
+                        platform,
+                        err.auth_expired,
+                        err.message.chars().take(80).collect::<String>()
+                    );
+                    if err.auth_expired {
+                        let had = if platform == 1 { self.account_store.bilibili.is_some() } else { self.account_store.douyu.is_some() };
+                        if had {
+                            self.account_expired[platform] = true;
+                            self.refresh_account_rows();
+                            self.toast_msg(&format!("{}登录态已过期，请重新登录", crate::accounts::ACCOUNT_LABELS[platform]));
+                            changed = true;
+                        }
+                    }
+                }
+            }
+        }
+        if changed {
+            self.ui_dirty = true;
+        }
+    }
+
+    fn unlock_current_live_tiers_for(&mut self, account_platform: usize) {
+        let plat = match account_platform {
+            1 => "bilibili",
+            2 => "douyu",
+            _ => return,
+        };
+        let Some(cur) = self.current else { return };
+        let mut changed = false;
+        if let Some(v) = self.videos.get_mut(cur) {
+            if v.is_live && v.platform == plat {
+                for t in v.live_tiers.iter_mut() {
+                    let unlock = plat == "bilibili" || t.id == "rate_0";
+                    if unlock && t.need_login {
+                        t.need_login = false;
+                        changed = true;
+                    }
+                }
+            }
+        }
+        if changed {
+            self.ui_dirty = true;
+        }
+    }
+
+    fn live_plaza_ensure_ext_loaded(&mut self, platform: usize, refresh_cached: bool) {
+        if platform != 1 && platform != 2 {
+            return;
+        }
+        self.refresh_ext_follow_for(platform, false);
+        let Some(tab) = self.live_ext_tab_for(platform) else { return };
+        if tab.loading || tab.rx.is_some() {
+            return;
+        }
+        if !refresh_cached && !tab.items.is_empty() {
+            return;
+        }
+        let had_items = !tab.items.is_empty();
+        let gen = tab.gen.wrapping_add(1);
+        tab.gen = gen;
+        tab.loading = true;
+        tab.error = None;
+        tab.loading_more = false;
+        tab.more_error = false;
+        tab.more_rx = None;
+        let (tx, rx) = mpsc::channel();
+        let sd = self.opts.state_dir.clone();
+        let plat = platform;
+        let spawned = std::thread::Builder::new().name("plaza-ext-list".into()).spawn(move || {
+            let agent = crate::live_ext::bilibili::http_agent();
+            let res = if plat == 1 {
+                let buvid = shell_bili_buvid(&sd);
+                crate::live_ext::bilibili::fetch_recommend_page(&agent, &buvid, 1)
+            } else {
+                crate::live_ext::douyu::fetch_hot_page(&agent, 1)
+            };
+            let _ = tx.send((gen, res));
+        });
+        if spawned.is_ok() {
+            let tab = self.live_ext_tab_for(platform).unwrap();
+            tab.rx = Some((gen, rx));
+            let page_size = if platform == 1 {
+                crate::live_ext::bilibili::RECOMMEND_PAGE_SIZE
+            } else {
+                crate::live_ext::douyu::HOT_PAGE_SIZE
+            };
+            let mode = if had_items { "background_refresh" } else { "initial" };
+            crate::logln!(
+                "[live_plaza] ext list request platform={} page=1 page_size={} gen={} mode={}",
+                platform,
+                page_size,
+                gen,
+                mode
+            );
+        } else if let Some(tab) = self.live_ext_tab_for(platform) {
+            tab.loading = false;
+            tab.loaded = true;
+            tab.items.clear();
+            tab.page = 0;
+            tab.has_more = false;
+            tab.error = Some("加载线程启动失败".into());
+            crate::logln!("[live_plaza] ext list failed platform={} gen={} page=1 retry=manual err=spawn", platform, gen);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn live_plaza_load_more(&mut self, platform: usize, manual: bool) {
+        if platform != 1 && platform != 2 {
+            return;
+        }
+        let Some(tab) = self.live_ext_tab_for(platform) else { return };
+        if !tab.loaded || tab.loading || tab.loading_more || !tab.has_more {
+            return;
+        }
+        if tab.more_error && !manual {
+            return;
+        }
+        if !tab.query.trim().is_empty() {
+            return;
+        }
+        let gen = tab.gen;
+        let next_page = tab.page.saturating_add(1).max(2);
+        tab.loading_more = true;
+        tab.more_error = false;
+        let (tx, rx) = mpsc::channel();
+        let sd = self.opts.state_dir.clone();
+        let plat = platform;
+        let spawned = std::thread::Builder::new().name("plaza-ext-more".into()).spawn(move || {
+            let agent = crate::live_ext::bilibili::http_agent();
+            let res = if plat == 1 {
+                let buvid = shell_bili_buvid(&sd);
+                crate::live_ext::bilibili::fetch_recommend_page(&agent, &buvid, next_page)
+            } else {
+                crate::live_ext::douyu::fetch_hot_page(&agent, next_page)
+            };
+            let _ = tx.send((gen, next_page, res));
+        });
+        if spawned.is_ok() {
+            let tab = self.live_ext_tab_for(platform).unwrap();
+            tab.more_rx = Some((gen, next_page, rx));
+            let page_size = if platform == 1 {
+                crate::live_ext::bilibili::RECOMMEND_PAGE_SIZE
+            } else {
+                crate::live_ext::douyu::HOT_PAGE_SIZE
+            };
+            let trigger = if manual { "retry" } else { "scroll" };
+            crate::logln!(
+                "[live_plaza] ext list more request platform={} page={} page_size={} gen={} trigger={}",
+                platform,
+                next_page,
+                page_size,
+                gen,
+                trigger
+            );
+        } else if let Some(tab) = self.live_ext_tab_for(platform) {
+            tab.loading_more = false;
+            tab.more_error = true;
+            crate::logln!(
+                "[live_plaza] ext list more failed platform={} page={} gen={} retry=manual err=spawn",
+                platform,
+                next_page,
+                gen
+            );
+        }
+        self.ui_dirty = true;
+    }
+
+    fn live_plaza_retry_list(&mut self, platform: usize) {
+        if let Some(tab) = self.live_ext_tab_for(platform) {
+            tab.rx = None;
+            tab.loading = false;
+            tab.loading_more = false;
+            tab.more_rx = None;
+            tab.more_error = false;
+            tab.error = None;
+        }
+        self.live_plaza_ensure_ext_loaded(platform, true);
+    }
+
+    fn live_plaza_retry_more(&mut self, platform: usize) {
+        if let Some(tab) = self.live_ext_tab_for(platform) {
+            tab.more_error = false;
+        }
+        self.live_plaza_load_more(platform, true);
+    }
+
+    fn live_plaza_ext_status_flags(&self, platform: usize) -> (bool, bool, bool) {
+        let Some(tab) = self.live_ext_tab_for_ref(platform) else { return (false, false, false) };
+        if !tab.query.trim().is_empty() {
+            return (false, false, false);
+        }
+        let loading_more = tab.loading_more;
+        let more_error = tab.more_error && !tab.loading_more;
+        let done = tab.loaded
+            && !tab.loading
+            && tab.error.is_none()
+            && !tab.has_more
+            && !tab.items.is_empty()
+            && !loading_more
+            && !more_error;
+        (loading_more, more_error, done)
+    }
+
+    fn live_ext_tab_for_ref(&self, platform: usize) -> Option<&LivePlazaExtTab> {
+        if platform == 1 {
+            self.live_ext_tabs.first()
+        } else if platform == 2 {
+            self.live_ext_tabs.get(1)
+        } else {
+            None
+        }
+    }
+
+    fn live_plaza_ext_footer_h(&self, platform: usize) -> f32 {
+        let (a, b, c) = self.live_plaza_ext_status_flags(platform);
+        if a || b || c {
+            ui::LIVE_EXT_STATUS_H
+        } else {
+            0.0
+        }
+    }
+
+    fn live_plaza_submit_search(&mut self) {
+        let Some(platform) = (match self.live_platform { 1 => Some(1usize), 2 => Some(2usize), _ => None }) else {
+            return;
+        };
+        self.blur(ui::InputFieldId::LivePlazaSearch);
+        let q = self.live_ext_tab().map(|t| t.query.trim().to_string()).unwrap_or_default();
+        if q.is_empty() {
+            if let Some(t) = self.live_ext_tab_for(platform) {
+                t.search_seq = t.search_seq.wrapping_add(1);
+                t.search_rx = None;
+                t.search_loading = false;
+                t.search_results = None;
+                t.search_error = None;
+            }
+            self.browse_scroll = 0.0;
+            self.browse_scroll_target = 0.0;
+            self.ui_dirty = true;
+            return;
+        }
+        if platform == 2 {
+            let direct = crate::live_ext::douyu::parse_douyu_input(&q).is_ok();
+            if !direct {
+                let ql = q.to_lowercase();
+                let items = self.live_ext_tab().map(|t| t.items.clone()).unwrap_or_default();
+                let filtered: Vec<crate::live_ext::LiveExtRoom> = items
+                    .iter()
+                    .filter(|r| {
+                        r.is_live
+                            && (r.nickname.to_lowercase().contains(&ql)
+                                || r.title.to_lowercase().contains(&ql)
+                                || r.category.to_lowercase().contains(&ql))
+                    })
+                    .cloned()
+                    .collect();
+                if let Some(t) = self.live_ext_tab_for(platform) {
+                    t.search_seq = t.search_seq.wrapping_add(1);
+                    t.search_rx = None;
+                    t.search_loading = false;
+                    t.search_error = None;
+                    t.search_results = Some(filtered);
+                    t.search_query = q.clone();
+                }
+                self.browse_scroll = 0.0;
+                self.browse_scroll_target = 0.0;
+                self.live_plaza_ensure_ext_loaded(2, false);
+                crate::logln!("[live_plaza] douyu local filter len={}", q.chars().count());
+                self.ui_dirty = true;
+                return;
+            }
+        }
+        let seq = self.live_ext_tab().map(|t| t.search_seq.wrapping_add(1)).unwrap_or(1);
+        let (tx, rx) = mpsc::channel();
+        let sd = self.opts.state_dir.clone();
+        let q2 = q.clone();
+        let spawned = std::thread::Builder::new().name("plaza-ext-search".into()).spawn(move || {
+            let agent = crate::live_ext::bilibili::http_agent();
+            let res: Result<Vec<crate::live_ext::LiveExtRoom>, String> = if platform == 1 {
+                let buvid = shell_bili_buvid(&sd);
+                if crate::live_ext::bilibili::parse_bili_input(&q2).is_ok() {
+                    crate::live_ext::bilibili::fetch_room_by_input(&agent, &buvid, &q2).map(|r| vec![r])
+                } else {
+                    crate::live_ext::bilibili::fetch_search(&agent, &buvid, &q2).map(|list| list.into_iter().filter(|r| r.is_live).collect())
+                }
+            } else if crate::live_ext::douyu::parse_douyu_input(&q2).is_ok() {
+                crate::live_ext::douyu::fetch_room_by_input(&agent, &q2).map(|r| vec![r])
+            } else {
+                Err("请输入房间号或直播间链接".into())
+            };
+            let _ = tx.send((seq, res));
+        });
+        if spawned.is_ok() {
+            if let Some(t) = self.live_ext_tab_for(platform) {
+                t.search_seq = seq;
+                t.search_rx = Some((seq, rx));
+                t.search_loading = true;
+                t.search_error = None;
+                t.search_results = None;
+                t.search_query = q.clone();
+            }
+            self.browse_scroll = 0.0;
+            self.browse_scroll_target = 0.0;
+            let plat_name = if platform == 1 { "bilibili" } else { "douyu" };
+            crate::logln!("[live_plaza] ext search request platform={} len={}", plat_name, q.chars().count());
+        } else if let Some(t) = self.live_ext_tab_for(platform) {
+            t.search_loading = false;
+            t.search_error = Some("搜索线程启动失败".into());
+        }
+        self.ui_dirty = true;
+    }
+
+    fn request_douyin_rank(&mut self, room_id: &str, reason: &str, use_login: bool) {
         let rid = room_id.trim().trim_start_matches("live_").to_string();
         if rid.is_empty() {
             return;
         }
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        if let Some(it) = self.live_recent.iter_mut().find(|r| r.room_id == rid) {
-            it.count = it.count.saturating_add(1);
-            it.last_ts = now_s;
-            if !nickname.is_empty() {
-                it.nickname = nickname.to_string();
+        let use_login = use_login && self.login_ui.logged_in && !self.login_ui.expired;
+        let (tx, rx) = mpsc::channel();
+        let (anchor_id, sec_anchor_id) = self
+            .live_room
+            .as_ref()
+            .map(|l| (l.anchor_uid.clone(), l.anchor_sec_uid.clone()))
+            .unwrap_or_default();
+        if self.cmt_tx.send(FeedCmd::FetchLiveRank { room_id: rid.clone(), anchor_id, sec_anchor_id, use_login, reply: tx }).is_err() {
+            if let Some(l) = self.live_room.as_mut() {
+                if l.platform == "douyin" && l.room_id == rid {
+                    l.rank_pending = false;
+                    l.rank_pending_login = false;
+                    l.rank_next_refresh = None;
+                    l.ranks.clear();
+                }
             }
-            if !avatar.is_empty() {
-                it.avatar = avatar.to_string();
-            }
-            if !title.is_empty() {
-                it.title = title.to_string();
-            }
-            if online > 0 {
-                it.online = online;
-            }
-            if !sec_uid.is_empty() {
-                it.sec_uid = sec_uid.to_string();
-            }
-        } else {
-            self.live_recent.push(LiveRecent {
-                room_id: rid.clone(),
-                nickname: nickname.to_string(),
-                avatar: avatar.to_string(),
-                title: title.to_string(),
-                online,
-                sec_uid: sec_uid.to_string(),
-                count: 1,
-                last_ts: now_s,
-            });
+            crate::logln!(
+                "[live_ranks] err platform=douyin room={} retry=0 mode={} err=queue_closed",
+                rid,
+                if use_login { "login" } else { "guest" }
+            );
+            self.ui_dirty = true;
+            return;
         }
-        self.live_recent.sort_by(|a, b| b.count.cmp(&a.count).then(b.last_ts.cmp(&a.last_ts)));
-        self.live_recent.truncate(40);
-        self.save_live_recent();
-        crate::logln!("[live_recent] record room={} total={}", rid, self.live_recent.len());
+        if let Some(l) = self.live_room.as_mut() {
+            if l.platform == "douyin" && l.room_id == rid {
+                l.rank_pending = true;
+                l.rank_pending_login = use_login;
+                l.rank_next_refresh = None;
+                l.douyin_rank_rx = Some(rx);
+            }
+        }
+        crate::logln!(
+            "[live_ranks] request platform=douyin room={} reason={} mode={} account_cookie={} page_size=3",
+            rid,
+            reason,
+            if use_login { "login" } else { "guest" },
+            if use_login { 1 } else { 0 }
+        );
+        self.log_ctl(&format!(
+            "\"ev\":\"live_rank_req\",\"reason\":\"{}\",\"platform\":\"douyin\",\"mode\":\"{}\"",
+            reason,
+            if use_login { "login" } else { "guest" }
+        ));
     }
 
-    fn save_live_recent(&self) {
-        let arr: Vec<Value> = self
-            .live_recent
-            .iter()
-            .map(|r| {
-                serde_json::json!({
-                    "room_id": r.room_id,
-                    "nickname": r.nickname,
-                    "avatar": r.avatar,
-                    "title": r.title,
-                    "online": r.online,
-                    "sec_uid": r.sec_uid,
-                    "count": r.count,
-                    "last_ts": r.last_ts,
-                })
-            })
-            .collect();
-        let path = live_recent_path(&self.opts.state_dir);
-        if let Err(e) = std::fs::write(&path, serde_json::to_string(&arr).unwrap_or_default()) {
-            crate::logln!("[live_recent] save fail: {}", e);
-        }
-    }
-
-    /// 打开「添加/更换直播间」候选面板（常看主播 + 关注/推荐；面板内可搜索直播间）。
-    unsafe fn live_multi_open_picker(&mut self, target: usize) {
-        let (rows, recent) = {
-            let Some(lm) = self.live_multi.as_ref() else { return };
-            (self.live_multi_candidates_for(lm), self.live_multi_recent_for(lm))
+    fn poll_douyin_rank(&mut self) {
+        let res = {
+            let Some(l) = self.live_room.as_ref().filter(|l| l.platform == "douyin") else { return };
+            let Some(rx) = l.douyin_rank_rx.as_ref() else { return };
+            match rx.try_recv() {
+                Ok(r) => r,
+                Err(mpsc::TryRecvError::Empty) => return,
+                Err(mpsc::TryRecvError::Disconnected) => Err("rank request cancelled".into()),
+            }
         };
-        let recent_ids: std::collections::HashSet<String> = recent.iter().map(live_room_key_of).collect();
-        let rows: Vec<VideoItem> = rows.into_iter().filter(|v| !recent_ids.contains(&live_room_key_of(v))).collect();
-        // 常看主播开播状态检测：按 sec_uid 查用户主页实时 room_id（最多 4 个，串行，不阻塞 UI）
-        let mut tasks: Vec<(String, String)> = Vec::new(); // (room_id, sec_uid)
-        let mut recent_live: std::collections::HashMap<String, Option<bool>> = std::collections::HashMap::new();
-        for v in &recent {
-            let rid = live_room_key_of(v);
-            if rid.is_empty() {
-                continue;
+        let pending_login = self.live_room.as_ref().map(|l| l.rank_pending_login).unwrap_or(false);
+        let can_login = self.login_ui.logged_in && !self.login_ui.expired;
+        let ctl_evt: Option<String>;
+        let mut fallback_login: Option<String> = None;
+        {
+            let Some(l) = self.live_room.as_mut() else { return };
+            if l.platform != "douyin" {
+                return;
             }
-            let sec = self
-                .live_recent
-                .iter()
-                .find(|r| r.room_id == rid)
-                .map(|r| r.sec_uid.clone())
-                .unwrap_or_default();
-            if sec.is_empty() {
-                continue; // 老记录没有 sec_uid：不检测，按未知处理（仍可点选，进格后再解析）
-            }
-            recent_live.insert(rid.clone(), None);
-            tasks.push((rid, sec));
-        }
-        let rx = if tasks.is_empty() {
-            None
-        } else {
-            let (tx, rx) = mpsc::channel();
-            let cmd_tx = self.cmt_tx.clone();
-            let spawned = std::thread::Builder::new().name("live-recent-status".into()).spawn(move || {
-                for (rid, sec) in tasks {
-                    let (rtx, rrx) = mpsc::channel();
-                    let res = if cmd_tx.send(FeedCmd::FetchUserLiveStatus { sec_uid: sec, reply: rtx }).is_ok() {
-                        match rrx.recv_timeout(Duration::from_secs(25)) {
-                            Ok(r) => r.map(|opt| opt.and_then(|val| VideoItem::from_value(&val))),
-                            Err(_) => Err("查询开播状态超时".into()),
-                        }
+            l.douyin_rank_rx = None;
+            l.rank_pending = false;
+            l.rank_pending_login = false;
+            let room_id = l.room_id.clone();
+            let mode = if pending_login { "login" } else { "guest" };
+            match res {
+                Ok(ranks) => {
+                    let mut top: Vec<crate::live::AudienceRank> = ranks.into_iter().filter(|r| !r.nickname.trim().is_empty()).collect();
+                    top.sort_by_key(|r| if r.rank == 0 { u64::MAX } else { r.rank });
+                    top.truncate(3);
+                    let nonzero = top.iter().filter(|r| r.score > 0).count();
+                    if !pending_login && nonzero == 0 && can_login && !room_id.is_empty() {
+                        l.ranks.clear();
+                        l.rank_next_refresh = None;
+                        l.rank_use_login = true;
+                        crate::logln!(
+                            "[live_ranks] guest masked platform=douyin room={} count={} nonzero=0 fallback=login",
+                            room_id,
+                            top.len()
+                        );
+                        fallback_login = Some(room_id);
+                        ctl_evt = Some("\"ev\":\"live_rank_guest_masked\",\"platform\":\"douyin\",\"fallback\":\"login\"".into());
+                    } else if !pending_login && nonzero == 0 {
+                        l.ranks.clear();
+                        l.rank_next_refresh = Some(Instant::now() + Duration::from_secs(LIVE_RANK_REFRESH_SECS));
+                        crate::logln!(
+                            "[live_ranks] apply platform=douyin room={} source=api count=0 nonzero=0 mode=guest next_refresh_s={} placeholder=1 reason=guest_masked",
+                            room_id,
+                            LIVE_RANK_REFRESH_SECS
+                        );
+                        ctl_evt = Some("\"ev\":\"live_rank_placeholder\",\"platform\":\"douyin\",\"reason\":\"guest_masked\"".into());
                     } else {
-                        Err("通道不可用".into())
-                    };
-                    if tx.send((rid, res)).is_err() {
-                        break;
+                        if pending_login {
+                            l.rank_use_login = true;
+                        }
+                        l.ranks = top;
+                        l.rank_next_refresh = Some(Instant::now() + Duration::from_secs(LIVE_RANK_REFRESH_SECS));
+                        crate::logln!(
+                            "[live_ranks] apply platform=douyin room={} source=api count={} nonzero={} mode={} next_refresh_s={}",
+                            room_id,
+                            l.ranks.len(),
+                            nonzero,
+                            mode,
+                            LIVE_RANK_REFRESH_SECS
+                        );
+                        ctl_evt = Some(format!(
+                            "\"ev\":\"live_rank_ok\",\"platform\":\"douyin\",\"mode\":\"{}\",\"count\":{}",
+                            mode,
+                            l.ranks.len()
+                        ));
                     }
                 }
-            });
-            if spawned.is_ok() { Some(rx) } else { None }
+                Err(e) => {
+                    l.ranks.clear();
+                    l.rank_next_refresh = None;
+                    crate::logln!(
+                        "[live_ranks] err platform=douyin room={} retry=0 mode={} err={}",
+                        room_id,
+                        mode,
+                        e.chars().take(120).collect::<String>()
+                    );
+                    ctl_evt = Some(format!("\"ev\":\"live_rank_err\",\"platform\":\"douyin\",\"mode\":\"{}\",\"retry\":0", mode));
+                }
+            }
+        }
+        if let Some(evt) = ctl_evt {
+            self.log_ctl(&evt);
+        }
+        if let Some(room_id) = fallback_login {
+            self.request_douyin_rank(&room_id, "login_fallback", true);
+        }
+        self.ui_dirty = true;
+    }
+
+    fn tick_live_rank_refresh(&mut self) {
+        let target = match self.live_room.as_ref() {
+            Some(l) if l.platform == "douyin" && !l.rank_pending && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) => {
+                Some(("douyin".to_string(), l.room_id.clone(), l.ext_uid.clone(), l.rank_use_login))
+            }
+            Some(l)
+                if (l.platform == "bilibili" || l.platform == "douyu")
+                    && !l.rank_pending
+                    && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) =>
+            {
+                Some((l.platform.clone(), l.room_id.clone(), l.ext_uid.clone(), false))
+            }
+            _ => None,
         };
+        let Some((platform, room_id, uid, use_login)) = target else { return };
+        if platform == "douyin" {
+            self.request_douyin_rank(&room_id, "refresh", use_login);
+            return;
+        }
+        if let Some(l) = self.live_room.as_mut() {
+            l.rank_pending = true;
+            l.rank_next_refresh = None;
+        }
+        self.live_viewers.request_ranks(&platform, &room_id, &uid);
+        crate::logln!(
+            "[live_ranks] request platform={} room={} reason=refresh mode=guest account_cookie=0 page_size={}",
+            platform,
+            room_id,
+            if platform == "bilibili" { 50 } else { 0 }
+        );
+        self.log_ctl(&format!("\"ev\":\"live_rank_req\",\"reason\":\"refresh\",\"platform\":\"{}\"", platform));
+    }
+
+    fn live_plaza_poll_ext(&mut self) {
+        let mut dirty = false;
+        let mut rank_ctl_evt: Option<String> = None;
+        for ev in self.live_viewers.poll() {
+            if let Some(v) = ev.value {
+                dirty = true;
+                if let Some(l) = self.live_room.as_mut() {
+                    if l.platform == ev.platform && l.room_id == ev.room_id {
+                        let realtime_block = l.danmu_online_locked;
+                        if !realtime_block && l.online != v {
+                            l.online = v;
+                        }
+                    }
+                }
+                if let Some(lm) = self.live_multi.as_mut() {
+                    for i in 0..lm.panes.len() {
+                        let p = &mut lm.panes[i];
+                        if p.has_room() && p.platform == ev.platform && p.room_id == ev.room_id && p.online != v {
+                            p.online = v;
+                            dirty = true;
+                        }
+                    }
+                }
+            }
+            if ev.ranks.is_some() || ev.rank_err.is_some() {
+                if let Some(l) = self.live_room.as_mut() {
+                    if l.platform == ev.platform && l.room_id == ev.room_id {
+                        l.rank_pending = false;
+                        if let Some(data) = ev.ranks {
+                            let mut top = if l.platform == "douyu" {
+                                data.groups[0].iter().flat_map(|g| g.seats.iter().cloned()).collect::<Vec<_>>()
+                            } else {
+                                data.ranks
+                            };
+                            top.retain(|r| !r.nickname.trim().is_empty());
+                            top.sort_by_key(|r| if r.rank == 0 { u64::MAX } else { r.rank });
+                            top.truncate(3);
+                            l.ranks = top;
+                            l.rank_next_refresh = Some(Instant::now() + Duration::from_secs(LIVE_RANK_REFRESH_SECS));
+                            dirty = true;
+                            crate::logln!(
+                                "[live_ranks] apply platform={} room={} count={} next_refresh_s={}",
+                                l.platform,
+                                l.room_id,
+                                l.ranks.len(),
+                                LIVE_RANK_REFRESH_SECS
+                            );
+                            rank_ctl_evt = Some(format!("\"ev\":\"live_rank_ok\",\"platform\":\"{}\",\"count\":{}", l.platform, l.ranks.len()));
+                        } else if let Some(e) = ev.rank_err {
+                            l.ranks.clear();
+                            l.rank_next_refresh = None;
+                            crate::logln!(
+                                "[live_ranks] err platform={} room={} retry=0 err={}",
+                                l.platform,
+                                l.room_id,
+                                e.chars().take(120).collect::<String>()
+                            );
+                            rank_ctl_evt = Some(format!("\"ev\":\"live_rank_err\",\"platform\":\"{}\",\"retry\":0", l.platform));
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(evt) = rank_ctl_evt {
+            self.log_ctl(&evt);
+        }
+        for idx in 0..2usize {
+            let platform = idx + 1;
+            let mut list_res: Option<(u64, Result<crate::live_ext::ExtRoomPage, String>)> = None;
+            let mut more_res: Option<(u64, u32, Result<crate::live_ext::ExtRoomPage, String>)> = None;
+            let mut search_res: Option<(u64, Result<Vec<crate::live_ext::LiveExtRoom>, String>)> = None;
+            let tab = &mut self.live_ext_tabs[idx];
+            if let Some((gen, rx)) = tab.rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(r) => list_res = Some(r),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => list_res = Some((*gen, Err("列表线程已停止".into()))),
+                }
+            }
+            if let Some((gen, page, rx)) = tab.more_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok(r) => more_res = Some(r),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => more_res = Some((*gen, *page, Err("列表线程已停止".into()))),
+                }
+            }
+            if let Some((seq, rx)) = tab.search_rx.as_ref() {
+                match rx.try_recv() {
+                    Ok((_, r)) => search_res = Some((*seq, r)),
+                    Err(mpsc::TryRecvError::Empty) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => search_res = Some((*seq, Err("搜索线程已停止".into()))),
+                }
+            }
+            if let Some((rgen, r)) = list_res {
+                tab.rx = None;
+                if rgen != tab.gen {
+                    crate::logln!(
+                        "[live_plaza] ext list stale platform={} gen={} current_gen={}",
+                        platform,
+                        rgen,
+                        tab.gen
+                    );
+                } else {
+                    tab.loading = false;
+                    tab.loaded = true;
+                    match r {
+                        Ok(page) => {
+                            let raw = page.raw_count;
+                            let mut out: Vec<crate::live_ext::LiveExtRoom> = Vec::new();
+                            for x in page.items.into_iter().filter(|x| x.is_live) {
+                                if !out.iter().any(|y| y.room_id == x.room_id) {
+                                    out.push(x);
+                                }
+                            }
+                            let kept = out.len();
+                            tab.items = out;
+                            tab.page = 1;
+                            tab.has_more = page.has_more && !tab.items.is_empty();
+                            tab.error = None;
+                            tab.loading_more = false;
+                            tab.more_error = false;
+                            tab.more_rx = None;
+                            crate::logln!(
+                                "[live_plaza] ext list loaded platform={} page=1 gen={} raw={} kept={} has_more={}",
+                                platform,
+                                rgen,
+                                raw,
+                                kept,
+                                tab.has_more
+                            );
+                            if platform == 2 {
+                                let q = tab.query.trim().to_string();
+                                if !q.is_empty() && crate::live_ext::douyu::parse_douyu_input(&q).is_err() && tab.search_rx.is_none() {
+                                    let ql = q.to_lowercase();
+                                    tab.search_results = Some(
+                                        tab.items
+                                            .iter()
+                                            .filter(|r| r.nickname.to_lowercase().contains(&ql) || r.title.to_lowercase().contains(&ql) || r.category.to_lowercase().contains(&ql))
+                                            .cloned()
+                                            .collect(),
+                                    );
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            tab.items.clear();
+                            tab.page = 0;
+                            tab.has_more = false;
+                            tab.loading_more = false;
+                            tab.more_error = false;
+                            tab.more_rx = None;
+                            tab.error = Some(e.clone());
+                            crate::logln!(
+                                "[live_plaza] ext list failed platform={} page=1 gen={} retry=manual err={}",
+                                platform,
+                                rgen,
+                                e.chars().take(120).collect::<String>()
+                            );
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            if let Some((rgen, rpage, r)) = more_res {
+                tab.more_rx = None;
+                if rgen != tab.gen || rpage != tab.page.saturating_add(1) || rpage < 2 {
+                    tab.loading_more = false;
+                    crate::logln!(
+                        "[live_plaza] ext list more stale platform={} gen={} page={} current_gen={} current_page={}",
+                        platform,
+                        rgen,
+                        rpage,
+                        tab.gen,
+                        tab.page
+                    );
+                } else {
+                    tab.loading_more = false;
+                    match r {
+                        Ok(page) => {
+                            let raw = page.raw_count;
+                            let returned = page.items.len();
+                            let mut added = 0usize;
+                            let mut dup = 0usize;
+                            for x in page.items.into_iter().filter(|x| x.is_live) {
+                                if tab.items.iter().any(|y| y.room_id == x.room_id) {
+                                    dup += 1;
+                                } else {
+                                    tab.items.push(x);
+                                    added += 1;
+                                }
+                            }
+                            tab.page = rpage;
+                            tab.has_more = page.has_more && returned > 0 && added > 0;
+                            tab.more_error = false;
+                            crate::logln!(
+                                "[live_plaza] ext list more loaded platform={} page={} gen={} raw={} returned={} added={} dup={} total={} has_more={}",
+                                platform,
+                                rpage,
+                                rgen,
+                                raw,
+                                returned,
+                                added,
+                                dup,
+                                tab.items.len(),
+                                tab.has_more
+                            );
+                        }
+                        Err(e) => {
+                            tab.more_error = true;
+                            crate::logln!(
+                                "[live_plaza] ext list more failed platform={} page={} gen={} retry=manual err={}",
+                                platform,
+                                rpage,
+                                rgen,
+                                e.chars().take(120).collect::<String>()
+                            );
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+            if let Some((rseq, r)) = search_res {
+                let latest = tab.search_seq;
+                tab.search_rx = None;
+                if rseq == latest {
+                    tab.search_loading = false;
+                    match r {
+                        Ok(v) => {
+                            tab.search_results = Some(v.into_iter().filter(|x| x.is_live).collect());
+                            tab.search_error = None;
+                        }
+                        Err(e) => {
+                            tab.search_results = None;
+                            tab.search_error = Some(e);
+                        }
+                    }
+                    dirty = true;
+                }
+            }
+        }
+        if dirty {
+            self.ui_dirty = true;
+        }
+    }
+
+    unsafe fn open_live_plaza_ext_room(&mut self, room: crate::live_ext::LiveExtRoom) {
+        if self.live_multi.is_some() {
+            self.live_multi_fill_pane_with_room(&room);
+            return;
+        }
+        let item = video_item_from_ext_room(&room);
+        let idx = self.follow_live_items.iter().position(|v| live_room_key_of(v) == format!("{}:{}", room.platform, room.room_id)).unwrap_or(usize::MAX);
+        self.enter_live_room(idx, room.room_id.clone(), room.nickname.clone(), room.avatar.clone(), Some(item));
+    }
+
+    unsafe fn live_multi_fill_pane_with_room(&mut self, room: &crate::live_ext::LiveExtRoom) {
+        let layout = self.live_multi.as_ref().map(|lm| lm.active_layout() as usize).unwrap_or(2);
+        let default_logged = self.ext_platform_logged_in(&room.platform);
+        let default_req = ext_default_request(&room.platform, layout as u8, default_logged);
+        let Some(lm) = self.live_multi.as_mut() else { return };
+        let key = format!("{}:{}", room.platform, room.room_id);
+        for i in 0..layout {
+            if lm.panes[i].has_room() {
+                let k = format!("{}:{}", lm.panes[i].platform, lm.panes[i].room_id);
+                if k == key {
+                    lm.flash_msg(format!("该直播间已在第 {} 格", i + 1));
+                    self.ui_dirty = true;
+                    return;
+                }
+            }
+        }
+        let Some(target) = (0..layout).find(|&i| !lm.panes[i].has_room()) else {
+            lm.flash_msg("当前没有空位，请先关闭一格");
+            self.ui_dirty = true;
+            return;
+        };
+        {
+            let p = &mut lm.panes[target];
+            p.reset_perf();
+            p.platform = room.platform.clone();
+            p.item = Some(video_item_from_ext_room(room));
+            p.room_id = room.room_id.clone();
+            p.nickname = room.nickname.clone();
+            p.title = room.title.clone();
+            p.avatar = room.avatar.clone();
+            p.online = 0;
+            p.quality = None;
+            p.err.clear();
+            p.fails = 0;
+            p.given_up = false;
+            p.resolving = false;
+            p.resolve_rx = None;
+            p.ext_rx = None;
+            p.ext_need_fetch = true;
+            p.ext_request_qn = Some(default_req);
+            p.ext_alt_tried = false;
+            p.ext_use_alt = false;
+            p.ext_refetch_streak = 0;
+            p.ext_cooldown_until = None;
+            p.ext_refetch_window = None;
+            p.ext_refetch_window_count = 0;
+            p.detail_fetched = false;
+            p.ext_wait_since = None;
+            p.ext_auth_login = false;
+            p.ext_fallback_tried = false;
+            p.ext_login_error.clear();
+        }
+        lm.halted = None;
+        lm.focus = target;
+        lm.enqueue(target);
+        lm.flash_msg(format!("{}直播间已放入第 {} 格", crate::live_ext::platform_label(&room.platform), target + 1));
+        crate::logln!("[live_multi] fill ext pane={} platform={} room={}", target, room.platform, room.room_id);
+        self.ui_dirty = true;
+    }
+
+    fn live_multi_switch_tab(&mut self, tab: u8) {
+        let tab = tab.min(2);
         if let Some(lm) = self.live_multi.as_mut() {
-            lm.picker_rows = rows;
-            lm.picker_recent = recent;
-            lm.recent_live = recent_live;
-            lm.recent_rx = rx;
+            lm.picker_tab = tab;
+            lm.search_reset_mode();
+            lm.search_text.clear();
+            lm.picker_offline_expanded = false;
+            lm.picker_scroll = 0.0;
+            lm.picker_cancel_status_refresh();
+        }
+        if self.focused(ui::InputFieldId::LiveMultiSearch) {
+            self.blur(ui::InputFieldId::LiveMultiSearch);
+        }
+        match tab {
+            0 => {
+                self.live_multi_refresh_douyin_picker_data();
+                self.live_multi_refresh_statuses(0);
+            }
+            1 => {
+                self.live_multi_refresh_bili_rec();
+                self.live_multi_refresh_statuses(1);
+            }
+            _ => {}
+        }
+        self.live_multi_rebuild_picker_display();
+        crate::logln!("[live_multi] picker tab={}", tab);
+        self.ui_dirty = true;
+    }
+
+    unsafe fn live_multi_open_picker(&mut self, target: usize) {
+        if let Some(lm) = self.live_multi.as_mut() {
             lm.picker_target = target.min(3);
             lm.picker_open = true;
+            lm.picker_tab = 0;
+            lm.picker_offline_expanded = false;
+            lm.picker_recent_collapsed = false;
+            lm.picker_recommend_collapsed = false;
+            lm.picker_scroll = 0.0;
+            lm.picker_cancel_status_refresh();
+            lm.picker_status.clear();
+            lm.picker_bili_rec.clear();
+            lm.picker_bili_rec_loading = false;
+            lm.picker_bili_rec_error = None;
+            lm.picker_bili_rec_rx = None;
             lm.search_text.clear();
             lm.search_reset_mode();
+        }
+        self.live_multi_refresh_douyin_picker_data();
+        self.live_multi_refresh_statuses(0);
+        self.live_multi_rebuild_picker_display();
+        if let Some(lm) = self.live_multi.as_ref() {
             crate::logln!(
-                "[live_multi] picker open target={} recent={} rows={} status_checks={}",
+                "[live_multi] picker open target={} tab={} rows={} recent={} status_pending={} recent_collapsed={} recommend_collapsed={}",
                 lm.picker_target,
-                lm.picker_recent.len(),
-                lm.picker_rows.len(),
-                lm.recent_live.len()
+                lm.picker_tab,
+                lm.picker_display.len(),
+                self.live_recent.iter().filter(|r| r.platform == "douyin").count(),
+                lm.picker_status_pending,
+                lm.picker_recent_collapsed,
+                lm.picker_recommend_collapsed
             );
         }
         self.ui_dirty = true;
     }
 
     /// 关闭选房面板（失焦搜索框 + 清空面板/搜索状态）。
-    unsafe fn live_multi_close_picker(&mut self) {
+    unsafe fn live_multi_close_picker(&mut self, source: &str) {
+        let was_open = self.live_multi.as_ref().map(|lm| lm.picker_open).unwrap_or(false);
         self.blur(ui::InputFieldId::LiveMultiSearch);
         if let Some(lm) = self.live_multi.as_mut() {
             lm.picker_reset();
         }
         self.ui_dirty = true;
-        crate::logln!("[live_multi] picker close");
+        crate::logln!("[live_multi] picker close via={} was_open={}", source, was_open);
     }
 
     /// 退出搜索结果视图，回到默认候选列表（保留搜索框文本）。
     unsafe fn live_multi_exit_search(&mut self) {
         if let Some(lm) = self.live_multi.as_mut() {
             lm.search_reset_mode();
+            lm.picker_scroll = 0.0;
         }
+        self.live_multi_rebuild_picker_display();
         self.ui_dirty = true;
         crate::logln!("[live_multi] search exit mode");
     }
@@ -29417,61 +33062,233 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if let Some(lm) = self.live_multi.as_mut() {
             lm.search_text.clear();
             lm.search_reset_mode();
+            lm.picker_scroll = 0.0;
         }
         if self.focused(ui::InputFieldId::LiveMultiSearch) {
             self.edit.reset(0);
         }
+        self.live_multi_rebuild_picker_display();
         self.ui_dirty = true;
     }
 
     /// 选房面板：提交直播搜索（Enter / 点「搜索」），结果由 poll_live_multi 收取。
     unsafe fn live_multi_submit_search(&mut self) {
-        let kw = match self.live_multi.as_ref() {
-            Some(lm) if lm.picker_open => lm.search_text.trim().to_string(),
+        let (kw, tab, seq) = match self.live_multi.as_mut() {
+            Some(lm) if lm.picker_open => {
+                lm.search_seq = lm.search_seq.wrapping_add(1);
+                (lm.search_text.trim().to_string(), lm.picker_tab, lm.search_seq)
+            }
             _ => return,
         };
         if kw.is_empty() {
             return;
         }
-        let (tx, rx) = mpsc::channel();
-        let sent = self
-            .cmt_tx
-            .send(FeedCmd::FetchLiveSearch {
-                keyword: kw.clone(),
-                offset: 0,
-                search_id: String::new(),
-                include_offline: true,
-                reply: tx,
-            })
-            .is_ok();
+        let platform = match tab {
+            1 => "bilibili",
+            2 => "douyu",
+            _ => "douyin",
+        };
+        let mut rx_ext: Option<Receiver<(u64, String, Result<Vec<VideoItem>, String>)>> = None;
+        let mut rx_dy: Option<Receiver<Result<feed::LiveSearchPage, String>>> = None;
+        let mut spawn_err: Option<String> = None;
+        if tab == 1 {
+            let state_dir = self.opts.state_dir.clone();
+            let (tx, rx) = mpsc::channel();
+            let kw2 = kw.clone();
+            let spawned = std::thread::Builder::new().name("bili-search".into()).spawn(move || {
+                let buvid = shell_bili_buvid(&state_dir);
+                let agent = crate::live_ext::bilibili::http_agent();
+                let res: Result<Vec<VideoItem>, String> = if crate::live_ext::bilibili::parse_bili_input(&kw2).is_ok() {
+                    crate::live_ext::bilibili::fetch_room_by_input(&agent, &buvid, &kw2).map(|r| vec![video_item_from_ext_room(&r)])
+                } else {
+                    crate::live_ext::bilibili::fetch_search(&agent, &buvid, &kw2).map(|list| list.iter().map(video_item_from_ext_room).collect())
+                };
+                let _ = tx.send((seq, "bilibili".to_string(), res));
+            });
+            if spawned.is_ok() {
+                rx_ext = Some(rx);
+            } else {
+                spawn_err = Some("搜索通道不可用，请稍后重试".into());
+            }
+        } else if tab == 2 {
+            let (tx, rx) = mpsc::channel();
+            let kw2 = kw.clone();
+            let spawned = std::thread::Builder::new().name("douyu-search".into()).spawn(move || {
+                let agent = crate::live_ext::bilibili::http_agent();
+                let res: Result<Vec<VideoItem>, String> = if crate::live_ext::douyu::parse_douyu_input(&kw2).is_ok() {
+                    crate::live_ext::douyu::fetch_room_by_input(&agent, &kw2).map(|r| {
+                        let mut it = video_item_from_ext_room(&r);
+                        if it.live_online == 0 {
+                            it.live_online = r.online.max(r.hot);
+                        }
+                        vec![it]
+                    })
+                } else {
+                    crate::live_ext::douyu::fetch_search(&agent, &kw2, 1).map(|list| {
+                        list.into_iter()
+                            .map(|r| {
+                                let mut it = video_item_from_ext_room(&r);
+                                if it.live_online == 0 {
+                                    it.live_online = r.online.max(r.hot);
+                                }
+                                it
+                            })
+                            .collect()
+                    })
+                };
+                let _ = tx.send((seq, "douyu".to_string(), res));
+            });
+            if spawned.is_ok() {
+                rx_ext = Some(rx);
+            } else {
+                spawn_err = Some("搜索通道不可用，请稍后重试".into());
+            }
+        } else {
+            let (tx, rx) = mpsc::channel();
+            let sent = self
+                .cmt_tx
+                .send(FeedCmd::FetchLiveSearch {
+                    keyword: kw.clone(),
+                    offset: 0,
+                    search_id: String::new(),
+                    include_offline: false,
+                    reply: tx,
+                })
+                .is_ok();
+            if sent {
+                rx_dy = Some(rx);
+            } else {
+                spawn_err = Some("搜索通道不可用，请稍后重试".into());
+            }
+        }
+        let loading = spawn_err.is_none();
         if let Some(lm) = self.live_multi.as_mut() {
             lm.search_kw = kw.clone();
+            lm.search_platform = platform.into();
+            lm.search_seq = seq;
             lm.search_rows.clear();
-            lm.search_error = if sent { None } else { Some("搜索通道不可用，请稍后重试".into()) };
-            lm.search_loading = sent;
-            lm.search_rx = if sent { Some(rx) } else { None };
+            lm.search_error = spawn_err;
+            lm.search_loading = loading;
+            lm.search_rx = rx_dy;
+            lm.ext_search_rx = rx_ext;
+            lm.picker_scroll = 0.0;
         }
-        crate::logln!("[live_multi] search req kw_len={} sent={}", kw.chars().count(), sent);
+        self.live_multi_rebuild_picker_display();
+        crate::logln!("[live_multi] search req tab={} platform={} kw_len={}", tab, platform, kw.chars().count());
         self.ui_dirty = true;
     }
 
-    /// 候选面板选中一行 → 绑定到目标格（未开播条目不绑定，给出提示）。
     unsafe fn live_multi_pick_row(&mut self, row: usize) {
-        let (target, item) = {
+        let (target, row_data) = {
             let Some(lm) = self.live_multi.as_ref() else { return };
-            let Some(it) = lm.picker_view_item(row).cloned() else { return };
-            (lm.picker_target.min(3), it)
+            let Some(r) = lm.picker_display.get(row).cloned() else { return };
+            (lm.picker_target.min(3), r)
         };
+        match row_data.kind {
+            PICKER_ROW_HEADER | PICKER_ROW_RECOMMEND_HEADER => {
+                let which = if row_data.kind == PICKER_ROW_HEADER { "recent" } else { "recommend" };
+                let collapsed = if let Some(lm) = self.live_multi.as_mut() {
+                    let v = if row_data.kind == PICKER_ROW_HEADER {
+                        lm.picker_recent_collapsed = !lm.picker_recent_collapsed;
+                        lm.picker_recent_collapsed
+                    } else {
+                        lm.picker_recommend_collapsed = !lm.picker_recommend_collapsed;
+                        lm.picker_recommend_collapsed
+                    };
+                    lm.picker_scroll = 0.0;
+                    v
+                } else {
+                    false
+                };
+                self.live_multi_rebuild_picker_display();
+                crate::logln!("[live_multi] picker section={} collapsed={}", which, collapsed);
+                self.ui_dirty = true;
+                return;
+            }
+            PICKER_ROW_OFFLINE_FOLD => {
+                if let Some(lm) = self.live_multi.as_mut() {
+                    if row_data.offline_count > 0 {
+                        lm.picker_offline_expanded = !lm.picker_offline_expanded;
+                    }
+                }
+                self.live_multi_rebuild_picker_display();
+                self.ui_dirty = true;
+                return;
+            }
+            PICKER_ROW_PLACEHOLDER => {
+                if row_data.error {
+                    let is_search = self.live_multi.as_ref().map(|lm| !lm.search_kw.is_empty()).unwrap_or(false);
+                    if is_search {
+                        self.live_multi_submit_search();
+                    } else {
+                        self.live_multi_refresh_bili_rec();
+                    }
+                }
+                return;
+            }
+            PICKER_ROW_RECENT_LIVE | PICKER_ROW_RECOMMEND_LIVE | PICKER_ROW_SEARCH_LIVE => {}
+            _ => return,
+        }
+        if row_data.in_use_pane > 0 {
+            if let Some(lm) = self.live_multi.as_mut() {
+                lm.flash_msg(format!("该直播间已在第 {} 格播放", row_data.in_use_pane));
+            }
+            crate::logln!("[live_multi] pick blocked in_use pane={} room={}", row_data.in_use_pane, row_data.room_id);
+            self.ui_dirty = true;
+            return;
+        }
+        let Some(item) = row_data.item else { return };
         if !item.is_live {
             if let Some(lm) = self.live_multi.as_mut() {
                 lm.flash_msg("该主播暂未开播，不能加入多屏");
             }
-            crate::logln!("[live_multi] pick blocked offline nick={}", item.author);
             self.ui_dirty = true;
             return;
         }
-        self.live_multi_close_picker();
+        self.live_multi_close_picker("assign");
         self.live_multi_assign_room(target, item);
+    }
+
+    fn live_multi_picker_pin(&mut self, row: usize) {
+        let Some(r) = self.live_multi.as_ref().and_then(|lm| lm.picker_display.get(row)).cloned() else { return };
+        if !r.can_pin || r.room_id.is_empty() {
+            return;
+        }
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let mut new_state = false;
+        if let Some(rec) = self.live_recent.iter_mut().find(|x| x.platform == r.platform && x.room_id == r.room_id) {
+            rec.pinned = !rec.pinned;
+            new_state = rec.pinned;
+            if new_state {
+                rec.last_ts = now_s;
+            }
+        }
+        live_recent_sort(&mut self.live_recent);
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.flash_msg(if new_state { "已置顶到常看最前" } else { "已取消置顶" });
+        }
+        self.save_live_recent();
+        self.live_multi_rebuild_picker_display();
+        crate::logln!("[live_multi] picker pin room={} pinned={}", r.room_id, new_state);
+        self.ui_dirty = true;
+    }
+
+    fn live_multi_picker_remove(&mut self, row: usize) {
+        let Some(r) = self.live_multi.as_ref().and_then(|lm| lm.picker_display.get(row)).cloned() else { return };
+        if !r.can_remove || r.room_id.is_empty() {
+            return;
+        }
+        self.live_recent.retain(|x| !(x.platform == r.platform && x.room_id == r.room_id));
+        crate::logln!("[live_multi] picker remove room={} platform={}", r.room_id, r.platform);
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.flash_msg("已从常看移除");
+        }
+        self.save_live_recent();
+        self.live_multi_rebuild_picker_display();
+        self.ui_dirty = true;
     }
 
     /// 把某房间绑定到指定格（替换原内容）；若该格在当前布局可见则入队取流。
@@ -29480,6 +33297,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         if room_id.is_empty() {
             return;
         }
+        let platform = live_item_platform(&item).to_string();
+        let category = item.live_category.clone();
         let rec = (item.author.clone(), item.author_avatar.clone(), item.desc.clone(), item.live_online, item.author_sec_uid.clone());
         let init_vol = if self.volume > 0.001 { self.volume.clamp(0.0, 1.0) } else { 1.0 };
         {
@@ -29488,12 +33307,21 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             {
                 let p = &mut lm.panes[i];
                 p.item = Some(item);
+                p.platform = platform.clone();
                 p.room_id = room_id.clone();
                 p.nickname = rec.0.clone();
                 p.title = rec.2.clone();
                 p.avatar = rec.1.clone();
                 p.online = rec.3;
                 p.volume = init_vol;
+                p.quality = None;
+                p.ext_request_qn = None;
+                p.ext_alt_tried = false;
+                p.ext_use_alt = false;
+                p.ext_refetch_streak = 0;
+                p.ext_refetch_window = None;
+                p.ext_refetch_window_count = 0;
+                p.ext_cooldown_until = None;
             }
             let layout = lm.active_layout();
             if i < layout {
@@ -29508,11 +33336,92 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 lm.enqueue(i);
             }
-            lm.flash_msg(format!("第 {} 格：{}", i + 1, rec.0));
+            lm.flash_msg(format!("第 {} 格：{}", i + 1, if rec.0.is_empty() { "主播" } else { rec.0.as_str() }));
             self.ui_dirty = true;
         }
-        crate::logln!("[live_multi] assign pane={} room={}", i, room_id);
-        self.record_live_recent(&room_id, &rec.0, &rec.1, &rec.2, rec.3, &rec.4);
+        crate::logln!("[live_multi] assign pane={} platform={} room={}", i, platform, room_id);
+        self.record_live_recent(&platform, &room_id, &rec.0, &rec.1, &rec.2, &category, rec.3, &rec.4, true);
+    }
+
+    fn record_live_recent(&mut self, platform: &str, room_id: &str, nickname: &str, avatar: &str, title: &str, category: &str, online: u64, sec_uid: &str, auto_pin: bool) {
+        let rid = room_id.trim().trim_start_matches("live_").to_string();
+        if rid.is_empty() {
+            return;
+        }
+        let platform = if platform.is_empty() { "douyin" } else { platform };
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Some(it) = self.live_recent.iter_mut().find(|r| r.platform == platform && r.room_id == rid) {
+            it.count = it.count.saturating_add(1);
+            it.last_ts = now_s;
+            if auto_pin {
+                it.pinned = true;
+            }
+            if !nickname.is_empty() {
+                it.nickname = nickname.to_string();
+            }
+            if !avatar.is_empty() {
+                it.avatar = avatar.to_string();
+            }
+            if !title.is_empty() {
+                it.title = title.to_string();
+            }
+            if !category.is_empty() {
+                it.category = category.to_string();
+            }
+            if online > 0 {
+                it.online = online;
+            }
+            if !sec_uid.is_empty() {
+                it.sec_uid = sec_uid.to_string();
+            }
+        } else {
+            self.live_recent.push(LiveRecent {
+                platform: platform.to_string(),
+                room_id: rid.clone(),
+                nickname: nickname.to_string(),
+                avatar: avatar.to_string(),
+                title: title.to_string(),
+                category: category.to_string(),
+                online,
+                sec_uid: sec_uid.to_string(),
+                count: 1,
+                last_ts: now_s,
+                pinned: auto_pin,
+            });
+        }
+        live_recent_sort(&mut self.live_recent);
+        live_recent_cap_platform(&mut self.live_recent, platform);
+        self.save_live_recent();
+        crate::logln!("[live_recent] record platform={} room={} total={}", platform, rid, self.live_recent.len());
+    }
+
+    fn save_live_recent(&self) {
+        let arr: Vec<Value> = self
+            .live_recent
+            .iter()
+            .map(|r| {
+                serde_json::json!({
+                    "platform": r.platform,
+                    "room_id": r.room_id,
+                    "nickname": r.nickname,
+                    "avatar": r.avatar,
+                    "title": r.title,
+                    "category": r.category,
+                    "online": r.online,
+                    "sec_uid": r.sec_uid,
+                    "count": r.count,
+                    "last_ts": r.last_ts,
+                    "pinned": r.pinned,
+                })
+            })
+            .collect();
+        let path = live_recent_path(&self.opts.state_dir);
+        if let Err(e) = std::fs::write(&path, serde_json::to_string(&arr).unwrap_or_default()) {
+            crate::logln!("[live_recent] save fail: {}", e);
+        }
     }
 
     /// 多屏主轮询（每轮主循环调用，非阻塞）：收解析回包、检查解码器状态、串行出队取流、同步聚焦音频。
@@ -29525,11 +33434,25 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let f = self.f;
         let master_hw = self.master_hw;
         let cmd_tx = self.cmd_tx.clone();
+        let state_dir = self.opts.state_dir.clone();
         let muted = self.muted;
+        let bili_account_cookie = if !self.account_expired[1] {
+            self.account_store.bilibili.as_ref().map(|a| a.cookie.trim().to_string()).filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let douyu_account_cookie = if !self.account_expired[2] && !self.douyu_login_fetch_failed {
+            self.account_store.douyu.as_ref().map(|a| a.cookie.trim().to_string()).filter(|c| !c.is_empty())
+        } else {
+            None
+        };
+        let douyu_refresh_active = self.douyu_refresh_rx.is_some();
+        let bili_default_logged = self.account_store.bilibili.is_some() && !self.account_expired[1];
+        let douyu_default_logged = self.account_store.douyu.is_some() && !self.douyu_login_fetch_failed;
         let Some(lm) = self.live_multi.as_mut() else { return };
         let layout = lm.layout.clamp(2, 4) as usize;
 
-        // 0) 选房面板：收直播搜索回包（最多 LIVE_MULTI_PICK_MAX_ROWS 行，按房间号去重）
+        let mut rebuild_picker = false;
         let mut sdone: Option<Result<feed::LiveSearchPage, String>> = None;
         if let Some(rx) = lm.search_rx.as_ref() {
             match rx.try_recv() {
@@ -29544,31 +33467,30 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             match res {
                 Ok(page) => {
                     let mut rows: Vec<VideoItem> = Vec::new();
+                    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
                     for v in &page.items {
-                        let _ = v;
                         if let Some(it) = VideoItem::from_value(v) {
-                            let key = live_room_key_of(&it);
-                            if key.is_empty() || rows.iter().any(|x| live_room_key_of(x) == key) {
+                            if !it.is_live {
+                                continue;
+                            }
+                            let key = live_item_key(&it);
+                            if live_room_key_of(&it).is_empty() || !seen.insert(key) {
                                 continue;
                             }
                             rows.push(it);
-                            if rows.len() >= ui::LIVE_MULTI_PICK_MAX_ROWS {
+                            if rows.len() >= 40 {
                                 break;
                             }
                         }
                     }
                     crate::logln!(
-                        "[live_multi] search resp kw_len={} items={} rows={}",
+                        "[live_multi] search resp tab=douyin kw_len={} items={} rows={}",
                         lm.search_kw.chars().count(),
                         page.items.len(),
                         rows.len()
                     );
                     lm.search_rows = rows;
-                    lm.search_error = if lm.search_rows.is_empty() {
-                        Some("没有找到相关直播间，换个关键词试试".into())
-                    } else {
-                        None
-                    };
+                    lm.search_error = None;
                 }
                 Err(e) => {
                     crate::logln!("[live_multi] search err kw_len={} err={}", lm.search_kw.chars().count(), e);
@@ -29576,59 +33498,152 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     lm.search_error = Some(e);
                 }
             }
+            rebuild_picker = true;
         }
-
-        // 0b) 选房面板：常看主播开播状态回包（room_id, 在播条目/未开播/失败）
-        let mut rdone: Vec<(String, Result<Option<VideoItem>, String>)> = Vec::new();
-        if let Some(rx) = lm.recent_rx.as_ref() {
+        let mut ext_sdone: Option<(u64, String, Result<Vec<VideoItem>, String>)> = None;
+        if let Some(rx) = lm.ext_search_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(r) => ext_sdone = Some(r),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => ext_sdone = Some((lm.search_seq, lm.search_platform.clone(), Err("搜索通道中断".into()))),
+            }
+        }
+        if let Some((seq, plat, res)) = ext_sdone {
+            if seq != lm.search_seq || plat != lm.search_platform || lm.search_platform.is_empty() {
+                crate::logln!(
+                    "[live_multi] search stale drop seq={} cur={} platform={} cur_platform={}",
+                    seq,
+                    lm.search_seq,
+                    plat,
+                    lm.search_platform
+                );
+            } else {
+                lm.ext_search_rx = None;
+                lm.search_loading = false;
+                match res {
+                    Ok(items) => {
+                        let mut rows: Vec<VideoItem> = Vec::new();
+                        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+                        for it in items.into_iter().filter(|v| v.is_live) {
+                            let key = live_item_key(&it);
+                            if !seen.insert(key) {
+                                continue;
+                            }
+                            rows.push(it);
+                        }
+                        crate::logln!(
+                            "[live_multi] ext search resp platform={} kw_len={} rows={}",
+                            plat,
+                            lm.search_kw.chars().count(),
+                            rows.len()
+                        );
+                        lm.search_rows = rows;
+                        lm.search_error = None;
+                    }
+                    Err(e) => {
+                        crate::logln!("[live_multi] ext search err platform={} kw_len={} err={}", plat, lm.search_kw.chars().count(), e);
+                        lm.search_rows.clear();
+                        lm.search_error = Some(e);
+                    }
+                }
+                rebuild_picker = true;
+            }
+        }
+        let status_was_loading = lm.picker_status_loading;
+        let mut status_done: Vec<(u64, String, String, Result<Option<VideoItem>, String>)> = Vec::new();
+        let mut status_disconnected = false;
+        if let Some(rx) = lm.picker_status_rx.as_ref() {
             loop {
                 match rx.try_recv() {
-                    Ok(x) => rdone.push(x),
+                    Ok(x) => status_done.push(x),
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        status_disconnected = true;
+                        break;
+                    }
                 }
             }
         }
-        for (rid, res) in rdone {
-            match res {
-                Ok(Some(item)) => {
-                    lm.recent_live.insert(rid.clone(), Some(true));
-                    if let Some(v) = lm.picker_recent.iter_mut().find(|v| live_room_key_of(v) == rid) {
-                        let avatar = if item.author_avatar.is_empty() { v.author_avatar.clone() } else { item.author_avatar.clone() };
-                        let nick = if item.author.is_empty() { v.author.clone() } else { item.author.clone() };
-                        v.is_live = true;
-                        v.live_online = item.live_online;
-                        v.live_room_id = item.live_room_id.clone();
-                        v.default_play_url = item.default_play_url.clone();
-                        v.live_tiers = item.live_tiers.clone();
-                        if !avatar.is_empty() {
-                            v.author_avatar = avatar;
-                        }
-                        if !nick.is_empty() {
-                            v.author = nick;
-                        }
-                        if !item.desc.is_empty() {
-                            v.desc = item.desc.clone();
-                        }
-                        if !item.author_sec_uid.is_empty() {
-                            v.author_sec_uid = item.author_sec_uid.clone();
-                        }
-                    }
-                    crate::logln!("[live_multi] recent status room={} live=true", rid);
+        if !status_done.is_empty() {
+            let epoch_now = lm.picker_status_epoch;
+            for (epoch, platform, rid, res) in status_done {
+                if epoch != epoch_now {
+                    continue;
                 }
-                Ok(None) => {
-                    lm.recent_live.insert(rid.clone(), Some(false));
-                    if let Some(v) = lm.picker_recent.iter_mut().find(|v| live_room_key_of(v) == rid) {
-                        v.is_live = false;
-                        v.live_online = 0;
+                let res_log = match &res {
+                    Ok(Some(_)) => "live=true".to_string(),
+                    Ok(None) => "live=false".to_string(),
+                    Err(e) => format!("err={} (mark unknown)", e.chars().take(80).collect::<String>()),
+                };
+                let code = live_multi_picker_apply_status(lm, epoch, &platform, &rid, res);
+                match code {
+                    1 => {
+                        crate::logln!("[live_multi] recent status platform={} room={} {}", platform, rid, res_log);
+                        rebuild_picker = true;
                     }
-                    crate::logln!("[live_multi] recent status room={} live=false", rid);
-                }
-                Err(e) => {
-                    lm.recent_live.remove(&rid);
-                    crate::logln!("[live_multi] recent status room={} err={} (keep unknown)", rid, e);
+                    2 => {
+                        crate::logln!("[live_multi] recent status platform={} room={} {}", platform, rid, res_log);
+                        rebuild_picker = true;
+                    }
+                    3 => {
+                        crate::logln!("[live_multi] recent status platform={} room={} {}", platform, rid, res_log);
+                        rebuild_picker = true;
+                    }
+                    4 => {
+                        crate::logln!("[live_multi] recent status skip in_use platform={} room={} result={}", platform, rid, res_log);
+                    }
+                    _ => {}
                 }
             }
+        }
+        if lm.picker_status_loading && status_disconnected {
+            let platform = match lm.picker_tab {
+                1 => "bilibili",
+                2 => "douyu",
+                _ => "douyin",
+            };
+            lm.picker_status_mark_pending_unknown();
+            lm.picker_status_finish();
+            crate::logln!("[live_multi] picker status disconnected platform={} pending_unknown -> done", platform);
+            rebuild_picker = true;
+        }
+        if lm.picker_status_loading && live_multi_picker_timeout(lm, Instant::now()) {
+            let platform = match lm.picker_tab {
+                1 => "bilibili",
+                2 => "douyu",
+                _ => "douyin",
+            };
+            crate::logln!("[live_multi] picker status timeout platform={} pending_unknown -> done", platform);
+            rebuild_picker = true;
+        }
+        if status_was_loading && !lm.picker_status_loading {
+            crate::logln!("[live_multi] picker status done platform_tab={} pending=0", lm.picker_tab);
+            rebuild_picker = true;
+        }
+        let mut rec_done: Option<Result<Vec<crate::live_ext::LiveExtRoom>, String>> = None;
+        if let Some(rx) = lm.picker_bili_rec_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(r) => rec_done = Some(r),
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => rec_done = Some(Err("B站推荐通道中断".into())),
+            }
+        }
+        if let Some(res) = rec_done {
+            lm.picker_bili_rec_rx = None;
+            lm.picker_bili_rec_loading = false;
+            match res {
+                Ok(rooms) => {
+                    lm.picker_bili_rec = rooms.iter().filter(|r| r.is_live).map(video_item_from_ext_room).collect();
+                    lm.picker_bili_rec_error = None;
+                    crate::logln!("[live_multi] bili recommend rows={}", lm.picker_bili_rec.len());
+                }
+                Err(e) => {
+                    lm.picker_bili_rec.clear();
+                    lm.picker_bili_rec_error = Some(format!("B站推荐加载失败：{}", e));
+                    crate::logln!("[live_multi] bili recommend err={}", e.chars().take(100).collect::<String>());
+                }
+            }
+            rebuild_picker = true;
         }
 
         // 1) 收 FetchLiveRoom 回包
@@ -29712,6 +33727,133 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
         }
 
+        for pi in 0..4 {
+            let mut ext_got: Option<Result<crate::live_ext::ExtResolved, String>> = None;
+            if let Some(p) = lm.panes.get_mut(pi) {
+                if let Some(rx) = p.ext_rx.as_ref() {
+                    match rx.try_recv() {
+                        Ok(r) => ext_got = Some(r),
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => ext_got = Some(Err("外部平台取流线程已停止".into())),
+                    }
+                }
+            }
+            let Some(res) = ext_got else { continue };
+            lm.panes[pi].ext_rx = None;
+            lm.panes[pi].resolving = false;
+            match res {
+                Ok(res) => {
+                    let item = ext_play_item_from_resolved(&res);
+                    let room = res.room.clone();
+                    let (platform, req_id, cur_id, fallback, qname, req_name) = match &res.play {
+                        crate::live_ext::ExtPlayInfo::Bili(play) => {
+                            let req_name = play
+                                .available
+                                .iter()
+                                .find(|(q, _)| *q == play.requested_qn)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| format!("QN{}", play.requested_qn));
+                            ("bilibili", format!("qn_{}", play.requested_qn), format!("qn_{}", play.current_qn), play.fallback, play.quality_name.clone(), req_name)
+                        }
+                        crate::live_ext::ExtPlayInfo::Douyu(play) => {
+                            let req_name = play
+                                .available
+                                .iter()
+                                .find(|t| t.rate == play.requested_rate)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| format!("清晰度{}", play.requested_rate));
+                            ("douyu", format!("rate_{}", play.requested_rate), format!("rate_{}", play.current_rate), play.fallback, play.quality_name.clone(), req_name)
+                        }
+                    };
+                    {
+                        let p = &mut lm.panes[pi];
+                        p.platform = platform.into();
+                        p.item = Some(item);
+                        p.nickname = room.nickname.clone();
+                        p.title = room.title.clone();
+                        p.avatar = room.avatar.clone();
+                        if room.online > 0 {
+                            p.online = room.online;
+                        }
+                        p.quality = Some(cur_id.clone());
+                        p.ext_need_fetch = false;
+                        p.ext_alt_tried = false;
+                        p.ext_use_alt = false;
+                        p.ext_refetch_streak = 0;
+                        p.detail_fetched = true;
+                        p.given_up = false;
+                        p.fails = 0;
+                        p.err.clear();
+                    }
+                    crate::logln!(
+                        "[live_multi] ext detail pane={} platform={} room={} req={} cur={} fallback={}",
+                        pi,
+                        platform,
+                        room.room_id,
+                        req_id,
+                        cur_id,
+                        fallback
+                    );
+                    if fallback {
+                        let label = crate::live_ext::platform_label(platform);
+                        lm.flash_msg(format!("{}清晰度：请求 {}，实际 {}", label, req_name, qname));
+                    }
+                    if lm.pane_active(pi) {
+                        lm.enqueue(pi);
+                    }
+                }
+                Err(e) => {
+                    let pane_platform = lm.panes[pi].platform.clone();
+                    let pane_auth_login = lm.panes[pi].ext_auth_login;
+                    let pane_fallback_tried = lm.panes[pi].ext_fallback_tried;
+                    if should_douyu_guest_fallback(&pane_platform, pane_auth_login, pane_fallback_tried, &e) {
+                        crate::logln!(
+                            "[live_multi] ext fetch failed pane={} platform=douyu room={} http_status=403 fallback_ready=1 err={}",
+                            pi,
+                            lm.panes[pi].room_id,
+                            e.chars().take(120).collect::<String>()
+                        );
+                        {
+                            let p = &mut lm.panes[pi];
+                            p.ext_auth_login = false;
+                            p.ext_fallback_tried = true;
+                            p.ext_login_error = e.clone();
+                            p.ext_need_fetch = true;
+                            p.ext_request_qn = Some(4);
+                            p.quality = None;
+                            p.err.clear();
+                            p.given_up = false;
+                            p.fails = 0;
+                            p.ext_refetch_streak = 0;
+                        }
+                        douyu_session_mark_failed(&mut self.douyu_login_fetch_failed);
+                        crate::logln!(
+                            "[live_multi] douyu guest fallback pane={} room={} req=4 auth=guest reason=auth_403",
+                            pi,
+                            lm.panes[pi].room_id
+                        );
+                        lm.flash_msg("登录取流失败，已用游客画质");
+                        lm.enqueue(pi);
+                    } else {
+                        let display = if pane_platform == "douyu" && !pane_auth_login && pane_fallback_tried && !lm.panes[pi].ext_login_error.is_empty() {
+                            lm.panes[pi].ext_login_error.clone()
+                        } else {
+                            e.clone()
+                        };
+                        crate::logln!(
+                            "[live_multi] ext detail err pane={} platform={} auth={} fallback_tried={} err={}",
+                            pi,
+                            pane_platform,
+                            if pane_auth_login { "login" } else { "guest" },
+                            pane_fallback_tried,
+                            e.chars().take(120).collect::<String>()
+                        );
+                        Self::live_multi_pane_fail(lm, pi, display, layout);
+                    }
+                }
+            }
+        }
+
         // 2) 检查解码器状态（意外停止 / 启动超时）
         for pi in 0..4 {
             let mut fail_err: Option<String> = None;
@@ -29729,7 +33871,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             }
                         }
                     }
-                } else if lm.pane_active(pi) && p.has_room() && !p.resolving && p.resolve_rx.is_none() && !p.given_up && lm.halted.is_none() && !lm.queue.contains(&pi) {
+                } else if lm.pane_active(pi) && p.has_room() && !p.resolving && p.resolve_rx.is_none() && p.ext_rx.is_none() && !p.given_up && lm.halted.is_none() && !lm.queue.contains(&pi) {
                     // 缺失入队兜底（如代码分支漏入队）
                     lm.enqueue(pi);
                 }
@@ -29737,6 +33879,19 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             if let Some(e) = fail_err {
                 lm.release_pane(pi, false);
                 Self::live_multi_pane_fail(lm, pi, e, layout);
+            }
+        }
+        for pi in 0..4 {
+            if !lm.panes[pi].is_ext() {
+                continue;
+            }
+            let stable = lm.panes[pi].pane.as_ref().map(|pane| pane.shared.state() == crate::live_pane::STATE_PLAYING && pane.shared.frames() > 30).unwrap_or(false);
+            if stable && (lm.panes[pi].ext_alt_tried || lm.panes[pi].ext_use_alt || lm.panes[pi].ext_refetch_streak > 0) {
+                let p = &mut lm.panes[pi];
+                p.ext_alt_tried = false;
+                p.ext_use_alt = false;
+                p.ext_refetch_streak = 0;
+                crate::logln!("[live_multi] ext stable pane={} reset self-heal flags", pi);
             }
         }
 
@@ -29756,53 +33911,248 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 let pi = lm.queue.remove(0);
                 let can = pi < 4 && lm.pane_active(pi) && lm.panes[pi].has_room() && !lm.panes[pi].given_up && lm.panes[pi].pane.is_none() && !lm.panes[pi].resolving;
                 if can {
-                    let need_resolve = {
-                        let p = &lm.panes[pi];
-                        let tiers = p.item.as_ref().map(|v| v.live_tiers.len()).unwrap_or(0);
-                        live_multi_need_resolve(p.item.is_some(), tiers, p.detail_fetched)
-                    };
-                    if need_resolve {
-                        let room_id = lm.panes[pi].room_id.clone();
-                        let (tx, rx) = mpsc::channel();
-                        if cmd_tx.send(FeedCmd::FetchLiveRoom { room_id, reply: tx }).is_ok() {
-                            lm.panes[pi].resolve_rx = Some(rx);
-                            lm.panes[pi].resolving = true;
+                    let is_ext = lm.panes[pi].is_ext();
+                    if is_ext {
+                        let platform = lm.panes[pi].platform.clone();
+                        if platform != "bilibili" && platform != "douyu" {
                             lm.last_start = Some(now);
+                            Self::live_multi_pane_fail(lm, pi, "该平台暂未接入".into(), layout);
                         } else {
-                            lm.panes[pi].given_up = true;
-                            lm.panes[pi].err = "后台线程已停止".into();
-                        }
-                    } else {
-                        let tiers = lm.panes[pi].item.as_ref().map(|v| v.live_tiers.clone()).unwrap_or_default();
-                        let mut urls = match lm.pane_tier_index(pi) {
-                            Some(k) => live_multi_urls_from(&tiers, k),
-                            None => Vec::new(),
-                        };
-                        if urls.is_empty() {
-                            // 仅带 play_url 无分档的条目：直接用默认流地址兜底起播
-                            if let Some(u) = lm.panes[pi].item.as_ref().map(|v| v.default_play_url.clone()).filter(|u| !u.is_empty()) {
-                                urls.push(u);
+                            let need_fetch = {
+                                let p = &lm.panes[pi];
+                                p.ext_need_fetch || p.item.is_none() || p.item.as_ref().map(|v| v.live_tiers.is_empty()).unwrap_or(true)
+                            };
+                            if need_fetch {
+                                let room_id = lm.panes[pi].room_id.clone();
+                                let waiting_refresh = platform == "douyu" && douyu_refresh_active && douyu_account_cookie.is_some();
+                                let was_waiting = lm.panes[pi].ext_wait_since.is_some();
+                                let wait_since = *lm.panes[pi].ext_wait_since.get_or_insert(now);
+                                let wait_timed_out = waiting_refresh && now.duration_since(wait_since) >= DOUYU_REFRESH_WAIT_TIMEOUT;
+                                if waiting_refresh && !wait_timed_out {
+                                    lm.queue.insert(0, pi);
+                                    lm.last_start = Some(now);
+                                    if !was_waiting {
+                                        crate::logln!(
+                                            "[live_multi] douyu fetch wait refresh pane={} room={} req={} timeout_ms={}",
+                                            pi,
+                                            room_id,
+                                            lm.panes[pi].ext_request_qn.unwrap_or_else(|| {
+                                                let logged = if platform == "douyu" {
+                                                    douyu_default_logged
+                                                } else if platform == "bilibili" {
+                                                    bili_default_logged
+                                                } else {
+                                                    false
+                                                };
+                                                ext_default_request(&platform, layout as u8, logged)
+                                            }),
+                                            DOUYU_REFRESH_WAIT_TIMEOUT.as_millis()
+                                        );
+                                    }
+                                } else {
+                                    let fallback_timeout = waiting_refresh && wait_timed_out;
+                                    let account_cookie = if platform == "bilibili" {
+                                        bili_account_cookie.clone()
+                                    } else if fallback_timeout || douyu_account_cookie.is_none() {
+                                        None
+                                    } else {
+                                        douyu_account_cookie.clone()
+                                    };
+                                    let req_qn = if platform == "douyu" && account_cookie.is_none() {
+                                        4
+                                    } else {
+                                        let logged = if platform == "douyu" {
+                                            douyu_default_logged
+                                        } else if platform == "bilibili" {
+                                            bili_default_logged
+                                        } else {
+                                            false
+                                        };
+                                        lm.panes[pi]
+                                            .ext_request_qn
+                                            .unwrap_or_else(|| ext_default_request(&platform, layout as u8, logged))
+                                    };
+                                    let auth_label = if account_cookie.is_some() { "login" } else { "guest" };
+                                    let auth_login = account_cookie.is_some();
+                                    let auth_reason = if platform == "douyu" {
+                                        if fallback_timeout {
+                                            "refresh_wait_timeout"
+                                        } else if auth_login {
+                                            "login"
+                                        } else if self.account_expired[2] {
+                                            "refresh_failed"
+                                        } else if self.douyu_login_fetch_failed {
+                                            "session_login_failed"
+                                        } else {
+                                            "guest"
+                                        }
+                                    } else if auth_login {
+                                        "login"
+                                    } else {
+                                        "guest"
+                                    };
+                                    if platform == "douyu" && !auth_login && self.account_store.douyu.is_some() {
+                                        if fallback_timeout {
+                                            crate::logln!(
+                                                "[live_multi] douyu guest fallback pane={} room={} req={} auth=guest reason=refresh_wait_timeout",
+                                                pi,
+                                                room_id,
+                                                req_qn
+                                            );
+                                            lm.flash_msg("登录取流失败，已用游客画质");
+                                        } else {
+                                            let newly = douyu_session_mark_failed(&mut self.douyu_login_fetch_failed);
+                                            crate::logln!(
+                                                "[live_multi] douyu guest fallback pane={} room={} req={} auth=guest reason={} newly={}",
+                                                pi,
+                                                room_id,
+                                                req_qn,
+                                                auth_reason,
+                                                newly
+                                            );
+                                            if newly {
+                                                lm.flash_msg("登录取流失败，已用游客画质");
+                                            }
+                                        }
+                                    }
+                                    let (tx, rx) = mpsc::channel();
+                                    let sd = state_dir.clone();
+                                    let plat_thread = platform.clone();
+                                    let spawned = std::thread::Builder::new().name("ext-play".into()).spawn(move || {
+                                        let buvid = if plat_thread == "bilibili" { shell_bili_buvid(&sd) } else { String::new() };
+                                        let agent = crate::live_ext::bilibili::http_agent();
+                                        let res = crate::live_ext::fetch_ext_resolved(&agent, &buvid, account_cookie.as_deref(), &plat_thread, &room_id, req_qn, false);
+                                        let _ = tx.send(res);
+                                    });
+                                    if spawned.is_ok() {
+                                        lm.panes[pi].ext_wait_since = None;
+                                        lm.panes[pi].ext_rx = Some(rx);
+                                        lm.panes[pi].resolving = true;
+                                        lm.panes[pi].err.clear();
+                                        lm.panes[pi].ext_auth_login = platform == "douyu" && auth_login;
+                                        if auth_login {
+                                            lm.panes[pi].ext_fallback_tried = false;
+                                            lm.panes[pi].ext_login_error.clear();
+                                        }
+                                        lm.last_start = Some(now);
+                                        crate::logln!(
+                                            "[live_multi] ext resolve pane={} platform={} room={} req={} auth={} reason={}",
+                                            pi,
+                                            platform,
+                                            lm.panes[pi].room_id,
+                                            req_qn,
+                                            auth_label,
+                                            auth_reason
+                                        );
+                                    } else {
+                                        lm.last_start = Some(now);
+                                        lm.panes[pi].given_up = true;
+                                        lm.panes[pi].err = "外部请求线程启动失败".into();
+                                    }
+                                }
+                            } else {
+                                let tiers = lm.panes[pi].item.as_ref().map(|v| v.live_tiers.clone()).unwrap_or_default();
+                                let mut urls: Vec<String> = Vec::new();
+                                if let Some(k) = lm.pane_tier_index(pi) {
+                                    if let Some(t) = tiers.get(k) {
+                                        if lm.panes[pi].ext_use_alt && !t.alt.is_empty() {
+                                            urls.push(t.alt.clone());
+                                        }
+                                        if !t.url.is_empty() {
+                                            urls.push(t.url.clone());
+                                        }
+                                        if !lm.panes[pi].ext_use_alt && !t.alt.is_empty() {
+                                            urls.push(t.alt.clone());
+                                        }
+                                    }
+                                }
+                                if let Some(u) = lm.panes[pi].item.as_ref().map(|v| v.default_play_url.clone()).filter(|u| !u.is_empty()) {
+                                    if urls.is_empty() {
+                                        urls.push(u);
+                                    }
+                                }
+                                let mut dedup: Vec<String> = Vec::new();
+                                for u in urls {
+                                    if !u.is_empty() && !dedup.contains(&u) {
+                                        dedup.push(u);
+                                    }
+                                }
+                                if dedup.is_empty() {
+                                    lm.last_start = Some(now);
+                                    lm.panes[pi].ext_need_fetch = true;
+                                    Self::live_multi_pane_fail(lm, pi, "无可用直播流地址".into(), layout);
+                                } else {
+                                    let audible = !lm.panes[pi].muted && !muted;
+                                    let pvol = if muted { 0.0 } else { lm.panes[pi].volume.clamp(0.0, 1.0) };
+                                    let headers = live_ext_headers(&lm.panes[pi].platform);
+                                    let use_alt = lm.panes[pi].ext_use_alt;
+                                    match crate::live_pane::LivePane::start_with_headers_ext(f, dedup, master_hw, audible, pvol, headers) {
+                                        Ok(p) => {
+                                            let pn = &mut lm.panes[pi];
+                                            pn.pane = Some(p);
+                                            pn.started = Some(now);
+                                            pn.diag_prev = (0, 0, 0, 0);
+                                            pn.err.clear();
+                                            lm.last_start = Some(now);
+                                            crate::logln!("[live_multi] start ext pane={} layout={} alt_first={}", pi, layout, use_alt);
+                                        }
+                                        Err(e) => {
+                                            lm.last_start = Some(now);
+                                            Self::live_multi_pane_fail(lm, pi, e, layout);
+                                        }
+                                    }
+                                }
                             }
                         }
-                        if urls.is_empty() {
-                            lm.last_start = Some(now);
-                            lm.panes[pi].item = None;
-                            Self::live_multi_pane_fail(lm, pi, "无可用直播流地址".into(), layout);
+                    } else {
+                        let need_resolve = {
+                            let p = &lm.panes[pi];
+                            let tiers = p.item.as_ref().map(|v| v.live_tiers.len()).unwrap_or(0);
+                            live_multi_need_resolve(p.item.is_some(), tiers, p.detail_fetched)
+                        };
+                        if need_resolve {
+                            let room_id = lm.panes[pi].room_id.clone();
+                            let (tx, rx) = mpsc::channel();
+                            if cmd_tx.send(FeedCmd::FetchLiveRoom { room_id, reply: tx }).is_ok() {
+                                lm.panes[pi].resolve_rx = Some(rx);
+                                lm.panes[pi].resolving = true;
+                                lm.last_start = Some(now);
+                            } else {
+                                lm.panes[pi].given_up = true;
+                                lm.panes[pi].err = "后台线程已停止".into();
+                            }
                         } else {
-                            let audible = !lm.panes[pi].muted && !muted;
-                            let pvol = if muted { 0.0 } else { lm.panes[pi].volume.clamp(0.0, 1.0) };
-                            match crate::live_pane::LivePane::start(f, urls, master_hw, audible, pvol) {
-                                Ok(p) => {
-                                    let pn = &mut lm.panes[pi];
-                                    pn.pane = Some(p);
-                                    pn.started = Some(now);
-                                    pn.err.clear();
-                                    lm.last_start = Some(now);
-                                    crate::logln!("[live_multi] start pane={} layout={}", pi, layout);
+                            let tiers = lm.panes[pi].item.as_ref().map(|v| v.live_tiers.clone()).unwrap_or_default();
+                            let mut urls = match lm.pane_tier_index(pi) {
+                                Some(k) => live_multi_urls_from(&tiers, k),
+                                None => Vec::new(),
+                            };
+                            if urls.is_empty() {
+                                if let Some(u) = lm.panes[pi].item.as_ref().map(|v| v.default_play_url.clone()).filter(|u| !u.is_empty()) {
+                                    urls.push(u);
                                 }
-                                Err(e) => {
-                                    lm.last_start = Some(now);
-                                    Self::live_multi_pane_fail(lm, pi, e, layout);
+                            }
+                            if urls.is_empty() {
+                                lm.last_start = Some(now);
+                                lm.panes[pi].item = None;
+                                Self::live_multi_pane_fail(lm, pi, "无可用直播流地址".into(), layout);
+                            } else {
+                                let audible = !lm.panes[pi].muted && !muted;
+                                let pvol = if muted { 0.0 } else { lm.panes[pi].volume.clamp(0.0, 1.0) };
+                                match crate::live_pane::LivePane::start(f, urls, master_hw, audible, pvol) {
+                                    Ok(p) => {
+                                        let pn = &mut lm.panes[pi];
+                                        pn.pane = Some(p);
+                                        pn.started = Some(now);
+                                        pn.diag_prev = (0, 0, 0, 0);
+                                        pn.err.clear();
+                                        lm.last_start = Some(now);
+                                        crate::logln!("[live_multi] start pane={} layout={}", pi, layout);
+                                    }
+                                    Err(e) => {
+                                        lm.last_start = Some(now);
+                                        Self::live_multi_pane_fail(lm, pi, e, layout);
+                                    }
                                 }
                             }
                         }
@@ -29820,6 +34170,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 lm.flash = None;
             }
         }
+        if rebuild_picker {
+            self.live_multi_rebuild_picker_display();
+        }
     }
 
     fn live_multi_static_fp(&self) -> u64 {
@@ -29833,13 +34186,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.stage_full().hash(&mut h);
         crate::render::is_maximized(self.hwnd).hash(&mut h);
         self.muted.hash(&mut h);
-        if let Some((mx, my)) = self.mouse {
-            true.hash(&mut h);
-            mx.to_bits().hash(&mut h);
-            my.to_bits().hash(&mut h);
-        } else {
-            false.hash(&mut h);
-        }
         if let Some(t) = self.single_instance_bubble_at {
             (t.elapsed() < Duration::from_millis(SINGLE_INSTANCE_BUBBLE_MS)).hash(&mut h);
         } else {
@@ -29878,6 +34224,22 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 p.quality.hash(&mut h);
                 p.resolving.hash(&mut h);
                 p.detail_fetched.hash(&mut h);
+                p.perf_on.hash(&mut h);
+                for v in p.perf_vals.iter() {
+                    v.hash(&mut h);
+                }
+                for k in p.perf_kinds.iter() {
+                    k.hash(&mut h);
+                }
+                p.perf_present_fps.to_bits().hash(&mut h);
+                p.perf_target_fps.to_bits().hash(&mut h);
+                if let Some((ox, oy)) = p.perf_off {
+                    true.hash(&mut h);
+                    ox.to_bits().hash(&mut h);
+                    oy.to_bits().hash(&mut h);
+                } else {
+                    false.hash(&mut h);
+                }
                 lm.pane_tier_index(i).hash(&mut h);
                 if let Some(it) = p.item.as_ref() {
                     it.live_tiers.len().hash(&mut h);
@@ -29888,40 +34250,27 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
             if lm.picker_open {
-                let in_use = |v: &VideoItem| lm.panes.iter().any(|p| p.has_room() && p.room_id == live_room_key_of(v));
-                if lm.search_kw.is_empty() {
-                    for v in lm.picker_recent.iter() {
-                        v.author.hash(&mut h);
-                        v.desc.hash(&mut h);
-                        v.live_online.hash(&mut h);
-                        v.author_avatar.hash(&mut h);
-                        v.is_live.hash(&mut h);
-                        let st: u8 = match lm.recent_live.get(&live_room_key_of(v)) {
-                            None => 0,
-                            Some(None) => 1,
-                            Some(Some(true)) => 2,
-                            Some(Some(false)) => 3,
-                        };
-                        st.hash(&mut h);
-                        in_use(v).hash(&mut h);
-                    }
-                    for v in lm.picker_rows.iter() {
-                        v.author.hash(&mut h);
-                        v.desc.hash(&mut h);
-                        v.live_online.hash(&mut h);
-                        v.author_avatar.hash(&mut h);
-                        v.is_live.hash(&mut h);
-                        in_use(v).hash(&mut h);
-                    }
-                } else {
-                    for v in lm.search_rows.iter() {
-                        v.author.hash(&mut h);
-                        v.desc.hash(&mut h);
-                        v.live_online.hash(&mut h);
-                        v.author_avatar.hash(&mut h);
-                        v.is_live.hash(&mut h);
-                        in_use(v).hash(&mut h);
-                    }
+                lm.picker_tab.hash(&mut h);
+                lm.picker_scroll.to_bits().hash(&mut h);
+                lm.picker_display.len().hash(&mut h);
+                for r in lm.picker_display.iter() {
+                    r.kind.hash(&mut h);
+                    r.platform.hash(&mut h);
+                    r.room_id.hash(&mut h);
+                    r.nickname.hash(&mut h);
+                    r.title.hash(&mut h);
+                    r.category.hash(&mut h);
+                    r.avatar.hash(&mut h);
+                    r.online.hash(&mut h);
+                    r.text.hash(&mut h);
+                    r.live_now.hash(&mut h);
+                    r.in_use_pane.hash(&mut h);
+                    r.pinned.hash(&mut h);
+                    r.can_pin.hash(&mut h);
+                    r.can_remove.hash(&mut h);
+                    r.offline_count.hash(&mut h);
+                    r.expanded.hash(&mut h);
+                    r.error.hash(&mut h);
                 }
             }
             if let Some((s, t)) = lm.flash.as_ref() {
@@ -29941,6 +34290,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
         let mut fresh = [false; 4];
         let mut any_fresh = false;
+        let now_tick = Instant::now();
         if let Some(lm) = self.live_multi.as_mut() {
             static FIRST_LOG: [std::sync::atomic::AtomicBool; 4] = [
                 std::sync::atomic::AtomicBool::new(false),
@@ -29950,13 +34300,35 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             ];
             for (pi, p) in lm.panes.iter_mut().enumerate() {
                 let Some(pane) = p.pane.as_ref() else { continue };
+                let Some(next_pts) = pane.front_pts_us() else { continue };
+                let mut ready = true;
+                match (p.pace_pts0, p.pace_t0) {
+                    (Some(p0), Some(t0)) => {
+                        let elapsed_us = now_tick.duration_since(t0).as_secs_f64() * 1_000_000.0;
+                        let delta_us = (next_pts - p0) as f64;
+                        if delta_us < 0.0 || (delta_us - elapsed_us).abs() > 2_000_000.0 || delta_us > elapsed_us + 400_000.0 {
+                            p.pace_pts0 = Some(next_pts);
+                            p.pace_t0 = Some(now_tick);
+                        } else {
+                            ready = elapsed_us + 1800.0 >= delta_us;
+                        }
+                    }
+                    _ => {
+                        p.pace_pts0 = Some(next_pts);
+                        p.pace_t0 = Some(now_tick);
+                    }
+                }
+                if !ready {
+                    continue;
+                }
                 if let Some(fr) = pane.take_frame() {
                     fresh[pi] = true;
                     any_fresh = true;
                     if !FIRST_LOG[pi.min(3)].swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        let meta = pane.shared.meta();
                         crate::logln!(
-                            "[live_multi] first frame pane={} {}x{} slice={} tex={}x{}",
-                            pi, fr.fw, fr.fh, fr.slice, fr.tex_w, fr.tex_h
+                            "[live_multi] first frame pane={} {}x{} slice={} tex={}x{} codec={} profile={} src={}x{} src_fps={:.2} proto={}",
+                            pi, fr.fw, fr.fh, fr.slice, fr.tex_w, fr.tex_h, meta.codec, meta.profile, meta.width, meta.height, meta.fps, meta.proto
                         );
                     }
                     if let Some(old) = p.cur_frame.replace(fr) {
@@ -29965,21 +34337,23 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
         }
-        let fp = self.live_multi_static_fp();
+        let perf_dirty = self.live_multi.as_mut().map(|lm| lm.tick_perf(now_tick)).unwrap_or(false);
         let dirty0 = self.ui_dirty;
-        let fp_mismatch = self.live_multi_ui_fp != Some(fp);
-        let need_ui = dirty0 || fp_mismatch;
-        if !any_fresh && !need_ui {
+        if !any_fresh && !dirty0 && !perf_dirty {
             if let Some(lm) = self.live_multi.as_mut() {
                 lm.diag_ticks += 1;
             }
             self.live_multi_log_diag();
             return false;
         }
+        let fp = self.live_multi_static_fp();
+        let fp_mismatch = self.live_multi_ui_fp != Some(fp);
+        let need_ui = dirty0 || fp_mismatch || perf_dirty;
         let t_draw = Instant::now();
         let (cw, ch) = self.logical_size();
         let s = ui::ui_scale();
         let mut draw_err: Option<String> = None;
+        let mut presented_now = [false; 4];
         if let Some(rr) = self.rend.as_mut() {
             rr.clear_black();
             if let Some(lm) = self.live_multi.as_ref() {
@@ -30015,6 +34389,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     ) {
                         Ok(()) => {
                             if fresh[i] {
+                                presented_now[i] = true;
                                 if let Some(pane) = p.pane.as_ref() {
                                     pane.shared.note_presented();
                                 }
@@ -30027,6 +34402,29 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         }
                     }
                 }
+            }
+        }
+        if let Some(lm) = self.live_multi.as_mut() {
+            for i in 0..4usize {
+                if !presented_now[i] {
+                    continue;
+                }
+                let p = &mut lm.panes[i];
+                if !p.perf_on {
+                    p.perf_last_pres = None;
+                    continue;
+                }
+                if let Some(last) = p.perf_last_pres {
+                    let ms = now_tick.duration_since(last).as_secs_f64() as f32 * 1000.0;
+                    if ms >= 4.0 && ms <= 2500.0 {
+                        p.perf_intervals.push(ms);
+                        let n = p.perf_intervals.len();
+                        if n > 90 {
+                            p.perf_intervals.drain(0..n - 90);
+                        }
+                    }
+                }
+                p.perf_last_pres = Some(now_tick);
             }
         }
         if let Some(e) = draw_err {
@@ -30076,6 +34474,24 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         true
     }
 
+    fn live_multi_wait_ms(&mut self, presented: bool) -> u64 {
+        let Some(lm) = self.live_multi.as_mut() else { return 2 };
+        if presented {
+            lm.idle_wait_ms = 0;
+            return 1;
+        }
+        if !lm.has_active_stream() {
+            lm.idle_wait_ms = 0;
+            if lm.picker_open || lm.quality_menu.is_some() || lm.volume_menu.is_some() {
+                return 4;
+            }
+            return 50;
+        }
+        let next = if lm.idle_wait_ms == 0 { 2 } else { ((lm.idle_wait_ms * 3) / 2).min(6) };
+        lm.idle_wait_ms = next;
+        next as u64
+    }
+
     fn live_multi_log_diag(&mut self) {
         let Some(lm) = self.live_multi.as_mut() else { return };
         let now = Instant::now();
@@ -30113,6 +34529,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             if !lm.panes[pi].has_room() {
                 continue;
             }
+            let platform = lm.panes[pi].platform.clone();
             let tier_name = lm
                 .pane_tier_index(pi)
                 .and_then(|k| lm.panes[pi].item.as_ref().and_then(|v| v.live_tiers.get(k)).map(|t| t.name.clone()))
@@ -30125,21 +34542,25 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 let (dec, pres, over, bytes) = pane.shared.stats();
                 let meta = pane.shared.meta();
                 let qd = pane.shared.queue_depth();
+                let (qavg, qmax) = pane.shared.take_queue_stats();
                 let gap_ms = pane.shared.take_read_gap_max_ms(now_ms);
-                (dec, pres, over, bytes, meta, qd, gap_ms)
+                let derr = pane.shared.decode_errors();
+                (dec, pres, over, bytes, meta, qd, qavg, qmax, gap_ms, derr)
             });
             match info {
-                Some((dec, pres, over, bytes, meta, qd, gap_ms)) => {
+                Some((dec, pres, over, bytes, meta, qd, qavg, qmax, gap_ms, derr)) => {
                     let (pdec, ppres, pover, pbytes) = lm.panes[pi].diag_prev;
                     let dd = dec.saturating_sub(pdec);
                     let pd = pres.saturating_sub(ppres);
                     let od = over.saturating_sub(pover);
                     let bd = bytes.saturating_sub(pbytes);
+                    let derr5 = derr.saturating_sub(lm.panes[pi].diag_err_prev);
                     let kbps = (bd as f64 * 8.0 / elapsed_ms as f64).round() as u64;
                     lm.panes[pi].diag_prev = (dec, pres, over, bytes);
+                    lm.panes[pi].diag_err_prev = derr;
                     crate::logln!(
-                        "[live_multi] diag pane={} platform=douyin proto={} codec={} res={}x{} src_fps={:.2} tier={} bitrate_kbps={} dec5s={} present5s={} overwrite_drop={} read_gap_max_ms={:.0} queue_depth={}",
-                        pi, meta.proto, meta.codec, meta.width, meta.height, meta.fps, tier, kbps, dd, pd, od, gap_ms, qd
+                        "[live_multi] diag pane={} platform={} proto={} codec={} profile={} res={}x{} src_fps={:.2} tier={} bitrate_kbps={} dec5s={} present5s={} overwrite_drop={} decode_err={} read_gap_max_ms={:.0} queue_depth={} queue_avg={:.2} queue_max={}",
+                        pi, platform, meta.proto, meta.codec, meta.profile, meta.width, meta.height, meta.fps, tier, kbps, dd, pd, od, derr5, gap_ms, qd, qavg, qmax
                     );
                     if let Some(pane) = lm.panes[pi].pane.as_ref() {
                         let aud = pane.shared.audio_pushed();
@@ -30150,244 +34571,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 None => {
                     lm.panes[pi].diag_prev = (0, 0, 0, 0);
+                    lm.panes[pi].diag_err_prev = 0;
                     crate::logln!(
-                        "[live_multi] diag pane={} platform=douyin proto=- codec=- res=0x0 src_fps=0.00 tier={} bitrate_kbps=0 dec5s=0 present5s=0 overwrite_drop=0 read_gap_max_ms=0 queue_depth=0",
-                        pi, tier
+                        "[live_multi] diag pane={} platform={} proto=- codec=- profile=0 res=0x0 src_fps=0.00 tier={} bitrate_kbps=0 dec5s=0 present5s=0 overwrite_drop=0 decode_err=0 read_gap_max_ms=0 queue_depth=0 queue_avg=0.00 queue_max=0",
+                        pi, platform, tier
                     );
                 }
             }
         }
-    }
-
-    fn fixture_url_item(pane: usize, url: &str) -> VideoItem {
-        let h = {
-            use std::hash::{Hash, Hasher};
-            let mut s = std::collections::hash_map::DefaultHasher::new();
-            url.hash(&mut s);
-            s.finish()
-        };
-        let rid = format!("fixture_url_{}_{}", pane, h % 1000000);
-        VideoItem::from_value(&serde_json::json!({
-            "aweme_id": format!("live_{}", rid),
-            "desc": "本地测试流",
-            "author": "本地源",
-            "live_room": true,
-            "live_room_id": rid,
-            "live_online": 0,
-            "live_quality_name": "原画60P",
-            "play_url": url,
-            "live_tiers": [{"id": "uhd", "name": "原画 60P", "url": url, "codec": "h264", "alt": ""}],
-        })).expect("fixture url item")
-    }
-
-    fn live_multi_fixture_start(&mut self) {
-        let spec = match std::env::var("RUSTREEL_FIXTURE_MULTI_SPEC") {
-            Ok(s) if !s.trim().is_empty() => s,
-            _ => return,
-        };
-        let tokens: Vec<String> = spec.split(',').map(|s| s.trim().to_string()).filter(|s| !s.is_empty()).collect();
-        let mut dy_pool: Vec<VideoItem> = Vec::new();
-        if tokens.iter().any(|t| t.starts_with("douyin")) {
-            if let Some(rx) = self.dispatch_live_fetch(0) {
-                match rx.recv_timeout(Duration::from_secs(20)) {
-                    Ok(Ok(page)) => {
-                        for v in &page.videos {
-                            if let Some(it) = VideoItem::from_value(v) {
-                                if it.is_live && !live_room_key_of(&it).is_empty() {
-                                    dy_pool.push(it);
-                                    if dy_pool.len() >= 12 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    Ok(Err(e)) => crate::logln!("[fixture] diag douyin feed err={}", e.chars().take(120).collect::<String>()),
-                    Err(_) => crate::logln!("[fixture] diag douyin feed timeout"),
-                }
-            }
-            if dy_pool.is_empty() {
-                for v in &self.follow_live_items {
-                    if v.is_live && !live_room_key_of(v).is_empty() {
-                        dy_pool.push(v.clone());
-                    }
-                }
-            }
-            crate::logln!("[fixture] diag douyin items={}", dy_pool.len());
-        }
-        let mut lm = LiveMulti::new();
-        lm.layout = tokens.len().clamp(1, 4).max(2) as u8;
-        for (i, tok) in tokens.iter().enumerate().take(4) {
-            if tok == "douyin" || tok.starts_with("douyin:") {
-                let idx = tok.split_once(':').and_then(|(_, a)| a.parse::<usize>().ok()).unwrap_or(i);
-                if let Some(it) = dy_pool.get(idx).cloned().or_else(|| dy_pool.first().cloned()) {
-                    let rid = live_room_key_of(&it);
-                    let p = &mut lm.panes[i];
-                    p.room_id = rid.clone();
-                    p.nickname = it.author.clone();
-                    p.title = it.desc.clone();
-                    p.avatar = it.author_avatar.clone();
-                    p.online = it.live_online;
-                    p.item = Some(it);
-                    p.volume = if i == 0 { 0.6 } else { 0.0 };
-                    p.muted = i != 0;
-                    lm.enqueue(i);
-                    crate::logln!("[fixture] diag pane={} platform=douyin room={}", i, rid);
-                } else {
-                    crate::logln!("[fixture] diag douyin missing idx={}", idx);
-                }
-            } else if let Some(arg) = tok.strip_prefix("douyin_id:") {
-                let (rid_raw, q_id) = match arg.split_once('@') {
-                    Some((r, q)) => (r.trim(), Some(q.trim().to_string())),
-                    None => (arg.trim(), None),
-                };
-                let (tx, rx) = mpsc::channel();
-                let mut got = None;
-                if self.cmd_tx.send(FeedCmd::FetchLiveRoom { room_id: rid_raw.to_string(), reply: tx }).is_ok() {
-                    got = rx.recv_timeout(Duration::from_secs(20)).ok();
-                }
-                let item = got.and_then(|r| r.ok()).and_then(|v| VideoItem::from_value(&v));
-                if let Some(it) = item {
-                    let rr = live_room_key_of(&it);
-                    let tiers_n = it.live_tiers.len();
-                    let tier_names: Vec<String> = it.live_tiers.iter().map(|t| format!("{}:{}", t.id, t.name)).collect();
-                    let p = &mut lm.panes[i];
-                    p.room_id = rr.clone();
-                    p.nickname = it.author.clone();
-                    p.title = it.desc.clone();
-                    p.avatar = it.author_avatar.clone();
-                    p.online = it.live_online;
-                    p.item = Some(it);
-                    p.quality = q_id;
-                    p.detail_fetched = true;
-                    p.volume = if i == 0 { 0.6 } else { 0.0 };
-                    p.muted = i != 0;
-                    lm.enqueue(i);
-                    crate::logln!("[fixture] diag pane={} platform=douyin room={} tiers={} list={:?}", i, rr, tiers_n, tier_names);
-                } else {
-                    crate::logln!("[fixture] diag douyin_id fetch failed room={}", rid_raw);
-                }
-            } else if let Some(u) = tok.strip_prefix("url:") {
-                let it = Self::fixture_url_item(i, u);
-                let p = &mut lm.panes[i];
-                p.room_id = live_room_key_of(&it);
-                p.nickname = it.author.clone();
-                p.title = it.desc.clone();
-                p.online = 0;
-                p.item = Some(it);
-                p.detail_fetched = true;
-                p.volume = if i == 0 { 0.6 } else { 0.0 };
-                p.muted = i != 0;
-                lm.enqueue(i);
-                crate::logln!("[fixture] diag pane={} platform=douyin local_url=1", i);
-            }
-        }
-        lm.focus = 0;
-        let mut script: Vec<(f64, String)> = std::env::var("RUSTREEL_FIXTURE_SCRIPT")
-            .unwrap_or_default()
-            .split(';')
-            .filter_map(|item| {
-                let (t, a) = item.trim().split_once(':')?;
-                Some((t.trim().parse::<f64>().ok()?, a.trim().to_string()))
-            })
-            .collect();
-        script.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        self.live_fixture = Some(LiveMultiFixture { script, next: 0, switch_idx: 0, dy_pool });
-        self.live_multi = Some(lm);
-        self.ui_dirty = true;
-    }
-
-    unsafe fn live_multi_fixture_tick(&mut self) {
-        if self.live_fixture.is_none() {
-            return;
-        }
-        let now_s = self.t_start.elapsed().as_secs_f64();
-        loop {
-            let act = {
-                let fx = self.live_fixture.as_mut().unwrap();
-                if fx.next >= fx.script.len() || fx.script[fx.next].0 > now_s {
-                    break;
-                }
-                let a = fx.script[fx.next].1.clone();
-                fx.next += 1;
-                a
-            };
-            self.live_multi_fixture_action(&act);
-        }
-    }
-
-    unsafe fn live_multi_fixture_action(&mut self, act: &str) {
-        let parts: Vec<&str> = act.split(':').collect();
-        let verb = parts.first().copied().unwrap_or("");
-        let pidx = parts.get(1).and_then(|s| s.parse::<usize>().ok()).unwrap_or(0);
-        match verb {
-            "switch_dy" => {
-                let mut chosen: Option<VideoItem> = None;
-                if let Some(fx) = self.live_fixture.as_mut() {
-                    let used: Vec<String> = self.live_multi.as_ref().map(|lm| lm.panes.iter().map(|p| p.room_id.clone()).collect()).unwrap_or_default();
-                    for _ in 0..fx.dy_pool.len().max(1) {
-                        let it = match fx.dy_pool.get(fx.switch_idx % fx.dy_pool.len().max(1)) {
-                            Some(v) => v.clone(),
-                            None => break,
-                        };
-                        fx.switch_idx += 1;
-                        if !used.contains(&live_room_key_of(&it)) {
-                            chosen = Some(it);
-                            break;
-                        }
-                    }
-                }
-                if let Some(it) = chosen {
-                    crate::logln!("[fixture] action switch_dy pane={} room={}", pidx, live_room_key_of(&it));
-                    self.live_multi_assign_room(pidx.min(3), it);
-                } else {
-                    crate::logln!("[fixture] action switch_dy no candidate");
-                }
-            }
-            "switch_url" => {
-                if let Some(u) = act.splitn(3, ':').nth(2) {
-                    let it = Self::fixture_url_item(pidx.min(3), u);
-                    let rid = live_room_key_of(&it);
-                    self.live_multi_assign_room(pidx.min(3), it);
-                    if let Some(lm) = self.live_multi.as_mut() {
-                        lm.panes[pidx.min(3)].detail_fetched = true;
-                    }
-                    crate::logln!("[fixture] action switch_url pane={} rid={}", pidx, rid);
-                }
-            }
-            "retry" => {
-                crate::logln!("[fixture] action retry pane={}", pidx);
-                self.live_multi_retry_pane(pidx.min(3));
-            }
-            "mute" => {
-                self.live_multi_toggle_mute(pidx.min(3));
-                let m = self.live_multi.as_ref().and_then(|lm| lm.panes.get(pidx.min(3))).map(|p| p.muted).unwrap_or(true);
-                crate::logln!("[fixture] action mute pane={} muted={}", pidx, m);
-            }
-            "focus" => {
-                crate::logln!("[fixture] action focus pane={}", pidx);
-                self.live_multi_focus(pidx.min(3));
-            }
-            "max" => {
-                crate::logln!("[fixture] action max pane={}", pidx);
-                self.live_multi_toggle_maximize(pidx.min(3));
-            }
-            "layout" => {
-                let n = pidx.clamp(2, 4) as u8;
-                crate::logln!("[fixture] action layout={}", n);
-                self.live_multi_set_layout(n);
-            }
-            "exit_single" => {
-                crate::logln!("[fixture] action exit_single");
-                self.exit_live_multi(true);
-            }
-            "exit_grid" => {
-                crate::logln!("[fixture] action exit_grid");
-                self.exit_live_multi(false);
-            }
-            _ => {}
-        }
-        self.ui_dirty = true;
     }
 
     /// 最小化：释放所有多屏解码器并暂停队列（恢复后重新解析入队）。
@@ -30448,11 +34639,110 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
             if let Some(p) = lm.panes.get_mut(pi) {
-                p.err = "已暂停取流（风控保护）".into();
+                if err.contains("B站风控") {
+                    p.err = err.clone();
+                } else {
+                    p.err = "已暂停取流（风控保护）".into();
+                }
                 p.given_up = true;
+                p.resolving = false;
+                p.ext_rx = None;
             }
-            lm.flash_msg("触发风控校验，已暂停取流；稍后点击重试恢复");
+            if err.contains("B站风控") {
+                lm.flash_msg(format!("{}，已停止自动取流", err));
+            } else {
+                lm.flash_msg("触发风控校验，已暂停取流；稍后点击重试恢复");
+            }
             crate::logln!("[live_multi] halt by risk err={}", err);
+            return;
+        }
+        if lm.panes.get(pi).map(|p| p.is_ext()).unwrap_or(false) {
+            let now = Instant::now();
+            let ext_platform = lm.panes[pi].platform.clone();
+            let ext_label = crate::live_ext::platform_label(&ext_platform);
+            if err.contains("未开播") || err.contains("不存在") || (ext_platform != "douyu" && (err.contains("失效") || err.contains("回放"))) {
+                if let Some(p) = lm.panes.get_mut(pi) {
+                    p.err = err.clone();
+                    p.given_up = true;
+                    p.resolving = false;
+                    p.ext_rx = None;
+                    p.resolve_rx = None;
+                    p.started = None;
+                }
+                crate::logln!("[live_multi] ext terminal pane={} err={}", pi, err.chars().take(100).collect::<String>());
+                return;
+            }
+            let tier_idx = lm.pane_tier_index(pi);
+            let has_alt = lm
+                .panes
+                .get(pi)
+                .and_then(|p| p.item.as_ref())
+                .and_then(|v| tier_idx.and_then(|k| v.live_tiers.get(k)))
+                .map(|t| !t.alt.is_empty())
+                .unwrap_or(false);
+            let alt_tried = lm.panes[pi].ext_alt_tried;
+            if !alt_tried && has_alt {
+                let p = &mut lm.panes[pi];
+                p.err = err.clone();
+                p.fails = p.fails.saturating_add(1);
+                p.started = None;
+                p.ext_alt_tried = true;
+                p.ext_use_alt = true;
+                p.resolving = false;
+                p.resolve_rx = None;
+                p.ext_rx = None;
+                if pi < layout {
+                    lm.enqueue(pi);
+                }
+                crate::logln!("[live_multi] ext alt host pane={} err={}", pi, err.chars().take(80).collect::<String>());
+                return;
+            }
+            let p = &mut lm.panes[pi];
+            p.err = err.clone();
+            p.fails = p.fails.saturating_add(1);
+            p.started = None;
+            p.resolving = false;
+            p.resolve_rx = None;
+            p.ext_rx = None;
+            if let Some(cd) = p.ext_cooldown_until {
+                if now < cd {
+                    p.given_up = true;
+                    p.err = format!("{}直播流自愈冷却中，{} 秒后可手动重试", ext_label, cd.duration_since(now).as_secs().max(1));
+                    crate::logln!("[live_multi] ext cooldown pane={} err={}", pi, err.chars().take(80).collect::<String>());
+                    return;
+                }
+            }
+            if p.ext_refetch_streak >= 3 {
+                p.given_up = true;
+                p.ext_cooldown_until = Some(now + Duration::from_secs(300));
+                p.err = format!("{}直播流连续自愈失败，已进入错误态；冷却 5 分钟后可手动重试", ext_label);
+                crate::logln!("[live_multi] ext self-heal exhausted pane={} streak=3 cooldown=300s err={}", pi, err.chars().take(80).collect::<String>());
+                return;
+            }
+            let within = p.ext_refetch_window.map(|t| now.duration_since(t) < Duration::from_secs(60)).unwrap_or(false);
+            if within && p.ext_refetch_window_count >= 1 {
+                p.given_up = true;
+                p.err = format!("{}直播流重取过于频繁（60 秒内最多 1 次），已进入错误态，请稍后手动重试", ext_label);
+                crate::logln!("[live_multi] ext refetch rate-limited pane={} err={}", pi, err.chars().take(80).collect::<String>());
+                return;
+            }
+            if !within {
+                p.ext_refetch_window = Some(now);
+                p.ext_refetch_window_count = 0;
+            }
+            p.ext_refetch_window_count = p.ext_refetch_window_count.saturating_add(1);
+            p.ext_refetch_streak = p.ext_refetch_streak.saturating_add(1);
+            p.ext_need_fetch = true;
+            p.item = None;
+            p.ext_alt_tried = false;
+            p.ext_use_alt = false;
+            p.given_up = false;
+            p.err.clear();
+            let streak = p.ext_refetch_streak;
+            if pi < layout {
+                lm.enqueue(pi);
+            }
+            crate::logln!("[live_multi] ext refetch pane={} streak={} err={}", pi, streak, err.chars().take(80).collect::<String>());
             return;
         }
         let mut give_up = false;
@@ -30577,17 +34867,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     /// 滚轮滚动、滚动条拖拽/翻页与绘制共用同一套换行高度计算，保证边界一致。
     fn live_chat_scroll_geom_now(&self, cw: f32, ch: f32) -> Option<ui::LiveChatScrollGeom> {
         let l = self.live_room.as_ref()?;
-        if !l.panel_open || l.panel_tab != 0 || self.overlay_open(Overlay::LiveShare) {
+        if !l.panel_open || self.overlay_open(Overlay::LiveShare) {
             return None;
         }
         let hide_enter = self.live_hide_enter;
         let hide_l = self.live_hide_lottery;
-        let chats: Vec<ui::LiveChatUi> = l
-            .chats
-            .iter()
-            .filter(|c| !live_chat_hidden(c, hide_enter, hide_l))
-            .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
-            .collect();
+        let chats = live_chats_for_ui(l, hide_enter, hide_l);
         Some(ui::with_font_scale(self.font_ui_level, || {
             ui::live_chat_scroll_geom(cw, ch, &chats, self.live_chat_font, self.live_chat_scroll, self.live_chat_follow)
         }))
@@ -30647,7 +34932,73 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
     }
 
+    fn poll_ext_danmu(&mut self, cw: f32, ch: f32) {
+        let info = self.live_room.as_ref().and_then(|l| {
+            let shared = l.ext_danmu.clone()?;
+            Some((shared, l.platform.clone(), l.room_id.clone(), l.ext_uid.clone()))
+        });
+        let Some((shared, plat, rid, uid)) = info else { return };
+        let account_updates = shared.take_bili_updates();
+        self.apply_danmu_account_updates(account_updates);
+        let chats = shared.take_chats();
+        let online = shared.online();
+        let connected = shared.connected();
+        let gave_up = shared.gave_up();
+        let mut dirty = false;
+        let mut dropped: Vec<LiveChatLine> = Vec::new();
+        let mut gave_up_now = false;
+        if let Some(l) = self.live_room.as_mut() {
+            if !gave_up {
+                if let Some(v) = online {
+                    if v > 0 {
+                        if l.online != v {
+                            l.online = v;
+                            dirty = true;
+                        }
+                        l.danmu_online_locked = true;
+                    }
+                }
+            }
+            if l.connected != connected {
+                l.connected = connected;
+                dirty = true;
+            }
+            if gave_up && !l.ext_danmu_gave_up {
+                l.ext_danmu_gave_up = true;
+                dirty = true;
+                gave_up_now = true;
+            }
+            for c in chats {
+                if c.text.trim().is_empty() {
+                    continue;
+                }
+                let uname = if c.user.trim().is_empty() { "观众".to_string() } else { c.user };
+                if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: uname, text: c.text, enter: false, lottery: false }) {
+                    dropped.push(old);
+                }
+                dirty = true;
+            }
+        }
+        if gave_up_now {
+            self.live_sel = None;
+            if let Some(l) = self.live_room.as_mut() {
+                l.danmu_online_locked = false;
+            }
+            self.live_viewers.request(&plat, &rid, &uid);
+        }
+        for old in &dropped {
+            self.live_chat_on_pop(cw, ch, old);
+        }
+        if dirty {
+            if let Some(l) = self.live_room.as_mut() {
+                l.ui_dirty_pending = true;
+            }
+        }
+    }
+
     unsafe fn poll_live_room(&mut self) {
+        self.poll_douyin_rank();
+        self.tick_live_rank_refresh();
         // 高频弹幕/进场 UI 脏标记按固定频率（默认 10Hz）合并冲洗；放在入口确保 events 为空时也会按时刷新。
         let now = Instant::now();
         let (cw, ch) = self.logical_size();
@@ -30676,6 +35027,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
         }
+        self.poll_ext_danmu(cw, ch);
         // 0.5) 直播间关注态补齐（旧缓存/缺 follow_status 的条目）
         let follow_res = self
             .live_room
@@ -30708,6 +35060,27 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 Err(e) => {
                     crate::logln!("[live] follow check err: {}", e.chars().take(80).collect::<String>());
+                }
+            }
+        }
+        if self.current.is_some() {
+            let now_ext = Instant::now();
+            let need_token_refresh = self
+                .live_room
+                .as_ref()
+                .map(|l| l.platform == "douyu" && !l.ext_fetching && l.ext_play_at.map(|t| now_ext.duration_since(t) >= Duration::from_secs(330)).unwrap_or(false))
+                .unwrap_or(false);
+            if need_token_refresh {
+                if let Some(l) = self.live_room.as_mut() {
+                    l.ext_play_at = Some(now_ext);
+                    l.ext_last_refetch = Some(now_ext);
+                    l.ext_refetch_fail = 0;
+                }
+                let info = self.live_room.as_ref().map(|l| (l.room_id.clone(), l.platform.clone(), l.ext_request));
+                if let Some((room_id, platform, req)) = info {
+                    crate::logln!("[live] ext token expire refresh platform={} room={} req={} age=330", platform, room_id, req);
+                    self.log_ctl(&format!("\"ev\":\"live_ext_token_refresh\",\"platform\":\"{}\",\"age\":330", platform));
+                    self.start_ext_live_fetch(room_id, platform, req);
                 }
             }
         }
@@ -30750,48 +35123,170 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             }
             self.ui_dirty = true;
         }
-        // 1.5) v1.0.85：分榜回执 / 直播间点赞回执 / 直播间发言回执
-        let rank_res = self
+        let ext_res = self
             .live_room
             .as_ref()
-            .and_then(|l| l.rank_rx.as_ref())
+            .and_then(|l| l.ext_rx.as_ref())
             .and_then(|rx| match rx.try_recv() {
                 Ok(r) => Some(r),
                 Err(mpsc::TryRecvError::Empty) => None,
-                Err(mpsc::TryRecvError::Disconnected) => Some(Err("rank worker disconnected".into())),
+                Err(mpsc::TryRecvError::Disconnected) => Some(Err("外部平台取流线程已停止".into())),
             });
-        if let Some(r) = rank_res {
-            let mut evt = String::new();
-            let mut logline = String::new();
+        if let Some(r) = ext_res {
+            let had_current = self.current.is_some();
+            let (ext_platform, ext_room_id, ext_request, ext_auth_login, ext_auth_reason, ext_fallback_tried, ext_login_error) = self
+                .live_room
+                .as_ref()
+                .map(|l| {
+                    (
+                        l.platform.clone(),
+                        l.room_id.clone(),
+                        l.ext_request,
+                        l.ext_auth_login,
+                        l.ext_auth_reason.clone(),
+                        l.ext_fallback_tried,
+                        l.ext_login_error.clone(),
+                    )
+                })
+                .unwrap_or_else(|| (String::new(), String::new(), 0, false, String::new(), false, None));
+            let ext_auth_label = if ext_auth_login { "login" } else { "guest" };
             if let Some(l) = self.live_room.as_mut() {
-                l.rank_rx = None;
-                l.rank_loading = false;
-                match r {
-                    Ok((tab, groups)) => {
-                        let idx = (tab as usize).saturating_sub(1).min(1);
-                        let n = crate::live::rank_groups_total(&groups);
-                        let seats: usize = groups.iter().map(|g| g.seats.len()).sum();
-                        let gcount = groups.len();
-                        l.rank_groups[idx] = Some(groups);
-                        l.rank_err = None;
-                        logline = format!("[live] rank tab={} seats_type={} groups={} total={} seats={}", tab, if idx == 0 { 2 } else { 1 }, gcount, n, seats);
-                        evt = format!("\"ev\":\"live_rank_ok\",\"tab\":{},\"total\":{},\"seats\":{}", tab, n, seats);
+                l.ext_rx = None;
+                l.ext_fetching = false;
+            }
+            match r {
+                Ok(res) => {
+                    let room = res.room.clone();
+                    let item = ext_play_item_from_resolved(&res);
+                    let log_plat: String;
+                    let log_req: u32;
+                    let log_cur: u32;
+                    let fallback: bool;
+                    let qname: String;
+                    let req_name: String;
+                    match &res.play {
+                        crate::live_ext::ExtPlayInfo::Bili(play) => {
+                            log_plat = "bilibili".into();
+                            log_req = play.requested_qn;
+                            log_cur = play.current_qn;
+                            fallback = play.fallback;
+                            qname = play.quality_name.clone();
+                            req_name = play
+                                .available
+                                .iter()
+                                .find(|(q, _)| *q == play.requested_qn)
+                                .map(|(_, n)| n.clone())
+                                .unwrap_or_else(|| format!("QN{}", play.requested_qn));
+                        }
+                        crate::live_ext::ExtPlayInfo::Douyu(play) => {
+                            log_plat = "douyu".into();
+                            log_req = play.requested_rate;
+                            log_cur = play.current_rate;
+                            fallback = play.fallback;
+                            qname = play.quality_name.clone();
+                            req_name = play
+                                .available
+                                .iter()
+                                .find(|t| t.rate == play.requested_rate)
+                                .map(|t| t.name.clone())
+                                .unwrap_or_else(|| format!("清晰度{}", play.requested_rate));
+                        }
                     }
-                    Err(e) => {
-                        logline = format!("[live] rank failed: {}", e.chars().take(140).collect::<String>());
-                        l.rank_err = Some(format!("榜单加载失败：{}", e.chars().take(40).collect::<String>()));
-                        evt = format!("\"ev\":\"live_rank_err\",\"tab\":{}", l.panel_tab);
+                    if let Some(l) = self.live_room.as_mut() {
+                        l.nickname = room.nickname.clone();
+                        l.avatar = room.avatar.clone();
+                        if room.online > 0 && !l.danmu_online_locked {
+                            l.online = room.online;
+                        }
+                        l.loading = false;
+                        l.error = None;
+                    }
+                    crate::logln!(
+                        "[live] ext play platform={} room={} req={} cur={} fallback={} auth={} reason={}",
+                        log_plat, room.room_id, log_req, log_cur, fallback, ext_auth_label, ext_auth_reason
+                    );
+                    self.open_live_item(item);
+                    if let Some(l) = self.live_room.as_mut() {
+                        l.ext_play_at = Some(Instant::now());
+                        l.ext_refetch_fail = 0;
+                    }
+                    if std::env::var("RUSTREEL_LIVE_QUALITY_OPEN").ok().as_deref() == Some("1") && !self.overlay_open(Overlay::LiveQualityMenu) {
+                        let _ = self.toggle_overlay(Overlay::LiveQualityMenu);
+                    }
+                    if fallback {
+                        let label = crate::live_ext::platform_label(&log_plat);
+                        let msg = format!("{}清晰度：请求 {}，实际 {}", label, req_name, qname);
+                        self.toast_msg(msg);
+                        self.log_ctl(&format!("\"ev\":\"live_ext_fallback\",\"platform\":\"{}\",\"req\":{},\"cur\":{},\"name\":\"{}\"", log_plat, log_req, log_cur, qname));
+                    } else {
+                        self.log_ctl(&format!("\"ev\":\"live_ext_ready\",\"platform\":\"{}\",\"req\":{},\"cur\":{},\"name\":\"{}\"", log_plat, log_req, log_cur, qname));
+                    }
+                }
+                Err(e) => {
+                    let trunc: String = e.chars().take(120).collect();
+                    if should_douyu_guest_fallback(&ext_platform, ext_auth_login, ext_fallback_tried, &e) {
+                        crate::logln!(
+                            "[live] ext fetch failed platform=douyu room={} req={} auth=login http_status=403 fallback_ready=1 err={}",
+                            ext_room_id,
+                            ext_request,
+                            trunc
+                        );
+                        if let Some(l) = self.live_room.as_mut() {
+                            l.ext_login_error = Some(e.clone());
+                            l.ext_fallback_tried = true;
+                            l.ext_fetching = false;
+                            l.ext_rx = None;
+                            l.loading = self.current.is_none();
+                            if self.current.is_none() {
+                                l.error = None;
+                            }
+                        }
+                        self.note_douyu_login_failed("auth_403", &ext_room_id, ext_request);
+                        self.spawn_ext_live_fetch_now(
+                            ext_room_id.clone(),
+                            "douyu".into(),
+                            douyu_guest_request_rate("douyu", ext_request),
+                            true,
+                            true,
+                            "auth_403",
+                            false,
+                        );
+                        self.log_ctl(&format!(
+                            "\"ev\":\"live_ext_fallback\",\"platform\":\"douyu\",\"room\":\"{}\",\"reason\":\"auth_403\"",
+                            ext_room_id
+                        ));
+                    } else {
+                        let display_err = if ext_platform == "douyu" && !ext_auth_login && ext_fallback_tried {
+                            ext_login_error.clone().unwrap_or_else(|| e.clone())
+                        } else {
+                            e.clone()
+                        };
+                        crate::logln!(
+                            "[live] ext fetch failed platform={} room={} req={} auth={} reason={} fallback_tried={} err={}",
+                            ext_platform,
+                            ext_room_id,
+                            ext_request,
+                            ext_auth_label,
+                            ext_auth_reason,
+                            ext_fallback_tried,
+                            trunc
+                        );
+                        if let Some(l) = self.live_room.as_mut() {
+                            l.loading = false;
+                            if !had_current || self.current.is_none() {
+                                l.error = Some(format!("直播间加载失败：{}", display_err.chars().take(40).collect::<String>()));
+                            }
+                        }
+                        if had_current && self.current.is_some() {
+                            self.toast_msg(format!("清晰度切换失败：{}", display_err.chars().take(30).collect::<String>()));
+                        }
+                        self.log_ctl(&format!("\"ev\":\"live_ext_error\",\"err\":\"{}\"", trunc.replace('"', "'")));
                     }
                 }
             }
-            if !logline.is_empty() {
-                crate::logln!("{}", logline);
-            }
-            if !evt.is_empty() {
-                self.log_ctl(&evt);
-            }
             self.ui_dirty = true;
         }
+        // 1.5) v1.0.85：直播间点赞回执 / 直播间发言回执
         let like_res = self
             .live_room
             .as_ref()
@@ -30968,7 +35463,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                                 for c in l.chats.iter_mut() {
                                     if !c.enter && !c.lottery && live_chat_lottery_key(&c.text).as_deref() == Some(k.as_str()) {
                                         c.lottery = true;
-                                        dirty = true;
                                     }
                                 }
                             }
@@ -31004,17 +35498,13 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                             }
                         }
                     }
-                    Ok(crate::live::LiveEvent::Audience { total, total_user, ranks }) => {
+                    Ok(crate::live::LiveEvent::Audience { total, total_user, ranks: _ }) => {
                         if total > 0 && total != l.online {
                             l.online = total;
                             dirty = true;
                         }
                         if total_user > 0 && total_user != l.like_total {
                             l.like_total = total_user;
-                            dirty = true;
-                        }
-                        if !ranks.is_empty() {
-                            l.ranks = ranks;
                             dirty = true;
                         }
                     }
@@ -31050,6 +35540,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// v1.0.85 U07c：直播间输入条发送 → 真实写接口 GET /webcast/room/chat/（成功回执后本机先回显，WS 回显会再入一条）。
     fn submit_live_input(&mut self) {
+        if self.live_room.as_ref().map(|l| l.platform != "douyin").unwrap_or(true) {
+            return;
+        }
         if !self.login_ui.logged_in || self.login_ui.expired {
             self.open_login_modal();
             return;
@@ -31083,32 +35576,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.log_ctl(&format!("\"ev\":\"live_chat_req\",\"chars\":{}", n));
         } else {
             self.toast_msg("后台线程已停止");
-        }
-        self.ui_dirty = true;
-    }
-
-    /// v1.0.85 U07f：切到分榜 Tab 时请求对应 paygrade_seats（有缓存不重复拉取）。
-    fn request_live_rank(&mut self, tab: u8) {
-        let Some(l) = self.live_room.as_mut() else { return };
-        let idx = (tab as usize).saturating_sub(1).min(1);
-        if l.rank_groups[idx].is_some() || l.rank_loading {
-            return;
-        }
-        let seats_type = if idx == 0 { 2u8 } else { 1u8 };
-        let room_id = l.room_id.clone();
-        if room_id.is_empty() {
-            return;
-        }
-        let (tx, rx) = mpsc::channel();
-        if self.cmd_tx.send(FeedCmd::FetchLiveRank { room_id, seats_type, reply: tx }).is_ok() {
-            if let Some(l) = self.live_room.as_mut() {
-                l.rank_rx = Some(rx);
-                l.rank_loading = true;
-                l.rank_err = None;
-            }
-            self.log_ctl(&format!("\"ev\":\"live_rank_req\",\"tab\":{},\"seats_type\":{}", tab, seats_type));
-        } else if let Some(l) = self.live_room.as_mut() {
-            l.rank_err = Some("后台线程已停止".into());
         }
         self.ui_dirty = true;
     }
@@ -32933,6 +37400,9 @@ unsafe fn submit_search(&mut self) {
                 let mut changed = false;
                 let mut blur = false;
                 if let Some(lr) = self.live_room.as_mut() {
+                    if lr.platform != "douyin" {
+                        return;
+                    }
                     if let Some(c) = clipboard_edit_key(&mut lr.input, &mut lr.input_sel_all, k, ctrl_only, 60) {
                         if c {
                             changed = true;
@@ -32971,17 +37441,16 @@ unsafe fn submit_search(&mut self) {
                 // 输入态由上面的总闸吞掉全部 WM_KEYDOWN（字符由 WM_CHAR 分支插入），杜绝 w/s/h/y/↑↓ 穿透切房间/全屏/折叠面板。
             }
             ui::InputFieldId::LiveMultiSearch => match k {
-                render::VK_ESCAPE => {
-                    let in_mode = self.live_multi.as_ref().map(|l| !l.search_kw.is_empty()).unwrap_or(false);
-                    if in_mode {
-                        // 第一次 Esc：退出搜索结果，回到常看/推荐默认列表（保留输入文本与焦点）
-                        self.live_multi_exit_search();
-                    } else {
-                        // 已在默认列表：关闭选房面板
-                        self.live_multi_close_picker();
-                    }
-                }
+                render::VK_ESCAPE => self.live_multi_close_picker("esc"),
                 0x0D => self.live_multi_submit_search(),
+                _ => {}
+            },
+            ui::InputFieldId::LivePlazaSearch => match k {
+                render::VK_ESCAPE => {
+                    self.blur(ui::InputFieldId::LivePlazaSearch);
+                    self.ui_dirty = true;
+                }
+                0x0D => self.live_plaza_submit_search(),
                 _ => {}
             },
         }
@@ -33086,7 +37555,12 @@ unsafe fn submit_search(&mut self) {
             ui::ScrollBarId::Browse => {
                 self.browse_scroll = v;
                 self.browse_scroll_target = v;
-                if g.max_scroll - v <= 280.0 {
+                if self.browse_page_visible() == ui::BROWSE_LIVE_EXT {
+                    if g.max_scroll - v <= 300.0 {
+                        let plat = self.live_platform;
+                        self.live_plaza_load_more(plat, false);
+                    }
+                } else if g.max_scroll - v <= 280.0 {
                     self.request_feed_more(false);
                 }
             }
@@ -33264,7 +37738,11 @@ unsafe fn submit_search(&mut self) {
                         let vmenu = self.live_multi.as_ref().map(|l| l.volume_menu.is_some() || l.vol_drag.is_some()).unwrap_or(false);
                         let picker = self.live_multi.as_ref().map(|l| l.picker_open).unwrap_or(false);
                         let maxed = self.live_multi.as_ref().and_then(|l| l.maximized);
-                        if vmenu {
+                        if self.context_menu.is_some() {
+                            self.close_context_menu();
+                        } else if picker {
+                            self.live_multi_close_picker("esc");
+                        } else if vmenu {
                             if let Some(lm) = self.live_multi.as_mut() {
                                 if lm.vol_drag.take().is_some() {
                                     let _ = ReleaseCapture();
@@ -33278,8 +37756,6 @@ unsafe fn submit_search(&mut self) {
                                 lm.quality_menu = None;
                             }
                             self.ui_dirty = true;
-                        } else if picker {
-                            self.live_multi_close_picker();
                         } else if let Some(mi) = maxed {
                             // 最大化中按 Esc：先还原回多屏（其余格刷新）
                             self.live_multi_toggle_maximize(mi);
@@ -33705,6 +38181,31 @@ unsafe fn submit_search(&mut self) {
                     if live_multi_owns_main_input(self.live_multi.is_some()) {
                         self.wheel_accum = 0;
                         self.last_wheel_ev = None;
+                        let (cw, ch) = self.logical_size();
+                        let scroll_res = {
+                            let view = live_multi_ui_view(self.live_multi.as_ref(), self.muted, false);
+                            if view.picker_open {
+                                if let Some((mx, my)) = self.mouse {
+                                    let panel = ui::live_multi_pick_panel_rect(cw, ch, &view.picker_rows);
+                                    if mx >= panel.0 && mx <= panel.0 + panel.2 && my >= panel.1 && my <= panel.1 + panel.3 {
+                                        let max_s = ui::live_multi_pick_max_scroll(cw, ch, &view.picker_rows);
+                                        Some(max_s)
+                                    } else {
+                                        None
+                                    }
+                                } else {
+                                    None
+                                }
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some(max_s) = scroll_res {
+                            if let Some(lm) = self.live_multi.as_mut() {
+                                lm.picker_scroll = (lm.picker_scroll - (d as f32 / 120.0) * 56.0).clamp(0.0, max_s);
+                                self.ui_dirty = true;
+                            }
+                        }
                         continue;
                     }
                     // D19：直播间 / 关注页接管滚轮
@@ -33890,15 +38391,39 @@ unsafe fn submit_search(&mut self) {
                                     }
                                     continue;
                                 }
-                                let n_s = if bp == ui::BROWSE_LIVE { self.live_plaza_lists().1.len() } else { self.videos.len() };
-                                let max_s = ui::with_font_scale(self.font_ui_level, || ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.search_related_words.len(), self.browse_single));
+                                let ext_hero_scroll = bp == ui::BROWSE_LIVE_EXT
+                                    && self.live_ext_tab().map(|t| t.query.trim().is_empty()).unwrap_or(false)
+                                    && !self.live_plaza_ext_display(self.live_platform).is_empty();
+                                let n_s = if bp == ui::BROWSE_LIVE {
+                                    self.live_plaza_lists().1.len()
+                                } else if bp == ui::BROWSE_LIVE_EXT {
+                                    let ext_total = self.live_plaza_ext_display(self.live_platform).len();
+                                    ui::live_plaza_ext_lower_count(cw, ext_total, ext_hero_scroll)
+                                } else {
+                                    self.videos.len()
+                                };
+                                let ext_footer = if bp == ui::BROWSE_LIVE_EXT {
+                                    self.live_plaza_ext_footer_h(self.live_platform)
+                                } else {
+                                    0.0
+                                };
+                                let max_s = ui::with_font_scale(self.font_ui_level, || ui::browse_max_scroll(cw, ch, bp, n_s, &self.search_chips, self.search_related_words.len(), self.browse_single, ext_hero_scroll, ext_footer));
                                 let before = self.browse_scroll_target;
                                 self.browse_scroll_target = (self.browse_scroll_target.clamp(0.0, max_s) - d as f32 * 0.85).clamp(0.0, max_s);
                                 if (self.browse_scroll_target - before).abs() > 0.01 {
                                     self.ui_dirty = true;
                                     crate::logln!("[browse] page={} scroll={:.1}/{:.1}", bp, self.browse_scroll_target, max_s);
                                 }
-                                if max_s - self.browse_scroll_target < 280.0 {
+                                if bp == ui::BROWSE_LIVE_EXT {
+                                    if d < 0 {
+                                        let (_, _, _, _, card_h, _) = ui::live_plaza_ext_metrics(cw, ext_hero_scroll);
+                                        let near = 2.0 * (card_h + ui::LIVE_GRID_GAP);
+                                        if max_s - self.browse_scroll_target <= near {
+                                            let plat = self.live_platform;
+                                            self.live_plaza_load_more(plat, false);
+                                        }
+                                    }
+                                } else if max_s - self.browse_scroll_target < 280.0 {
                                     self.request_feed_more(false);
                                 }
                                 continue;
@@ -33989,6 +38514,19 @@ unsafe fn submit_search(&mut self) {
                     if self.scrollbar_press(fx, fy) {
                         continue;
                     }
+                    if self.qr_login.is_some() {
+                        let hit = self.hit_here(cw, ch, x as f32, y as f32);
+                        match hit {
+                            ui::UiHit::QrClose | ui::UiHit::QrMask => self.close_qr_login(false),
+                            ui::UiHit::QrRefresh => {
+                                if let Some(p) = self.qr_login.as_ref().map(|q| q.platform) {
+                                    self.start_qr_login(p);
+                                }
+                            }
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if self.settings_open && !self.stage_full() && !self.login_ui.modal && !self.help_open {
                         let hit = self.hit_here(cw, ch, x as f32, y as f32);
                         if let ui::UiHit::SettingsButton(id) = hit {
@@ -34029,13 +38567,31 @@ unsafe fn submit_search(&mut self) {
                             }
                         } else {
                             match hit {
-                                ui::UiHit::LogoutBtn => self.logout_ui(),
-                                ui::UiHit::LoginBtn => {
-                                    self.close_overlay(Overlay::AccountMenu);
-                                    self.ui_dirty = true;
+                                ui::UiHit::AccountLogout => {
+                                    let p = self.account_expanded.map(|e| e as usize).unwrap_or_else(|| self.current_account_platform());
+                                    self.account_logout(p);
                                 }
+                                ui::UiHit::AccountRow(i) => {
+                                    let idx = i as usize;
+                                    let row = self.account_rows_ui.get(idx).cloned().unwrap_or_default();
+                                    if !row.logged_in {
+                                        self.close_overlay(Overlay::AccountMenu);
+                                        self.account_expanded = None;
+                                        self.start_qr_login(idx);
+                                    } else {
+                                        self.account_expanded = if self.account_expanded == Some(i) { None } else { Some(i) };
+                                        self.ui_dirty = true;
+                                    }
+                                }
+                                ui::UiHit::AccountManage => {
+                                    self.close_overlay(Overlay::AccountMenu);
+                                    self.account_expanded = None;
+                                    self.open_settings_tab(6);
+                                }
+                                ui::UiHit::AccountMenuSwallow | ui::UiHit::LoginSwallow => {}
                                 _ => {
                                     self.close_overlay(Overlay::AccountMenu);
+                                    self.account_expanded = None;
                                     self.ui_dirty = true;
                                 }
                             }
@@ -34068,8 +38624,64 @@ unsafe fn submit_search(&mut self) {
                         self.input_menu = None;
                         self.ui_dirty = true;
                     }
+                    if self.live_multi.is_some()
+                        && !self.overlay_open(Overlay::Share)
+                        && self.context_menu.is_none()
+                        && !self.overlay_open(Overlay::Report)
+                        && !self.login_ui.modal
+                        && !self.settings_open
+                        && !self.help_open
+                    {
+                        let fx = x as f32;
+                        let fy = y as f32;
+                        let hit = ui::with_font_scale(self.font_ui_level, || {
+                            let mut hit: Option<(usize, bool, f32, f32)> = None;
+                            if let Some(lm) = self.live_multi.as_ref() {
+                                if !lm.picker_open && lm.quality_menu.is_none() && lm.volume_menu.is_none() {
+                                    let layout = lm.active_layout();
+                                    let maxi = lm.maximized.filter(|&m| m < layout);
+                                    for i in 0..layout {
+                                        if maxi.is_some_and(|m| m != i) {
+                                            continue;
+                                        }
+                                        let p = &lm.panes[i];
+                                        if !p.has_room() || !p.perf_on || lm.pane_phase(i) == 3 {
+                                            continue;
+                                        }
+                                        let pr = if maxi.is_some() {
+                                            ui::live_multi_pane_maximized_rect(cw, ch)
+                                        } else {
+                                            ui::live_multi_pane_rect(cw, ch, layout, i)
+                                        };
+                                        if let Some(close) = ui::live_multi_perf_hud_hits(pr, p.perf_off, fx, fy) {
+                                            let hr = ui::live_multi_perf_hud_rect(pr, p.perf_off);
+                                            hit = Some((i, close, fx - hr.0, fy - hr.1));
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            hit
+                        });
+                        if let Some((pi, close, ox, oy)) = hit {
+                            if close {
+                                if let Some(p) = self.live_multi.as_mut().and_then(|lm| lm.panes.get_mut(pi)) {
+                                    p.perf_on = false;
+                                }
+                                self.live_multi_perf_drag = None;
+                                self.ui_dirty = true;
+                                crate::logln!("[live_multi] perf pane={} on=0 via=close", pi);
+                            } else {
+                                self.live_multi_perf_drag = Some((pi, ox, oy));
+                                self.ui_dirty = true;
+                                let _ = SetCapture(self.hwnd);
+                            }
+                            continue;
+                        }
+                    }
                     // 1.0.64：性能监测小窗优先接管点击 —— 右上角 × 关闭，其余区域按住拖动。
                     if self.perf_hud_on
+                        && self.live_multi.is_none()
                         && !self.overlay_open(Overlay::Share)
                         && self.context_menu.is_none()
                         && !self.overlay_open(Overlay::Report)
@@ -34164,7 +38776,7 @@ unsafe fn submit_search(&mut self) {
                     if self.context_menu.is_none()
                         && !self.overlay_open(Overlay::Report)
                         && !self.help_open
-                        && self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0).unwrap_or(false)
+                        && self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false)
                         && !self.overlay_open(Overlay::LiveShare)
                     {
                         if let Some(g) = self.live_chat_scroll_geom_now(cw, ch) {
@@ -34191,7 +38803,7 @@ unsafe fn submit_search(&mut self) {
                         }
                     }
                     // 直播间评论区选区右键「复制」浮层优先响应；否则长按/拖拽聊天流正文开始选字
-                    if self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0).unwrap_or(false)
+                    if self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false)
                         && !self.overlay_open(Overlay::LiveShare)
                         && !self.overlay_open(Overlay::Report)
                         && !self.help_open
@@ -34721,6 +39333,7 @@ unsafe fn submit_search(&mut self) {
                                     | (ui::InputFieldId::ImSearch, ui::UiHit::ImSearch)
                                     | (ui::InputFieldId::ImInput, ui::UiHit::ImInput)
                                     | (ui::InputFieldId::LiveMultiSearch, ui::UiHit::LiveMultiSearch)
+                                    | (ui::InputFieldId::LivePlazaSearch, ui::UiHit::LivePlazaSearch)
                             );
                             if plain_hit {
                                 let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
@@ -34771,6 +39384,13 @@ unsafe fn submit_search(&mut self) {
                         {
                             continue;
                         }
+                        hit = self.hit_here(cw, ch, x as f32, y as f32);
+                    }
+                    if self.focused(ui::InputFieldId::LivePlazaSearch)
+                        && !matches!(hit, ui::UiHit::LivePlazaSearch | ui::UiHit::LivePlazaSearchClear | ui::UiHit::LivePlazaSearchGo)
+                    {
+                        self.blur(ui::InputFieldId::LivePlazaSearch);
+                        self.ui_dirty = true;
                         hit = self.hit_here(cw, ch, x as f32, y as f32);
                     }
                     if self.focused(ui::InputFieldId::MineSearch)
@@ -35093,7 +39713,7 @@ unsafe fn submit_search(&mut self) {
                         }
                         // v1.0.72 U07d：直播间清晰度菜单（点击胶囊展开/收起，选项切换档位重新打开流）
                         ui::UiHit::LiveQuality => {
-                            let has = self.current.and_then(|i| self.videos.get(i)).map(|v| v.is_live && v.live_tiers.len() > 1).unwrap_or(false);
+                            let has = self.current.and_then(|i| self.videos.get(i)).map(|v| v.is_live && !v.live_tiers.is_empty()).unwrap_or(false);
                             let mut on = self.overlay_open(Overlay::LiveQualityMenu);
                             if has {
                                 on = self.toggle_overlay(Overlay::LiveQualityMenu);
@@ -35104,6 +39724,17 @@ unsafe fn submit_search(&mut self) {
                             self.log_ctl(&format!("\"ev\":\"live_quality_menu\",\"open\":{}", on));
                         }
                         ui::UiHit::LiveQualityPick(i) => {
+                            let need_login = self
+                                .current
+                                .and_then(|idx| self.videos.get(idx))
+                                .and_then(|v| v.live_tiers.get(i))
+                                .map(|t| t.need_login)
+                                .unwrap_or(false);
+                            if need_login {
+                                self.toast_msg("该清晰度档位需登录");
+                                self.ui_dirty = true;
+                                return;
+                            }
                             self.close_overlay(Overlay::LiveQualityMenu);
                             self.switch_live_quality(i);
                         }
@@ -35247,8 +39878,18 @@ unsafe fn submit_search(&mut self) {
                         ui::UiHit::LiveMultiPick(i) => {
                             self.live_multi_pick_row(i);
                         }
+                        ui::UiHit::LiveMultiPickTab(t) => {
+                            self.live_multi_switch_tab(t as u8);
+                        }
+                        ui::UiHit::LiveMultiPickPin(i) => {
+                            self.live_multi_picker_pin(i);
+                        }
+                        ui::UiHit::LiveMultiPickRemove(i) => {
+                            self.live_multi_picker_remove(i);
+                        }
                         ui::UiHit::LiveMultiPickClose => {
-                            self.live_multi_close_picker();
+                            crate::logln!("[live_multi] picker close click x={:.1} y={:.1}", fx, fy);
+                            self.live_multi_close_picker("click");
                         }
                         ui::UiHit::LiveMultiSearch => {
                             if !self.focused(ui::InputFieldId::LiveMultiSearch) {
@@ -35273,29 +39914,20 @@ unsafe fn submit_search(&mut self) {
                             self.ui_dirty = true;
                             self.log_ctl(&format!("\"ev\":\"live_panel\",\"open\":{}", self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false)));
                         }
-                        ui::UiHit::LivePanelTab(t) => {
-                            self.clear_live_selection();
-                            let t = t.min(2) as u8;
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.panel_tab = t;
-                                l.rank_err = None;
-                            }
-                            if t > 0 {
-                                self.request_live_rank(t);
-                            }
-                            self.ui_dirty = true;
-                            self.log_ctl(&format!("\"ev\":\"live_panel_tab\",\"tab\":{}", self.live_room.as_ref().map(|l| l.panel_tab).unwrap_or(0)));
-                        }
                         ui::UiHit::LiveInput => {
-                            if let Some(l) = self.live_room.as_mut() {
-                                l.input_sel_all = false;
+                            if self.live_room.as_ref().map(|l| l.platform != "douyin").unwrap_or(true) {
+                                self.log_ctl("\"ev\":\"live_input_disabled\"");
+                            } else {
+                                if let Some(l) = self.live_room.as_mut() {
+                                    l.input_sel_all = false;
+                                }
+                                self.close_overlay(Overlay::LiveShare);
+                                self.set_focus(ui::InputFieldId::LiveInput);
+                                self.ui_dirty = true;
+                                let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
+                                self.input_click_begin(ui::InputFieldId::LiveInput, fx, fy, shift_held);
+                                self.log_ctl("\"ev\":\"live_input_focus\"");
                             }
-                            self.close_overlay(Overlay::LiveShare);
-                            self.set_focus(ui::InputFieldId::LiveInput);
-                            self.ui_dirty = true;
-                            let shift_held = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                            self.input_click_begin(ui::InputFieldId::LiveInput, fx, fy, shift_held);
-                            self.log_ctl("\"ev\":\"live_input_focus\"");
                         }
                         ui::UiHit::LiveSend => {
                             self.submit_live_input();
@@ -35594,6 +40226,55 @@ unsafe fn submit_search(&mut self) {
                                 self.log_ctl(&format!("\"ev\":\"liveplaza_chan\",\"i\":{}", i));
                             }
                         }
+                        ui::UiHit::LivePlazaPlatform(i) => {
+                            self.plaza_hover = None;
+                            self.plaza_warm = None;
+                            self.plaza_preview = None;
+                            self.live_plaza_switch_platform(i);
+                        }
+                        ui::UiHit::LivePlazaSearch => {
+                            self.set_focus(ui::InputFieldId::LivePlazaSearch);
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::LivePlazaSearchClear => {
+                            let plat = self.live_platform;
+                            if let Some(t) = self.live_ext_tab_for(plat) {
+                                t.query.clear();
+                                t.search_seq = t.search_seq.wrapping_add(1);
+                                t.search_rx = None;
+                                t.search_loading = false;
+                                t.search_results = None;
+                                t.search_error = None;
+                            }
+                            self.set_focus(ui::InputFieldId::LivePlazaSearch);
+                            self.browse_scroll = 0.0;
+                            self.browse_scroll_target = 0.0;
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::LivePlazaSearchGo => {
+                            self.live_plaza_submit_search();
+                        }
+                        ui::UiHit::LiveExtCard(k) => {
+                            let plat = self.live_platform;
+                            let list = self.live_plaza_ext_display(plat);
+                            if let Some(room) = list.get(k).cloned() {
+                                self.log_ctl(&format!("\"ev\":\"liveplaza_ext_card\",\"platform\":\"{}\",\"hit\":{},\"room_len\":{}", room.platform, k, room.room_id.len()));
+                                self.open_live_plaza_ext_room(room);
+                            }
+                        }
+                        ui::UiHit::LiveExtRetry => {
+                            let has_query = self.live_ext_tab().map(|t| !t.query.trim().is_empty()).unwrap_or(false);
+                            if has_query {
+                                self.live_plaza_submit_search();
+                            } else {
+                                let plat = self.live_platform;
+                                self.live_plaza_retry_list(plat);
+                            }
+                        }
+                        ui::UiHit::LiveExtMoreRetry => {
+                            let plat = self.live_platform;
+                            self.live_plaza_retry_more(plat);
+                        }
                         ui::UiHit::LiveSub(i) => {
                             let i = i.min(ui::LIVE_SUB_TABS.len() - 1);
                             if i != self.live_sub {
@@ -35620,14 +40301,26 @@ unsafe fn submit_search(&mut self) {
                             }
                         }
                         ui::UiHit::LivePlazaFollow(i) => {
-                            let room_id = self.follow_live_items.get(i).map(|v| v.live_room_id.clone()).unwrap_or_default();
-                            let nickname = self.follow_live.get(i).map(|x| x.nickname.clone()).unwrap_or_default();
-                            let avatar = self.follow_live.get(i).map(|x| x.avatar.clone()).unwrap_or_default();
-                            if room_id.is_empty() {
-                                self.toast_msg("该主播暂未开播");
+                            if self.live_platform != 0 {
+                                let room = self
+                                    .ext_follow_for(self.live_platform)
+                                    .and_then(|f| if f.logged_in { f.rooms.get(i).cloned() } else { None });
+                                if let Some(room) = room {
+                                    self.log_ctl(&format!("\"ev\":\"liveplaza_follow_ext\",\"platform\":{},\"i\":{}", self.live_platform, i));
+                                    self.open_live_plaza_ext_room(room);
+                                } else {
+                                    self.toast_msg("该主播暂未开播");
+                                }
                             } else {
-                                self.log_ctl(&format!("\"ev\":\"liveplaza_follow\",\"i\":{}", i));
-                                self.enter_live_room(i, room_id, nickname, avatar, None);
+                                let room_id = self.follow_live_items.get(i).map(|v| v.live_room_id.clone()).unwrap_or_default();
+                                let nickname = self.follow_live.get(i).map(|x| x.nickname.clone()).unwrap_or_default();
+                                let avatar = self.follow_live.get(i).map(|x| x.avatar.clone()).unwrap_or_default();
+                                if room_id.is_empty() {
+                                    self.toast_msg("该主播暂未开播");
+                                } else {
+                                    self.log_ctl(&format!("\"ev\":\"liveplaza_follow\",\"i\":{}", i));
+                                    self.enter_live_room(i, room_id, nickname, avatar, None);
+                                }
                             }
                         }
                         ui::UiHit::LivePlazaSwallow => {}
@@ -36115,6 +40808,53 @@ unsafe fn submit_search(&mut self) {
                         }
                         ui::UiHit::MineSaveLogin => self.mine_toggle_save_login(),
                         ui::UiHit::MineSwallow => {}
+                        ui::UiHit::AccountAvatar => {
+                            let open = self.toggle_overlay(Overlay::AccountMenu);
+                            self.account_expanded = None;
+                            if open { self.side_panel = ui::PANEL_NONE; }
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::FollowLoginOpen => {
+                            if !self.overlay_open(Overlay::AccountMenu) {
+                                self.push_overlay(Overlay::AccountMenu);
+                            }
+                            self.account_expanded = None;
+                            self.side_panel = ui::PANEL_NONE;
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::AccountLogout => {
+                            let p = self.account_expanded.map(|e| e as usize).unwrap_or_else(|| self.current_account_platform());
+                            self.account_logout(p);
+                        }
+                        ui::UiHit::AccountRow(i) => {
+                            let idx = i as usize;
+                            let row = self.account_rows_ui.get(idx).cloned().unwrap_or_default();
+                            if !row.logged_in {
+                                self.close_overlay(Overlay::AccountMenu);
+                                self.account_expanded = None;
+                                self.start_qr_login(idx);
+                            } else {
+                                self.account_expanded = if self.account_expanded == Some(i) { None } else { Some(i) };
+                                self.ui_dirty = true;
+                            }
+                        }
+                        ui::UiHit::AccountManage => {
+                            self.close_overlay(Overlay::AccountMenu);
+                            self.account_expanded = None;
+                            self.open_settings_tab(6);
+                        }
+                        ui::UiHit::AccountMenuSwallow | ui::UiHit::QrSwallow => {}
+                        ui::UiHit::AccountMenuDismiss => {
+                            self.close_overlay(Overlay::AccountMenu);
+                            self.account_expanded = None;
+                            self.ui_dirty = true;
+                        }
+                        ui::UiHit::QrClose | ui::UiHit::QrMask => self.close_qr_login(false),
+                        ui::UiHit::QrRefresh => {
+                            if let Some(p) = self.qr_login.as_ref().map(|q| q.platform) {
+                                self.start_qr_login(p);
+                            }
+                        }
                         ui::UiHit::LoginBtn => self.open_login_modal(),
                         ui::UiHit::LoginClose | ui::UiHit::LogoutBtn | ui::UiHit::LoginSwallow | ui::UiHit::LoginMask | ui::UiHit::LoginRefresh => {}
                         ui::UiHit::DanmakuToggle => self.toggle_danmaku(),
@@ -36152,6 +40892,37 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         continue;
                     }
+                    // 多屏性能小窗拖动：位置按格子坐标偏移保存，实时夹在本格内，不落盘
+                    if let Some((pi, ox, oy)) = self.live_multi_perf_drag {
+                        let mut upd: Option<(f32, f32)> = None;
+                        if let Some(lm) = self.live_multi.as_ref() {
+                            let layout = lm.active_layout();
+                            let maxi = lm.maximized.filter(|&m| m < layout);
+                            if pi < layout && maxi.map(|m| m == pi).unwrap_or(true) {
+                                if lm.panes.get(pi).is_some() {
+                                    let pr = if maxi.is_some() {
+                                        ui::live_multi_pane_maximized_rect(cw, ch)
+                                    } else {
+                                        ui::live_multi_pane_rect(cw, ch, layout, pi)
+                                    };
+                                    let desired = (x as f32 - ox - pr.0, y as f32 - oy - pr.1);
+                                    let hr = ui::with_font_scale(self.font_ui_level, || {
+                                        ui::live_multi_perf_hud_rect(pr, Some(desired))
+                                    });
+                                    upd = Some((hr.0 - pr.0, hr.1 - pr.1));
+                                }
+                            }
+                        }
+                        if let Some(off) = upd {
+                            if let Some(p) = self.live_multi.as_mut().and_then(|lm| lm.panes.get_mut(pi)) {
+                                if p.perf_off != Some(off) {
+                                    p.perf_off = Some(off);
+                                    self.ui_dirty = true;
+                                }
+                            }
+                        }
+                        continue;
+                    }
                     // 统一输入编辑：左键拖选进行中时按 DirectWrite 实测字形位置更新选区终点
                     // （支持拖出输入框左右两侧：小于 0 归 0，超过末尾归末尾）。
                     if self.edit.dragging {
@@ -36163,6 +40934,14 @@ unsafe fn submit_search(&mut self) {
                         }
                         self.caret_edit_at = Instant::now();
                         self.ui_dirty = true;
+                        continue;
+                    }
+                    if self.live_multi.is_some() {
+                        let nh = self.hit_here(cw, ch, x as f32, y as f32);
+                        if nh != self.live_multi_hover {
+                            self.live_multi_hover = nh;
+                            self.ui_dirty = true;
+                        }
                         continue;
                     }
                     // 弹幕设置滑块拖动中：按鼠标 x 实时更新当前行参数（松手时统一落盘）。
@@ -36278,7 +41057,9 @@ unsafe fn submit_search(&mut self) {
                         // 导航 hover 仅在左导航实际可见时生效（统一走 nav_layout_now 判据）：
                         // 搜索页抽屉关闭 / 沉浸详情页抽屉关闭时左边缘是空白区，不再误触「关注」悬停。
                         let layout = self.nav_layout_now();
-                        let nh = ui::nav_hit_at_cw(layout, cw, x as f32, y as f32);
+                        let page = self.browse_page_visible();
+                        let compact = matches!(layout, ui::NavLayout::Main { ox } if ox.abs() < 0.001) && ui::nav_compact_for_page(cw, page);
+                        let nh = ui::nav_hit_at_cw_compact(layout, cw, x as f32, y as f32, compact);
                         if nh != self.nav_hover {
                             self.nav_hover = nh;
                             self.ui_dirty = true;
@@ -36410,6 +41191,12 @@ unsafe fn submit_search(&mut self) {
                         self.log_ctl(&format!("\"ev\":\"comment_resize\",\"w\":{:.0}", w));
                         continue;
                     }
+                    if let Some((pi, _, _)) = self.live_multi_perf_drag.take() {
+                        let _ = ReleaseCapture();
+                        self.ui_dirty = true;
+                        crate::logln!("[live_multi] perf_drag pane={} done", pi);
+                        continue;
+                    }
                     if self.perf_hud_drag.take().is_some() {
                         let _ = ReleaseCapture();
                         self.ui_dirty = true;
@@ -36492,7 +41279,7 @@ unsafe fn submit_search(&mut self) {
                     if self.scrollbar_press(x as f32, y as f32) {
                         continue;
                     }
-                    if self.perf_hud_on && !self.overlay_open(Overlay::Share) && self.context_menu.is_none() {
+                    if self.perf_hud_on && self.live_multi.is_none() && !self.overlay_open(Overlay::Share) && self.context_menu.is_none() {
                         let hr = self.perf_hud_rect_now(cw, ch);
                         let fx = x as f32;
                         let fy = y as f32;
@@ -36568,16 +41355,52 @@ unsafe fn submit_search(&mut self) {
                         continue;
                     }
                     // 1.0.64：性能监测小窗上右键不弹视频右键菜单
-                    if self.perf_hud_on && !self.overlay_open(Overlay::Report) && self.context_menu.is_none() {
+                    if self.perf_hud_on && self.live_multi.is_none() && !self.overlay_open(Overlay::Report) && self.context_menu.is_none() {
                         let hr = self.perf_hud_rect_now(cw, ch);
                         if fx >= hr.0 && fx <= hr.0 + hr.2 && fy >= hr.1 && fy <= hr.1 + hr.3 {
                             continue;
                         }
                     }
                     // 直播间评论区：选中文字后右键弹「复制」按钮；否则仍弹直播间右键菜单（性能监测）
+                    if let Some(lm) = self.live_multi.as_ref() {
+                        if lm.picker_open {
+                            if self.context_menu.is_some() {
+                                self.close_context_menu();
+                            }
+                            continue;
+                        }
+                        let layout = lm.active_layout();
+                        let maxi = lm.maximized.filter(|&m| m < layout);
+                        let mut hit_pane: Option<usize> = None;
+                        for i in 0..layout {
+                            if maxi.is_some_and(|m| m != i) {
+                                continue;
+                            }
+                            let pr = if maxi.is_some() {
+                                ui::live_multi_pane_maximized_rect(cw, ch)
+                            } else {
+                                ui::live_multi_pane_rect(cw, ch, layout, i)
+                            };
+                            if fx >= pr.0 && fx <= pr.0 + pr.2 && fy >= pr.1 && fy <= pr.1 + pr.3 && lm.panes[i].has_room() {
+                                hit_pane = Some(i);
+                                break;
+                            }
+                        }
+                        if let Some(pi) = hit_pane {
+                            self.clear_context_menu();
+                            self.ctx_multi_pane = Some(pi);
+                            self.context_menu = Some((fx, fy));
+                            self.push_overlay(Overlay::ContextMenu);
+                            self.ui_dirty = true;
+                            crate::logln!("[live_multi] ctx_menu pane={} open=1 x={:.0} y={:.0}", pi, fx, fy);
+                        } else if self.context_menu.is_some() {
+                            self.close_context_menu();
+                        }
+                        continue;
+                    }
                     if self.live_room.is_some() {
                         if self.live_chat_selection_text().is_some()
-                            && self.live_room.as_ref().map(|l| l.panel_open && l.panel_tab == 0).unwrap_or(false)
+                            && self.live_room.as_ref().map(|l| l.panel_open).unwrap_or(false)
                         {
                             let (px, py, pw, ph) = ui::live_panel_rect(cw, ch);
                             if fx >= px && fx <= px + pw && fy >= py && fy <= py + ph {
@@ -36641,6 +41464,7 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn tick_anims(&mut self) {
+        self.poll_accounts();
         self.poll_actions();
         self.poll_user_search();
         self.poll_live_search();
@@ -37442,13 +42266,76 @@ unsafe fn submit_search(&mut self) {
         let loading_active = self.loading_since.is_some();
         let browse_visible = self.browse_page_visible();
         let live_plaza = if browse_visible == ui::BROWSE_LIVE { Some(self.live_plaza_lists()) } else { None };
+        let ext_page = browse_visible == ui::BROWSE_LIVE_EXT;
+        let ext_platform = self.live_platform;
+        let ext_display = if ext_page { self.live_plaza_ext_display(ext_platform) } else { Vec::new() };
+        let ext_cards_owned: Vec<ui::LiveCardUi> = ext_display
+            .iter()
+            .map(|r| ui::LiveCardUi {
+                title: r.title.clone(),
+                author: r.nickname.clone(),
+                cover: if r.cover.is_empty() { r.avatar.clone() } else { r.cover.clone() },
+                online: r.hot,
+                followed: false,
+                category: r.category.clone(),
+            })
+            .collect();
+        let ext_query_owned = self.live_ext_tab().map(|t| t.query.clone()).unwrap_or_default();
+        let ext_loading = self.live_ext_tab().map(|t| t.search_loading || (t.loading && t.items.is_empty())).unwrap_or(false);
+        let (ext_loading_more, ext_more_error, ext_done) = if ext_page {
+            self.live_plaza_ext_status_flags(ext_platform)
+        } else {
+            (false, false, false)
+        };
+        let ext_error_owned: Option<String> = self.live_ext_tab().and_then(|t| {
+            let q = t.query.trim();
+            if !q.is_empty() {
+                if ext_platform == 2 && crate::live_ext::douyu::parse_douyu_input(q).is_err() {
+                    None
+                } else {
+                    t.search_error.clone()
+                }
+            } else {
+                t.error.clone()
+            }
+        });
+        let ext_search_mode = !ext_query_owned.trim().is_empty();
+        let ext_empty_owned: Option<String> = if !ext_page || ext_loading || ext_error_owned.is_some() || !ext_cards_owned.is_empty() {
+            None
+        } else if ext_search_mode {
+            if ext_platform == 2 {
+                if crate::live_ext::douyu::parse_douyu_input(ext_query_owned.trim()).is_ok() {
+                    Some("该直播间未开播或不存在，请粘贴斗鱼直播间链接再试试".into())
+                } else {
+                    Some("本地热门中未找到匹配直播间，试试房间号或链接直达（无全文搜索）".into())
+                }
+            } else {
+                Some("没找到正在直播的直播间，粘贴直播间链接再试试".into())
+            }
+        } else if self.live_ext_tab().map(|t| t.query.is_empty() && t.search_results.is_some()).unwrap_or(false) {
+            Some("没找到正在直播的直播间，粘贴直播间链接再试试".into())
+        } else {
+            Some("暂无正在直播的直播间".into())
+        };
+        let ext_hero_scroll = ext_page && !ext_search_mode && !ext_cards_owned.is_empty();
         if browse_visible != ui::BROWSE_NONE {
-            let n_scroll = match &live_plaza { Some((_, grid)) => grid.len(), None => self.videos.len() };
-            let max_s = ui::with_font_scale(self.font_ui_level, || ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.search_related_words.len(), self.browse_single));
+            let n_scroll = if ext_page {
+                ui::live_plaza_ext_lower_count(cw, ext_cards_owned.len(), ext_hero_scroll)
+            } else if let Some((_, grid)) = &live_plaza {
+                grid.len()
+            } else {
+                self.videos.len()
+            };
+            let ext_footer = if ext_page {
+                self.live_plaza_ext_footer_h(self.live_platform)
+            } else {
+                0.0
+            };
+            let max_s = ui::with_font_scale(self.font_ui_level, || ui::browse_max_scroll(cw, ch, browse_visible, n_scroll, &self.search_chips, self.search_related_words.len(), self.browse_single, ext_hero_scroll, ext_footer));
             self.browse_scroll = self.browse_scroll.clamp(0.0, max_s);
             self.browse_scroll_target = self.browse_scroll_target.clamp(0.0, max_s);
         }
-        let browse_cards: Vec<ui::BrowseCardUi> = if browse_visible != ui::BROWSE_NONE && browse_visible != ui::BROWSE_LIVE {
+        let browse_cards: Vec<ui::BrowseCardUi> = if browse_visible != ui::BROWSE_NONE && browse_visible != ui::BROWSE_LIVE && browse_visible != ui::BROWSE_LIVE_EXT {
             self.videos
                 .iter()
                 .enumerate()
@@ -37476,6 +42363,7 @@ unsafe fn submit_search(&mut self) {
                 cover,
                 online: v.live_online,
                 followed: !fk.is_empty() && self.followed.contains(fk),
+                category: v.live_category.clone(),
             })
         };
         let live_feat_cards: Vec<ui::LiveCardUi> = match &live_plaza {
@@ -37845,69 +42733,24 @@ unsafe fn submit_search(&mut self) {
         let live_chats_ui: Vec<ui::LiveChatUi> = self
             .live_room
             .as_ref()
+            .map(|l| live_chats_for_ui(l, hide_enter, hide_lottery))
+            .unwrap_or_default();
+        let live_ranks_ui: Vec<ui::LiveRankUi> = self
+            .live_room
+            .as_ref()
             .map(|l| {
-                l.chats
+                l.ranks
                     .iter()
-                    .filter(|c| !live_chat_hidden(c, hide_enter, hide_lottery))
-                    .map(|c| ui::LiveChatUi { user: c.user.as_str(), text: c.text.as_str() })
+                    .filter(|r| !r.nickname.trim().is_empty())
+                    .take(3)
+                    .map(|r| ui::LiveRankUi { nickname: r.nickname.as_str(), avatar: r.avatar.as_str(), score: r.score })
                     .collect()
             })
             .unwrap_or_default();
-        // v1.0.85 U07f：按当前 Tab 组织榜单行——
-        //   全部：贡献榜 ranks（WS 推送，含财富等级）
-        //   1000贡献用户：paygrade_seats seats_type=2 分档数据
-        //   高等级用户：paygrade_seats seats_type=1 分档数据（51级及以上 / 41–50级 / 31–40级）
-        let mut live_ranks_ui: Vec<ui::LiveRankUi> = Vec::new();
-        let mut live_rank_msg_owned: Option<String> = None;
-        let mut live_rank_counts: [Option<u64>; 2] = [None, None];
-        if let Some(l) = self.live_room.as_ref() {
-            match l.panel_tab {
-                0 => {
-                    for (i, r) in l.ranks.iter().enumerate() {
-                        live_ranks_ui.push(ui::LiveRankUi {
-                            rank: if r.rank > 0 { r.rank as u32 } else { (i as u32) + 1 },
-                            nickname: r.nickname.as_str(),
-                            avatar: r.avatar.as_str(),
-                            group: "",
-                            group_count: 0,
-                            level: r.level,
-                        });
-                    }
-                }
-                t => {
-                    let idx = (t as usize).saturating_sub(1).min(1);
-                    if let Some(groups) = l.rank_groups[idx].as_ref() {
-                        live_rank_counts[idx] = Some(crate::live::rank_groups_total(groups));
-                        for g in groups.iter() {
-                            live_ranks_ui.push(ui::LiveRankUi {
-                                rank: 0,
-                                nickname: "",
-                                avatar: "",
-                                group: g.desc.as_str(),
-                                group_count: g.count,
-                                level: 0,
-                            });
-                            for (i, r) in g.seats.iter().enumerate() {
-                                live_ranks_ui.push(ui::LiveRankUi {
-                                    rank: if r.rank > 0 { r.rank as u32 } else { (i as u32) + 1 },
-                                    nickname: r.nickname.as_str(),
-                                    avatar: r.avatar.as_str(),
-                                    group: "",
-                                    group_count: 0,
-                                    level: r.level,
-                                });
-                            }
-                        }
-                    } else if let Some(e) = l.rank_err.as_deref() {
-                        live_rank_msg_owned = Some(e.to_string());
-                    } else if l.rank_loading {
-                        live_rank_msg_owned = Some("正在加载分榜数据…".to_string());
-                    } else {
-                        live_rank_msg_owned = Some("暂无该榜单数据".to_string());
-                    }
-                }
-            }
-        }
+        let live_rank_title = match self.live_room.as_ref().map(|l| l.platform.as_str()) {
+            Some("bilibili") => "高能榜 TOP3",
+            _ => "贡献榜 TOP3",
+        };
         let live_followed = self
             .live_room
             .as_ref()
@@ -37955,6 +42798,32 @@ unsafe fn submit_search(&mut self) {
             .filter(|v| v.is_live)
             .map(|v| v.live_tiers.iter().map(|t| t.name.clone()).collect())
             .unwrap_or_default();
+        let live_quality_disabled_owned: Vec<bool> = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .filter(|v| v.is_live)
+            .map(|v| v.live_tiers.iter().map(|t| t.need_login).collect())
+            .unwrap_or_default();
+        let live_quality_note_owned: String = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .filter(|v| v.is_live && v.platform != "douyin")
+            .map(|v| {
+                let cur_tier = v
+                    .live_tiers
+                    .iter()
+                    .find(|t| t.id == v.live_quality_id)
+                    .or_else(|| v.live_tiers.iter().find(|t| t.name == v.live_quality_name));
+                match cur_tier {
+                    Some(t) if t.fallback => {
+                        let rn = if t.requested_name.is_empty() { "原请求档".to_string() } else { t.requested_name.clone() };
+                        format!("实际播放：{}（请求{}，已回落）", t.name, rn)
+                    }
+                    Some(t) => format!("实际播放：{}", t.name),
+                    None => format!("实际播放：{}", v.live_quality_name),
+                }
+            })
+            .unwrap_or_default();
         let live_cur_online = self
             .current
             .and_then(|i| self.videos.get(i))
@@ -37991,9 +42860,8 @@ unsafe fn submit_search(&mut self) {
                 avatar: lr.avatar.as_str(),
                 quality: live_quality_owned.as_str(),
                 online: if lr.online > 0 { lr.online } else { live_cur_online },
-                like_total: lr.like_total,
                 chats: &live_chats_ui,
-                chat_sel: if lr.panel_open && lr.panel_tab == 0 {
+                chat_sel: if lr.panel_open {
                     self.live_sel.and_then(|s| {
                         let (a, b) = s.range();
                         if b > a { Some(ui::CommentSelUi { idx: s.idx, reply_idx: None, start: a, end: b }) } else { None }
@@ -38002,12 +42870,14 @@ unsafe fn submit_search(&mut self) {
                     None
                 },
                 ranks: &live_ranks_ui,
+                rank_title: live_rank_title,
                 panel_open: lr.panel_open,
-                panel_tab: lr.panel_tab,
                 block_menu_t: ease_out_cubic(self.anims.value(AnimKey::ShieldMenu)),
                 block_menu_open: self.anims.target(AnimKey::ShieldMenu) > 0.5,
                 input: lr.input.as_str(),
                 input_focus: self.focused(ui::InputFieldId::LiveInput),
+                input_disabled: lr.platform != "douyin",
+                input_placeholder: if lr.platform == "douyin" { "与大家互动一下..." } else { "弹幕发送即将支持" },
                 loading: lr.loading,
                 error: lr.error.as_deref(),
                 total: self.follow_live_items.len(),
@@ -38015,11 +42885,11 @@ unsafe fn submit_search(&mut self) {
                 connected: lr.connected,
                 player_error: if live_player_err_owned.is_empty() { None } else { Some(live_player_err_owned.as_str()) },
                 quality_opts: &live_quality_opts_owned,
+                quality_disabled: &live_quality_disabled_owned,
+                quality_note: live_quality_note_owned.as_str(),
                 quality_menu_open: self.overlay_open(Overlay::LiveQualityMenu),
                 followed: live_followed,
                 follow_pending: self.follow_page_pending.is_some(),
-                rank_counts: live_rank_counts,
-                rank_msg: live_rank_msg_owned.as_deref(),
                 share_qr: lr.share_qr.as_ref().map(|q| (q.size, q.modules.as_slice())),
                 share_url: live_share_url_owned.as_str(),
                 ctl_show: self.live_ctl_show,
@@ -38040,17 +42910,20 @@ unsafe fn submit_search(&mut self) {
                 nickname: "",
                 avatar: "",
                 quality: "",
+                quality_disabled: &[],
+                quality_note: "",
                 online: 0,
-                like_total: 0,
                 chats: &[],
                 chat_sel: None,
                 ranks: &[],
+                rank_title: "贡献榜 TOP3",
                 panel_open: false,
-                panel_tab: 0,
                 block_menu_t: 0.0,
                 block_menu_open: false,
                 input: "",
                 input_focus: false,
+                input_disabled: false,
+                input_placeholder: "与大家互动一下...",
                 loading: false,
                 error: None,
                 total: 0,
@@ -38061,8 +42934,6 @@ unsafe fn submit_search(&mut self) {
                 quality_menu_open: false,
                 followed: false,
                 follow_pending: false,
-                rank_counts: [None, None],
-                rank_msg: None,
                 share_qr: None,
                 share_url: "",
                 ctl_show: true,
@@ -38141,6 +43012,30 @@ unsafe fn submit_search(&mut self) {
             .max(self.mine.items.len() as u64 * (self.mine.tab == 0) as u64);
         // 测试版：多屏直播间页面视图快照（只借用 self.live_multi，与 self.ui 可变借用互不冲突）
         let live_multi_ui = live_multi_ui_view(self.live_multi.as_ref(), self.muted, self.focused(ui::InputFieldId::LiveMultiSearch));
+        let (live_ext_follow_rows_owned, live_ext_follow_logged_in) = self
+            .ext_follow_for(self.live_platform)
+            .filter(|f| f.logged_in)
+            .map(|f| (f.rows.clone(), true))
+            .unwrap_or((Vec::new(), false));
+        let (tb_logged, tb_avatar, _, tb_expired) = self.topbar_account_info();
+        let qr_ui = self.qr_login.as_ref().map(|q| ui::QrLoginUi {
+            platform: if q.platform == 1 { "B站" } else { "斗鱼" },
+            status: q.status.as_str(),
+            status_bad: q.status_bad,
+            remaining: if q.expired { 0 } else { q.expires.saturating_sub(q.started.elapsed()).as_secs() as u32 },
+            expired: q.expired,
+            busy: q.busy,
+            qr: q.qr.as_ref(),
+        });
+        let account_current = self.current_account_platform() as u8;
+        let ctx_perf_on = if self.live_multi.is_some() {
+            self.ctx_multi_pane
+                .and_then(|i| self.live_multi.as_ref().and_then(|lm| lm.panes.get(i)))
+                .map(|p| p.perf_on)
+                .unwrap_or(false)
+        } else {
+            self.perf_hud_on
+        };
         let model = UiModel {
             title: &title,
             author: &author,
@@ -38238,7 +43133,6 @@ unsafe fn submit_search(&mut self) {
             rail_item_level: self.rail_item_level.min(2),
             reply_hint_alpha: self.reply_hint_alpha_now(),
             logged_in: self.login_ui.logged_in && !self.login_ui.expired,
-            login_expired: self.login_ui.expired,
             auth_name: &self.login_ui.user_name,
             auth_avatar: &self.login_ui.user_avatar,
             liked: is_liked,
@@ -38260,6 +43154,13 @@ unsafe fn submit_search(&mut self) {
             login_status: &self.login_ui.status,
             login_status_bad: self.login_ui.status_bad,
             account_menu: self.overlay_open(Overlay::AccountMenu),
+            account_rows: &self.account_rows_ui,
+            account_current,
+            account_expanded: self.account_expanded,
+            topbar_account_logged_in: tb_logged,
+            topbar_account_avatar: &tb_avatar,
+            topbar_account_expired: tb_expired,
+            qr_login: qr_ui,
             search_text: &self.search_text,
             search_focus: self.focused(ui::InputFieldId::Search),
             search_sugs: &self.search_sugs,
@@ -38270,9 +43171,12 @@ unsafe fn submit_search(&mut self) {
             help_open: self.help_open,
             settings_open: self.settings_open,
             perf_hud_on: self.perf_hud_on,
+            ctx_perf_on,
             perf_hud: &self.hud,
             settings_dropdown: self.settings_dropdown,
             settings: crate::ui::SettingsUi {
+                accounts: &self.account_rows_ui,
+                expire_notify_login: self.account_store.expire_notify,
                 tab: self.settings_tab.min(ui::SETTINGS_TAB_MAX),
                 scroll: self.settings_scroll.max(0.0),
                 dropdown: self.settings_dropdown,
@@ -38382,6 +43286,8 @@ unsafe fn submit_search(&mut self) {
             mine_has_more: self.mine.has_more,
             mine_save_login: self.save_login_info,
             follow_live: &self.follow_live,
+            live_ext_follow: &live_ext_follow_rows_owned,
+            live_ext_follow_logged_in,
             follow_live_open: !self.follow_live.is_empty() && self.follow_live_hover_open(),
             follow_live_scroll: self.follow_live_scroll,
             comment_tab: self.comment_tab,
@@ -38470,6 +43376,17 @@ unsafe fn submit_search(&mut self) {
             live_cards: &live_feat_cards,
             live_grid: &live_grid_cards,
             live_pool_len: self.videos.len(),
+            live_platform: self.live_platform,
+            live_ext_cards: &ext_cards_owned,
+            live_ext_loading: ext_loading,
+            live_ext_error: ext_error_owned.as_deref(),
+            live_ext_loading_more: ext_loading_more,
+            live_ext_more_error: ext_more_error,
+            live_ext_done: ext_done,
+            live_ext_query: ext_query_owned.as_str(),
+            live_ext_query_focus: self.focused(ui::InputFieldId::LivePlazaSearch),
+            live_ext_search_mode: ext_search_mode,
+            live_ext_empty: ext_empty_owned.as_deref(),
             live_preview: if self.plaza_preview_active() {
                 self.plaza_preview.map(|p| (p.hit, p.rect))
             } else {
@@ -39200,9 +44117,587 @@ unsafe fn submit_search(&mut self) {
         self.ui_dirty = true;
     }
 
+    fn current_account_platform(&self) -> usize {
+        if let Some(r) = self.live_room.as_ref() {
+            if r.platform.contains("bili") { return 1; }
+            if r.platform.contains("douyu") { return 2; }
+            if r.platform.contains("douyin") { return 0; }
+        }
+        if self.browse_page_kind() == ui::BROWSE_LIVE_EXT && matches!(self.live_platform, 1 | 2) {
+            return self.live_platform;
+        }
+        0
+    }
+
+    fn save_account_store(&mut self) {
+        if let Err(e) = crate::accounts::save_store(&self.opts.state_dir, &self.account_store) {
+            crate::logln!("[accounts] save failed: {}", e);
+        }
+    }
+
+    fn apply_danmu_account_updates(&mut self, updates: Vec<crate::live_ext::danmu::BiliAccountUpdate>) {
+        if updates.is_empty() {
+            return;
+        }
+        let cur_uid = self.account_store.bilibili.as_ref().map(|a| a.uid.clone());
+        let mut cookie_changed = false;
+        let mut expired_changed = false;
+        for update in updates {
+            match update {
+                crate::live_ext::danmu::BiliAccountUpdate::Cookies { account_uid, set_cookies } => {
+                    if set_cookies.is_empty() || cur_uid.as_deref() != Some(account_uid.as_str()) {
+                        continue;
+                    }
+                    if let Some(acc) = self.account_store.bilibili.as_mut() {
+                        let merged = crate::accounts::merge_set_cookies(&acc.cookie, &set_cookies, &[]);
+                        if merged != acc.cookie {
+                            acc.cookie = merged;
+                            cookie_changed = true;
+                        }
+                    }
+                }
+                crate::live_ext::danmu::BiliAccountUpdate::Expired { account_uid, reason } => {
+                    if cur_uid.as_deref() != Some(account_uid.as_str()) {
+                        continue;
+                    }
+                    if !self.account_expired[1] {
+                        self.account_expired[1] = true;
+                        expired_changed = true;
+                        crate::logln!("[accounts] bili login marked expired by danmu reason={}", reason.chars().take(80).collect::<String>());
+                    }
+                }
+            }
+        }
+        if cookie_changed {
+            self.save_account_store();
+            crate::logln!("[accounts] bili cookie refreshed by danmu");
+        }
+        if expired_changed {
+            self.refresh_account_rows();
+            self.toast_msg("B站登录态已过期，请重新登录");
+            self.ui_dirty = true;
+        }
+    }
+
+    fn refresh_account_rows(&mut self) {
+        let now_logged = self.login_ui.logged_in && !self.login_ui.expired;
+        if now_logged && !self.last_douyin_logged {
+            self.account_store.douyin_last_login = crate::accounts::today_string();
+            self.save_account_store();
+        }
+        self.last_douyin_logged = now_logged;
+        if self.account_store.douyin_last_login.is_empty() && now_logged {
+            self.account_store.douyin_last_login = crate::accounts::today_string();
+            self.save_account_store();
+        }
+        let dy_last = if self.account_store.douyin_last_login.is_empty() {
+            crate::accounts::today_string()
+        } else {
+            self.account_store.douyin_last_login.clone()
+        };
+        let mut rows = Vec::with_capacity(3);
+        rows.push(crate::ui::AccountRowUi {
+            platform: String::from("抖音"),
+            nickname: if self.login_ui.user_name.is_empty() { String::from("抖音用户") } else { self.login_ui.user_name.clone() },
+            avatar: self.login_ui.user_avatar.clone(),
+            logged_in: self.login_ui.logged_in,
+            expired: self.login_ui.expired || self.account_expired[0],
+            checking: self.account_checking[0],
+            last_login: dy_last,
+        });
+        let bili_logged = self.account_store.bilibili.is_some();
+        let b = self.account_store.bilibili.clone().unwrap_or_default();
+        rows.push(crate::ui::AccountRowUi {
+            platform: String::from("B站"),
+            nickname: if b.nickname.is_empty() { String::from("B站用户") } else { b.nickname.clone() },
+            avatar: b.avatar.clone(),
+            logged_in: bili_logged,
+            expired: bili_logged && self.account_expired[1],
+            checking: self.account_checking[1],
+            last_login: if b.last_login.is_empty() { crate::accounts::today_string() } else { b.last_login.clone() },
+        });
+        let douyu_logged = self.account_store.douyu.is_some();
+        let d = self.account_store.douyu.clone().unwrap_or_default();
+        rows.push(crate::ui::AccountRowUi {
+            platform: String::from("斗鱼"),
+            nickname: if d.nickname.is_empty() { String::from("斗鱼用户") } else { d.nickname.clone() },
+            avatar: d.avatar.clone(),
+            logged_in: douyu_logged,
+            expired: douyu_logged && self.account_expired[2],
+            checking: self.account_checking[2],
+            last_login: if d.last_login.is_empty() { crate::accounts::today_string() } else { d.last_login.clone() },
+        });
+        self.account_rows_ui = rows;
+        self.sync_ext_follow_accounts();
+    }
+
+    fn topbar_account_info(&self) -> (bool, String, String, bool) {
+        let p = self.current_account_platform();
+        let row = self.account_rows_ui.get(p).cloned().unwrap_or_default();
+        let expired = row.logged_in && row.expired && self.account_store.expire_notify;
+        (row.logged_in, row.avatar, row.nickname, expired)
+    }
+
+    fn close_qr_login(&mut self, mark_done: bool) {
+        if let Some(c) = self.qr_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        if let Some(q) = self.qr_login.as_mut() {
+            if mark_done { q.done = true; }
+        }
+        self.qr_login = None;
+        self.qr_rx = None;
+        self.ui_dirty = true;
+    }
+
+    fn start_qr_login(&mut self, platform: usize) {
+        if platform == 0 {
+            if self.login_ui.logged_in && !self.login_ui.expired {
+                return;
+            }
+            self.open_login_modal();
+            return;
+        }
+        self.close_qr_login(false);
+        self.qr_gen = self.qr_gen.wrapping_add(1);
+        let gen = self.qr_gen;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_t = cancel.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<QrMsg>();
+        self.qr_cancel = Some(cancel);
+        self.qr_rx = Some(rx);
+        self.qr_login = Some(QrLoginState {
+            platform,
+            gen,
+            qr: None,
+            started: Instant::now(),
+            expires: Duration::from_secs(180),
+            status: String::from("正在获取二维码…"),
+            status_bad: false,
+            busy: true,
+            expired: false,
+            done: false,
+        });
+        self.account_expanded = None;
+        self.ui_dirty = true;
+        let spawned = std::thread::Builder::new().name("account-qr-login".into()).spawn(move || {
+            let challenge = if platform == 1 { crate::accounts::bili_generate() } else { crate::accounts::douyu_generate() };
+            let ch = match challenge {
+                Ok(c) => c,
+                Err(e) => { let _ = tx.send(QrMsg::Failed { gen, msg: e }); return; }
+            };
+            let Some(qr) = crate::qr::encode(&ch.url) else {
+                let _ = tx.send(QrMsg::Failed { gen, msg: String::from("二维码生成失败：内容过长") });
+                return;
+            };
+            let expires = Duration::from_secs(ch.expires_in);
+            if tx.send(QrMsg::Ready { gen, platform, qr, status: String::from("等待扫码"), expires }).is_err() {
+                return;
+            }
+            let started = Instant::now();
+            let cookie = ch.cookie.clone();
+            let mut fails = 0u32;
+            loop {
+                for _ in 0..20 {
+                    if cancel_t.load(Ordering::Relaxed) { return; }
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+                if cancel_t.load(Ordering::Relaxed) { return; }
+                if started.elapsed() >= expires {
+                    let _ = tx.send(QrMsg::Status { gen, status: String::from("二维码已过期"), bad: true, expired: true });
+                    return;
+                }
+                let poll = if platform == 1 { crate::accounts::bili_poll(&ch.code) } else { crate::accounts::douyu_poll(&ch.code, &cookie) };
+                match poll {
+                    Ok(crate::accounts::QrPoll::Waiting) => { fails = 0; }
+                    Ok(crate::accounts::QrPoll::Scanned) => {
+                        fails = 0;
+                        let _ = tx.send(QrMsg::Status { gen, status: String::from("已扫描，请在手机上确认"), bad: false, expired: false });
+                    }
+                    Ok(crate::accounts::QrPoll::Expired(msg)) => {
+                        let _ = tx.send(QrMsg::Status { gen, status: msg, bad: true, expired: true });
+                        return;
+                    }
+                    Ok(crate::accounts::QrPoll::Success(account)) => {
+                        let _ = tx.send(QrMsg::Success { gen, platform, account, saved_expired_reason: None });
+                        return;
+                    }
+                    Ok(crate::accounts::QrPoll::SavedExpired(account, reason)) => {
+                        let _ = tx.send(QrMsg::Success { gen, platform, account, saved_expired_reason: Some(reason) });
+                        return;
+                    }
+                    Err(e) => {
+                        fails += 1;
+                        if fails >= 3 {
+                            let _ = tx.send(QrMsg::Failed { gen, msg: e });
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+        if spawned.is_err() {
+            self.close_qr_login(false);
+            self.toast_msg("无法启动扫码登录");
+        }
+    }
+
+    fn account_logout(&mut self, platform: usize) {
+        match platform {
+            0 => {
+                self.logout_ui();
+                self.account_expired[0] = false;
+                self.account_checking[0] = false;
+            }
+            1 => {
+                self.account_store.bilibili = None;
+                self.account_expired[1] = false;
+                self.account_checking[1] = false;
+                self.save_account_store();
+                self.toast_msg("已退出 B站账号");
+            }
+            _ => {
+                self.account_store.douyu = None;
+                self.account_expired[2] = false;
+                self.account_checking[2] = false;
+                self.douyu_refresh_rx = None;
+                self.douyu_fetch_wait = None;
+                douyu_session_clear(&mut self.douyu_login_fetch_failed);
+                self.save_account_store();
+                self.toast_msg("已退出斗鱼账号");
+            }
+        }
+        self.account_expanded = None;
+        self.refresh_account_rows();
+        self.ui_dirty = true;
+    }
+
+    fn clear_all_accounts(&mut self) {
+        self.logout_ui();
+        self.account_store.bilibili = None;
+        self.account_store.douyu = None;
+        self.account_store.douyin_last_login.clear();
+        self.account_expired = [false; 3];
+        self.account_checking = [false; 3];
+        self.douyu_refresh_rx = None;
+        self.douyu_fetch_wait = None;
+        douyu_session_clear(&mut self.douyu_login_fetch_failed);
+        self.save_account_store();
+        self.close_qr_login(false);
+        self.account_expanded = None;
+        self.refresh_account_rows();
+        self.toast_msg("已清除全部登录信息");
+        self.ui_dirty = true;
+    }
+
+    fn account_check(&mut self, platform: usize) {
+        if self.account_checking[platform] {
+            return;
+        }
+        if platform == 0 {
+            if !self.login_ui.logged_in {
+                return;
+            }
+            let mut cookies = self.jar.snapshot();
+            if cookies.is_empty() {
+                cookies = self.login_ui.cookies.clone();
+            }
+            crate::logln!("[accounts] check trigger=manual platform=0");
+            self.account_checking[0] = true;
+            self.account_check_rx = Some({
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let (result, set_cookies) = match crate::login::fetch_profile(&cookies) {
+                        Ok(p) => (Ok(None), p.set_cookies),
+                        Err(e) => (Err(format!("{}", e)), Vec::new()),
+                    };
+                    let _ = tx.send(AccountCheckMsg { platform: 0, result, set_cookies });
+                });
+                rx
+            });
+            self.ui_dirty = true;
+            return;
+        }
+        if platform == 1 {
+            let Some(acc) = self.account_store.bilibili.clone() else { return; };
+            crate::logln!("[accounts] check trigger=manual platform=1");
+            self.account_checking[1] = true;
+            self.account_check_rx = Some({
+                let (tx, rx) = std::sync::mpsc::channel();
+                std::thread::spawn(move || {
+                    let result = crate::accounts::bili_check(&acc).map(Some);
+                    let _ = tx.send(AccountCheckMsg { platform: 1, result, set_cookies: Vec::new() });
+                });
+                rx
+            });
+            self.ui_dirty = true;
+            return;
+        }
+        if self.douyu_refresh_rx.is_some() {
+            return;
+        }
+        let Some(acc) = self.account_store.douyu.clone() else { return; };
+        crate::logln!("[accounts] check trigger=manual platform=2");
+        self.account_checking[2] = true;
+        self.account_check_rx = Some({
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let result = crate::accounts::douyu_refresh(&acc).map(Some);
+                let _ = tx.send(AccountCheckMsg { platform: 2, result, set_cookies: Vec::new() });
+            });
+            rx
+        });
+        self.ui_dirty = true;
+    }
+
+    fn start_startup_douyu_refresh(&mut self) {
+        if self.douyu_refresh_rx.is_some() {
+            return;
+        }
+        let Some(acc) = self.account_store.douyu.clone() else { return; };
+        crate::logln!("[accounts] douyu refresh trigger=startup");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ok = std::thread::Builder::new().name("douyu-refresh".into()).spawn(move || {
+            let _ = tx.send(crate::accounts::douyu_refresh(&acc));
+        }).is_ok();
+        if ok {
+            self.douyu_refresh_rx = Some(rx);
+        } else {
+            self.account_expired[2] = true;
+            crate::logln!("[accounts] douyu refresh startup spawn failed; marked expired");
+            self.refresh_account_rows();
+            self.ui_dirty = true;
+        }
+    }
+
+    fn handle_qr_msg(&mut self, msg: QrMsg) -> bool {
+        let cur_gen = self.qr_login.as_ref().map(|q| q.gen).unwrap_or(0);
+        match msg {
+            QrMsg::Ready { gen, platform, qr, status, expires } => {
+                if gen == cur_gen && platform == self.qr_login.as_ref().map(|q| q.platform).unwrap_or(99) {
+                    if let Some(q) = self.qr_login.as_mut() {
+                        q.qr = Some(qr);
+                        q.status = status;
+                        q.busy = false;
+                        q.expires = expires;
+                        q.started = Instant::now();
+                        q.expired = false;
+                    }
+                    self.ui_dirty = true;
+                }
+                true
+            }
+            QrMsg::Status { gen, status, bad, expired } => {
+                if gen == cur_gen {
+                    if let Some(q) = self.qr_login.as_mut() {
+                        q.status = status;
+                        q.status_bad = bad;
+                        q.expired = expired;
+                        q.busy = false;
+                    }
+                    self.ui_dirty = true;
+                }
+                true
+            }
+            QrMsg::Success { gen, platform, account, saved_expired_reason } => {
+                if gen == cur_gen {
+                    let mut degraded = false;
+                    if platform == 1 {
+                        self.account_store.bilibili = Some(account);
+                        self.account_expired[1] = false;
+                        self.toast_msg("B站登录成功");
+                    } else if platform == 2 {
+                        self.account_store.douyu = Some(account);
+                        if let Some(reason) = saved_expired_reason {
+                            degraded = true;
+                            self.account_expired[2] = true;
+                            self.douyu_login_fetch_failed = true;
+                            crate::logln!("[accounts] douyu login saved expired reason={} playback=guest", reason);
+                            self.toast_msg("斗鱼登录已保存，但状态校验失败，请重新登录");
+                        } else {
+                            self.account_store.douyu_last_refresh = crate::accounts::now_unix();
+                            self.account_expired[2] = false;
+                            douyu_session_clear(&mut self.douyu_login_fetch_failed);
+                            crate::logln!("[accounts] douyu login ok");
+                            self.toast_msg("斗鱼登录成功");
+                        }
+                    }
+                    self.save_account_store();
+                    if let Some(c) = self.qr_cancel.take() { c.store(true, Ordering::Relaxed); }
+                    self.qr_login = None;
+                    self.qr_rx = None;
+                    self.refresh_account_rows();
+                    if platform == 1 || (platform == 2 && !degraded) {
+                        self.unlock_current_live_tiers_for(platform);
+                        self.refresh_ext_follow_for(platform, true);
+                    }
+                    self.ui_dirty = true;
+                }
+                false
+            }
+            QrMsg::Failed { gen, msg } => {
+                if gen == cur_gen {
+                    if let Some(q) = self.qr_login.as_mut() {
+                        q.status = msg;
+                        q.status_bad = true;
+                        q.busy = false;
+                    }
+                    self.ui_dirty = true;
+                }
+                true
+            }
+        }
+    }
+
+    fn poll_accounts(&mut self) {
+        if let Some(rx) = self.qr_rx.take() {
+            let mut keep = true;
+            loop {
+                match rx.try_recv() {
+                    Ok(msg) => {
+                        if !self.handle_qr_msg(msg) {
+                            keep = false;
+                            break;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        keep = false;
+                        break;
+                    }
+                }
+            }
+            if keep && self.qr_login.is_some() {
+                self.qr_rx = Some(rx);
+            }
+        }
+        let check_done = self.account_check_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(m) => Some(m),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(AccountCheckMsg { platform: 99, result: Err(String::new()), set_cookies: Vec::new() }),
+        });
+        if let Some(m) = check_done {
+            if m.platform != 99 {
+                self.account_check_rx = None;
+            }
+            let p = m.platform;
+            if p < 3 {
+                if !m.set_cookies.is_empty() {
+                    let mut changed = 0usize;
+                    for raw in &m.set_cookies {
+                        if self.jar.apply_set_cookie(raw).is_some() {
+                            changed += 1;
+                        }
+                    }
+                    if changed > 0 {
+                        crate::logln!("[login] account check merged set-cookie count={}", changed);
+                    }
+                }
+                self.account_checking[p] = false;
+                match m.result {
+                    Ok(Some(updated)) => {
+                        match p {
+                            1 => self.account_store.bilibili = Some(updated),
+                            2 => {
+                                self.account_store.douyu = Some(updated);
+                                self.account_store.douyu_last_refresh = crate::accounts::now_unix();
+                                douyu_session_clear(&mut self.douyu_login_fetch_failed);
+                                crate::logln!("[accounts] douyu playback auth reset reason=check_ok");
+                            }
+                            _ => {}
+                        }
+                        self.account_expired[p] = false;
+                        self.save_account_store();
+                        self.toast_msg(&format!("{}登录态正常", crate::accounts::ACCOUNT_LABELS[p]));
+                    }
+                    Ok(None) => {
+                        self.account_expired[0] = false;
+                        self.toast_msg("抖音登录态正常");
+                    }
+                    Err(e) => {
+                        self.account_expired[p] = true;
+                        if p == 0 && self.login_ui.logged_in {
+                            self.login_ui.expired = true;
+                        }
+                        if p == 2 {
+                            let cat = crate::accounts::douyu_refresh_error_category(&e);
+                            let newly = douyu_session_mark_failed(&mut self.douyu_login_fetch_failed);
+                            crate::logln!(
+                                "[accounts] douyu check trigger=manual failed reason={} playback=guest newly={}",
+                                cat,
+                                newly
+                            );
+                            self.toast_msg("斗鱼登录态已过期，请重新登录");
+                        } else {
+                            self.toast_msg(&format!("{}登录态已过期：{}", crate::accounts::ACCOUNT_LABELS[p], e.chars().take(24).collect::<String>()));
+                        }
+                    }
+                }
+                self.refresh_account_rows();
+                if p == 1 || p == 2 {
+                    if self.account_expired[p] == false {
+                        self.unlock_current_live_tiers_for(p);
+                        self.refresh_ext_follow_for(p, true);
+                    }
+                }
+                self.ui_dirty = true;
+            }
+        }
+        let refresh_done = self.douyu_refresh_rx.as_ref().and_then(|rx| match rx.try_recv() {
+            Ok(r) => Some(Some(r)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Some(None),
+        });
+        if let Some(r) = refresh_done {
+            self.douyu_refresh_rx = None;
+            match r {
+                Some(Ok(acc)) => {
+                    let names = crate::live_ext::douyu::playback_cookie_names(&acc.cookie);
+                    let names = if names.is_empty() { "none".to_string() } else { names.join(",") };
+                    self.account_store.douyu = Some(acc);
+                    self.account_store.douyu_last_refresh = crate::accounts::now_unix();
+                    self.account_expired[2] = false;
+                    self.save_account_store();
+                    crate::logln!("[accounts] douyu refresh trigger=startup ok cookie_names={}", names);
+                    self.unlock_current_live_tiers_for(2);
+                }
+                Some(Err(e)) => {
+                    let cat = crate::accounts::douyu_refresh_error_category(&e);
+                    crate::logln!("[accounts] douyu refresh trigger=startup failed reason={}", cat);
+                    if self.account_store.douyu.is_some() && !self.account_expired[2] {
+                        self.account_expired[2] = true;
+                        crate::logln!("[accounts] douyu login marked expired by startup refresh reason={}", cat);
+                    }
+                }
+                None => {
+                    if self.account_store.douyu.is_some() && !self.account_expired[2] {
+                        self.account_expired[2] = true;
+                        crate::logln!("[accounts] douyu refresh trigger=startup failed reason=worker_disconnected");
+                        crate::logln!("[accounts] douyu login marked expired by startup refresh reason=worker_disconnected");
+                    }
+                }
+            }
+            self.refresh_account_rows();
+            self.ui_dirty = true;
+        }
+        unsafe { self.tick_douyu_fetch_wait(); }
+        if let Some(q) = self.qr_login.as_mut() {
+            let elapsed = q.started.elapsed();
+            if elapsed >= q.expires && !q.expired && !q.done {
+                q.expired = true;
+                q.status = String::from("二维码已过期");
+                q.status_bad = true;
+                self.ui_dirty = true;
+            }
+        }
+        self.refresh_account_rows();
+    }
+
     fn settings_ui_now(&self) -> crate::ui::SettingsUi<'_> {
         let cap_choice = crate::prefs::cache_cap_choice(self.cache_cap_mb);
         crate::ui::SettingsUi {
+            accounts: &self.account_rows_ui,
+            expire_notify_login: self.account_store.expire_notify,
             tab: self.settings_tab.min(ui::SETTINGS_TAB_MAX),
             scroll: self.settings_scroll.max(0.0),
             dropdown: self.settings_dropdown,
@@ -39772,6 +45267,12 @@ unsafe fn submit_search(&mut self) {
                 ui::ST_TOGGLE_VOL_NORM => self.toggle_volume_normalize(),
                 ui::ST_TOGGLE_LIVE_HIDE_LOTTERY => self.toggle_live_hide_lottery(),
                 ui::ST_TOGGLE_LIVE_HIDE_ENTER => self.toggle_live_hide_enter(),
+                ui::ST_TOGGLE_ACCOUNT_NOTIFY => {
+                    self.account_store.expire_notify = !self.account_store.expire_notify;
+                    self.save_account_store();
+                    self.ui_dirty = true;
+                    self.toast_msg(if self.account_store.expire_notify { "已开启登录过期提醒" } else { "已关闭登录过期提醒" });
+                }
                 ui::ST_TOGGLE_OCCLUSION => {
                     if self.interp_on {
                         self.interp_occlusion = !self.interp_occlusion;
@@ -39946,6 +45447,34 @@ unsafe fn submit_search(&mut self) {
     }
 
     fn settings_button_action(&mut self, id: u8) {
+        if id >= ui::ST_BTN_ACCOUNT_LOGIN_BASE && id < ui::ST_BTN_ACCOUNT_LOGIN_BASE + 3 {
+            let p = (id - ui::ST_BTN_ACCOUNT_LOGIN_BASE) as usize;
+            if p == 0 && self.login_ui.logged_in && !self.login_ui.expired {
+                return;
+            }
+            self.start_qr_login(p);
+            return;
+        }
+        if id >= ui::ST_BTN_ACCOUNT_CHECK_BASE && id < ui::ST_BTN_ACCOUNT_CHECK_BASE + 3 {
+            let p = (id - ui::ST_BTN_ACCOUNT_CHECK_BASE) as usize;
+            self.account_check(p);
+            return;
+        }
+        if id >= ui::ST_BTN_ACCOUNT_LOGOUT_BASE && id < ui::ST_BTN_ACCOUNT_LOGOUT_BASE + 3 {
+            let p = (id - ui::ST_BTN_ACCOUNT_LOGOUT_BASE) as usize;
+            self.account_logout(p);
+            return;
+        }
+        if id == ui::ST_BTN_ACCOUNT_CLEAR_ALL {
+            self.settings_confirm = Some(SettingsConfirm {
+                kind: ConfirmKind::ClearAccounts,
+                title: String::from("清除全部登录信息？"),
+                body: String::from("将清掉本机保存的抖音、B站、斗鱼三个平台登录态，需要重新扫码登录。此操作不可恢复。"),
+                ok_label: String::from("清除"),
+            });
+            self.ui_dirty = true;
+            return;
+        }
         if id >= ui::ST_BTN_UI_SIZE_BASE && id < ui::ST_BTN_UI_SIZE_BASE + 5 {
             let level = (id - ui::ST_BTN_UI_SIZE_BASE).min(ui::UI_SIZE_MAX);
             self.ui_size_level = level;
@@ -40183,6 +45712,10 @@ unsafe fn submit_search(&mut self) {
                 self.refresh_cache_ui(true);
                 self.toast_msg("已清空举报记录");
                 self.log_ctl(&format!("\"ev\":\"reports_clear\",\"freed\":{}", out.freed));
+            }
+            ConfirmKind::ClearAccounts => {
+                self.clear_all_accounts();
+                self.log_ctl("\"ev\":\"accounts_clear_all\"");
             }
         }
     }
@@ -41308,6 +46841,8 @@ unsafe fn submit_search(&mut self) {
             self.poll_follow_live();
             self.poll_following_page();
             self.poll_live_room();
+            self.live_plaza_poll_ext();
+            self.poll_ext_follows();
             self.poll_panel_responses();
             self.poll_im_responses();
             if self.side_panel == ui::PANEL_MESSAGES && self.im_view == 1 && self.im_tab == 0 {
@@ -41380,7 +46915,6 @@ unsafe fn submit_search(&mut self) {
             self.sync_focus_ime();
             self.tick_anims();
             self.tick_plaza_preview();
-            self.live_multi_fixture_tick();
             if self.live_multi.is_some() {
                 let (cw, ch) = self.logical_size();
                 self.live_multi_sync_volume_hover(cw, ch);
@@ -41393,6 +46927,8 @@ unsafe fn submit_search(&mut self) {
             let wd_now = Instant::now();
             self.tick_stall_watchdog(wd_now);
             self.tick_live_reconnect(wd_now);
+            self.tick_live_audio_stall_watchdog(wd_now);
+            self.tick_live_read_stall_watchdog(wd_now);
             self.sync_demux_loop_armed();
 
             // loading indicator (>800ms) over the retained old frame; animate at ~30fps
@@ -41536,8 +47072,13 @@ unsafe fn submit_search(&mut self) {
                             self.hwnd,
                             windows::Win32::UI::WindowsAndMessaging::SW_SHOW,
                         );
+                        crate::logln!(
+                            "[boot] window_shown at {:.0}ms (first frame ready)",
+                            self.t_start.elapsed().as_secs_f64() * 1000.0
+                        );
                     }
-                    std::thread::sleep(Duration::from_millis(if presented { 1 } else { 2 }));
+                    let wait_ms = self.live_multi_wait_ms(presented);
+                    std::thread::sleep(Duration::from_millis(wait_ms));
                     continue;
                 }
                 let now = Instant::now();
@@ -41729,28 +47270,76 @@ unsafe fn submit_search(&mut self) {
                 }
             }
 
-            // 重连预缓冲等待：音频环一锚定（master 出现）或等待超时即恢复送显/收帧。
             if self.reconnect_prebuffer_wait {
-                let anchored = self.audio.as_ref().map(|a| a.master_us().is_some()).unwrap_or(true);
+                let anchored = self.audio.as_ref().map(|a| a.master_us().is_some()).unwrap_or(false);
                 let expired = self.reconnect_prebuffer_until.map(|t| Instant::now() >= t).unwrap_or(true);
-                if anchored || expired {
-                    self.reconnect_prebuffer_wait = false;
-                    // VOD 重连：anchor 或超时后立刻清掉 450ms 预缓冲 gate，绝不让它跨会话残留
-                    // （残留会让后续正常 ring 亏空误入 rebuffer 冻结主时钟）。直播 cushion 模式保留 gate。
-                    let live_ctx = self.stall_live_context();
-                    if let Some(a) = &self.audio {
-                        if (expired && !anchored) || (anchored && !live_ctx) {
-                            a.set_prebuffer_ms(0);
-                            crate::logln!(
-                                "[reconnect] prebuffer gate cleared (anchored={} expired={} live={} gate_ms=0)",
-                                anchored, expired, live_ctx
-                            );
+                match reconnect_gate_action(anchored, expired, self.reconnect_audio_reset_done) {
+                    ReconnectGateAction::KeepWaiting => {}
+                    ReconnectGateAction::ClearAnchored => {
+                        self.reconnect_prebuffer_wait = false;
+                        let live_ctx = self.stall_live_context();
+                        if let Some(a) = &self.audio {
+                            if !live_ctx {
+                                a.set_prebuffer_ms(0);
+                                crate::logln!(
+                                    "[reconnect] prebuffer gate cleared (anchored=true expired={} live={} gate_ms=0)",
+                                    expired, live_ctx
+                                );
+                            }
                         }
+                        let master_s = self.audio.as_ref().and_then(|a| a.master_us()).map(|m| m as f64 / 1e6).unwrap_or(-1.0);
+                        let ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
+                        let first_s = self
+                            .reconnect_audio_first_pkt_us
+                            .map(|v| format!("{:.3}", v as f64 / 1e6))
+                            .unwrap_or_else(|| "none".to_string());
+                        crate::logln!(
+                            "[audio] reconnect anchor ok first_pkt_s={} master_s={:.3} ring_ms={:.1} decoder_new={} engine_rebuilt={} apakts_drop_total={}",
+                            first_s,
+                            master_s,
+                            ring_ms,
+                            self.reconnect_audio_decoder_new,
+                            self.reconnect_audio_engine_rebuilt,
+                            self.apakts_dropped
+                        );
+                        crate::logln!(
+                            "[reconnect] prebuffer wait end (anchored=true expired={} skipped={})",
+                            expired, self.dropped_skip
+                        );
                     }
-                    crate::logln!(
-                        "[reconnect] prebuffer wait end (anchored={} expired={} skipped={})",
-                        anchored, expired, self.dropped_skip
-                    );
+                    ReconnectGateAction::ResetAudioOnce => {
+                        self.reconnect_audio_reset_done = true;
+                        let first_s = self
+                            .reconnect_audio_first_pkt_us
+                            .map(|v| format!("{:.3}", v as f64 / 1e6))
+                            .unwrap_or_else(|| "none".to_string());
+                        let ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
+                        crate::logln!(
+                            "[audio] reconnect gate expired anchored=false first_pkt_s={} ring_ms={:.1} -> reset audio pipeline once",
+                            first_s, ring_ms
+                        );
+                        self.reset_audio_pipeline_now("reconnect prebuffer gate expired");
+                        if let Some(a) = &self.audio {
+                            a.set_prebuffer_ms(0);
+                        }
+                        self.reconnect_prebuffer_until =
+                            Some(Instant::now() + Duration::from_millis(RECONNECT_AUDIO_RESET_WAIT_MS));
+                    }
+                    ReconnectGateAction::FailReconnect => {
+                        let first_s = self
+                            .reconnect_audio_first_pkt_us
+                            .map(|v| format!("{:.3}", v as f64 / 1e6))
+                            .unwrap_or_else(|| "none".to_string());
+                        crate::logln!(
+                            "[reconnect] prebuffer wait end (anchored=false expired=true skipped={})",
+                            self.dropped_skip
+                        );
+                        crate::logln!(
+                            "[audio] reconnect gate failed anchored=false first_pkt_s={} -> reconnect retry",
+                            first_s
+                        );
+                        self.fail_live_reconnect_audio_gate(Instant::now(), "reconnect_audio_gate_timeout");
+                    }
                 }
             }
 
@@ -42859,6 +48448,7 @@ pub fn cmd_shell(
             apakts: VecDeque::new(),
             vpkts_bytes: 0,
             apakts_bytes: 0,
+            apakts_dropped: 0,
             demux_eof: false,
             demux_loop_rc: None,
             demux_loop_round: 0,
@@ -42919,6 +48509,20 @@ pub fn cmd_shell(
             picks_switch_started: None,
             feed_log: Vec::new(),
             login_ui: LoginUi::default(),
+            account_store: crate::accounts::AccountStore::default(),
+            account_rows_ui: Vec::new(),
+            account_expanded: None,
+            account_checking: [false; 3],
+            account_expired: [false; 3],
+            account_check_rx: None,
+            qr_login: None,
+            qr_rx: None,
+            qr_cancel: None,
+            qr_gen: 0,
+            douyu_refresh_rx: None,
+            douyu_login_fetch_failed: false,
+            douyu_fetch_wait: None,
+            last_douyin_logged: false,
             jar,
             cookie_rev_saved: 0,
             last_cookie_persist: None,
@@ -43053,6 +48657,14 @@ pub fn cmd_shell(
             browse_single: false,
             live_chan: 0,
             live_sub: 0,
+            live_platform: 0,
+            live_ext_tabs: [LivePlazaExtTab::default(), LivePlazaExtTab::default()],
+            ext_follows: [ExtPlatformFollow { platform: 1, ..ExtPlatformFollow::default() }, ExtPlatformFollow { platform: 2, ..ExtPlatformFollow::default() }],
+            ext_follow_rx: [None, None],
+            ext_follow_gen: [0, 0],
+            ext_follow_last_at: [None, None],
+            ext_follow_error_at: [None, None],
+            live_viewers: crate::live_ext::viewers::LiveViewerHub::new(),
             plaza_hover: None,
             plaza_warm: None,
             plaza_preview: None,
@@ -43091,6 +48703,7 @@ pub fn cmd_shell(
                 ..Default::default()
             },
             perf_hud_drag: None,
+            live_multi_perf_drag: None,
             ui_size_level: prefs0.ui_size_level.min(ui::UI_SIZE_MAX),
             font_ui_level: ui::DEFAULT_FONT_LEVELS[0],
             font_comment_level: ui::DEFAULT_FONT_LEVELS[1],
@@ -43173,6 +48786,19 @@ pub fn cmd_shell(
             reconnect_grace_until: None,
             reconnect_prebuffer_wait: false,
             reconnect_prebuffer_until: None,
+            reconnect_audio_decoder_new: false,
+            reconnect_audio_engine_rebuilt: false,
+            reconnect_audio_first_pkt_us: None,
+            reconnect_audio_arm: false,
+            reconnect_audio_reset_done: false,
+            live_audio_stall_pcm_seen: 0,
+            live_audio_stall_apakts_seen: 0,
+            live_audio_stall_since: None,
+            live_audio_stall_last_growth: None,
+            live_audio_stall_reset_used: false,
+            live_demux_watch_epoch: 0,
+            live_demux_watch_pkts: 0,
+            live_demux_watch_since: None,
             stall_phase: StallPhase::Idle,
             stall_progress_at: Instant::now(),
             stall_watch_progress: StallWatchProgress::arm(Instant::now(), None, 0),
@@ -43608,6 +49234,7 @@ pub fn cmd_shell(
             refresh_wait_seq: 0,
             resume_override_us: None,
             resume_pause_override: false,
+            recommend_return: None,
             device_recover_count: 0,
             pref_failed: HashSet::new(),
             signed_403: HashSet::new(),
@@ -43648,6 +49275,8 @@ pub fn cmd_shell(
             ctl_log: Vec::new(),
             t_start: Instant::now(),
             context_menu: None,
+            ctx_multi_pane: None,
+            live_multi_hover: ui::UiHit::None,
             overlays: Vec::new(),
             speed_menu_opened_at: None,
             quality_menu_opened_at: None,
@@ -43661,7 +49290,6 @@ pub fn cmd_shell(
             live_return: None,
             live_multi: None,
             live_multi_ui_fp: None,
-            live_fixture: None,
             live_reenter_keep_return: false,
             live_recent: Vec::new(),
             last_ui_has_video: None,
@@ -43669,6 +49297,16 @@ pub fn cmd_shell(
             splash_done: false,
         };
         shell.live_recent = load_live_recent(&shell.opts.state_dir);
+        shell.account_store = crate::accounts::load_store(&shell.opts.state_dir);
+        crate::logln!(
+            "[accounts] restored bilibili={} douyu={} douyin_last_login={} expire_notify={}",
+            shell.account_store.bilibili.is_some(),
+            shell.account_store.douyu.is_some(),
+            !shell.account_store.douyin_last_login.is_empty(),
+            shell.account_store.expire_notify
+        );
+        shell.refresh_account_rows();
+        shell.start_startup_douyu_refresh();
         // 评论区 `[表情名]` 内联表情与聊天共用同一份官方表情表：先把磁盘缓存的版本同步给评论布局/绘制。
         ui::set_comment_emojis(&shell.im_emojis);
         if kv.contains_key("--volume") {
@@ -43696,7 +49334,7 @@ pub fn cmd_shell(
         let (boot_hz, boot_dev) = display_refresh_hz(hwnd);
         let (boot_mon, _) = monitor_identity(hwnd);
         shell.window_panel_hz = boot_hz;
-        shell.max_panel_hz = unsafe { max_panel_refresh_hz() }.unwrap_or(boot_hz);
+        shell.max_panel_hz = max_panel_refresh_hz().unwrap_or(boot_hz);
         shell.cur_mon = boot_mon;
         shell.cur_mon_dev = boot_dev;
         shell.display_hz = shell.max_panel_hz;
@@ -43775,7 +49413,6 @@ pub fn cmd_shell(
         shell.request_feed_more(true);
         shell.schedule_picks_prefetch(PICKS_PREFETCH_DELAY_MS);
         shell.schedule_live_prefetch(LIVE_PREFETCH_DELAY_MS);
-        shell.live_multi_fixture_start();
         let run_res = shell.run();
         let elapsed = shell.t_start.elapsed().as_secs_f64();
         let sv = shell.stats_value();
@@ -45597,6 +51234,7 @@ mod live_h265_tests {
     }
 }
 
+
 #[cfg(test)]
 mod comment_scroll_paging_tests {
     use super::*;
@@ -45832,5 +51470,520 @@ mod comment_scroll_paging_tests {
         assert!(available);
         assert!(dirty);
         assert!(!comment_more_prefetch_gate(true, loading, loading_more, rx_opt.is_some(), error.is_some(), 20, 20));
+    }
+}
+
+#[cfg(test)]
+mod live_ext_picker_tests {
+    use super::*;
+
+    fn sample_bili_play(cur_qn: u32, req_qn: u32, fallback: bool) -> crate::live_ext::BiliPlayInfo {
+        crate::live_ext::BiliPlayInfo {
+            urls: vec![
+                "https://d1--cn-gotcha09.bilivideo.com/live-bvc/a.flv?sign=1".into(),
+                "https://d1--cn-gotcha09b.bilivideo.com/live-bvc/a.flv?sign=1".into(),
+            ],
+            codec: "avc".into(),
+            fallback_urls: Vec::new(),
+            current_qn: cur_qn,
+            requested_qn: req_qn,
+            quality_name: if cur_qn == 10000 { "原画 1080P".into() } else { "超清 720P".into() },
+            width: if cur_qn == 10000 { 1920 } else { 1280 },
+            height: if cur_qn == 10000 { 1080 } else { 720 },
+            fallback,
+            available: vec![(10000, if cur_qn == 10000 { "原画 1080P".into() } else { "原画".into() }), (400, "蓝光".into()), (cur_qn, if cur_qn == 10000 { "原画 1080P".into() } else { "超清 720P".into() })],
+            tiers: Vec::new(),
+            headers_ua: crate::live_ext::bilibili::WEB_UA.into(),
+            referer: crate::live_ext::bilibili::LIVE_REFERER.into(),
+            logged_in: false,
+        }
+    }
+
+    fn sample_room(id: &str) -> crate::live_ext::LiveExtRoom {
+        crate::live_ext::LiveExtRoom {
+            platform: "bilibili".into(),
+            room_id: id.into(),
+            short_id: "10005".into(),
+            uid: "1".into(),
+            nickname: "测试主播".into(),
+            title: "测试标题".into(),
+            avatar: "https://i0.hdslb.com/bfs/face/a.jpg".into(),
+            cover: String::new(),
+            online: 12345,
+            hot: 12345,
+            category: "英雄联盟".into(),
+            is_live: true,
+            tiers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn bili_play_item_truthful_actual_quality_and_alt_host() {
+        let room = sample_room("10001");
+        let play = sample_bili_play(250, 10000, true);
+        let item = video_item_from_bili_play(&room, &play);
+        assert_eq!(item.platform, "bilibili");
+        assert_eq!(item.live_quality_id, "qn_250");
+        assert_eq!(item.live_quality_name, "超清 720P");
+        let actual = item.live_tiers.iter().find(|t| t.id == "qn_250").expect("actual tier");
+        assert_eq!(actual.name, "超清 720P");
+        assert_eq!(actual.current_qn, 250);
+        assert_eq!(actual.requested_qn, 10000);
+        assert_eq!(actual.fallback, true);
+        assert_eq!(actual.height, 720);
+        assert_eq!(actual.url, play.urls[0]);
+        assert_eq!(actual.alt, play.urls[1]);
+        assert_eq!(actual.platform, "bilibili");
+        let mut lm = LiveMulti::new();
+        lm.panes[0].platform = "bilibili".into();
+        lm.panes[0].room_id = "10001".into();
+        lm.panes[0].item = Some(item);
+        let idx = lm.pane_tier_index(0).unwrap();
+        assert_eq!(lm.panes[0].item.as_ref().unwrap().live_tiers[idx].id, "qn_250");
+        let play_origin = sample_bili_play(10000, 10000, false);
+        let origin_item = video_item_from_bili_play(&room, &play_origin);
+        lm.panes[0].item = Some(origin_item);
+        let idx2 = lm.pane_tier_index(0).unwrap();
+        assert_eq!(lm.panes[0].item.as_ref().unwrap().live_tiers[idx2].id, "qn_10000");
+        assert_eq!(lm.panes[0].item.as_ref().unwrap().live_tiers[idx2].name, "原画 1080P");
+        assert_eq!(lm.panes[0].item.as_ref().unwrap().live_tiers[idx2].fallback, false);
+    }
+
+    #[test]
+    fn bili_hevc_item_falls_back_to_same_response_avc_once() {
+        let room = sample_room("10001");
+        let mut play = sample_bili_play(250, 10000, true);
+        play.codec = "hevc".into();
+        play.urls = vec![
+            "https://d1--cn-gotcha09.bilivideo.com/live-bvc/hevc1.flv?sign=1".into(),
+            "https://d1--cn-gotcha09b.bilivideo.com/live-bvc/hevc2.flv?sign=1".into(),
+        ];
+        play.fallback_urls = vec!["https://d1--cn-gotcha09.bilivideo.com/live-bvc/avc.flv?sign=2".into()];
+        let item = video_item_from_bili_play(&room, &play);
+        assert_eq!(item.default_play_url, play.urls[0]);
+        assert!(video_item_uses_bili_hevc(&item));
+        let actual = item.live_tiers.iter().find(|t| t.id == "qn_250").expect("actual tier");
+        assert_eq!(actual.codec, "hevc");
+        assert_eq!(actual.url, play.urls[0]);
+        assert_eq!(actual.alt, play.fallback_urls[0]);
+        let picks = item.pick_candidates();
+        assert_eq!(picks.len(), 2);
+        assert_eq!(picks[0].url, play.urls[0]);
+        assert_eq!(picks[0].label, "直播 HEVC");
+        assert_eq!(picks[0].gear, "live_primary");
+        assert_eq!(picks[1].url, play.fallback_urls[0]);
+        assert_eq!(picks[1].label, "直播 AVC 回落");
+        assert_eq!(picks[1].gear, "live_avc_fallback");
+        assert_eq!(picks.iter().filter(|p| p.gear == "live_avc_fallback").count(), 1);
+    }
+
+    #[test]
+    fn bili_multi_item_without_hevc_pref_stays_avc() {
+        let room = sample_room("10001");
+        let play = sample_bili_play(250, 10000, true);
+        let item = video_item_from_bili_play(&room, &play);
+        let actual = item.live_tiers.iter().find(|t| t.id == "qn_250").expect("actual tier");
+        assert_eq!(actual.codec, "avc");
+        assert!(!video_item_uses_bili_hevc(&item));
+        assert_eq!(actual.url, play.urls[0]);
+        assert_eq!(actual.alt, play.urls[1]);
+        let picks = item.pick_candidates();
+        let urls: Vec<&str> = picks.iter().map(|p| p.url.as_str()).collect();
+        assert_eq!(urls, vec![play.urls[0].as_str(), play.urls[1].as_str()]);
+        assert_eq!(picks[0].gear, "live_primary");
+        assert_eq!(picks[1].gear, "live_alt");
+        assert_eq!(live_multi_urls_from(&item.live_tiers, 1), vec![play.urls[0].clone(), play.urls[1].clone()]);
+    }
+
+    #[test]
+    fn bili_headers_use_web_ua_and_live_referer() {
+        let h = live_ext_headers("bilibili").expect("bili headers");
+        assert_eq!(h.user_agent, crate::live_ext::bilibili::WEB_UA);
+        assert_eq!(h.referer.as_deref(), Some("https://live.bilibili.com/"));
+        assert_eq!(h.origin.as_deref(), Some("https://live.bilibili.com"));
+        assert!(live_ext_headers("douyin").is_none());
+        assert!(crate::live_ext::bilibili::WEB_UA.contains("Chrome/131"));
+    }
+
+    #[test]
+    fn live_recent_migrates_default_douyin_and_namespaces_platforms() {
+        let dir = std::env::temp_dir().join(format!("rustreel-recent-mig-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!([
+            {"room_id":"111","nickname":"老抖音","avatar":"a","title":"t","online":5,"sec_uid":"s","count":9,"last_ts":100},
+            {"room_id":"10001","nickname":"B站房","avatar":"b","title":"bt","online":7,"sec_uid":"","count":3,"last_ts":200}
+        ]);
+        std::fs::write(dir.join("live_recent.json"), old.to_string()).unwrap();
+        let v = load_live_recent(&dir);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[0].platform, "douyin");
+        assert_eq!(v[0].pinned, false);
+        let mut mixed = v.clone();
+        mixed.push(LiveRecent { platform: "bilibili".into(), room_id: "111".into(), nickname: "B同号".into(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 300, pinned: false });
+        let mut round = mixed.clone();
+        live_recent_sort(&mut round);
+        assert_eq!(round[0].room_id, "111");
+        assert_eq!(round[0].platform, "bilibili");
+        assert_eq!(round.iter().filter(|r| r.room_id == "111").count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_recent_sort_pin_cap_per_platform() {
+        let mut v: Vec<LiveRecent> = Vec::new();
+        for i in 0..25u64 {
+            v.push(LiveRecent { platform: "douyin".into(), room_id: format!("{}", 1000 + i), nickname: String::new(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: i, pinned: i == 5 });
+        }
+        v.push(LiveRecent { platform: "bilibili".into(), room_id: "10001".into(), nickname: String::new(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 999, pinned: false });
+        assert_eq!(v.last().unwrap().platform, "bilibili");
+        live_recent_sort(&mut v);
+        live_recent_cap_platform(&mut v, "douyin");
+        live_recent_cap_platform(&mut v, "bilibili");
+        let dy: Vec<&LiveRecent> = v.iter().filter(|r| r.platform == "douyin").collect();
+        let bili: Vec<&LiveRecent> = v.iter().filter(|r| r.platform == "bilibili").collect();
+        assert_eq!(dy.len(), 15);
+        assert_eq!(bili.len(), 1);
+        assert_eq!(dy[0].room_id, "1005");
+        assert!(dy[0].pinned);
+        assert_eq!(dy[1].room_id, "1024");
+        let mut after_add: Vec<LiveRecent> = dy.iter().map(|r| (*r).clone()).collect();
+        for r in after_add.iter_mut() { r.pinned = false; }
+        after_add.push(LiveRecent { platform: "douyin".into(), room_id: "9999".into(), nickname: String::new(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 5000, pinned: true });
+        live_recent_sort(&mut after_add);
+        live_recent_cap_platform(&mut after_add, "douyin");
+        assert_eq!(after_add[0].room_id, "9999");
+        assert_eq!(after_add.len(), 15);
+    }
+
+    #[test]
+    fn ext_self_heal_alt_then_refetch_then_rate_limit_and_cooldown() {
+        let room = sample_room("10001");
+        let play = sample_bili_play(250, 10000, true);
+        let item = video_item_from_bili_play(&room, &play);
+        let mut lm = LiveMulti::new();
+        lm.layout = 2;
+        lm.panes[0].platform = "bilibili".into();
+        lm.panes[0].room_id = "10001".into();
+        lm.panes[0].item = Some(item);
+        assert!(lm.panes[0].is_ext());
+        Shell::live_multi_pane_fail(&mut lm, 0, "open fail".into(), 2);
+        assert!(lm.panes[0].ext_alt_tried);
+        assert!(lm.panes[0].ext_use_alt);
+        assert_eq!(lm.queue, vec![0]);
+        lm.queue.clear();
+        Shell::live_multi_pane_fail(&mut lm, 0, "alt fail".into(), 2);
+        assert_eq!(lm.panes[0].ext_refetch_streak, 1);
+        assert!(lm.panes[0].ext_need_fetch);
+        assert!(lm.panes[0].item.is_none());
+        assert!(lm.panes[0].ext_refetch_window_count == 1);
+        assert_eq!(lm.queue, vec![0]);
+        lm.queue.clear();
+        Shell::live_multi_pane_fail(&mut lm, 0, "refetch fail in 60s".into(), 2);
+        assert!(lm.panes[0].given_up);
+        assert!(lm.panes[0].err.contains("过于频繁"));
+        assert!(lm.queue.is_empty());
+        let mut lm2 = LiveMulti::new();
+        lm2.layout = 2;
+        lm2.panes[0].platform = "bilibili".into();
+        lm2.panes[0].room_id = "10001".into();
+        lm2.panes[0].item = Some(video_item_from_bili_play(&room, &sample_bili_play(250, 10000, true)));
+        lm2.panes[0].ext_alt_tried = true;
+        lm2.panes[0].ext_refetch_streak = 3;
+        Shell::live_multi_pane_fail(&mut lm2, 0, "fail".into(), 2);
+        assert!(lm2.panes[0].given_up);
+        assert!(lm2.panes[0].ext_cooldown_until.is_some());
+        assert!(lm2.panes[0].err.contains("冷却 5 分钟"));
+        let mut lm3 = LiveMulti::new();
+        lm3.layout = 2;
+        lm3.panes[0].platform = "bilibili".into();
+        lm3.panes[0].room_id = "10001".into();
+        lm3.panes[0].item = Some(video_item_from_bili_play(&room, &sample_bili_play(250, 10000, true)));
+        Shell::live_multi_pane_fail(&mut lm3, 0, "B站风控校验（-352）：请求被拒绝，已暂停自动重试".into(), 2);
+        assert!(lm3.halted.is_some());
+        assert!(lm3.panes[0].given_up);
+        assert!(lm3.queue.is_empty());
+        assert!(lm3.panes[0].err.contains("-352"));
+    }
+
+    #[test]
+    fn ext_terminal_invalid_url_offline_and_risk_412_paths() {
+        let room = sample_room("10001");
+        let mut lm = LiveMulti::new();
+        lm.layout = 2;
+        lm.panes[0].platform = "bilibili".into();
+        lm.panes[0].room_id = "10001".into();
+        lm.panes[0].item = Some(video_item_from_bili_play(&room, &sample_bili_play(250, 10000, true)));
+        Shell::live_multi_pane_fail(&mut lm, 0, "直播流地址失效".into(), 2);
+        assert!(lm.panes[0].given_up);
+        assert!(lm.queue.is_empty());
+        assert!(!lm.panes[0].ext_alt_tried);
+        assert!(lm.panes[0].err.contains("失效"));
+        let mut lm_off = LiveMulti::new();
+        lm_off.layout = 2;
+        lm_off.panes[0].platform = "bilibili".into();
+        lm_off.panes[0].room_id = "3".into();
+        lm_off.panes[0].item = Some(video_item_from_bili_play(&room, &sample_bili_play(250, 10000, true)));
+        Shell::live_multi_pane_fail(&mut lm_off, 0, "该直播间未开播".into(), 2);
+        assert!(lm_off.panes[0].given_up);
+        assert!(lm_off.queue.is_empty());
+        let mut lm_412 = LiveMulti::new();
+        lm_412.layout = 2;
+        lm_412.panes[0].platform = "bilibili".into();
+        lm_412.panes[0].room_id = "10001".into();
+        lm_412.panes[0].item = Some(video_item_from_bili_play(&room, &sample_bili_play(250, 10000, true)));
+        Shell::live_multi_pane_fail(&mut lm_412, 0, "B站风控校验（-412）：请求被拒绝，已暂停自动重试".into(), 2);
+        assert!(lm_412.halted.is_some());
+        assert!(lm_412.queue.is_empty());
+        assert!(lm_412.panes[0].given_up);
+        assert!(lm_412.panes[0].err.contains("-412"));
+    }
+
+    #[test]
+    fn picker_status_buckets_unknown_not_offline_and_in_use_forced_live() {
+        let unknown = PickerLiveState::Unknown;
+        let offline = PickerLiveState::Offline;
+        let pending = PickerLiveState::Pending;
+        assert_eq!(picker_recent_bucket(Some(&unknown), 0, true), 0);
+        assert_eq!(picker_recent_bucket(Some(&unknown), 0, false), 0);
+        assert_eq!(picker_recent_bucket(Some(&pending), 0, true), 3);
+        assert_eq!(picker_recent_bucket(Some(&pending), 0, false), 0);
+        assert_eq!(picker_recent_bucket(Some(&offline), 0, true), 2);
+        assert_eq!(picker_recent_bucket(None, 0, true), 0);
+        assert_eq!(picker_recent_bucket(Some(&offline), 2, false), 1);
+        assert_eq!(picker_recent_bucket(Some(&unknown), 1, true), 1);
+    }
+
+    #[test]
+    fn picker_status_apply_skips_in_use_and_finishes() {
+        let mut lm = LiveMulti::new();
+        lm.layout = 2;
+        lm.panes[0].platform = "bilibili".into();
+        lm.panes[0].room_id = "10001".into();
+        lm.picker_status_epoch = 7;
+        lm.picker_status_loading = true;
+        lm.picker_status_deadline = Some(Instant::now() + Duration::from_secs(10));
+        lm.picker_status_pending = 2;
+        lm.picker_status_cancel = Some(Arc::new(AtomicBool::new(false)));
+        lm.picker_status.insert("bilibili:10001".into(), PickerLiveState::Pending);
+        lm.picker_status.insert("bilibili:10007".into(), PickerLiveState::Pending);
+        let code = live_multi_picker_apply_status(&mut lm, 7, "bilibili", "10001", Ok(None));
+        assert_eq!(code, 4);
+        assert!(matches!(lm.picker_status.get("bilibili:10001"), Some(PickerLiveState::Pending)));
+        assert_eq!(lm.picker_status_pending, 1);
+        assert!(lm.picker_status_loading);
+        let code2 = live_multi_picker_apply_status(&mut lm, 7, "bilibili", "10007", Ok(None));
+        assert_eq!(code2, 2);
+        assert!(matches!(lm.picker_status.get("bilibili:10007"), Some(PickerLiveState::Offline)));
+        assert_eq!(lm.picker_status_pending, 0);
+        assert!(!lm.picker_status_loading);
+        assert!(lm.picker_status_rx.is_none());
+        assert!(lm.picker_status_deadline.is_none());
+        assert!(lm.picker_status_cancel.is_none());
+        let mut lm2 = LiveMulti::new();
+        lm2.picker_status_epoch = 9;
+        lm2.picker_status_loading = true;
+        lm2.picker_status_pending = 1;
+        lm2.picker_status.insert("bilibili:9".into(), PickerLiveState::Pending);
+        let stale = live_multi_picker_apply_status(&mut lm2, 8, "bilibili", "9", Err("old".into()));
+        assert_eq!(stale, 0);
+        assert_eq!(lm2.picker_status_pending, 1);
+        assert!(lm2.picker_status_loading);
+    }
+
+    #[test]
+    fn picker_status_timeout_marks_pending_unknown_and_clears_skeleton_state() {
+        let mut lm = LiveMulti::new();
+        lm.picker_status_epoch = 3;
+        lm.picker_status_loading = true;
+        lm.picker_status_deadline = Some(Instant::now());
+        lm.picker_status_pending = 2;
+        let flag = Arc::new(AtomicBool::new(false));
+        lm.picker_status_cancel = Some(flag.clone());
+        lm.picker_status.insert("bilibili:3".into(), PickerLiveState::Pending);
+        lm.picker_status.insert("bilibili:4".into(), PickerLiveState::Pending);
+        lm.picker_status.insert("bilibili:5".into(), PickerLiveState::Offline);
+        assert!(live_multi_picker_timeout(&mut lm, Instant::now() + Duration::from_millis(1)));
+        assert!(flag.load(Ordering::Relaxed));
+        assert!(!lm.picker_status_loading);
+        assert!(lm.picker_status_deadline.is_none());
+        assert!(lm.picker_status_cancel.is_none());
+        assert_eq!(lm.picker_status_pending, 0);
+        assert!(matches!(lm.picker_status.get("bilibili:3"), Some(PickerLiveState::Unknown)));
+        assert!(matches!(lm.picker_status.get("bilibili:4"), Some(PickerLiveState::Unknown)));
+        assert!(matches!(lm.picker_status.get("bilibili:5"), Some(PickerLiveState::Offline)));
+        assert!(!live_multi_picker_timeout(&mut lm, Instant::now() + Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn picker_panel_fixed_height_and_scroll_reaches_last_row() {
+        let row = ui::LiveMultiPickUi {
+            kind: PICKER_ROW_RECOMMEND_LIVE,
+            nickname: "",
+            title: "",
+            category: "",
+            online: 0,
+            avatar: "",
+            text: "",
+            live_now: true,
+            in_use_pane: 0,
+            pinned: false,
+            can_pin: false,
+            can_remove: false,
+            offline_count: 0,
+            expanded: false,
+            error: false,
+        };
+        let rows = vec![row; 25];
+        for (cw, ch) in [(1024.0f32, 640.0f32), (1920.0, 1080.0), (2560.0, 1440.0)] {
+            let p_empty = ui::live_multi_pick_panel_rect(cw, ch, &[]);
+            let p_rows = ui::live_multi_pick_panel_rect(cw, ch, &rows);
+            assert_eq!(p_empty, p_rows);
+            assert!((p_rows.2 - 680.0).abs() < 0.01);
+            assert!((p_rows.3 - ch * ui::LIVE_MULTI_PICK_HEIGHT_RATIO).abs() < 0.01);
+            assert!((p_empty.1 - (ch - p_empty.3) * 0.5).abs() < 0.01);
+            let max_s = ui::live_multi_pick_max_scroll(cw, ch, &rows);
+            let content = 25.0 * ui::live_multi_pick_row_h(PICKER_ROW_RECOMMEND_LIVE);
+            let view_h = p_rows.3 - ui::LIVE_MULTI_PICK_LIST_TOP - 10.0;
+            assert!((max_s - (content - view_h)).abs() < 0.01);
+            assert!(max_s > 0.0);
+            let last_top = content - ui::live_multi_pick_row_h(PICKER_ROW_RECOMMEND_LIVE) - max_s;
+            let last_bottom = content - max_s;
+            assert!(last_top >= 0.0);
+            assert!(last_bottom <= view_h + 0.01);
+        }
+    }
+
+    #[test]
+    fn picker_section_collapse_updates_headers_and_keeps_offline_rows() {
+        let make = || {
+            vec![
+                LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看 · 关注（直播中）"),
+                LiveMultiPickRow::blank(PICKER_ROW_RECENT_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_SKELETON),
+                LiveMultiPickRow::blank(PICKER_ROW_RECENT_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_PLACEHOLDER),
+                LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"),
+                LiveMultiPickRow::blank(PICKER_ROW_RECOMMEND_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_SKELETON),
+                LiveMultiPickRow::blank(PICKER_ROW_RECOMMEND_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_RECOMMEND_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_FOLD),
+                LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_ROOM),
+            ]
+        };
+        let mut both = make();
+        Shell::picker_apply_section_collapse(&mut both, true, true);
+        let kinds: Vec<u8> = both.iter().map(|r| r.kind).collect();
+        assert_eq!(kinds, vec![PICKER_ROW_HEADER, PICKER_ROW_RECOMMEND_HEADER, PICKER_ROW_OFFLINE_FOLD, PICKER_ROW_OFFLINE_ROOM]);
+        assert_eq!(both[0].text, "常看 · 关注（直播中）· 2");
+        assert!(!both[0].expanded);
+        assert_eq!(both[1].text, "推荐（直播中）· 3");
+        assert!(!both[1].expanded);
+
+        let mut only_rec = make();
+        Shell::picker_apply_section_collapse(&mut only_rec, false, true);
+        let recent_hdr = only_rec.iter().find(|r| r.kind == PICKER_ROW_HEADER).unwrap();
+        assert_eq!(recent_hdr.text, "常看 · 关注（直播中）");
+        assert!(recent_hdr.expanded);
+        let rec_hdr = only_rec.iter().find(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER).unwrap();
+        assert_eq!(rec_hdr.text, "推荐（直播中）· 3");
+        assert!(!rec_hdr.expanded);
+        assert_eq!(only_rec.iter().filter(|r| r.kind == PICKER_ROW_RECENT_LIVE).count(), 2);
+        assert!(only_rec.iter().any(|r| r.kind == PICKER_ROW_OFFLINE_FOLD));
+
+        let mut expanded = make();
+        Shell::picker_apply_section_collapse(&mut expanded, false, false);
+        let recent_hdr = expanded.iter().find(|r| r.kind == PICKER_ROW_HEADER).unwrap();
+        assert_eq!(recent_hdr.text, "常看 · 关注（直播中）");
+        assert!(recent_hdr.expanded);
+        let rec_hdr = expanded.iter().find(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER).unwrap();
+        assert_eq!(rec_hdr.text, "推荐（直播中）");
+        assert!(rec_hdr.expanded);
+        assert_eq!(expanded.len(), 12);
+    }
+
+    #[test]
+    fn ext_follow_state_stays_platform_scoped() {
+        assert_eq!(Shell::ext_follow_idx(0), None);
+        assert_eq!(Shell::ext_follow_idx(1), Some(0));
+        assert_eq!(Shell::ext_follow_idx(2), Some(1));
+        assert_eq!(Shell::ext_follow_idx(3), None);
+        let empty = ExtPlatformFollow::default();
+        assert_eq!(empty.platform, 0);
+        assert!(!empty.logged_in);
+        assert!(empty.rows.is_empty());
+        assert!(empty.rooms.is_empty());
+        let bili_follow = ExtPlatformFollow {
+            platform: 1,
+            logged_in: true,
+            rows: vec![ui::FollowLiveUi { nickname: "主播甲".to_string(), avatar: String::new(), badge: String::new() }],
+            rooms: Vec::new(),
+        };
+        let douyu_follow = ExtPlatformFollow {
+            platform: 2,
+            logged_in: true,
+            rows: vec![ui::FollowLiveUi { nickname: "主播乙".to_string(), avatar: String::new(), badge: String::new() }],
+            rooms: Vec::new(),
+        };
+        let follows = [bili_follow, douyu_follow];
+        let b = ext_follow_ref(&follows, 1).unwrap();
+        let d = ext_follow_ref(&follows, 2).unwrap();
+        assert_eq!(b.platform, 1);
+        assert_eq!(d.platform, 2);
+        assert_eq!(b.rows[0].nickname, "主播甲");
+        assert_eq!(d.rows[0].nickname, "主播乙");
+        assert!(ext_follow_ref(&follows, 0).is_none());
+        assert!(ext_follow_ref(&follows, 3).is_none());
+        let mut mismatched = [ExtPlatformFollow::default(), ExtPlatformFollow::default()];
+        mismatched[0] = ExtPlatformFollow { platform: 2, logged_in: true, rows: follows[0].rows.clone(), rooms: Vec::new() };
+        assert!(ext_follow_ref(&mismatched, 1).is_none());
+        assert_eq!(ui::live_ext_follow_visible_count(0, true, 6), 0);
+        assert_eq!(ui::live_ext_follow_visible_count(1, false, 6), 0);
+        assert_eq!(ui::live_ext_follow_visible_count(1, true, 6), 6);
+        assert_eq!(ui::live_ext_follow_visible_count(2, true, 8), 6);
+    }
+
+    #[test]
+    fn douyu_fetch_auth_waits_for_refresh_then_falls_back_guest_on_timeout_or_failure() {
+        assert_eq!(choose_douyu_fetch_auth(true, false, true, false, false), DouyuAuthPlan::WaitRefresh);
+        assert_eq!(choose_douyu_fetch_auth(true, false, false, false, false), DouyuAuthPlan::Login);
+        assert_eq!(
+            choose_douyu_fetch_auth(true, false, true, false, true),
+            DouyuAuthPlan::Guest("refresh_wait_timeout")
+        );
+        assert_eq!(choose_douyu_fetch_auth(true, true, false, false, false), DouyuAuthPlan::Guest("refresh_failed"));
+        assert_eq!(choose_douyu_fetch_auth(true, false, false, true, false), DouyuAuthPlan::Guest("session_login_failed"));
+        assert_eq!(choose_douyu_fetch_auth(false, false, false, false, false), DouyuAuthPlan::Guest("no_account"));
+        assert_eq!(douyu_guest_request_rate("douyu", 0), 4);
+        assert_eq!(douyu_guest_request_rate("douyu", 2), 4);
+        assert_eq!(douyu_guest_request_rate("bilibili", 10000), 10000);
+        assert_eq!(ext_default_request("douyu", 2, true), 0);
+        assert_eq!(ext_default_request("douyu", 2, false), 4);
+        assert_eq!(ext_default_request("douyu", 4, true), 0);
+        assert_eq!(ext_default_request("bilibili", 2, true), 10000);
+        assert_eq!(ext_default_request("bilibili", 4, true), 10000);
+        assert_eq!(ext_default_request("bilibili", 2, false), 10000);
+        assert_eq!(ext_default_request("bilibili", 3, false), 400);
+        assert_eq!(ext_default_request("bilibili", 4, false), 250);
+    }
+
+    #[test]
+    fn douyu_403_guest_fallback_is_once_and_session_marker_clears_on_check_or_relogin() {
+        let mut failed = false;
+        assert!(should_douyu_guest_fallback("douyu", true, false, "斗鱼取流请求失败（HTTP 403：鉴权失败）"));
+        assert!(!should_douyu_guest_fallback("douyu", true, true, "斗鱼取流请求失败（HTTP 403）"));
+        assert!(!should_douyu_guest_fallback("douyu", false, false, "斗鱼取流请求失败（HTTP 403）"));
+        assert!(!should_douyu_guest_fallback("douyu", true, false, "斗鱼取流请求失败（HTTP 500）"));
+        assert!(!should_douyu_guest_fallback("bilibili", true, false, "HTTP 403"));
+        assert!(douyu_session_mark_failed(&mut failed));
+        assert!(failed);
+        assert!(!douyu_session_mark_failed(&mut failed));
+        assert!(failed);
+        douyu_session_clear(&mut failed);
+        assert!(!failed);
+        assert!(douyu_session_mark_failed(&mut failed));
+        douyu_session_clear(&mut failed);
+        assert!(!failed);
     }
 }

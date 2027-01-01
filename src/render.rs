@@ -180,6 +180,8 @@ struct Nv12Views {
     srv_y: ID3D11ShaderResourceView,
     srv_uv: ID3D11ShaderResourceView,
     is_p010: bool,
+    tw: i32,
+    th: i32,
 }
 // AMD FidelityFX CAS (standalone MIT header) final output pass.
 const CAS_AMD_PS_CSO: &[u8] = include_bytes!("../shaders/cas_amd_ps.cso");
@@ -2267,7 +2269,7 @@ impl Renderer {
             .map_err(|e| format!("CreateRasterizerState(scissor): {}", e))?;
         let raster_scissor = rs_opt.ok_or("CreateRasterizerState(scissor) returned null")?;
 
-        let mut bd = D3D11_BUFFER_DESC {
+        let bd = D3D11_BUFFER_DESC {
             // 256B：前 16 float 供既有 shader（nv12/p010/cas/deband），FSR EASU 需要到 32 float。
             ByteWidth: 256,
             Usage: D3D11_USAGE_DEFAULT,
@@ -3122,6 +3124,15 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         let mut td: D3D11_TEXTURE2D_DESC = std::mem::zeroed();
         tex.GetDesc(&mut td);
         let is_p010 = td.Format == DXGI_FORMAT_P010;
+        let desc_w = td.Width as i32;
+        let desc_h = td.Height as i32;
+        if slice != u32::MAX && (desc_w != tex_w || desc_h != tex_h) {
+            static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(i32, i32, i32, i32)>>> = std::sync::OnceLock::new();
+            let mut g = SEEN.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new())).lock().unwrap_or_else(|e| e.into_inner());
+            if g.len() < 32 && g.insert((desc_w, desc_h, tex_w, tex_h)) {
+                crate::logln!("[play] texdesc-mismatch desc={}x{} fmt={} arr={} slice={} fw={} fh={} cbtex={}x{}", desc_w, desc_h, td.Format.0, td.ArraySize, slice, fw, fh, tex_w, tex_h);
+            }
+        }
         // slice == u32::MAX means a standalone 2D snapshot texture (not a pool array slice).
         let mut dy: D3D11_SHADER_RESOURCE_VIEW_DESC = std::mem::zeroed();
         dy.Format = if is_p010 { DXGI_FORMAT_R16_UNORM } else { DXGI_FORMAT_R8_UNORM };
@@ -3165,7 +3176,7 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
             .CreateShaderResourceView(&res, Some(&duv), Some(&mut srv_uv_opt))
             .map_err(|e| format!("SRV UV: {}", e))?;
         let srv_uv = srv_uv_opt.ok_or("SRV UV null")?;
-        Ok(Nv12Views { srv_y, srv_uv, is_p010 })
+        Ok(Nv12Views { srv_y, srv_uv, is_p010, tw: desc_w, th: desc_h })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3184,6 +3195,8 @@ pub unsafe fn capture_backbuffer_rgb(&mut self) -> Result<(u32, u32, Vec<u8>), S
         let is_p010 = v.is_p010;
         let srv_y = v.srv_y.clone();
         let srv_uv = v.srv_uv.clone();
+        let tex_w = if v.tw > 0 { v.tw } else { tex_w };
+        let tex_h = if v.th > 0 { v.th } else { tex_h };
         let use_fsr = fsr_up && !is_p010 && self.fsr_easu && self.scale_bicubic;
         if use_fsr {
             // FSR1 EASU：前 12 float 与 nv12 shader 相同，其后 con0..3（16 float）+ rect（4 float）。

@@ -2,7 +2,7 @@
 
 <h1 align="center"><picture><source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-modern.png"><source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/rustreel-wordmark-modern-black.png"><img src="icons/rustreel-wordmark-modern-black.png" width="340" alt="Rustreel"></picture></h1>
 
-<p align="center"><b>原生、轻量级 Rust 桌面客户端</b></p>
+<p align="center"><b>原生、轻量级 Rust 桌面客户端，抖音视频与抖音/B站/斗鱼三平台直播</b></p>
 
 <p align="center">
   <a href="https://github.com/GGBond-cer/Rustreel/releases/latest"><img src="https://img.shields.io/github/v/release/GGBond-cer/Rustreel?style=flat&label=%E6%9C%80%E6%96%B0%E7%89%88%E6%9C%AC&color=d9606b" alt="最新版本"></a>
@@ -14,14 +14,16 @@
 
 <img width="2133" height="1149" alt="主界面演示图片" src="https://github.com/user-attachments/assets/04f1925b-4bf2-44c8-bf88-8c042e489767" />
 <img width="1184" height="860" alt="设置界面" src="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/readme-settings.png" />
-<img width="2560" height="1379" alt="直播多屏界面" src="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/readme-live-multi.png" />
+<img width="1800" height="1075" alt="三平台直播多屏界面" src="https://raw.githubusercontent.com/GGBond-cer/Rustreel/main/icons/readme-live-multi.png" />
 
-使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染，仅在登录期间启用 WebView2 完成官方扫码登录。
+使用 Rust 编写，原生 Win32 窗口 + Direct2D/Direct3D 渲染；抖音扫码登录期间启用 WebView2 完成扫码登录，B站/斗鱼使用纯 Rust 扫码登录，不嵌入浏览器。
 
 > [!IMPORTANT]
-> Rustreel 是个人开源学习项目，与抖音及字节跳动旗下任何其他产品没有任何官方关联、授权或背书；解码后端为官方 FFmpeg（LGPL-3.0，运行时动态加载），项目不包含、不加载任何字节跳动闭源组件。所有数据仅存储于本地，零遥测收集；请仅使用个人账号并遵守对应平台条款。
+> Rustreel 是个人开源学习项目，与抖音、哔哩哔哩、斗鱼及字节跳动、哔哩哔哩、斗鱼旗下任何产品没有任何官方关联、授权或背书；各平台的名称和商标归其所有者所有。解码后端为官方 FFmpeg（LGPL-3.0，运行时动态加载），项目不包含、不加载任何上述平台的闭源组件。
 >
-> Rustreel 不内置、不提供也不推荐任何片源、下载源或账号共享服务，所有内容均来自对应平台公开接口，播放、下载与互动均使用用户本人账号，不规避任何付费鉴权。第三方运行库与用户自定义配置、外部工具均由用户自行确认其合法性。
+> Rustreel 只是本地播放与工具客户端，本身不提供任何内容，也不在任何服务器上存储或转发内容；视频、直播画面、弹幕、封面等内容的版权归各平台和创作者/主播所有。所有数据仅存储于本地，零遥测收集；各平台登录凭据经加密仅保存在本机，不上传、不共享。
+>
+> Rustreel 不内置、不提供也不推荐任何片源、下载源或账号共享服务，所有内容均来自对应平台公开接口，播放、下载与互动均使用用户本人账号，不规避任何付费鉴权。下载保存的文件请仅用于个人观看，尊重创作者和平台的版权。请仅使用个人账号并遵守对应平台条款与所在地区法律法规；因使用本项目导致的账号风险或平台处置，由使用者自行承担。第三方运行库与用户自定义配置、外部工具均由用户自行确认其合法性。
 
 当前版本：**1.1.29**（许可证：GPL-3.0-only；解码后端为官方 FFmpeg LGPL 动态链接）
 
@@ -46,7 +48,10 @@
 - 左下角「设置」菜单（齿轮图标）：性能监测、关闭时最小化到托盘、记住窗口位置与大小、开机自启、键盘快捷键、关于 Rustreel；偏好持久化于 `prefs.json`，窗口几何写入 `window.json`；系统托盘支持左键恢复窗口、右键显示/退出；右键菜单「下载视频」真实下载到 `下载\Rust-DY`，「举报」打开五类原因选择弹窗并记录本地举报日志
 - 搜索增强：空焦点展示搜索历史（可清空，持久化 `search_history.json`）+ 抖音热榜（`/aweme/v1/web/hot/search/list/`，20 条）；搜索结果页顶部提供「综合 / 最多点赞 / 最新发布」分类切换；`Q` 打开新窗口，`Shift+Q` 关闭当前窗口
 - 关注直播浮层：面板收窄至 156px、最多同时显示 5 个主播，昵称最多显示 5 个字（超出省略），支持滚轮逐行真实滚动并带滚动条；仅鼠标悬停在「关注」时才从关注项展开，移入浮层保持、移出后关闭并复位
-- 直播多屏：直播间内提供「多屏观看」入口，支持双屏 / 三屏 / 四屏同看；点击空格可搜索并添加直播间（已有直播间也可更换），点击任意画面切换为有声画面；每格支持独立静音、音量调节与画质切换，并支持单格最大化 / 还原与关闭
+- 直播广场：抖音 / B站 / 斗鱼三页签与平台内搜索，我的关注头像条
+- 直播间：滚动弹幕 / 聊天流、贡献榜领奖台 TOP3、在线人数、画质切换（已登录默认最高画质）
+- 直播多屏：三平台直播间任意组合同看，支持双屏 / 三屏 / 四屏；点击空格可搜索并添加或更换直播间，点击任意画面切换为有声画面；每格独立音量、画质与性能 HUD，多格可同时有声，支持单格最大化 / 还原与关闭
+- 三平台账号：顶栏账号下拉与设置账号管理，抖音 / B站 / 斗鱼扫码登录各自独立；登录凭据经 DPAPI 加密仅保存在本机，不写入日志
 - 自适应缩放：以 1280×720 为设计基准，随窗口物理尺寸动态缩放整套 UI 与图标（小窗按比例缩小至 0.6，中窗/全屏上限 1.0；2K 全屏由 2.0 降为 1.0，图标与 UI 缩小一半）
 - 无边框窗口、四角圆角、全屏与窗口控制
 - 弹幕：只读弹幕列表接口 `/aweme/v1/web/danmaku/list/` 按播放时间在舞台顶部滚动渲染（白字黑描边、贪心分轨不重叠，随暂停/seek/倍速同步）；第一枚「弹」开关弹幕，第二枚「弹」打开弹幕设置（不透明度 100%/70%/40%、显示区域 顶部/上半屏/全屏、字号 小/标准/大）；登录用户在输入框回车或点「发送」做本机乐观上屏并提示仅本机可见（网页端弹幕写入接口需登录签名，未对接）
@@ -107,6 +112,7 @@ cargo test --offline
 - **卸载与更新状态保护**：安装器更新前会备份 `login.json`、`guard.json`、`prefs.json` 等状态文件以及完整的 `webview2-profile`，检测到状态目录缺失或受损时自动恢复；卸载器默认保留登录态和设置（交互卸载会询问，静默卸载仅在显式传 `/CLEARDATA` 时清理）。验证旧版卸载器或 `/CLEARDATA` 清理路径前，仍必须先完整备份真实状态目录 `%LOCALAPPDATA%\Rustreel`，并在隔离的 `LOCALAPPDATA` 或独立测试账户下运行；`DOUYIN_RS_STATE` 只隔离应用自身，不能阻止 Inno 卸载器清理真实状态目录。验证结束需确认真实状态目录完整未变。
 - **不做代码签名，也不使用 UPX 或单文件内嵌**。首次运行 SmartScreen 可能提示「Windows 已保护你的电脑」，点「更多信息 → 仍要运行」即可。
 
+
 ## 许可证
 
 - 本项目以 **GNU General Public License v3.0（GPL-3.0-only）** 发布，全文见 `LICENSE`。
@@ -117,3 +123,4 @@ cargo test --offline
 
 - 本仓库只包含源码与运行资源，不包含登录状态、Cookie、日志及构建产物（README 展示图除外）。
 - 默认状态目录为 `%LOCALAPPDATA%\Rustreel`。
+- `src/live_ext/viewers.rs` 中的 `DOUYU_SECRET` 为斗鱼网页端公开前端签名常量，来源为斗鱼网页端公开脚本，与 `build.rs` 中 feed/websign 盐值同属公开前端常量，不是账号凭据；已列入脱敏扫描白名单。

@@ -239,6 +239,7 @@ pub const TOP_H: f32 = 64.0;
 pub const NAV_W: f32 = 150.0;
 pub const NAV_COMPACT_W: f32 = 64.0;
 pub const NAV_COMPACT_BREAK: f32 = 1120.0;
+pub const NAV_LIVE_COMPACT_BREAK: f32 = 1400.0;
 
 #[inline]
 pub fn nav_compact_for(cw: f32) -> bool {
@@ -248,6 +249,20 @@ pub fn nav_compact_for(cw: f32) -> bool {
 #[inline]
 pub fn nav_width_for(cw: f32) -> f32 {
     if nav_compact_for(cw) { NAV_COMPACT_W } else { NAV_W }
+}
+
+#[inline]
+pub fn nav_compact_for_page(cw: f32, page: u8) -> bool {
+    if page == BROWSE_LIVE || page == BROWSE_LIVE_EXT {
+        cw.is_finite() && cw < NAV_LIVE_COMPACT_BREAK
+    } else {
+        nav_compact_for(cw)
+    }
+}
+
+#[inline]
+pub fn nav_width_for_page(cw: f32, page: u8) -> f32 {
+    if nav_compact_for_page(cw, page) { NAV_COMPACT_W } else { NAV_W }
 }
 
 pub fn min_track_size_for(dpi_scale: f32, work_w: f32, work_h: f32, mini: bool) -> (i32, i32) {
@@ -451,6 +466,8 @@ pub const BROWSE_PICKS: u8 = 1;
 pub const BROWSE_SEARCH: u8 = 2;
 /// 「直播」tab：官方 PC 客户端式直播广场（频道 tabs + 精选大卡/我的关注/3 小卡 + 更多直播 5 列网格）。
 pub const BROWSE_LIVE: u8 = 3;
+pub const BROWSE_LIVE_EXT: u8 = 4;
+pub const LIVE_PLATFORM_TABS: [&str; 3] = ["抖音", "B站", "斗鱼"];
 
 /// 直播广场卡片数据（对应 `VideoItem` 里的一个在播房间）。
 #[derive(Clone, Debug, Default)]
@@ -462,6 +479,7 @@ pub struct LiveCardUi {
     pub online: u64,
     /// 已关注主播（网格卡左上角「你的关注」角标）。
     pub followed: bool,
+    pub category: String,
 }
 
 /// 1:1 复刻（2026-12-20）：图文作品播放页数据（D17）。
@@ -551,14 +569,9 @@ pub struct LiveChatUi<'a> {
 
 #[derive(Clone, Copy)]
 pub struct LiveRankUi<'a> {
-    pub rank: u32,
     pub nickname: &'a str,
-    /// 用户头像 URL；为空或未加载完成时退回昵称首字母彩色圆头像
     pub avatar: &'a str,
-    /// v1.0.85 U07f：非空 → 分档标题行（如「51级及以上观众」），本行不画名次与昵称
-    pub group: &'a str,
-    pub group_count: u64,
-    pub level: u32,
+    pub score: u64,
 }
 
 /// D19 直播间全宽沉浸页数据（视频画面由渲染层直绘，这里只画 chrome / 面板 / 弹幕）。
@@ -568,17 +581,18 @@ pub struct LiveRoomUi<'a> {
     pub avatar: &'a str,
     pub quality: &'a str,
     pub online: u64,
-    pub like_total: u64,
     pub chats: &'a [LiveChatUi<'a>],
     /// 直播间评论区文字选中态（按当前可见聊天流下标 + 合并串字符区间 [start,end)）
     pub chat_sel: Option<CommentSelUi>,
     pub ranks: &'a [LiveRankUi<'a>],
+    pub rank_title: &'a str,
     pub panel_open: bool,
-    pub panel_tab: u8,
     pub block_menu_t: f32,
     pub block_menu_open: bool,
     pub input: &'a str,
     pub input_focus: bool,
+    pub input_disabled: bool,
+    pub input_placeholder: &'a str,
     pub loading: bool,
     pub error: Option<&'a str>,
     pub total: usize,
@@ -587,13 +601,12 @@ pub struct LiveRoomUi<'a> {
     pub player_error: Option<&'a str>,
     /// v1.0.72 U07d：可选清晰度名称（>1 时顶部胶囊可点开下拉切换）+ 下拉是否展开
     pub quality_opts: &'a [String],
+    pub quality_disabled: &'a [bool],
+    pub quality_note: &'a str,
     pub quality_menu_open: bool,
     /// v1.0.85 U07b：主播是否已关注 / 关注请求在途
     pub followed: bool,
     pub follow_pending: bool,
-    /// v1.0.85 U07f：分榜 Tab 人数 [1000贡献用户, 高等级用户]（未加载为 None）+ 状态文案（加载中/失败/空）
-    pub rank_counts: [Option<u64>; 2],
-    pub rank_msg: Option<&'a str>,
     /// v1.0.85 U07e：直播间分享二维码（本地 QR 矩阵）与链接
     pub share_qr: Option<(usize, &'a [bool])>,
     pub share_url: &'a str,
@@ -638,6 +651,13 @@ pub struct LiveMultiPaneUi<'a> {
     pub quality_label: &'a str,
     /// 该格独立音量（0.0..=1.0；与静音开关分开记忆）
     pub volume: f32,
+    pub perf_on: bool,
+    pub perf_vals: &'a [String],
+    pub perf_kinds: &'a [u8],
+    pub perf_present_fps: f32,
+    pub perf_target_fps: f32,
+    pub perf_intervals: &'a [f32],
+    pub perf_off: Option<(f32, f32)>,
 }
 
 impl<'a> Default for LiveMultiPaneUi<'a> {
@@ -654,6 +674,13 @@ impl<'a> Default for LiveMultiPaneUi<'a> {
             quality_on: false,
             quality_label: "",
             volume: 1.0,
+            perf_on: false,
+            perf_vals: &[],
+            perf_kinds: &[],
+            perf_present_fps: 0.0,
+            perf_target_fps: 0.0,
+            perf_intervals: &[],
+            perf_off: None,
         }
     }
 }
@@ -664,23 +691,27 @@ pub struct LiveMultiQualityUi<'a> {
     pub label: &'a str,
     /// 是否为该格当前档位（打勾 + 红字）
     pub current: bool,
+    pub need_login: bool,
 }
 
 /// 多屏「换房间」候选列表行。
 #[derive(Clone, Copy)]
 pub struct LiveMultiPickUi<'a> {
+    pub kind: u8,
     pub nickname: &'a str,
     pub title: &'a str,
+    pub category: &'a str,
     pub online: u64,
-    /// 主播头像 URL（空则回退首字圆）
     pub avatar: &'a str,
-    /// 当前是否正在开播（false = 未开播，不可点选）
+    pub text: &'a str,
     pub live_now: bool,
-    /// 正在后台检测开播状态
-    pub checking: bool,
-    pub in_use: bool,
-    /// 所属分区：0=常看主播（本地统计） 1=关注/推荐 2=搜索结果
-    pub section: u8,
+    pub in_use_pane: u8,
+    pub pinned: bool,
+    pub can_pin: bool,
+    pub can_remove: bool,
+    pub offline_count: usize,
+    pub expanded: bool,
+    pub error: bool,
 }
 
 /// 直播间多屏模式（2/3/4 屏同看，独立测试版页面）。
@@ -691,12 +722,12 @@ pub struct LiveMultiUi<'a> {
     pub panes: Vec<LiveMultiPaneUi<'a>>,
     pub picker_open: bool,
     pub picker_target: usize,
-    /// 当前面板可见行（默认视图 = 常看 + 关注/推荐；搜索视图 = 搜索结果）
     pub picker_rows: Vec<LiveMultiPickUi<'a>>,
+    pub picker_tab: u8,
+    pub picker_scroll: f32,
     /// 选房面板搜索框内容 / 是否聚焦 / 是否处于搜索结果视图 / 搜索中 / 错误或空结果提示
     pub picker_search_text: &'a str,
     pub picker_search_focus: bool,
-    pub picker_search_mode: bool,
     pub picker_loading: bool,
     pub picker_error: Option<&'a str>,
     pub flash: Option<&'a str>,
@@ -719,9 +750,10 @@ impl<'a> Default for LiveMultiUi<'a> {
             picker_open: false,
             picker_target: 0,
             picker_rows: Vec::new(),
+            picker_tab: 0,
+            picker_scroll: 0.0,
             picker_search_text: "",
             picker_search_focus: false,
-            picker_search_mode: false,
             picker_loading: false,
             picker_error: None,
             flash: None,
@@ -731,6 +763,17 @@ impl<'a> Default for LiveMultiUi<'a> {
             volume_menu_pane: None,
         }
     }
+}
+
+#[derive(Clone, Copy)]
+pub struct QrLoginUi<'a> {
+    pub platform: &'a str,
+    pub status: &'a str,
+    pub status_bad: bool,
+    pub remaining: u32,
+    pub expired: bool,
+    pub busy: bool,
+    pub qr: Option<&'a crate::qr::QrCode>,
 }
 
 pub struct UiModel<'a> {
@@ -820,7 +863,6 @@ pub struct UiModel<'a> {
     pub reply_hint_alpha: Option<f32>,
     // M7 original Douyin official-page login (WebView2 inside the login modal)
     pub logged_in: bool,
-    pub login_expired: bool,
     pub auth_name: &'a str,
     pub auth_avatar: &'a str,
     pub liked: bool,
@@ -838,6 +880,13 @@ pub struct UiModel<'a> {
     pub login_status: &'a str,
     pub login_status_bad: bool,
     pub account_menu: bool,
+    pub account_rows: &'a [AccountRowUi],
+    pub account_current: u8,
+    pub account_expanded: Option<u8>,
+    pub topbar_account_logged_in: bool,
+    pub topbar_account_avatar: &'a str,
+    pub topbar_account_expired: bool,
+    pub qr_login: Option<QrLoginUi<'a>>,
     pub search_text: &'a str,
     pub search_focus: bool,
     pub search_sugs: &'a [String],
@@ -899,6 +948,7 @@ pub struct UiModel<'a> {
     pub mine_save_login: bool,
     pub settings_open: bool,
     pub perf_hud_on: bool,
+    pub ctx_perf_on: bool,
     pub perf_hud: &'a PerfHudUi,
     /// 1.0.21：哪个设置项的下拉框正展开（0=无，2=插帧目标，3=插帧档位）
     pub settings_dropdown: u8,
@@ -908,6 +958,8 @@ pub struct UiModel<'a> {
     pub interp_manual_count: u8,
     // 1.0.12
     pub follow_live: &'a [FollowLiveUi],
+    pub live_ext_follow: &'a [FollowLiveUi],
+    pub live_ext_follow_logged_in: bool,
     pub follow_live_open: bool,
     pub follow_live_scroll: f32,
     pub comment_tab: u8,
@@ -1014,7 +1066,17 @@ pub struct UiModel<'a> {
     pub live_grid: &'a [LiveCardUi],
     /// 直播广场原始房间池大小（用于区分「加载中/暂无直播」与「该分类暂无直播」）
     pub live_pool_len: usize,
-    /// 直播广场悬停预览：Some((被悬停卡片 hit 下标, (x, y, w, h) 逻辑坐标))，该矩形留空露出底层直播画面。
+    pub live_platform: usize,
+    pub live_ext_cards: &'a [LiveCardUi],
+    pub live_ext_loading: bool,
+    pub live_ext_error: Option<&'a str>,
+    pub live_ext_loading_more: bool,
+    pub live_ext_more_error: bool,
+    pub live_ext_done: bool,
+    pub live_ext_query: &'a str,
+    pub live_ext_query_focus: bool,
+    pub live_ext_search_mode: bool,
+    pub live_ext_empty: Option<&'a str>,
     pub live_preview: Option<(usize, (f32, f32, f32, f32))>,
     pub search_tab: u8,
     pub search_filter_open: bool,
@@ -1301,6 +1363,17 @@ pub enum UiHit {
     LoginSwallow,
     LoginMask,
     LoginRefresh,
+    AccountAvatar,
+    AccountRow(u8),
+    AccountLogout,
+    AccountManage,
+    AccountMenuSwallow,
+    AccountMenuDismiss,
+    QrClose,
+    QrRefresh,
+    QrSwallow,
+    QrMask,
+    FollowLoginOpen,
     PickTab(usize),
     HelpOverlay,
     HelpReset,
@@ -1404,7 +1477,6 @@ pub enum UiHit {
     LiveBack,
     LiveMore,
     LivePanelToggle,
-    LivePanelTab(usize),
     LiveInput,
     LiveSend,
     LiveUp,
@@ -1453,6 +1525,9 @@ pub enum UiHit {
     /// 画质上拉菜单展开时点击菜单外区域（收起菜单）
     LiveMultiQualityDismiss,
     LiveMultiPick(usize),
+    LiveMultiPickTab(usize),
+    LiveMultiPickPin(usize),
+    LiveMultiPickRemove(usize),
     LiveMultiPickClose,
     /// 选房面板：搜索输入框 / 清空搜索 / 提交搜索
     LiveMultiSearch,
@@ -1471,6 +1546,13 @@ pub enum UiHit {
     LiveChan(usize),
     LiveSub(usize),
     LiveCard(usize),
+    LivePlazaPlatform(usize),
+    LivePlazaSearch,
+    LivePlazaSearchGo,
+    LivePlazaSearchClear,
+    LiveExtCard(usize),
+    LiveExtRetry,
+    LiveExtMoreRetry,
     LivePlazaFollow(usize),
     LivePlazaSwallow,
     /// v1.0.72 U08：搜索「用户」页签第 i 行（进入该用户主页）
@@ -1740,8 +1822,12 @@ pub fn nav_hit_at(layout: NavLayout, mx: f32, my: f32) -> Option<usize> {
 }
 
 pub fn nav_hit_at_cw(layout: NavLayout, cw: f32, mx: f32, my: f32) -> Option<usize> {
+    nav_hit_at_cw_compact(layout, cw, mx, my, nav_compact_for(cw))
+}
+
+pub fn nav_hit_at_cw_compact(layout: NavLayout, cw: f32, mx: f32, my: f32, compact: bool) -> Option<usize> {
     NAV_ENTRIES.iter().find_map(|e| {
-        let r = nav_item_rect_in_cw(layout, cw, e.id)?;
+        let r = nav_item_rect_in_cw_compact(layout, cw, e.id, compact)?;
         (mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3).then_some(e.id)
     })
 }
@@ -1778,13 +1864,17 @@ pub fn nav_item_rect_in(layout: NavLayout, i: usize) -> Option<(f32, f32, f32, f
 }
 
 pub fn nav_item_rect_in_cw(layout: NavLayout, cw: f32, i: usize) -> Option<(f32, f32, f32, f32)> {
+    nav_item_rect_in_cw_compact(layout, cw, i, nav_compact_for(cw))
+}
+
+pub fn nav_item_rect_in_cw_compact(layout: NavLayout, _cw: f32, i: usize, compact: bool) -> Option<(f32, f32, f32, f32)> {
     if nav_rank(i).is_none() {
         return None;
     }
     match layout {
         NavLayout::Hidden => None,
         NavLayout::Main { ox } => {
-            let r = if ox.abs() < 0.001 && nav_compact_for(cw) {
+            let r = if ox.abs() < 0.001 && compact {
                 compact_nav_item_rect(i)
             } else {
                 nav_item_rect(i)
@@ -1943,23 +2033,21 @@ pub const SETTINGS_W: f32 = 960.0;
 pub const SETTINGS_H: f32 = 700.0;
 pub const SETTINGS_SIDE_W: f32 = 212.0;
 
-pub const SETTINGS_TAB_COUNT: usize = 6;
-pub const SETTINGS_TAB_MAX: u8 = 5;
-/// 侧栏从上到下的显示顺序（值为内部 Tab 编号：4=关于，5=更新）。
-/// 内部编号与持久化含义保持不变，仅调整显示顺序：更新在上、关于在下。
-pub const SETTINGS_TAB_ORDER: [u8; SETTINGS_TAB_COUNT] = [0, 1, 2, 3, 5, 4];
-/// 关于页展示并在浏览器打开的项目仓库地址。
+pub const SETTINGS_TAB_COUNT: usize = 7;
+pub const SETTINGS_TAB_MAX: u8 = 6;
+pub const SETTINGS_TAB_ORDER: [u8; SETTINGS_TAB_COUNT] = [0, 6, 1, 2, 3, 5, 4];
 pub const PROJECT_URL: &str = "https://github.com/GGBond-cer/Rustreel";
 pub const ISSUES_URL: &str = "https://github.com/GGBond-cer/Rustreel/issues";
 pub const RELEASES_URL: &str = "https://github.com/GGBond-cer/Rustreel/releases";
-pub const SETTINGS_TAB_NAMES: [&str; 6] = ["基本设置", "播放与画质", "存储与缓存", "快捷键", "关于", "更新"];
-pub const SETTINGS_TAB_SUBS: [&str; 6] = [
+pub const SETTINGS_TAB_NAMES: [&str; 7] = ["基本设置", "播放与画质", "存储与缓存", "快捷键", "关于", "更新", "账号管理"];
+pub const SETTINGS_TAB_SUBS: [&str; 7] = [
     "窗口行为与本地记录",
     "补帧与性能显示 · 改动即时生效并写入 prefs.json",
     "管理 Rustreel 在本机产生的缓存、使用记录与下载文件",
     "F1 可从任意界面直达本页；快捷键一览与默认方案",
     "版本信息",
     "更新通道、下载线路与版本更新",
+    "抖音 / B站 / 斗鱼登录状态，互不影响",
 ];
 
 /// 设置中心下拉框 id（独立于旧版 2/3 编号）。
@@ -1991,6 +2079,7 @@ pub const ST_TOGGLE_FSR: u8 = 11;
 pub const ST_TOGGLE_VOL_NORM: u8 = 12;
 pub const ST_TOGGLE_LIVE_HIDE_LOTTERY: u8 = 13;
 pub const ST_TOGGLE_LIVE_HIDE_ENTER: u8 = 14;
+pub const ST_TOGGLE_ACCOUNT_NOTIFY: u8 = 21;
 
 /// 按钮 id。
 pub const ST_BTN_CLEAR_ALL: u8 = 1;
@@ -2030,14 +2119,11 @@ pub fn about_link_release_matches(pressed: u8, release_hit: UiHit) -> bool {
     is_about_link_button(pressed)
         && matches!(release_hit, UiHit::SettingsButton(id) if id == pressed)
 }
-pub const ST_FONT_ROWS: [(&str, &str); 5] = [
-    ("界面文字", "设置、面板与通用界面文字"),
-    ("评论文字", "评论、回复与评论输入框"),
-    ("导航栏文字", "顶部与左侧导航栏"),
-    ("弹幕文字", "视频画面弹幕（默认字号基准）"),
-    ("视频详情文字", "视频左下角作者、文案、话题与声明"),
-];
 
+pub const ST_BTN_ACCOUNT_LOGIN_BASE: u8 = 160;
+pub const ST_BTN_ACCOUNT_CHECK_BASE: u8 = 170;
+pub const ST_BTN_ACCOUNT_LOGOUT_BASE: u8 = 180;
+pub const ST_BTN_ACCOUNT_CLEAR_ALL: u8 = 190;
 /// 整行可点的行 id。
 pub const ST_ROW_STORAGE: u8 = 1; // 基本设置 → 存储与缓存
 pub const ST_ROW_KEYS: u8 = 2; // 关于 → 快捷键
@@ -2241,8 +2327,21 @@ pub fn settings_cache_ui_from(paths: &crate::cache::CachePaths, snap: &crate::ca
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct AccountRowUi {
+    pub platform: String,
+    pub nickname: String,
+    pub avatar: String,
+    pub logged_in: bool,
+    pub expired: bool,
+    pub checking: bool,
+    pub last_login: String,
+}
+
 #[derive(Clone, Copy)]
 pub struct SettingsUi<'a> {
+    pub accounts: &'a [AccountRowUi],
+    pub expire_notify_login: bool,
     pub tab: u8,
     pub scroll: f32,
     pub dropdown: u8,
@@ -2409,6 +2508,18 @@ pub const UPDATE_CARD_GAP: f32 = 8.0;
 pub const UPDATE_CARD_STATUS_H: f32 = 108.0;
 pub const UPDATE_CARD_ONE_LINE_H: f32 = 62.0;
 pub const UPDATE_CARD_TWO_LINE_H: f32 = 84.0;
+pub const ACCOUNT_PAGE_CARD_H: f32 = 86.0;
+pub const ACCOUNT_PAGE_CARD_GAP: f32 = 10.0;
+pub const ACCOUNT_PAGE_ROW_STEP: f32 = ACCOUNT_PAGE_CARD_H + ACCOUNT_PAGE_CARD_GAP;
+pub const ACCOUNT_PAGE_SWITCH_ROW_H: f32 = 64.0;
+
+pub fn account_page_card_rect(bx: f32, body_top: f32, scroll: f32, bw: f32, i: usize) -> (f32, f32, f32, f32) {
+    (bx, body_top + i as f32 * ACCOUNT_PAGE_ROW_STEP - scroll, bw, ACCOUNT_PAGE_CARD_H)
+}
+
+pub fn account_page_switch_rect(bx: f32, body_top: f32, scroll: f32, bw: f32) -> (f32, f32, f32, f32) {
+    (bx, body_top + 3.0 * ACCOUNT_PAGE_ROW_STEP + 2.0 - scroll, bw, 2.0 * ACCOUNT_PAGE_SWITCH_ROW_H)
+}
 
 // 设置中心不跟随「界面文字」字号档位，也不做二次放大：缩放只由全局 ui_scale（窗口逻辑宽/DPI）
 // 通过 D2D 变换统一叠加。因此设置页内部的几何与字体都保持 1.0 设计基准，绘制/命中固定 1.0 字号作用域。
@@ -2750,7 +2861,7 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
             // 关于 Rustreel：字标、版本号、免责声明、「版本信息」卡片、「项目地址」链接卡片与「问题反馈（诊断日志）」卡片
             let wm_w = ABOUT_WORDMARK_W.min((bw - 40.0).max(120.0));
             let wm_h = wm_w / WORDMARK_ASPECT;
-            let group_y = 16.0 + wm_h + (56.0 + 24.0) * fs;
+            let group_y = 16.0 + wm_h + (56.0 + 24.0 + 20.0) * fs;
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_COPY_VERSION), group_y, st_row_h());
             let gh_y = group_y + st_row_h() + st_about_gap();
             let gh_top_h = st_about_gh_top_h();
@@ -2783,7 +2894,7 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
             st_push_action!(lay.elems, SettingsHit::Button(ST_BTN_DIAGNOSTIC), diag_y, st_diag_h());
             content_h = diag_y + st_diag_h() + (14.0 + 24.0) * fs;
         }
-        _ => {
+        5 => {
             // 更新：每项独立圆角卡片（图标 + 标题/说明 + 右侧按钮 / 开关 / 下拉）。
             // 卡片高度与 draw_settings_menu 的「更新」分支共用同一组常量（见 UPDATE_CARD_*）。
             let mut y = 0.0f32;
@@ -2840,6 +2951,31 @@ pub fn settings_layout(cw: f32, ch: f32, s: &SettingsUi) -> SettingsLayout {
             y += one_h;
             content_h = y;
         }
+        6 => {
+            for i in 0..3usize {
+                let row = s.accounts.get(i).cloned().unwrap_or_default();
+                let cy = i as f32 * ACCOUNT_PAGE_ROW_STEP + (ACCOUNT_PAGE_CARD_H - 32.0) * 0.5;
+                if row.logged_in {
+                    let bx_btn = right - 16.0 - 76.0 - 8.0 - 76.0;
+                    let hit = if row.expired {
+                        SettingsHit::Button(ST_BTN_ACCOUNT_LOGIN_BASE + i as u8)
+                    } else {
+                        SettingsHit::Button(ST_BTN_ACCOUNT_CHECK_BASE + i as u8)
+                    };
+                    st_push_body!(lay.elems, hit, (bx_btn, body_top + cy - scroll, 76.0, 32.0));
+                    st_push_body!(lay.elems, SettingsHit::Button(ST_BTN_ACCOUNT_LOGOUT_BASE + i as u8), (right - 16.0 - 76.0, body_top + cy - scroll, 76.0, 32.0));
+                } else {
+                    st_push_body!(lay.elems, SettingsHit::Button(ST_BTN_ACCOUNT_LOGIN_BASE + i as u8), (right - 16.0 - 92.0, body_top + cy - scroll, 92.0, 32.0));
+                }
+            }
+            let sw_y = 3.0 * ACCOUNT_PAGE_ROW_STEP + 2.0;
+            let cy = sw_y + ACCOUNT_PAGE_SWITCH_ROW_H * 0.5;
+            st_push_body!(lay.elems, SettingsHit::Toggle(ST_TOGGLE_ACCOUNT_NOTIFY), (right - 16.0 - st_tog_hit_w(), body_top + cy - scroll - st_tog_hit_h() * 0.5, st_tog_hit_w(), st_tog_hit_h()));
+            let clear_y = sw_y + ACCOUNT_PAGE_SWITCH_ROW_H;
+            st_push_body!(lay.elems, SettingsHit::Button(ST_BTN_ACCOUNT_CLEAR_ALL), (bx, body_top + clear_y - scroll, bw, ACCOUNT_PAGE_SWITCH_ROW_H));
+            content_h = sw_y + 2.0 * ACCOUNT_PAGE_SWITCH_ROW_H;
+        }
+        _ => { content_h = 0.0; },
     }
 
     lay.content_h = content_h;
@@ -3042,12 +3178,8 @@ pub fn avatar_rect(cw: f32) -> (f32, f32, f32, f32) {
 }
 
 /// Left edge of the top-bar notification/message icon group.
-pub fn top_icons_start(cw: f32, logged_in: bool) -> f32 {
-    let anchor_left = if logged_in {
-        avatar_rect(cw).0
-    } else {
-        login_btn_rect(cw).0
-    };
+pub fn top_icons_start(cw: f32, _logged_in: bool) -> f32 {
+    let anchor_left = avatar_rect(cw).0;
     anchor_left - 8.0 - TOP_ICON_COUNT as f32 * TOP_ICON_SIZE - (TOP_ICON_COUNT as f32 - 1.0) * 4.0
 }
 
@@ -3317,15 +3449,6 @@ pub fn top_icon_rect(cw: f32, i: usize, logged_in: bool) -> (f32, f32, f32, f32)
     let x = top_icons_start(cw, logged_in) + i as f32 * (TOP_ICON_SIZE + 4.0);
     let th = top_h_for(cw);
     (x, (th - TOP_ICON_SIZE) * 0.5, TOP_ICON_SIZE, TOP_ICON_SIZE)
-}
-
-/// 1.0.18: logged-out state shows a single 78x34 red 登录 pill occupying the avatar slot
-/// (no duplicate empty placeholder avatar), shifting notifications left by ~38px.
-pub fn login_btn_rect(cw: f32) -> (f32, f32, f32, f32) {
-    let av = avatar_rect(cw);
-    let th = top_h_for(cw);
-    let (w, h) = if compact_chrome(cw) { (56.0, 28.0) } else { (78.0, 34.0) };
-    (av.0 + av.2 + 6.0 - w, (th - h) * 0.5, w, h)
 }
 
 /// Pin / 置顶 hover target at the top-right, between separator and caption buttons.
@@ -4278,15 +4401,52 @@ pub fn login_refresh_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     (mx + (mw - bw) * 0.5, by, bw, bh)
 }
 
-/// Account popup anchored under the top-right avatar (only when logged in).
-pub fn account_menu_rect(cw: f32) -> (f32, f32, f32, f32) {
-    let w = 220.0;
-    (cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - PIN_SLOT - 12.0 - w, TOP_H + 8.0, w, 104.0)
+pub const ACCOUNT_MENU_W: f32 = 300.0;
+pub const ACCOUNT_ROW_H: f32 = 72.0;
+const ACCOUNT_EXPAND_EXTRA: f32 = 46.0;
+
+pub fn account_menu_rect(cw: f32, expanded: Option<u8>) -> (f32, f32, f32, f32) {
+    let extra = if expanded.is_some() { ACCOUNT_EXPAND_EXTRA } else { 0.0 };
+    let h = 275.0 + extra;
+    (cw - WIN_BTN_COUNT as f32 * WIN_BTN_W - PIN_SLOT - 12.0 - ACCOUNT_MENU_W, TOP_H + 8.0, ACCOUNT_MENU_W, h)
 }
 
-pub fn logout_btn_rect(cw: f32) -> (f32, f32, f32, f32) {
-    let (mx, my, mw, mh) = account_menu_rect(cw);
-    (mx + 12.0, my + mh - 44.0, mw - 24.0, 32.0)
+pub fn account_row_rect(cw: f32, expanded: Option<u8>, idx: usize) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, _) = account_menu_rect(cw, expanded);
+    let shift = match expanded {
+        Some(e) if idx > e as usize => ACCOUNT_EXPAND_EXTRA,
+        _ => 0.0,
+    };
+    (mx + 6.0, my + 8.0 + idx as f32 * ACCOUNT_ROW_H + shift, mw - 12.0, ACCOUNT_ROW_H - 2.0)
+}
+
+pub fn account_logout_rect(cw: f32, expanded: Option<u8>) -> (f32, f32, f32, f32) {
+    let (mx, _, mw, _) = account_menu_rect(cw, expanded);
+    let e = expanded.unwrap_or(0) as usize;
+    let r = account_row_rect(cw, expanded, e);
+    (mx + 14.0, r.1 + r.3 - 6.0, mw - 28.0, 38.0)
+}
+
+pub fn account_manage_rect(cw: f32, expanded: Option<u8>) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, _) = account_menu_rect(cw, expanded);
+    let extra = if expanded.is_some() { ACCOUNT_EXPAND_EXTRA } else { 0.0 };
+    (mx + 6.0, my + 8.0 + 3.0 * ACCOUNT_ROW_H + extra + 8.0, mw - 12.0, 38.0)
+}
+
+pub fn qr_modal_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let w = 420.0f32.min((cw - 32.0).max(300.0));
+    let h = 570.0f32.min((ch - 32.0).max(420.0));
+    ((cw - w) * 0.5, (ch - h) * 0.5, w, h)
+}
+
+pub fn qr_close_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, _) = qr_modal_rect(cw, ch);
+    (mx + mw - 44.0, my + 10.0, 32.0, 32.0)
+}
+
+pub fn qr_refresh_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
+    let (mx, my, mw, mh) = qr_modal_rect(cw, ch);
+    (mx + (mw - 160.0) * 0.5, my + mh - 76.0, 160.0, 36.0)
 }
 
 /// Progress bar geometry: (x0, x1, cy) where cy is the stage-bottom line (bar bottom).
@@ -4455,6 +4615,7 @@ pub enum InputFieldId {
     ImInput,
     /// 测试版：多屏选房面板的「搜索直播间」输入框
     LiveMultiSearch,
+    LivePlazaSearch,
 }
 
 /// 当前聚焦输入框 caret 在逻辑 UI 坐标系中的位置（供 IMM 候选窗按物理像素锚定）。
@@ -4476,10 +4637,7 @@ pub(crate) struct InputCaretGeom {
     pub caret_x: f32,
     pub bar_top: f32,
     pub bar_h: f32,
-    pub scroll_x: f32,
     pub caret_rel: f32,
-    pub caret_u16: u32,
-    pub inner_w: f32,
     pub box_x: f32,
 }
 
@@ -4574,11 +4732,12 @@ pub(crate) fn input_field_idx(field: InputFieldId) -> usize {
         InputFieldId::ImSearch => 6,
         InputFieldId::ImInput => 7,
         InputFieldId::LiveMultiSearch => 8,
+        InputFieldId::LivePlazaSearch => 9,
     }
 }
 
 thread_local! {
-    static INPUT_GEOMS: RefCell<[Option<InputFieldGeom>; 9]> = const { RefCell::new([None, None, None, None, None, None, None, None, None]) };
+    static INPUT_GEOMS: RefCell<[Option<InputFieldGeom>; 10]> = const { RefCell::new([None, None, None, None, None, None, None, None, None, None]) };
 }
 
 /// 静态页面重绘开始时清空上一帧输入框几何，避免切页后残留旧页面的命中区域。
@@ -4612,6 +4771,7 @@ fn take_input_geom(field: InputFieldId) -> Option<InputFieldGeom> {
 /// 鼠标位置命中的输入框（按最近一次绘制记录的矩形范围）。
 pub fn input_field_at(mx: f32, my: f32) -> Option<InputFieldId> {
     let order = [
+        InputFieldId::LivePlazaSearch,
         InputFieldId::LiveMultiSearch,
         InputFieldId::ImInput,
         InputFieldId::ImSearch,
@@ -5211,7 +5371,6 @@ fn rail_fixed_layout(
         let mut listen = more;
         let mut share = more;
         let mut collect = more;
-        let mut comment = more;
         if has_listen && show_listen {
             y -= pitch;
             listen = (cx, y);
@@ -5226,8 +5385,7 @@ fn rail_fixed_layout(
         }
         let comment_slot = if has_comment && show_comment {
             y -= pitch;
-            comment = (cx, y);
-            Some(comment)
+            Some((cx, y))
         } else {
             None
         };
@@ -6042,7 +6200,6 @@ fn comment_reply_wrap_w(rw: f32) -> f32 {
     (rw - 6.0).max(30.0)
 }
 
-#[inline]
 /// 评论头像档位缩放下的水平几何（绘制/命中/选区/按钮布局共用，保证任何档位下头像与正文间距恒定不重叠）：
 /// 一级头像左边距恒为 16，正文左起点随头像右缘等距右移；二级回复整块左缩进对齐一级头像右侧
 /// （竖线引导 + 二级头像 + 16px 间距），档位 1（100%）各级间距恒定。
@@ -7478,13 +7635,15 @@ pub const FOLLOW_LIVE_VISIBLE: usize = 5;
 pub fn follow_live_max_scroll(count: usize) -> f32 {
     ((count.min(999) as f32 - FOLLOW_LIVE_VISIBLE as f32).max(0.0)) * FOLLOW_LIVE_ROW_H
 }
-/// 「关注直播」浮层矩形：锚定在「关注」(index 3) 导航项右侧 4px。
-/// 调用方必须先确认 `layout != NavLayout::Hidden`（导航栏不可见时不允许出现浮层）。
 pub fn follow_live_panel_rect(cw: f32, ch: f32, count: usize, layout: NavLayout) -> (f32, f32, f32, f32) {
+    follow_live_panel_rect_compact(cw, ch, count, layout, nav_compact_for(cw))
+}
+
+pub fn follow_live_panel_rect_compact(_cw: f32, ch: f32, count: usize, layout: NavLayout, compact: bool) -> (f32, f32, f32, f32) {
     let nav = match layout {
         NavLayout::Drawer => drawer_item_rect(3),
         NavLayout::Main { ox } => {
-            let r = if ox.abs() < 0.001 && nav_compact_for(cw) { compact_nav_item_rect(3) } else { nav_item_rect(3) };
+            let r = if ox.abs() < 0.001 && compact { compact_nav_item_rect(3) } else { nav_item_rect(3) };
             (r.0 + ox, r.1, r.2, r.3)
         }
         NavLayout::Hidden => {
@@ -7502,7 +7661,11 @@ pub fn follow_live_panel_rect(cw: f32, ch: f32, count: usize, layout: NavLayout)
 
 /// Row geometry inside the popover (visible slot index; actual index = slot + scroll/ROW_H).
 pub fn follow_live_row_rect(cw: f32, ch: f32, count: usize, i: usize, layout: NavLayout) -> (f32, f32, f32, f32) {
-    let (x, y, w, _) = follow_live_panel_rect(cw, ch, count, layout);
+    follow_live_row_rect_compact(cw, ch, count, i, layout, nav_compact_for(cw))
+}
+
+pub fn follow_live_row_rect_compact(cw: f32, ch: f32, count: usize, i: usize, layout: NavLayout, compact: bool) -> (f32, f32, f32, f32) {
+    let (x, y, w, _) = follow_live_panel_rect_compact(cw, ch, count, layout, compact);
     (x + 6.0, y + 6.0 + i as f32 * FOLLOW_LIVE_ROW_H, w - 12.0, FOLLOW_LIVE_ROW_H - 2.0)
 }
 
@@ -7571,12 +7734,16 @@ fn live_chat_char_w(c: char, size: f32) -> f32 {
 /// 直播间评论流：把「昵称：正文」拼成整条消息并按可用宽度逐字换行（不截断、不加省略号）。
 /// 返回 (整条显示串, 昵称+全角冒号的字符数, 每行字符区间)。侧栏拖拽/窗口缩放时用新宽度重算即可自适应。
 fn live_chat_wrap(user: &str, text: &str, size: f32, max_w: f32) -> (String, usize, Vec<(usize, usize)>) {
-    let user = if user.is_empty() { "观众" } else { user };
-    let mut s = String::with_capacity(user.len() + text.len() + 4);
-    s.push_str(user);
-    s.push('：');
-    let prefix = s.chars().count();
-    s.push_str(text);
+    let (s, prefix) = if user.is_empty() {
+        (text.to_string(), 0usize)
+    } else {
+        let mut s = String::with_capacity(user.len() + text.len() + 4);
+        s.push_str(user);
+        s.push('：');
+        let prefix = s.chars().count();
+        s.push_str(text);
+        (s, prefix)
+    };
     let chars: Vec<char> = s.chars().collect();
     let max_w = max_w.max(1.0);
     let mut lines: Vec<(usize, usize)> = Vec::new();
@@ -7659,7 +7826,7 @@ impl LiveChatScrollGeom {
     }
 }
 /// 由评论流总高度（全部消息换行后累加）计算列表几何、有效顶部偏移与滚动条滑块位置。
-pub fn live_chat_scroll_geom_from(cw: f32, ch: f32, total_h: f32, chat_font: u8, scroll: f32, follow: bool) -> LiveChatScrollGeom {
+pub fn live_chat_scroll_geom_from(cw: f32, ch: f32, total_h: f32, _chat_font: u8, scroll: f32, follow: bool) -> LiveChatScrollGeom {
     let k = live_k(cw);
     let (px, _, pw, _) = live_panel_rect(cw, ch);
     let tbh = LIVE_TOP_BLOCK_H * k;
@@ -7876,8 +8043,6 @@ pub fn live_video_right_ex(cw: f32, panel_open: bool) -> f32 {
 }
 /// 直播间左上顶栏整体紧凑比例：主播胶囊/返回键/关注等整组文字与控件统一缩小半档。
 pub const LIVE_TOP_COMPACT: f32 = 0.86;
-/// 主播信息玻璃胶囊基准 x（2560 宽设计稿）：返回键右缘之后留 12px 玻璃间隔。
-pub const LIVE_ANCHOR_X: f32 = 88.0;
 thread_local! {
     /// 最近一次计算的直播间左上控件簇右缘（供 render.rs WM_NCHITTEST 把整个控件簇留在客户区）。
     static LIVE_TOP_CLIENT_RIGHT: std::cell::Cell<f32> = std::cell::Cell::new(0.0);
@@ -7927,10 +8092,10 @@ pub fn live_anchor_geom(cw: f32, nickname: &str, followed: bool) -> LiveAnchorGe
         est_text_w(nickname, nick_fs)
     };
     // 估算字宽偏保守（大写英文/标点实际略宽）：多留 12% + 8s，保证昵称盒足够完整显示不触发省略号。
-    let name_w_nat = (raw_nick_w * 1.12 + 8.0 * s).max(48.0 * s);
-    let min_info_w = 98.0 * s;
+    let name_w_nat = (raw_nick_w * 1.12 + 8.0 * s + nick_fs * fscale).max(48.0 * s);
+    let min_info_w = 130.0 * s;
     let max_right = (cw - 3.0 * WIN_BTN_W - 14.0 * k).max(nick_x + min_info_w + 220.0 * s);
-    let (fw_probe, fh_probe) = if followed { (124.0 * s, 38.0 * s) } else { (98.0 * s, 36.0 * s) };
+    let fw_probe = if followed { 124.0 * s } else { 98.0 * s };
     let more_sz_probe = 36.0 * s;
     let multi_w_probe = 74.0 * s;
     let after_nick_wo_member = 8.0 * s + fw_probe + 10.0 * s + more_sz_probe + 8.0 * s + multi_w_probe;
@@ -7938,7 +8103,7 @@ pub fn live_anchor_geom(cw: f32, nickname: &str, followed: bool) -> LiveAnchorGe
     let name_w = name_w_nat.min(max_name_w);
     let info_w = name_w.max(min_info_w);
     let nick_h = (24.0 * s).max(nick_fs * fscale * 1.35);
-    let nick_cy = cy - 13.5 * s;
+    let nick_cy = cy;
     let nick = (nick_x, nick_cy - nick_h * 0.5, name_w, nick_h);
     let sub_h = (17.0 * s).max(sub_fs * fscale * 1.35);
     let sub_cy = cy + 11.0 * s;
@@ -7973,17 +8138,12 @@ pub fn live_anchor_geom(cw: f32, nickname: &str, followed: bool) -> LiveAnchorGe
 pub fn live_back_rect(cw: f32) -> (f32, f32, f32, f32) {
     live_anchor_geom(cw, "", false).back
 }
-/// 兼容旧签名（默认已关注态胶囊）。
+/// 左上主播信息玻璃胶囊（按昵称完整宽度动态推导）。
 pub fn live_anchor_capsule_rect(cw: f32) -> (f32, f32, f32, f32) {
     live_anchor_capsule_rect_ex(cw, "", true)
 }
-/// 左上主播信息玻璃胶囊（按昵称完整宽度动态推导）。
 pub fn live_anchor_capsule_rect_ex(cw: f32, nickname: &str, followed: bool) -> (f32, f32, f32, f32) {
     live_anchor_geom(cw, nickname, followed).capsule
-}
-/// 「…」更多（分享）。
-pub fn live_more_rect_ex(cw: f32, nickname: &str, followed: bool) -> (f32, f32, f32, f32) {
-    live_anchor_geom(cw, nickname, followed).more
 }
 /// 测试版：直播间「多屏」入口胶囊。
 pub fn live_multi_btn_rect(cw: f32, nickname: &str, followed: bool) -> (f32, f32, f32, f32) {
@@ -7992,11 +8152,18 @@ pub fn live_multi_btn_rect(cw: f32, nickname: &str, followed: bool) -> (f32, f32
 /// ── 多屏直播间页面几何（窗口逻辑像素）──
 pub const LIVE_MULTI_TOP_H: f32 = 62.0;
 pub const LIVE_MULTI_GAP: f32 = 12.0;
-pub const LIVE_MULTI_PICK_ROW_H: f32 = 48.0;
-pub const LIVE_MULTI_PICK_MAX_ROWS: usize = 10;
-/// 选房面板分区标题行高 / 搜索行顶端偏移 / 列表起始偏移（相对面板顶）
-pub const LIVE_MULTI_PICK_HEAD_H: f32 = 28.0;
-pub const LIVE_MULTI_PICK_LIST_TOP: f32 = 104.0;
+pub const LIVE_MULTI_PICK_ROW_H: f32 = 56.0;
+pub const LIVE_MULTI_PICK_HEIGHT_RATIO: f32 = 0.60;
+pub const LIVE_MULTI_PICK_LIST_TOP: f32 = 136.0;
+pub const LIVE_MULTI_PICK_TABS_TOP: f32 = 48.0;
+pub const LIVE_MULTI_PICK_SEARCH_TOP: f32 = 86.0;
+pub const PICKER_KIND_HEADER_RECENT: u8 = 0;
+pub const PICKER_KIND_HEADER_RECOMMEND: u8 = 2;
+pub const PICKER_KIND_OFFLINE_FOLD: u8 = 4;
+pub const PICKER_KIND_OFFLINE_ROOM: u8 = 5;
+pub const PICKER_KIND_HEADER_SEARCH: u8 = 6;
+pub const PICKER_KIND_SKELETON: u8 = 8;
+pub const PICKER_KIND_PLACEHOLDER: u8 = 9;
 pub fn live_multi_back_rect() -> (f32, f32, f32, f32) {
     (18.0, 13.0, 92.0, 36.0)
 }
@@ -8064,9 +8231,43 @@ pub fn live_multi_pane_maximized_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) 
 pub fn live_multi_pane_mute_rect(p: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     (p.0 + 12.0, p.1 + 10.0, est_text_w("静音", 11.5) + 24.0, 24.0)
 }
+
+pub const PERF_HUD_MULTI_ROWS: usize = 7;
+
+pub fn perf_hud_multi_height() -> f32 {
+    PERF_HUD_HEAD_H + PERF_HUD_FPS_H + PERF_HUD_SPARK_H + PERF_HUD_MULTI_ROWS as f32 * PERF_HUD_ROW_H + 10.0
+}
+
+pub fn live_multi_perf_hud_rect(p: (f32, f32, f32, f32), off: Option<(f32, f32)>) -> (f32, f32, f32, f32) {
+    let w = PERF_HUD_W.min((p.2 - 16.0).max(120.0));
+    let hh = perf_hud_multi_height().min((p.3 - 16.0).max(80.0));
+    let max_dx = (p.2 - w - 8.0).max(0.0);
+    let max_dy = (p.3 - hh - 8.0).max(0.0);
+    let (dx, dy) = off.unwrap_or((8.0, 42.0));
+    let dx = dx.clamp(0.0, max_dx.max(0.0));
+    let dy = dy.clamp(0.0, max_dy.max(0.0));
+    (p.0 + dx + if p.2 < w + 16.0 { ((p.2 - w) * 0.5).max(0.0) } else { 0.0 }, p.1 + dy, w, hh)
+}
+
+pub fn live_multi_perf_hud_close_rect(hr: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    perf_hud_close_rect(hr)
+}
+
+pub fn live_multi_perf_hud_hits(p: (f32, f32, f32, f32), off: Option<(f32, f32)>, mx: f32, my: f32) -> Option<bool> {
+    let m = live_multi_pane_mute_rect(p);
+    if mx >= m.0 && mx <= m.0 + m.2 && my >= m.1 && my <= m.1 + m.3 {
+        return None;
+    }
+    let hr = live_multi_perf_hud_rect(p, off);
+    if mx < hr.0 || mx > hr.0 + hr.2 || my < hr.1 || my > hr.1 + hr.3 {
+        return None;
+    }
+    let c = live_multi_perf_hud_close_rect(hr);
+    Some(mx >= c.0 && mx <= c.0 + c.2 && my >= c.1 && my <= c.1 + c.3)
+}
 /// 每格右下角画质按钮（胶囊）。
 pub fn live_multi_pane_quality_rect(p: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
-    let w = 68.0f32;
+    let w = 104.0f32;
     let h = 26.0f32;
     (p.0 + p.2 - 14.0 - w, p.1 + p.3 - 14.0 - h, w, h)
 }
@@ -8117,7 +8318,7 @@ pub fn live_multi_volume_from_y(p: (f32, f32, f32, f32), my: f32) -> f32 {
 /// 画质上拉菜单（drop-up）：锚定在画质按钮正上方展开，宽度紧凑（148）。
 pub fn live_multi_quality_popover_rect(p: (f32, f32, f32, f32), count: usize) -> (f32, f32, f32, f32) {
     let qb = live_multi_pane_quality_rect(p);
-    let w = 148.0f32;
+    let w = 228.0f32;
     let row_h = 28.0f32;
     let pad = 5.0f32;
     let h = count as f32 * row_h + pad * 2.0;
@@ -8129,58 +8330,76 @@ pub fn live_multi_quality_option_rect(pop: (f32, f32, f32, f32), i: usize) -> (f
     (pop.0 + 4.0, pop.1 + 5.0 + i as f32 * 28.0, pop.2 - 8.0, 26.0)
 }
 /// 选房面板搜索框矩形（左侧输入区）。
+pub fn live_multi_pick_tab_rect(panel: (f32, f32, f32, f32), idx: usize) -> (f32, f32, f32, f32) {
+    (panel.0 + 20.0 + idx as f32 * 88.0, panel.1 + LIVE_MULTI_PICK_TABS_TOP, 80.0, 30.0)
+}
 pub fn live_multi_pick_search_rect(panel: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
-    (panel.0 + 18.0, panel.1 + 52.0, (panel.2 - 18.0 - 70.0 - 8.0 - 18.0).max(80.0), 36.0)
+    (panel.0 + 18.0, panel.1 + LIVE_MULTI_PICK_SEARCH_TOP, (panel.2 - 18.0 - 70.0 - 8.0 - 18.0).max(80.0), 36.0)
 }
-/// 选房面板搜索框右侧「搜索」按钮。
 pub fn live_multi_pick_go_rect(panel: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
-    (panel.0 + panel.2 - 18.0 - 70.0, panel.1 + 52.0, 70.0, 36.0)
+    (panel.0 + panel.2 - 18.0 - 70.0, panel.1 + LIVE_MULTI_PICK_SEARCH_TOP, 70.0, 36.0)
 }
-/// 搜索框右侧内嵌清空按钮。
 pub fn live_multi_pick_clear_rect(panel: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     let s = live_multi_pick_search_rect(panel);
     (s.0 + s.2 - 30.0, s.1 + 6.0, 24.0, 24.0)
 }
-/// 逐行计算行顶相对面板顶的偏移（遇到新分区先插入一行分区标题）；返回 (行偏移+是否带头部, 内容总高)。
-fn live_multi_pick_row_layout(rows: &[LiveMultiPickUi<'_>]) -> (Vec<(f32, bool)>, f32) {
-    let mut out: Vec<(f32, bool)> = Vec::new();
+pub fn live_multi_pick_row_h(kind: u8) -> f32 {
+    match kind {
+        PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND | PICKER_KIND_HEADER_SEARCH => 28.0,
+        PICKER_KIND_OFFLINE_FOLD => 36.0,
+        PICKER_KIND_PLACEHOLDER => 64.0,
+        _ => LIVE_MULTI_PICK_ROW_H,
+    }
+}
+fn live_multi_pick_row_layout(rows: &[LiveMultiPickUi<'_>]) -> (Vec<f32>, f32) {
+    let mut out: Vec<f32> = Vec::with_capacity(rows.len());
     let mut y = LIVE_MULTI_PICK_LIST_TOP;
-    let mut prev: Option<u8> = None;
-    for r in rows.iter().take(LIVE_MULTI_PICK_MAX_ROWS) {
-        let header = prev != Some(r.section);
-        if header {
-            y += LIVE_MULTI_PICK_HEAD_H;
-        }
-        out.push((y, header));
-        y += LIVE_MULTI_PICK_ROW_H;
-        prev = Some(r.section);
+    for r in rows {
+        out.push(y);
+        y += live_multi_pick_row_h(r.kind);
     }
     (out, y)
 }
-pub fn live_multi_pick_panel_rect(cw: f32, ch: f32, rows: &[LiveMultiPickUi<'_>]) -> (f32, f32, f32, f32) {
-    let w = 620.0f32.min((cw - 80.0).max(320.0));
-    let content_h = if rows.is_empty() {
-        LIVE_MULTI_PICK_LIST_TOP + 72.0
-    } else {
-        live_multi_pick_row_layout(rows).1 + 8.0
-    };
-    let h = content_h.min((ch - 50.0).max(240.0));
+fn live_multi_pick_panel_height(ch: f32) -> f32 {
+    let min_h = 180.0f32.min(ch);
+    let max_h = (ch - 16.0).max(min_h);
+    (ch * LIVE_MULTI_PICK_HEIGHT_RATIO).clamp(min_h, max_h)
+}
+fn live_multi_pick_view_h(panel: (f32, f32, f32, f32)) -> f32 {
+    (panel.3 - LIVE_MULTI_PICK_LIST_TOP - 10.0).max(1.0)
+}
+pub fn live_multi_pick_view_bounds(panel: (f32, f32, f32, f32)) -> (f32, f32) {
+    (panel.1 + LIVE_MULTI_PICK_LIST_TOP - 2.0, panel.1 + panel.3 - 10.0)
+}
+pub fn live_multi_pick_panel_rect(cw: f32, ch: f32, _rows: &[LiveMultiPickUi<'_>]) -> (f32, f32, f32, f32) {
+    let w = 680.0f32.min((cw - 80.0).max(340.0));
+    let h = live_multi_pick_panel_height(ch);
     ((cw - w) * 0.5, (ch - h) * 0.5, w, h)
 }
-/// 行矩形：`top_off` 为行顶相对面板顶的偏移（见 live_multi_pick_row_layout）。
-pub fn live_multi_pick_row_rect(panel: (f32, f32, f32, f32), top_off: f32) -> (f32, f32, f32, f32) {
-    (panel.0 + 18.0, panel.1 + top_off, panel.2 - 36.0, 44.0)
+pub fn live_multi_pick_max_scroll(cw: f32, ch: f32, rows: &[LiveMultiPickUi<'_>]) -> f32 {
+    let panel = live_multi_pick_panel_rect(cw, ch, rows);
+    let (_, total_y) = live_multi_pick_row_layout(rows);
+    let view_h = live_multi_pick_view_h(panel);
+    ((total_y - LIVE_MULTI_PICK_LIST_TOP) - view_h).max(0.0)
+}
+pub fn live_multi_pick_row_rect(panel: (f32, f32, f32, f32), top_off: f32, kind: u8) -> (f32, f32, f32, f32) {
+    let pad = match kind {
+        PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND | PICKER_KIND_HEADER_SEARCH => 12.0,
+        PICKER_KIND_OFFLINE_FOLD => 8.0,
+        _ => 12.0,
+    };
+    (panel.0 + pad, panel.1 + top_off, panel.2 - pad * 2.0, live_multi_pick_row_h(kind))
+}
+pub fn live_multi_pick_pin_rect(row: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let remove = live_multi_pick_remove_rect(row);
+    (remove.0 - 58.0, row.1 + 14.0, 52.0, 26.0)
+}
+pub fn live_multi_pick_remove_rect(row: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
+    let action_w = 100.0;
+    (row.0 + row.2 - action_w - 8.0 - 40.0, row.1 + 14.0, 40.0, 26.0)
 }
 pub fn live_multi_pick_close_rect(panel: (f32, f32, f32, f32)) -> (f32, f32, f32, f32) {
     (panel.0 + panel.2 - 44.0, panel.1 + 14.0, 28.0, 28.0)
-}
-/// 「加会员」棕金胶囊（仅已关注时展示）。
-pub fn live_member_pill_rect(cw: f32, nickname: &str) -> (f32, f32, f32, f32) {
-    live_anchor_geom(cw, nickname, true).member
-}
-/// 主播昵称右侧的关注胶囊：未关注 = 粉色「关注 +」；已关注 = 金色「加粉丝团」。
-pub fn live_follow_pill_rect_ex(cw: f32, nickname: &str, followed: bool) -> (f32, f32, f32, f32) {
-    live_anchor_geom(cw, nickname, followed).follow
 }
 /// 侧栏展开态：标题行最左的「折叠侧栏」按钮命中区（36×36，图标≡+→，标题从 px+56 起）。
 pub fn live_panel_toggle_rect(cw: f32) -> (f32, f32, f32, f32) {
@@ -8294,30 +8513,13 @@ pub fn live_room_topbar_client_at(lx: f32, ly: f32, cw: f32) -> bool {
     }
     false
 }
-/// 侧栏顶部浅色圆角块高度（在线观众标题 + 三 Tab + Top3 席位）。
-pub const LIVE_TOP_BLOCK_H: f32 = 295.0;
-pub fn live_tab_width(cw: f32, i: usize) -> f32 {
+pub const LIVE_PODIUM_TOP: f32 = 56.0;
+pub const LIVE_PODIUM_H: f32 = 188.0;
+pub const LIVE_TOP_BLOCK_H: f32 = LIVE_PODIUM_TOP + LIVE_PODIUM_H;
+pub fn live_podium_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
-    match i {
-        0 => 62.0 * k,
-        1 => 178.0 * k,
-        _ => 132.0 * k,
-    }
-}
-pub fn live_tab_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
-    let k = live_k(cw);
-    let (px, _, _, _) = live_panel_rect(cw, 100.0);
-    let mut x = px + 22.0 * k;
-    for j in 0..i.min(2) {
-        x += live_tab_width(cw, j) + 10.0 * k;
-    }
-    (x, 58.0 * k, live_tab_width(cw, i), 36.0 * k)
-}
-/// 侧栏顶部 Top3 观众席位行（i = 0..3）。
-pub fn live_rank_seat_rect(cw: f32, i: usize) -> (f32, f32, f32, f32) {
-    let k = live_k(cw);
-    let (px, _, pw, _) = live_panel_rect(cw, 100.0);
-    (px + 8.0 * k, 118.0 * k + i as f32 * 59.5 * k, pw - 16.0 * k, 59.5 * k)
+    let (px, _, pw, _) = live_panel_rect(cw, ch);
+    (px + 22.0 * k, LIVE_PODIUM_TOP * k, (pw - 44.0 * k).max(60.0), LIVE_PODIUM_H * k)
 }
 /// 侧栏底部输入框「与大家互动一下…」。
 pub fn live_input_rect(cw: f32, ch: f32) -> (f32, f32, f32, f32) {
@@ -8599,31 +8801,66 @@ fn follow_page_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     UiHit::FollowSwallow
 }
 
-/// 直播间主播昵称下方副标题文案（本场点赞 / 在线人数 / 直播中）。
-/// 本场点赞短文案（对齐官方胶囊「1631本场点赞」的紧凑单行；万级以上用「万/亿」避免被截断）。
-fn live_room_sub_text(lr: &LiveRoomUi) -> String {
-    if lr.like_total > 0 {
-        let n = lr.like_total;
-        if n >= 100_000_000 {
-            format!("{:.1}亿本场点赞", n as f64 / 100_000_000.0)
-        } else if n >= 10_000 {
-            format!("{:.1}万本场点赞", n as f64 / 10_000.0)
-        } else {
-            format!("{}本场点赞", n)
-        }
-    } else if lr.online > 0 {
-        format!("{}人在线", lr.online)
+pub fn fmt_online_compact(n: u64) -> String {
+    if n >= 10_000 {
+        format!("{:.2}w", n as f64 / 10_000.0)
     } else {
-        "直播中".to_string()
+        format!("{}", n)
     }
 }
 
+pub fn fmt_podium_score(n: u64) -> String {
+    if n >= 10_000_000 {
+        format!("{:.2}亿", n as f64 / 100_000_000.0)
+    } else if n >= 10_000 {
+        format!("{:.2}w", n as f64 / 10_000.0)
+    } else {
+        format!("{}", n)
+    }
+}
+
+fn online_row_width(online: u64, scale: f32) -> f32 {
+    let txt = fmt_online_compact(online);
+    let label_fs = 11.5 * scale;
+    let num_fs = 15.5 * scale;
+    13.0 * scale + 3.0 * scale + est_text_w("在线", label_fs) + 5.0 * scale + online_num_width(&txt, num_fs)
+}
+
+fn online_num_width(txt: &str, fs: f32) -> f32 {
+    let f = fs * font_scale();
+    txt.chars()
+        .map(|c| {
+            if c.is_ascii_digit() {
+                f * 0.62
+            } else if c == '.' {
+                f * 0.34
+            } else {
+                f * 1.02
+            }
+        })
+        .sum()
+}
+
+fn live_list_metric_layout(online: u64, num_fs: f32) -> (String, f32, f32, f32, f32) {
+    let num = fmt_online_compact(online);
+    let nw = online_num_width(&num, num_fs);
+    let fs = num_fs * font_scale();
+    let icon = fs;
+    let gap = fs * 0.35;
+    let total = icon + gap + nw;
+    (num, icon, gap, nw, total)
+}
+
+pub fn live_list_metric_width(online: u64, num_fs: f32) -> f32 {
+    live_list_metric_layout(online, num_fs).4
+}
+
 /// 清晰度下拉：锚定在右下「原画」按钮上方展开。
-pub fn live_quality_menu_rect(cw: f32, pill: (f32, f32, f32, f32), count: usize, panel_open: bool) -> (f32, f32, f32, f32) {
+pub fn live_quality_menu_rect(cw: f32, pill: (f32, f32, f32, f32), count: usize, panel_open: bool, note: bool) -> (f32, f32, f32, f32) {
     let k = live_k(cw);
     // 菜单至少 172k 宽，保证「蓝光 1080P60」「超清 720P60」等最长档位名完整展示不省略。
-    let w = pill.2.max(172.0 * k);
-    let h = count as f32 * 40.0 * k + 8.0 * k;
+    let w = pill.2.max(300.0 * k);
+    let h = count as f32 * 40.0 * k + 8.0 * k + if note { 30.0 * k } else { 0.0 };
     let x = pill.0.min((live_video_right_ex(cw, panel_open) - w - 8.0 * k).max(8.0));
     (x, (pill.1 - 6.0 * k - h).max(8.0), w, h)
 }
@@ -8759,11 +8996,14 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     let row = live_ctl_row(cw, ch, "", open);
     if m.live_ctl_show {
         if let Some(pill) = m.live_qual_pill {
-            if m.live_quality_menu_open && m.live_quality_count > 1 {
-                let mr = live_quality_menu_rect(cw, pill, m.live_quality_count, open);
+            if m.live_quality_menu_open && m.live_quality_count > 0 {
+                let mr = live_quality_menu_rect(cw, pill, m.live_quality_count, open, m.live_quality_note);
                 if in_r(mr) {
                     for i in 0..m.live_quality_count {
                         if in_r(live_quality_option_rect(cw, mr, i)) {
+                            if m.live_quality_disabled.get(i).copied().unwrap_or(false) {
+                                return UiHit::LiveSwallow;
+                            }
                             return UiHit::LiveQualityPick(i);
                         }
                     }
@@ -8848,11 +9088,6 @@ fn live_room_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             if in_r(live_panel_toggle_rect(cw)) {
                 return UiHit::LivePanelToggle;
             }
-            for i in 0..3 {
-                if in_r(live_tab_rect(cw, i)) {
-                    return UiHit::LivePanelTab(i);
-                }
-            }
             if in_r(live_input_rect(cw, ch)) {
                 if in_r(live_send_rect(cw, ch)) {
                     return UiHit::LiveSend;
@@ -8882,8 +9117,14 @@ fn live_multi_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     let in_r = |r: (f32, f32, f32, f32)| mx >= r.0 && mx <= r.0 + r.2 && my >= r.1 && my <= r.1 + r.3;
     if lm.picker_open {
         let panel = live_multi_pick_panel_rect(cw, ch, &lm.picker_rows);
-        if in_r(live_multi_pick_close_rect(panel)) {
+        let cbr = live_multi_pick_close_rect(panel);
+        if in_r((cbr.0 - 6.0, cbr.1 - 6.0, cbr.2 + 12.0, cbr.3 + 12.0)) {
             return UiHit::LiveMultiPickClose;
+        }
+        for t in 0..3 {
+            if in_r(live_multi_pick_tab_rect(panel, t)) {
+                return UiHit::LiveMultiPickTab(t);
+            }
         }
         if in_r(live_multi_pick_go_rect(panel)) {
             return UiHit::LiveMultiSearchSubmit;
@@ -8895,10 +9136,55 @@ fn live_multi_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::LiveMultiSearch;
         }
         if mx >= panel.0 && mx <= panel.0 + panel.2 && my >= panel.1 && my <= panel.1 + panel.3 {
-            let (rows, _) = live_multi_pick_row_layout(&lm.picker_rows);
-            for (i, (top, _)) in rows.iter().enumerate() {
-                if in_r(live_multi_pick_row_rect(panel, *top)) {
-                    return UiHit::LiveMultiPick(i);
+            let max_s = live_multi_pick_max_scroll(cw, ch, &lm.picker_rows);
+            let scroll = lm.picker_scroll.clamp(0.0, max_s);
+            let (tops, _) = live_multi_pick_row_layout(&lm.picker_rows);
+            let (clip_top, clip_bottom) = live_multi_pick_view_bounds(panel);
+            if my >= clip_top && my <= clip_bottom {
+                for (i, row) in lm.picker_rows.iter().enumerate() {
+                    let top = tops.get(i).copied().unwrap_or(LIVE_MULTI_PICK_LIST_TOP) - scroll;
+                    let rr = live_multi_pick_row_rect(panel, top, row.kind);
+                    if !in_r(rr) || rr.1 + rr.3 < clip_top || rr.1 > clip_bottom {
+                        continue;
+                    }
+                    if rr.1 < clip_top || rr.1 + rr.3 > clip_bottom {
+                        if row.kind == PICKER_KIND_OFFLINE_FOLD
+                            || row.kind == PICKER_KIND_HEADER_RECENT
+                            || row.kind == PICKER_KIND_HEADER_RECOMMEND
+                        {
+                            if my >= rr.1.max(clip_top) && my <= (rr.1 + rr.3).min(clip_bottom) {
+                                return UiHit::LiveMultiPick(i);
+                            }
+                            continue;
+                        }
+                        if row.can_remove && in_r(live_multi_pick_remove_rect(rr)) {
+                            return UiHit::LiveMultiPickRemove(i);
+                        }
+                        if row.can_pin && in_r(live_multi_pick_pin_rect(rr)) {
+                            return UiHit::LiveMultiPickPin(i);
+                        }
+                        continue;
+                    }
+                    match row.kind {
+                        PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND => return UiHit::LiveMultiPick(i),
+                        PICKER_KIND_HEADER_SEARCH | PICKER_KIND_PLACEHOLDER | PICKER_KIND_SKELETON => return UiHit::LiveMultiSwallow,
+                        PICKER_KIND_OFFLINE_ROOM => {
+                            if row.can_remove && in_r(live_multi_pick_remove_rect(rr)) {
+                                return UiHit::LiveMultiPickRemove(i);
+                            }
+                            return UiHit::LiveMultiSwallow;
+                        }
+                        PICKER_KIND_OFFLINE_FOLD => return UiHit::LiveMultiPick(i),
+                        _ => {
+                            if row.can_remove && in_r(live_multi_pick_remove_rect(rr)) {
+                                return UiHit::LiveMultiPickRemove(i);
+                            }
+                            if row.can_pin && in_r(live_multi_pick_pin_rect(rr)) {
+                                return UiHit::LiveMultiPickPin(i);
+                            }
+                            return UiHit::LiveMultiPick(i);
+                        }
+                    }
                 }
             }
             return UiHit::LiveMultiSwallow;
@@ -8918,12 +9204,15 @@ fn live_multi_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
     let maxi = lm.maximized.filter(|&m| m < layout);
     // 画质上拉菜单展开时：先命中菜单区域（选项 / 菜单内空白），点菜单外一律只收起菜单。
     if let Some(qi) = lm.quality_menu_pane {
-        if qi < layout && lm.quality_menu_items.len() > 1 && maxi.map(|m| m == qi).unwrap_or(true) {
+        if qi < layout && !lm.quality_menu_items.is_empty() && maxi.map(|m| m == qi).unwrap_or(true) {
             let qpr = if maxi.is_some() { live_multi_pane_maximized_rect(cw, ch) } else { live_multi_pane_rect(cw, ch, layout, qi) };
             let pop = live_multi_quality_popover_rect(qpr, lm.quality_menu_items.len());
             if in_r(pop) {
                 for k in 0..lm.quality_menu_items.len() {
                     if in_r(live_multi_quality_option_rect(pop, k)) {
+                        if lm.quality_menu_items[k].need_login {
+                            return UiHit::LiveMultiSwallow;
+                        }
                         return UiHit::LiveMultiQualityPick(k);
                     }
                 }
@@ -8979,6 +9268,12 @@ fn live_multi_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
             if in_r(live_multi_pane_mute_rect(pr)) {
                 return UiHit::LiveMultiPaneMute(i);
             }
+            if p.perf_on {
+                let hr = live_multi_perf_hud_rect(pr, p.perf_off);
+                if in_r(hr) {
+                    return UiHit::LiveMultiSwallow;
+                }
+            }
             if in_r(live_multi_pane_volume_rect(pr)) {
                 return UiHit::LiveMultiPaneVolume(i);
             }
@@ -9027,6 +9322,10 @@ pub struct HitCtx<'a> {
     pub login_modal: bool,
     pub login_verify: bool,
     pub account_menu: bool,
+    pub account_expanded: Option<u8>,
+    pub account_rows_len: usize,
+    pub qr_login: bool,
+    pub live_ext_follow_logged_in: bool,
     pub pick_active: bool,
     pub help_open: bool,
     /// 1.0.21：展开中的设置下拉框（0=无，2=插帧目标，3=插帧档位）
@@ -9075,6 +9374,12 @@ pub struct HitCtx<'a> {
     pub search_related: &'a [String],
     pub live_feat_len: usize,
     pub live_grid_len: usize,
+    pub live_ext_len: usize,
+    pub live_ext_error: bool,
+    pub live_ext_more_error: bool,
+    pub live_platform: usize,
+    pub live_ext_query_nonempty: bool,
+    pub live_ext_hero: bool,
     pub live_follows_len: usize,
     // D19：关注页三栏 / 直播间沉浸页命中上下文
     pub follow_open: bool,
@@ -9095,14 +9400,14 @@ pub struct HitCtx<'a> {
     pub live_qual_pill: Option<(f32, f32, f32, f32)>,
     pub live_quality_count: usize,
     pub live_quality_menu_open: bool,
+    pub live_quality_disabled: &'a [bool],
+    pub live_quality_note: bool,
     pub live_block_menu_open: bool,
     pub live_block_btn: Option<(f32, f32, f32, f32)>,
     pub live_dm_btn: Option<(f32, f32, f32, f32)>,
     /// 直播间底部控制行是否可见（隐藏时不响应命中，点击落到 LiveSwallow 仅唤起控制行）
     pub live_ctl_show: bool,
     pub live_top_show: bool,
-    /// v1.0.85 U07b：直播间顶部关注胶囊命中区（按主播昵称实测宽度定位）
-    pub live_follow_pill: Option<(f32, f32, f32, f32)>,
     /// v1.0.72 U08：搜索「用户」页签行数 / 滚动偏移 / 当前搜索页签
     pub search_users_len: usize,
     pub search_users_scroll: f32,
@@ -9145,7 +9450,7 @@ pub fn pick_tab_rects(cw: f32, _ch: f32, fullscreen: bool, _comments_open: bool)
 
 /// 浏览页整块内容区域（不含顶栏）。
 pub fn browse_content_rect(cw: f32, ch: f32, page: u8) -> (f32, f32, f32, f32) {
-    if page == BROWSE_PICKS || page == BROWSE_LIVE {
+    if page == BROWSE_PICKS || page == BROWSE_LIVE || page == BROWSE_LIVE_EXT {
         let nw = nav_width_for(cw);
         (nw, TOP_H, (cw - nw).max(1.0), (ch - TOP_H).max(1.0))
     } else {
@@ -9168,8 +9473,8 @@ pub const PICKS_HERO_META_H: f32 = 18.0;
 pub const PICKS_HERO_BADGE_RESERVE: f32 = 38.0;
 
 fn browse_inner(cw: f32, page: u8) -> ((f32, f32), (f32, f32)) {
-    if page == BROWSE_PICKS || page == BROWSE_LIVE {
-        let nw = nav_width_for(cw);
+    if page == BROWSE_PICKS || page == BROWSE_LIVE || page == BROWSE_LIVE_EXT {
+        let nw = nav_width_for_page(cw, page);
         let pad = if page == BROWSE_PICKS { PICKS_PAGE_PAD } else { 22.0 };
         let left = nw + pad;
         let right = (cw - pad).max(left + 120.0);
@@ -9532,7 +9837,7 @@ pub fn search_home_header_geom(cw: f32, ch: f32) -> SearchHomeHeaderGeom {
     let sig_h = 2.0 * (sig_fs * fs * 1.45);
     let sec_fs = search_font(14.0, k);
     let sec_y = sig_y + sig_h + (10.0 * k);
-    let sec_h = (38.0 * k);
+    let sec_h = 38.0 * k;
     let panel_y = hy - (14.0 * k);
     let panel_h = (sec_y - panel_y) - (4.0 * k);
     SearchHomeHeaderGeom { av_r, av_cx, av_cy, nx, nw, nick_fs, nick_y, nick_h, id_fs, id_y, id_h, stat_fs, stat_y, stat_h, sig_fs, sig_y, sig_h, sec_fs, sec_y, sec_h, panel_y, panel_h }
@@ -9757,15 +10062,25 @@ pub const LIVE_MORE_H: f32 = 34.0;
 pub const LIVE_GRID_GAP: f32 = 16.0;
 pub const LIVE_HOVER_TEXT: &str = "点击进入直播间";
 
-/// 直播广场内容区（可滚动部分）顶部：固定的频道 tabs 行之下。
-pub fn live_plaza_top() -> f32 { TOP_H + 52.0 }
+pub fn live_plaza_platform_rects(cw: f32) -> Vec<(f32, f32, f32, f32)> {
+    let ((x0, inner), _) = browse_inner(cw, BROWSE_LIVE);
+    let mut out = Vec::new();
+    let mut x = x0;
+    for label in LIVE_PLATFORM_TABS.iter() {
+        let w = est_text_w(label, 16.0) + 40.0;
+        let w = w.min(inner.max(48.0));
+        out.push((x, TOP_H + 4.0, w, 40.0));
+        x += w + 4.0;
+    }
+    out
+}
 
 pub fn live_plaza_chan_rects(cw: f32) -> Vec<(f32, f32, f32, f32)> {
     let ((x0, inner), _) = browse_inner(cw, BROWSE_LIVE);
     let right = x0 + inner.max(1.0);
     let mut out = Vec::new();
     let mut x = x0;
-    let mut y = TOP_H + 4.0;
+    let mut y = TOP_H + 50.0;
     for label in LIVE_CHAN_TABS.iter() {
         let w = est_text_w(label, 16.0) + 34.0;
         if x > x0 && x + w > right + 0.5 {
@@ -9780,7 +10095,205 @@ pub fn live_plaza_chan_rects(cw: f32) -> Vec<(f32, f32, f32, f32)> {
 
 pub fn live_plaza_top_for(cw: f32) -> f32 {
     let rects = live_plaza_chan_rects(cw);
-    rects.iter().map(|r| r.1 + r.3).fold(TOP_H + 48.0, f32::max) + 4.0
+    rects.iter().map(|r| r.1 + r.3).fold(TOP_H + 94.0, f32::max) + 4.0
+}
+
+pub const LIVE_EXT_TOP_OFFSET: f32 = 76.0;
+pub fn live_plaza_ext_top() -> f32 { TOP_H + LIVE_EXT_TOP_OFFSET }
+
+pub fn live_plaza_ext_search_rects(cw: f32) -> ((f32, f32, f32, f32), (f32, f32, f32, f32)) {
+    let ((x0, inner), _) = browse_inner(cw, BROWSE_LIVE_EXT);
+    let tabs = live_plaza_platform_rects(cw);
+    let tabs_right = tabs.iter().map(|r| r.0 + r.2).fold(x0, f32::max);
+    let bw = 88.0;
+    let gap = 8.0;
+    let right = x0 + inner;
+    let avail = (right - bw - gap - tabs_right - 24.0).max(120.0);
+    let iw = (inner * 0.45).clamp(220.0, 960.0).min(avail);
+    let bx = right - bw;
+    let ix = bx - gap - iw;
+    ((ix, TOP_H + 4.0, iw, 40.0), (bx, TOP_H + 4.0, bw, 40.0))
+}
+
+pub const LIVE_EXT_FOOTER_H: f32 = 60.0;
+pub const LIVE_EXT_MAX_COLS: usize = 6;
+pub const LIVE_EXT_CARD_MIN_W: f32 = 250.0;
+pub const LIVE_EXT_HERO_GAP: f32 = 16.0;
+pub const LIVE_EXT_HERO_FOOT_H: f32 = 64.0;
+pub const LIVE_EXT_FOLLOW_COLS: usize = 6;
+pub const LIVE_EXT_FOLLOW_LABEL_H: f32 = 28.0;
+pub const LIVE_EXT_FOLLOW_LABEL_GAP: f32 = 6.0;
+pub const LIVE_EXT_FOLLOW_H: f32 = 122.0;
+pub const LIVE_EXT_FOLLOW_PAD_X: f32 = 12.0;
+pub const LIVE_EXT_FOLLOW_GAP_X: f32 = 4.0;
+pub const LIVE_EXT_MINI_COLS: usize = 3;
+pub const LIVE_EXT_MINI_ROWS: usize = 2;
+pub const LIVE_EXT_MINI_GAP: f32 = 8.0;
+
+#[derive(Clone, Copy)]
+pub struct LiveExtHeroGeo {
+    pub y: f32,
+    pub big_x: f32,
+    pub big_y: f32,
+    pub big_w: f32,
+    pub big_h: f32,
+    pub foot_h: f32,
+    pub right_x: f32,
+    pub right_w: f32,
+    pub bottom: f32,
+    pub follow_label_y: f32,
+    pub follow_box_y: f32,
+    pub mini_top: f32,
+}
+
+pub fn live_plaza_ext_hero_geo(cw: f32) -> LiveExtHeroGeo {
+    let ((x0, inner), _) = browse_inner(cw, BROWSE_LIVE_EXT);
+    let y = live_plaza_ext_top();
+    let gap = LIVE_EXT_HERO_GAP;
+    let big_w = ((inner - gap) * 0.5).max(260.0);
+    let big_h = (big_w * 9.0 / 16.0).round();
+    let right_w = (inner - big_w - gap).max(120.0);
+    let right_h = big_h + LIVE_EXT_HERO_FOOT_H;
+    let follow_label_y = y;
+    let follow_box_y = follow_label_y + LIVE_EXT_FOLLOW_LABEL_H + LIVE_EXT_FOLLOW_LABEL_GAP;
+    let mini_top = follow_box_y + LIVE_EXT_FOLLOW_H + 12.0;
+    LiveExtHeroGeo {
+        y,
+        big_x: x0,
+        big_y: y,
+        big_w,
+        big_h,
+        foot_h: LIVE_EXT_HERO_FOOT_H,
+        right_x: x0 + big_w + gap,
+        right_w,
+        bottom: y + right_h,
+        follow_label_y,
+        follow_box_y,
+        mini_top,
+    }
+}
+
+pub fn live_plaza_ext_follow_rects(cw: f32, n: usize) -> Vec<(f32, f32, f32, f32)> {
+    let hg = live_plaza_ext_hero_geo(cw);
+    let n = n.min(LIVE_MAX_FOLLOWS);
+    if n == 0 {
+        return Vec::new();
+    }
+    let cols = LIVE_EXT_FOLLOW_COLS as f32;
+    let slot = ((hg.right_w - LIVE_EXT_FOLLOW_PAD_X * 2.0 - LIVE_EXT_FOLLOW_GAP_X * (cols - 1.0)) / cols).max(44.0);
+    let start_x = hg.right_x + LIVE_EXT_FOLLOW_PAD_X;
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        out.push((start_x + i as f32 * (slot + LIVE_EXT_FOLLOW_GAP_X), hg.follow_box_y, slot, LIVE_EXT_FOLLOW_H));
+    }
+    out
+}
+
+pub fn live_plaza_ext_mini_bottom(cw: f32) -> f32 {
+    let hg = live_plaza_ext_hero_geo(cw);
+    let cols = LIVE_EXT_MINI_COLS as f32;
+    let gap = LIVE_EXT_MINI_GAP;
+    let card_w = ((hg.right_w - gap * (cols - 1.0)) / cols).max(60.0);
+    let thumb_h = (card_w * 9.0 / 16.0).round().max(1.0);
+    hg.mini_top + LIVE_EXT_MINI_ROWS as f32 * thumb_h + (LIVE_EXT_MINI_ROWS as f32 - 1.0) * gap
+}
+
+pub fn live_plaza_ext_mini_rects(cw: f32, total_cards: usize) -> Vec<(usize, (f32, f32, f32, f32))> {
+    let hg = live_plaza_ext_hero_geo(cw);
+    if total_cards <= 1 {
+        return Vec::new();
+    }
+    let cols = LIVE_EXT_MINI_COLS as f32;
+    let gap = LIVE_EXT_MINI_GAP;
+    let card_w = ((hg.right_w - gap * (cols - 1.0)) / cols).max(60.0);
+    let thumb_h = (card_w * 9.0 / 16.0).round().max(1.0);
+    let limit = (total_cards - 1).min(LIVE_EXT_MINI_COLS * LIVE_EXT_MINI_ROWS);
+    let mut out = Vec::with_capacity(limit);
+    for k in 0..limit {
+        let r = k / LIVE_EXT_MINI_COLS;
+        let c = k % LIVE_EXT_MINI_COLS;
+        let x = hg.right_x + c as f32 * (card_w + gap);
+        let y = hg.mini_top + r as f32 * (thumb_h + gap);
+        out.push((1 + k, (x, y, card_w, thumb_h)));
+    }
+    out
+}
+
+pub fn live_plaza_ext_grid_offset(cw: f32, total_cards: usize, hero: bool) -> usize {
+    if !hero {
+        return 0;
+    }
+    1 + live_plaza_ext_mini_rects(cw, total_cards).len()
+}
+
+pub fn live_plaza_ext_lower_count(cw: f32, total_cards: usize, hero: bool) -> usize {
+    total_cards.saturating_sub(live_plaza_ext_grid_offset(cw, total_cards, hero))
+}
+
+pub fn live_plaza_ext_metrics(cw: f32, hero: bool) -> (f32, f32, f32, f32, f32, usize) {
+    let ((x0, inner), _) = browse_inner(cw, BROWSE_LIVE_EXT);
+    let gap = LIVE_GRID_GAP;
+    let cols = (((inner + gap) / (LIVE_EXT_CARD_MIN_W + gap)).floor() as usize).clamp(1, LIVE_EXT_MAX_COLS);
+    let col_w = ((inner - gap * (cols as f32 - 1.0)) / cols as f32).max(90.0);
+    let thumb_h = (col_w * 9.0 / 16.0).round();
+    let card_h = thumb_h + LIVE_EXT_FOOTER_H;
+    let top = if hero {
+        let hg = live_plaza_ext_hero_geo(cw);
+        hg.bottom.max(live_plaza_ext_mini_bottom(cw)) + 24.0
+    } else {
+        live_plaza_ext_top()
+    };
+    (x0, inner, top, col_w, card_h, cols)
+}
+
+pub fn live_plaza_ext_card_rect(cw: f32, gi: usize, hero: bool) -> (f32, f32, f32, f32) {
+    let (x0, _, top, col_w, card_h, cols) = live_plaza_ext_metrics(cw, hero);
+    let row = gi / cols;
+    let col = gi % cols;
+    (x0 + col as f32 * (col_w + LIVE_GRID_GAP), top + row as f32 * (card_h + LIVE_GRID_GAP), col_w, card_h)
+}
+
+pub fn live_plaza_ext_card_rects(cw: f32, total_cards: usize, hero: bool) -> Vec<(usize, (f32, f32, f32, f32))> {
+    let off = live_plaza_ext_grid_offset(cw, total_cards, hero);
+    let n = total_cards.saturating_sub(off);
+    (0..n).map(|gi| (gi + off, live_plaza_ext_card_rect(cw, gi, hero))).collect()
+}
+
+pub fn live_ext_follow_visible_count(platform: usize, logged_in: bool, len: usize) -> usize {
+    if platform == 0 || !logged_in {
+        0
+    } else {
+        len.min(LIVE_MAX_FOLLOWS)
+    }
+}
+
+pub const LIVE_EXT_STATUS_H: f32 = 44.0;
+
+pub fn live_plaza_ext_content_bottom(cw: f32, n_lower: usize, hero: bool) -> f32 {
+    let (_, _, top, _, card_h, cols) = live_plaza_ext_metrics(cw, hero);
+    let mut bottom = if hero { live_plaza_ext_hero_geo(cw).bottom } else { top };
+    if n_lower > 0 {
+        let rows = (n_lower + cols - 1) / cols;
+        bottom = bottom.max(top + rows as f32 * card_h + rows.saturating_sub(1) as f32 * LIVE_GRID_GAP);
+    }
+    bottom
+}
+
+pub fn live_plaza_ext_footer_rect(cw: f32, n_lower: usize, hero: bool, scroll: f32) -> (f32, f32, f32, f32) {
+    let (x0, inner, _, _, _, _) = live_plaza_ext_metrics(cw, hero);
+    let bottom = live_plaza_ext_content_bottom(cw, n_lower, hero);
+    (x0, bottom + 8.0 - scroll, inner, 30.0)
+}
+
+pub fn live_plaza_ext_retry_rect(cw: f32) -> (f32, f32, f32, f32) {
+    let (gx0, inner_w, _, _, _, _) = live_plaza_ext_metrics(cw, false);
+    let w = 96.0f32.min((inner_w - 20.0).max(60.0));
+    (gx0 + (inner_w - w) * 0.5, live_plaza_ext_top() + 206.0, w, 34.0)
+}
+
+pub fn live_plaza_ext_scroll_max(cw: f32, ch: f32, n: usize, hero: bool, footer_h: f32) -> f32 {
+    let bottom = live_plaza_ext_content_bottom(cw, n, hero);
+    (bottom + footer_h - (ch - 16.0) + 8.0).max(0.0)
 }
 
 #[derive(Clone, Copy)]
@@ -9921,11 +10434,12 @@ pub fn live_plaza_card_rects(cw: f32, ch: f32, feat_len: usize, grid_len: usize)
 
 /// 任意浏览页当前最大可滚动距离。
 /// 注意：BROWSE_LIVE 的 `n` 传「更多直播」网格卡片数。
-pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String], related_n: usize, single: bool) -> f32 {
+pub fn browse_max_scroll(cw: f32, ch: f32, page: u8, n: usize, chips: &[String], related_n: usize, single: bool, ext_hero: bool, ext_footer: f32) -> f32 {
     match page {
         BROWSE_PICKS => picks_scroll_max(cw, ch, n),
         BROWSE_SEARCH => search_grid_metrics(cw, ch, chips, related_n, n, single).scroll_h,
         BROWSE_LIVE => live_plaza_scroll_max(cw, ch, n),
+        BROWSE_LIVE_EXT => live_plaza_ext_scroll_max(cw, ch, n, ext_hero, ext_footer),
         _ => 0.0,
     }
 }
@@ -10067,6 +10581,7 @@ pub fn browse_scroll_geom(cw: f32, ch: f32, page: u8, scroll: f32, max_scroll: f
     let top = match page {
         BROWSE_PICKS => picks_top(),
         BROWSE_LIVE => live_plaza_top_for(cw),
+        BROWSE_LIVE_EXT => live_plaza_ext_top(),
         _ => TOP_H + 92.0,
     };
     let track_y = top;
@@ -10616,6 +11131,19 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     // 左导航布局唯一判据：隐藏状态下不响应导航命中，也不弹「关注直播」浮层。
     let nav_lay = nav_layout(model.fullscreen, sp, model.immersive, model.nav_drawer_open, model.search_drawer_open, model.search_drawer_x);
 
+    if model.qr_login {
+        if in_r(qr_close_rect(cw, ch)) {
+            return UiHit::QrClose;
+        }
+        if in_r(qr_refresh_rect(cw, ch)) {
+            return UiHit::QrRefresh;
+        }
+        let m = qr_modal_rect(cw, ch);
+        if mx >= m.0 && mx <= m.0 + m.2 && my >= m.1 && my <= m.1 + m.3 {
+            return UiHit::QrSwallow;
+        }
+        return UiHit::QrMask;
+    }
     let settings_on_top = !model.fullscreen && model.settings_open && !model.login_modal && !model.help_open;
     let settings_surface = if settings_on_top {
         let _fg = font_scale_guard(1.0);
@@ -10719,7 +11247,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     }
     // M8: context menu and share panel float above everything except the login modal.
     if let Some(pos) = model.ctx_menu {
-        let count = if model.live_room_open { LIVE_CTX_MENU_ITEMS.len() } else { CTX_MENU_ITEMS.len() };
+        let count = if model.live_room_open || model.live_multi.open { LIVE_CTX_MENU_ITEMS.len() } else { CTX_MENU_ITEMS.len() };
         let (x0, y0, w, h) = ctx_menu_rect_n(cw, ch, pos, count);
         if mx >= x0 && mx <= x0 + w && my >= y0 && my <= y0 + h {
             for i in 0..count {
@@ -10784,10 +11312,11 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
     }
     // 1.0.12: followed-live popover floats above nav/stage. 仅在左导航可见（「关注」项真的画在屏幕上）时可命中。
     if !model.fullscreen && nav_lay != NavLayout::Hidden && model.follow_live_open && model.follow_live_count > 0 {
-        let (fx, fy, fw, fh) = follow_live_panel_rect(cw, ch, model.follow_live_count, nav_lay);
+        let nav_compact = matches!(nav_lay, NavLayout::Main { ox } if ox.abs() < 0.001) && nav_compact_for_page(cw, model.browse_page);
+        let (fx, fy, fw, fh) = follow_live_panel_rect_compact(cw, ch, model.follow_live_count, nav_lay, nav_compact);
         if mx >= fx && mx <= fx + fw && my >= fy && my <= fy + fh {
             let vis = model.follow_live_count.min(FOLLOW_LIVE_VISIBLE);
-            let (_, ry0, _, _) = follow_live_row_rect(cw, ch, model.follow_live_count, 0, nav_lay);
+            let (_, ry0, _, _) = follow_live_row_rect_compact(cw, ch, model.follow_live_count, 0, nav_lay, nav_compact);
             let band_h = vis as f32 * FOLLOW_LIVE_ROW_H;
             if my >= ry0 && my <= ry0 + band_h {
                 let idx = ((my - ry0 + model.follow_live_scroll.max(0.0)) / FOLLOW_LIVE_ROW_H).floor() as i32;
@@ -10849,12 +11378,8 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
                 }
             }
         } else {
-            if model.logged_in {
-                if in_r(avatar_rect(cw)) {
-                    return UiHit::LoginBtn;
-                }
-            } else if in_r(login_btn_rect(cw)) {
-                return UiHit::LoginBtn;
+            if in_r(avatar_rect(cw)) {
+                return UiHit::AccountAvatar;
             }
             for i in 0..TOP_ICON_COUNT {
                 if in_r(top_icon_rect(cw, i, model.logged_in)) {
@@ -10865,7 +11390,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         if model.search_focus && model.search_has_text && in_r(search_clear_rect(cw, model.logged_in, sp)) {
             return UiHit::SearchClear;
         }
-        if (!model.immersive || !model.nav_drawer_open) {
+        if !model.immersive || !model.nav_drawer_open {
             let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, sp);
             // 右侧 88px 是独立「搜索」按钮区域：有输入时点击立即检索，空输入时才回落到聚焦。
             if in_r((qx, qy, qw, qh)) && in_r((qx + qw - 88.0, qy, 88.0, qh)) {
@@ -10937,13 +11462,25 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         }
     }
     if model.account_menu {
-        if in_r(logout_btn_rect(cw)) {
-            return UiHit::LogoutBtn;
-        }
-        let (qx, qy, qw, qh) = account_menu_rect(cw);
+        let (qx, qy, qw, qh) = account_menu_rect(cw, model.account_expanded);
         if mx >= qx && mx <= qx + qw && my >= qy && my <= qy + qh {
-            return UiHit::LoginSwallow;
+            if let Some(e) = model.account_expanded {
+                if in_r(account_logout_rect(cw, model.account_expanded)) {
+                    return UiHit::AccountLogout;
+                }
+                let _ = e;
+            }
+            for i in 0..model.account_rows_len.min(3) {
+                if in_r(account_row_rect(cw, model.account_expanded, i)) {
+                    return UiHit::AccountRow(i as u8);
+                }
+            }
+            if in_r(account_manage_rect(cw, model.account_expanded)) {
+                return UiHit::AccountManage;
+            }
+            return UiHit::AccountMenuSwallow;
         }
+        return UiHit::AccountMenuDismiss;
     }
     if model.help_open {
         let (mx0, my0, mw0, mh0) = help_modal_rect(cw, ch);
@@ -11053,38 +11590,104 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
             return UiHit::BrowseSwallow;
         }
     }
-    if !model.fullscreen && model.browse_page == BROWSE_LIVE && model.side_panel == PANEL_NONE {
-        // 顶部频道 tabs（固定行）
-        for (i, r) in live_plaza_chan_rects(cw).into_iter().enumerate() {
+    if !model.fullscreen
+        && (model.browse_page == BROWSE_LIVE || model.browse_page == BROWSE_LIVE_EXT)
+        && model.side_panel == PANEL_NONE
+    {
+        for (i, r) in live_plaza_platform_rects(cw).into_iter().enumerate() {
             if in_r(r) {
-                return UiHit::LiveChan(i);
+                return UiHit::LivePlazaPlatform(i);
             }
         }
-        let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_LIVE);
-        if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
-            let top = live_plaza_top_for(cw);
-            if my >= top {
-                let sc = model.browse_scroll;
-                for (i, r) in live_plaza_sub_rects(cw, ch).into_iter().enumerate() {
-                    let rr = (r.0, r.1 - sc, r.2, r.3);
-                    if in_r(rr) {
-                        return UiHit::LiveSub(i);
-                    }
-                }
-                for (i, r) in live_plaza_follow_rects(cw, ch, model.live_follows_len).into_iter().enumerate() {
-                    let rr = (r.0, r.1 - sc, r.2, r.3);
-                    if in_r(rr) {
-                        return UiHit::LivePlazaFollow(i);
-                    }
-                }
-                for (idx, r) in live_plaza_card_rects(cw, ch, model.live_feat_len, model.live_grid_len) {
-                    let rr = (r.0, r.1 - sc, r.2, r.3);
-                    if in_r(rr) {
-                        return UiHit::LiveCard(idx);
-                    }
+        if model.browse_page == BROWSE_LIVE && model.live_platform == 0 {
+            for (i, r) in live_plaza_chan_rects(cw).into_iter().enumerate() {
+                if in_r(r) {
+                    return UiHit::LiveChan(i);
                 }
             }
-            return UiHit::LivePlazaSwallow;
+            let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_LIVE);
+            if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+                let top = live_plaza_top_for(cw);
+                if my >= top {
+                    let sc = model.browse_scroll;
+                    for (i, r) in live_plaza_sub_rects(cw, ch).into_iter().enumerate() {
+                        let rr = (r.0, r.1 - sc, r.2, r.3);
+                        if in_r(rr) {
+                            return UiHit::LiveSub(i);
+                        }
+                    }
+                    for (i, r) in live_plaza_follow_rects(cw, ch, model.live_follows_len).into_iter().enumerate() {
+                        let rr = (r.0, r.1 - sc, r.2, r.3);
+                        if in_r(rr) {
+                            return UiHit::LivePlazaFollow(i);
+                        }
+                    }
+                    for (idx, r) in live_plaza_card_rects(cw, ch, model.live_feat_len, model.live_grid_len) {
+                        let rr = (r.0, r.1 - sc, r.2, r.3);
+                        if in_r(rr) {
+                            return UiHit::LiveCard(idx);
+                        }
+                    }
+                }
+                return UiHit::LivePlazaSwallow;
+            }
+        } else if model.browse_page == BROWSE_LIVE_EXT {
+            let (sr, br) = live_plaza_ext_search_rects(cw);
+            let clear_r = (sr.0 + sr.2 - 32.0, sr.1 + 6.0, 26.0, sr.3 - 12.0);
+            if model.live_ext_query_nonempty && in_r(clear_r) {
+                return UiHit::LivePlazaSearchClear;
+            }
+            if in_r(sr) {
+                return UiHit::LivePlazaSearch;
+            }
+            if in_r(br) {
+                return UiHit::LivePlazaSearchGo;
+            }
+            let (bx, by, bw, bh) = browse_content_rect(cw, ch, BROWSE_LIVE_EXT);
+            if mx >= bx && mx <= bx + bw && my >= by && my <= by + bh {
+                let top = live_plaza_ext_top();
+                if my >= top {
+                    let sc = model.browse_scroll;
+                    if model.live_ext_len == 0 && model.live_ext_error && in_r(live_plaza_ext_retry_rect(cw)) {
+                        return UiHit::LiveExtRetry;
+                    }
+                    if model.live_ext_len > 0 && model.live_ext_more_error && in_r(live_plaza_ext_footer_rect(cw, live_plaza_ext_lower_count(cw, model.live_ext_len, model.live_ext_hero), model.live_ext_hero, sc)) {
+                        return UiHit::LiveExtMoreRetry;
+                    }
+                    if model.live_ext_hero {
+                        let hg = live_plaza_ext_hero_geo(cw);
+                        let br = (hg.big_x, hg.big_y - sc, hg.big_w, hg.big_h + hg.foot_h);
+                        if in_r(br) {
+                            return UiHit::LiveExtCard(0);
+                        }
+                        if model.live_follows_len == 0 && !model.live_ext_follow_logged_in {
+                            let fr = (hg.right_x, hg.follow_box_y - sc, hg.right_w, LIVE_EXT_FOLLOW_H);
+                            if in_r(fr) {
+                                return UiHit::FollowLoginOpen;
+                            }
+                        }
+                        for (i, r) in live_plaza_ext_follow_rects(cw, model.live_follows_len).into_iter().enumerate() {
+                            let rr = (r.0, r.1 - sc, r.2, r.3);
+                            if in_r(rr) {
+                                return UiHit::LivePlazaFollow(i);
+                            }
+                        }
+                        for (idx, r) in live_plaza_ext_mini_rects(cw, model.live_ext_len) {
+                            let rr = (r.0, r.1 - sc, r.2, r.3);
+                            if in_r(rr) {
+                                return UiHit::LiveExtCard(idx);
+                            }
+                        }
+                    }
+                    for (idx, r) in live_plaza_ext_card_rects(cw, model.live_ext_len, model.live_ext_hero) {
+                        let rr = (r.0, r.1 - sc, r.2, r.3);
+                        if in_r(rr) {
+                            return UiHit::LiveExtCard(idx);
+                        }
+                    }
+                }
+                return UiHit::LivePlazaSwallow;
+            }
         }
     }
     if model.pick_active && !model.fullscreen && !model.live_room_open {
@@ -11201,8 +11804,8 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
 
     // Top bar nav (search and right icons were handled above).
     if !model.fullscreen && !model.immersive {
-        let compact_nav = matches!(nav_lay, NavLayout::Main { ox } if ox.abs() < 0.001) && nav_compact_for(cw);
-        let (sr, hr) = if compact_nav {
+        let live_page_compact = matches!(nav_lay, NavLayout::Main { ox } if ox.abs() < 0.001) && nav_compact_for_page(cw, model.browse_page);
+        let (sr, hr) = if live_page_compact {
             (compact_settings_icon_rect(ch), compact_help_icon_rect(ch))
         } else {
             (settings_icon_rect(ch), help_icon_rect(ch))
@@ -11213,7 +11816,7 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
         if in_r(hr) {
             return UiHit::HelpIcon;
         }
-        if let Some(i) = nav_hit_at_cw(nav_lay, cw, mx, my) {
+        if let Some(i) = nav_hit_at_cw_compact(nav_lay, cw, mx, my, live_page_compact) {
             return UiHit::Nav(i);
         }
     }
@@ -11473,12 +12076,13 @@ struct Icons {
     doc: d2d::ID2D1PathGeometry,
     globe: d2d::ID2D1PathGeometry,
     swap: d2d::ID2D1PathGeometry,
-    // 左导航 Iconoir 图标（MIT）：crown / compass / group / user / tv
+    // 左导航 Iconoir 图标（MIT）：crown / compass / group / user / tv；列表徽标 fire-flame
     nav_crown: d2d::ID2D1PathGeometry,
     nav_compass: d2d::ID2D1PathGeometry,
     nav_group: d2d::ID2D1PathGeometry,
     nav_user: d2d::ID2D1PathGeometry,
     nav_tv: d2d::ID2D1PathGeometry,
+    fire_flame: d2d::ID2D1PathGeometry,
     stroke: d2d::ID2D1StrokeStyle,
 }
 
@@ -12043,6 +12647,21 @@ const S_NAV_TV: &[Seg] = &[
     Seg::L(12.0, 6.0),
     Seg::L(15.5, 2.5),
 ];
+/// fire-flame: 外火苗 + 内焰（Iconoir regular 24×24 线性路径）
+const S_NAV_FIRE: &[Seg] = &[
+    Seg::M(8.0, 18.0),
+    Seg::C(8.0, 20.4148, 9.79086, 21.0, 12.0, 21.0),
+    Seg::C(15.7587, 21.0, 17.0, 18.5, 14.5, 13.5),
+    Seg::C(11.0, 18.0, 10.5, 11.0, 11.0, 9.0),
+    Seg::C(9.5, 12.0, 8.0, 14.8177, 8.0, 18.0),
+    Seg::Z,
+    Seg::M(12.0, 21.0),
+    Seg::C(17.0495, 21.0, 20.0, 18.0956, 20.0, 13.125),
+    Seg::C(20.0, 8.15444, 12.0, 3.0, 12.0, 3.0),
+    Seg::C(12.0, 3.0, 4.0, 8.15444, 4.0, 13.125),
+    Seg::C(4.0, 18.0956, 6.95054, 21.0, 12.0, 21.0),
+    Seg::Z,
+];
 
 impl Icons {
     unsafe fn new(ctx: &d2d::ID2D1DeviceContext) -> Icons {
@@ -12154,6 +12773,7 @@ impl Icons {
             nav_group: build_geom(&factory, S_NAV_GROUP, false),
             nav_user: build_geom(&factory, S_NAV_USER, false),
             nav_tv: build_geom(&factory, S_NAV_TV, false),
+            fire_flame: build_geom(&factory, S_NAV_FIRE, false),
             stroke,
         }
     }
@@ -13391,7 +14011,7 @@ impl Ui {
             field,
             InputFieldGeom { layout: layout.clone(), x, y, view_w, h: h.max(1.0), scroll_x, prefix_u16, ed_u16_starts: starts, hit_pad_left },
         );
-        InputCaretGeom { caret_x, bar_top, bar_h, scroll_x, caret_rel, caret_u16, inner_w, box_x: x }
+        InputCaretGeom { caret_x, bar_top, bar_h, caret_rel, box_x: x }
     }
 
     unsafe fn fill_r(&self, x: f32, y: f32, w: f32, h: f32, b: &d2d::ID2D1SolidColorBrush) {
@@ -13424,6 +14044,18 @@ impl Ui {
             radiusY: rad.min(w * 0.5).min(h * 0.5),
         };
         let _ = self.ctx.FillRoundedRectangle(&rr, b);
+    }
+
+    unsafe fn stroke_rr(&self, x: f32, y: f32, w: f32, h: f32, rad: f32, b: &d2d::ID2D1SolidColorBrush, sw: f32) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let rr = d2d::D2D1_ROUNDED_RECT {
+            rect: d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h },
+            radiusX: rad.min(w * 0.5).min(h * 0.5),
+            radiusY: rad.min(w * 0.5).min(h * 0.5),
+        };
+        let _ = self.ctx.DrawRoundedRectangle(&rr, b, sw, None);
     }
 
     unsafe fn fill_circle(&self, cx: f32, cy: f32, r: f32, b: &d2d::ID2D1SolidColorBrush) {
@@ -14020,6 +14652,9 @@ impl Ui {
         // 各组件仍可在内部覆盖：评论用评论档、直播间/多屏/设置/弹幕各自处理。
         let _fg_dyn = font_scope(model.font_ui_level);
         if model.live_multi.open {
+            if let Some(pos) = model.ctx_menu {
+                self.draw_context_menu(model, cw, ch, pos);
+            }
             return;
         }
         if !model.follow_page.open && !model.mine_open && !model.live_room.open && (model.browse_page == BROWSE_NONE || model.browse_detail) {
@@ -14177,6 +14812,9 @@ impl Ui {
                 self.fill_rr(tx, ty, tw, 36.0, 10.0, &self.pal.input);
                 self.text(t, 14.0, 500, 1, 1, false, tx, ty, tw, 36.0, &self.pal.text);
             }
+        }
+        if model.qr_login.is_some() {
+            self.draw_qr_login_overlay(model, cw, ch);
         }
         if model.dm_menu_open && !model.login_modal && !model.help_open && !model.settings_open {
             self.draw_dm_menu(model, cw, ch, full, comments_open);
@@ -14668,7 +15306,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.draw_topbar_brand(cw);
         let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, false);
         self.fill_rr(qx, qy, qw, qh, 12.0, &self.pal.search_bg);
-        self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
+        self.text("搜索抖音内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
         record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
         let dx = qx + qw - 88.0;
         self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &self.pal.track);
@@ -14683,18 +15321,23 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let ar = avatar_rect(cw);
         let acx = ar.0 + ar.2 * 0.5;
         let acy = ar.1 + ar.3 * 0.5;
-        if model.logged_in {
-            let av_r = (ar.2 * 0.5 - 1.0).max(12.0);
+        let av_r = (ar.2 * 0.5 - 1.0).max(12.0);
+        {
             self.fill_circle(acx, acy, av_r + 1.0, &self.pal.pill);
-            if model.auth_avatar.is_empty() || !self.draw_avatar_url(model.auth_avatar, acx, acy, av_r) {
-                self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.08));
-                self.icon(&self.icons.person, acx - av_r * 0.56, acy - av_r * 0.56, av_r * 1.12, &self.pal.sub, 1.5);
+            if !model.topbar_account_logged_in || model.topbar_account_avatar.is_empty() || !self.draw_avatar_url(model.topbar_account_avatar, acx, acy, av_r) {
+                self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.12));
+                let pc = if model.topbar_account_logged_in { &self.pal.sub } else { &self.pal.weak };
+                self.icon(&self.icons.person, acx - av_r * 0.56, acy - av_r * 0.56, av_r * 1.12, pc, 1.5);
             }
-            self.stroke_circle(acx, acy, av_r + 0.5, 1.0, &self.pal.track);
-        } else {
-            let lr = login_btn_rect(cw);
-            self.fill_rr(lr.0, lr.1, lr.2, lr.3, lr.3 * 0.5, &self.pal.red);
-            self.text("登录", 14.5, 600, 1, 1, false, lr.0, lr.1, lr.2, lr.3, &self.pal.text);
+            let ring = if model.topbar_account_logged_in {
+                solid(&self.ctx, 0.9961, 0.1725, 0.3333, 1.0)
+            } else {
+                solid(&self.ctx, 1.0, 1.0, 1.0, 0.22)
+            };
+            self.stroke_circle(acx, acy, av_r + 0.8, if model.topbar_account_logged_in { 1.8 } else { 1.0 }, &ring);
+            if model.topbar_account_expired {
+                self.fill_circle(acx + av_r * 0.72, acy - av_r * 0.72, 4.2, &solid(&self.ctx, 0.9961, 0.1725, 0.3333, 1.0));
+            }
         }
         self.draw_window_buttons(model, cw);
         /***** 左导航 *****/
@@ -14977,38 +15620,85 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.text(&initial, initial_fs * k, 600, 1, 1, false, cx - r, cy - r, r * 2.0, r * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.95));
     }
 
-    /// D19 直播间全宽沉浸页 chrome：返回+主播信息+本场点赞 / 观众面板（真实榜单+弹幕）/ 弹幕浮层 / 输入条 / 切换直播 / 分享面板。
-/// 直播间侧栏观众席位行：名次（1/2 高亮，其余「-」）+ 圆形头像 + 昵称 + 等级胶囊（紧跟昵称）。
-    unsafe fn draw_live_seat(&self, k: f32, rx: f32, ry: f32, rw: f32, rh: f32, rk: &LiveRankUi) {
-        let rnum = if rk.rank == 1 || rk.rank == 2 { format!("{}", rk.rank) } else { "-".to_string() };
-        let rcol = match rk.rank {
-            1 => solid(&self.ctx, 1.0, 0.24, 0.33, 1.0),
-            2 => solid(&self.ctx, 1.0, 0.55, 0.24, 1.0),
-            _ => solid(&self.ctx, 1.0, 1.0, 1.0, 0.45),
-        };
-        self.text(&rnum, 19.0 * k, if rk.rank <= 2 { 700 } else { 500 }, 1, 1, false, rx + 4.0 * k, ry, 32.0 * k, rh, &rcol);
-        let acx = rx + 72.0 * k;
-        let acy = ry + rh * 0.5;
-        let ar = 23.0 * k;
-        self.draw_live_rank_avatar(rk, acx, acy, ar, k, 18.0);
-        let lbtxt = if rk.level > 0 { format!("{}", rk.level) } else { String::new() };
-        let lh = 20.0 * k;
-        let lw = if rk.level > 0 { 25.0 * k + est_text_w(&lbtxt, 12.5 * k) } else { 0.0 };
-        let nx = rx + 106.0 * k;
-        let nw = (rw - 106.0 * k - 4.0 * k - if lw > 0.0 { lw + 10.0 * k } else { 0.0 }).max(20.0);
-        let nm = fit_text(rk.nickname, nw, 16.0 * k);
-        self.text(&nm, 16.0 * k, 400, 0, 1, false, nx, ry, nw, rh, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.94));
-        if rk.level > 0 {
-            let tw = est_text_w(&nm, 16.0 * k).min(nw);
-            let lx = (nx + tw + 8.0 * k).min(rx + rw - lw);
-            let ly = ry + (rh - lh) * 0.5;
-            let (br, bg, bb) = if rk.level >= 25 { (0.47, 0.36, 0.93) } else if rk.level >= 15 { (0.36, 0.42, 0.90) } else { (0.29, 0.47, 0.87) };
-            self.fill_rr(lx, ly, lw, lh, lh * 0.5, &solid(&self.ctx, br, bg, bb, 0.96));
-            self.fill_circle(lx + 9.0 * k, ly + lh * 0.5, 2.4 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.92));
-            self.text(&lbtxt, 12.5 * k, 600, 0, 1, false, lx + 15.0 * k, ly, lw - 19.0 * k, lh, &self.pal.text);
+    unsafe fn draw_live_podium(&self, lr: &LiveRoomUi, cw: f32, ch: f32, k: f32) {
+        let (x, y, w, h) = live_podium_rect(cw, ch);
+        let title_h = 16.0 * k;
+        let title_gap = 12.0 * k;
+        self.text(lr.rank_title, 12.0 * k, 500, 0, 1, false, x, y, w, title_h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.56));
+        let avatar_row_top = y + title_h + title_gap;
+        let avatar_row_h = 60.0 * k;
+        let avatar_bottom = avatar_row_top + avatar_row_h;
+        let name_y = avatar_bottom + 8.0 * k;
+        let name_h = 20.0 * k;
+        let value_y = name_y + name_h + 2.0 * k;
+        let value_h = 16.0 * k;
+        let divider_y = y + h;
+        let col_gap = 6.0 * k;
+        let col_w = ((w - col_gap * 2.0) / 3.0).max(20.0);
+        let panel_rgb = (0.145f32, 0.149f32, 0.196f32);
+        let panel_bg = solid(&self.ctx, panel_rgb.0, panel_rgb.1, panel_rgb.2, 1.0);
+        let gold = (0.910f32, 0.714f32, 0.298f32);
+        let silver = (0.753f32, 0.776f32, 0.831f32);
+        let bronze = (0.788f32, 0.541f32, 0.353f32);
+        let _ = self.ctx.PushAxisAlignedClip(
+            &d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: divider_y },
+            d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        for pos in 0..3usize {
+            let (data_idx, rank_no, avatar_d, badge_d, name_fs, name_w, step_h, rank_rgb) = match pos {
+                0 => (1usize, 2u32, 48.0f32 * k, 18.0f32 * k, 13.0f32 * k, 500i32, 30.0f32 * k, silver),
+                1 => (0usize, 1u32, 60.0f32 * k, 20.0f32 * k, 14.0f32 * k, 600i32, 46.0f32 * k, gold),
+                _ => (2usize, 3u32, 48.0f32 * k, 18.0f32 * k, 13.0f32 * k, 500i32, 20.0f32 * k, bronze),
+            };
+            let col_x = x + (col_w + col_gap) * pos as f32;
+            let cx = col_x + col_w * 0.5;
+            let r = avatar_d * 0.5;
+            let acy = avatar_bottom - r;
+            let rank_brush = solid(&self.ctx, rank_rgb.0, rank_rgb.1, rank_rgb.2, 1.0);
+            let step_y = divider_y - step_h;
+            let step_brush = if pos == 1 {
+                solid(&self.ctx, gold.0, gold.1, gold.2, 0.10)
+            } else {
+                solid(&self.ctx, 1.0, 1.0, 1.0, 0.045)
+            };
+            self.fill_rr(col_x, step_y, col_w, step_h + 8.0 * k, 6.0 * k, &step_brush);
+            let entry = lr.ranks.get(data_idx).filter(|r| !r.nickname.trim().is_empty());
+            if let Some(rk) = entry {
+                self.fill_circle(cx, acy, r, &rank_brush);
+                let inner_r = (r - 2.0 * k).max(1.0);
+                let img_ok = !rk.avatar.is_empty() && self.draw_avatar_url(rk.avatar, cx, acy, inner_r);
+                if !img_ok {
+                    let rank_txt = format!("{}", rank_no);
+                    let fs = if pos == 1 { 22.0 * k } else { 18.0 * k };
+                    self.text(&rank_txt, fs, 700, 1, 1, false, cx - r, acy - r, r * 2.0, r * 2.0, &solid(&self.ctx, 0.12, 0.11, 0.15, 0.95));
+                }
+                let score = fmt_podium_score(rk.score);
+                self.text(&score, 12.0 * k, 500, 1, 1, false, col_x, value_y, col_w, value_h, &rank_brush);
+                let nm = fit_text(rk.nickname, col_w - 4.0 * k, name_fs);
+                self.text(&nm, name_fs, name_w, 1, 1, false, col_x, name_y, col_w, name_h, &solid(&self.ctx, 1.0, 1.0, 1.0, if pos == 1 { 0.96 } else { 0.88 }));
+            } else {
+                self.fill_circle(cx, acy, r, &solid(&self.ctx, 0.36, 0.38, 0.43, 1.0));
+                self.stroke_circle(cx, acy, (r - 1.0 * k).max(1.0), 2.0 * k, &rank_brush);
+                let q_fs = if pos == 1 { 22.0 * k } else { 18.0 * k };
+                self.text("?", q_fs, 600, 1, 1, false, cx - r, acy - r, r * 2.0, r * 2.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.62));
+                let dash = solid(&self.ctx, rank_rgb.0, rank_rgb.1, rank_rgb.2, 0.55);
+                self.text("--", 12.0 * k, 500, 1, 1, false, col_x, value_y, col_w, value_h, &dash);
+                self.text("虚位以待", name_fs, 500, 1, 1, false, col_x, name_y, col_w, name_h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.42));
+            }
+            let badge_r = badge_d * 0.5;
+            let bcx = cx + r * 0.70;
+            let bcy = acy + r * 0.70;
+            self.fill_circle(bcx, bcy, badge_r + 2.0 * k, &panel_bg);
+            self.fill_circle(bcx, bcy, badge_r, &rank_brush);
+            let rank_txt = format!("{}", rank_no);
+            let badge_fs = if pos == 1 { 11.5 * k } else { 10.0 * k };
+            self.text(&rank_txt, badge_fs, 600, 1, 1, false, bcx - badge_r, bcy - badge_r, badge_r * 2.0, badge_r * 2.0, &solid(&self.ctx, panel_rgb.0, panel_rgb.1, panel_rgb.2, 1.0));
         }
+        let _ = self.ctx.PopAxisAlignedClip();
+        self.fill_r(x, divider_y, w, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.07));
     }
 
+    /// D19 直播间全宽沉浸页 chrome：返回+主播信息+本场点赞 / 观众面板（真实榜单+弹幕）/ 弹幕浮层 / 输入条 / 切换直播 / 分享面板。
     /// 直播间右下「弹 / 礼」开关按钮（对齐官方：白色圆角方块贴纸 + 镂空字 + 右下角圆点；关闭变暗并加斜杠）。
     unsafe fn draw_live_fx_btn(&self, k: f32, r: (f32, f32, f32, f32), glyph: &str, on: bool, hot: bool) {
         let cx = r.0 + r.2 * 0.5;
@@ -15057,32 +15747,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             sw,
             &self.icons.stroke,
         );
-    }
-
-    /// 全部 Tab 列表区中的普通观众行（Top3 之后：序号「-」+ 小圆头像 + 昵称 + 等级胶囊）。
-    unsafe fn draw_live_roster_row(&self, k: f32, rx: f32, ry: f32, rw: f32, rh: f32, rk: &LiveRankUi) {
-        let rcol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.40);
-        let rnum = if rk.rank > 0 { format!("{}", rk.rank) } else { "-".to_string() };
-        self.text(&rnum, 14.0 * k, 400, 1, 1, false, rx, ry, 18.0 * k, rh, &rcol);
-        let acx = rx + 32.0 * k;
-        let acy = ry + rh * 0.5;
-        let ar = 12.5 * k;
-        self.draw_live_rank_avatar(rk, acx, acy, ar, k, 10.5);
-        let lbtxt = if rk.level > 0 { format!("{}", rk.level) } else { String::new() };
-        let lh = 15.0 * k;
-        let lw = if rk.level > 0 { 18.0 * k + est_text_w(&lbtxt, 10.5 * k) } else { 0.0 };
-        let nx = rx + 51.0 * k;
-        let nw = (rw - 51.0 * k - if lw > 0.0 { lw + 8.0 * k } else { 0.0 }).max(20.0);
-        let nm = fit_text(rk.nickname, nw, 15.0 * k);
-        self.text(&nm, 15.0 * k, 400, 0, 1, false, nx, ry, nw, rh, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.80));
-        if rk.level > 0 {
-            let tw = est_text_w(&nm, 15.0 * k).min(nw);
-            let lx = (nx + tw + 7.0 * k).min(rx + rw - lw);
-            let ly = ry + (rh - lh) * 0.5;
-            let (br, bg, bb) = if rk.level >= 25 { (0.47, 0.36, 0.93) } else if rk.level >= 15 { (0.36, 0.42, 0.90) } else { (0.29, 0.47, 0.87) };
-            self.fill_rr(lx, ly, lw, lh, lh * 0.5, &solid(&self.ctx, br, bg, bb, 0.96));
-            self.text(&lbtxt, 10.5 * k, 600, 0, 1, false, lx + 6.0 * k, ly, lw - 8.0 * k, lh, &self.pal.text);
-        }
     }
 
     /// 测试版：多屏直播间页面（整页画在动态层；各格视频画面由 render.rs 在 D2D 合成之前绘制）。
@@ -15197,19 +15861,35 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let line1_y = line2_y - 24.0;
             let avail_tw = (pr.2 - 32.0).max(60.0);
             let nick = if p.nickname.is_empty() { "未知主播" } else { p.nickname };
-            let online_txt = if p.online > 0 { format!("{} 在线", crate::ui::fmt_count(p.online)) } else { String::new() };
-            let ow = if online_txt.is_empty() { 0.0 } else { est_text_w(&online_txt, 12.5) + 14.0 };
-            let nn = fit_text(nick, (avail_tw - ow).max(60.0), 15.0);
-            self.text(&nn, 15.0, 600, 0, 1, false, tx, line1_y - 11.0, avail_tw - ow, 22.0, &self.pal.text);
-            if !online_txt.is_empty() {
-                let nw = est_text_w(&nn, 15.0);
-                self.text(&online_txt, 12.5, 400, 0, 1, false, tx + nw + 10.0, line1_y - 10.0, ow, 20.0, &white(0.72));
+            let online_w = if p.online > 0 { online_row_width(p.online, 0.95) + 10.0 } else { 0.0 };
+            let nn_w = (avail_tw - online_w).max(60.0);
+            let nn = fit_text(nick, nn_w, 15.0);
+            self.text(&nn, 15.0, 600, 0, 1, false, tx, line1_y - 11.0, nn_w, 22.0, &self.pal.text);
+            if p.online > 0 {
+                let nw = est_text_w(&nn, 15.0).min(nn_w);
+                self.draw_online_row(tx + nw + 10.0, line1_y - 10.0, 20.0, 0.95, p.online);
             }
             let has_quality_btn = p.quality_on && !p.quality_label.is_empty() && p.phase != 3;
             // 标题行右侧给画质按钮留位
-            let title_w = if has_quality_btn { (avail_tw - 82.0).max(60.0) } else { avail_tw };
+            let title_w = if has_quality_btn { (avail_tw - 118.0).max(60.0) } else { avail_tw };
             let tt = fit_text(p.title, title_w, 12.5);
             self.text(&tt, 12.5, 400, 0, 1, false, tx, line2_y, title_w, 18.0, &white(0.72));
+
+            if p.perf_on {
+                let hr = live_multi_perf_hud_rect(pr, p.perf_off);
+                let labels = ["解码", "队列", "帧间隔", "丢帧", "解码耗时", "音频", "流信息"];
+                let mut rows: Vec<(&str, &str, u8)> = Vec::with_capacity(labels.len());
+                for (idx, l) in labels.iter().enumerate() {
+                    let v = p.perf_vals.get(idx).map(|s| s.as_str()).filter(|s| !s.is_empty()).unwrap_or("-");
+                    let k = p.perf_kinds.get(idx).copied().unwrap_or(0);
+                    rows.push((*l, v, k));
+                }
+                let cr = perf_hud_close_rect(hr);
+                let close_hot = hover(model.mouse, cr);
+                let state_txt = if p.phase == 2 { "实时" } else { "已暂停" };
+                let fps_info = Some((p.perf_present_fps, p.perf_target_fps));
+                self.draw_perf_hud_frame(hr.0, hr.1, hr.2, hr.3, state_txt, close_hot, fps_info, Some(p.perf_intervals), &rows);
+            }
 
             // 左上角：「有声 / 静音」角标（可点击切换该格静音，独立于其它格）
             let tag = if p.muted { "静音" } else { "有声" };
@@ -15379,7 +16059,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         if let Some(qi) = lm.quality_menu_pane {
             let n = lm.quality_menu_items.len();
             let maxi_ok = maxi.map(|m| m == qi).unwrap_or(true);
-            if qi < layout && n > 1 && maxi_ok {
+            if qi < layout && n > 0 && maxi_ok {
                 let qpr = if maxi.is_some() { live_multi_pane_maximized_rect(cw, ch) } else { live_multi_pane_rect(cw, ch, layout, qi) };
                 let pop = live_multi_quality_popover_rect(qpr, n);
                 self.fill_rr(pop.0 - 1.0, pop.1 - 1.0, pop.2 + 2.0, pop.3 + 2.0, 11.0, &black(0.42));
@@ -15396,12 +16076,24 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     let r = live_multi_quality_option_rect(pop, k);
                     let sel = item.current;
                     let hot = matches!(hov, UiHit::LiveMultiQualityPick(x) if x == k);
-                    if sel || hot {
+                    if sel || (hot && !item.need_login) {
                         self.fill_rr(r.0, r.1, r.2, r.3, 6.0, &white(0.10));
                     }
-                    let lw = (r.2 - 30.0).max(20.0);
+                    let login_w = if item.need_login { 56.0 } else { 0.0 };
+                    let lw = (r.2 - 30.0 - login_w).max(20.0);
                     let lbl = fit_text(item.label, lw, 12.5);
-                    self.text(&lbl, 12.5, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 10.0, r.1, lw, r.3, if sel { &ck_col } else { &self.pal.text });
+                    let col = if item.need_login {
+                        white(0.36)
+                    } else if sel {
+                        ck_col.clone()
+                    } else {
+                        self.pal.text.clone()
+                    };
+                    self.text(&lbl, 12.5, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 10.0, r.1, lw, r.3, &col);
+                    if item.need_login {
+                        let tip = fit_text("需登录", 52.0, 10.5);
+                        self.text(&tip, 10.5, 400, 0, 1, false, r.0 + r.2 - 60.0, r.1, 54.0, r.3, &white(0.42));
+                    }
                     if sel {
                         // 对勾
                         let ckx = r.0 + r.2 - 18.0;
@@ -15479,9 +16171,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // ── 选房面板 ──
         if lm.picker_open {
             self.fill_r(0.0, 0.0, cw, ch, &black(0.58));
-            let nrows = lm.picker_rows.len().min(LIVE_MULTI_PICK_MAX_ROWS);
             let panel = live_multi_pick_panel_rect(cw, ch, &lm.picker_rows);
-            // 阴影 + 面板底
             self.fill_rr(panel.0 - 1.0, panel.1 + 4.0, panel.2 + 2.0, panel.3, 16.0, &black(0.45));
             self.fill_rr(panel.0, panel.1, panel.2, panel.3, 15.0, &solid(&self.ctx, 0.105, 0.11, 0.128, 0.995));
             let rr = d2d::D2D1_ROUNDED_RECT {
@@ -15496,13 +16186,31 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 if target_used { "更换直播间" } else { "添加直播间" },
                 lm.picker_target + 1
             );
-            self.text(&head, 16.0, 600, 0, 1, false, panel.0 + 22.0, panel.1 + 14.0, panel.2 - 80.0, 32.0, &self.pal.text);
+            self.text(&head, 16.0, 600, 0, 1, false, panel.0 + 22.0, panel.1 + 12.0, panel.2 - 80.0, 32.0, &self.pal.text);
             let cbr = live_multi_pick_close_rect(panel);
             let cbhot = matches!(hov, UiHit::LiveMultiPickClose);
             self.fill_circle(cbr.0 + 14.0, cbr.1 + 14.0, 14.0, &white(if cbhot { 0.26 } else { 0.12 }));
             self.text("✕", 13.0, 600, 1, 1, false, cbr.0, cbr.1, 28.0, 28.0, &self.pal.text);
 
-            // ── 搜索直播间：输入框 + 清空 × + 「搜索」按钮 ──
+            let tabs = ["抖音", "B站", "斗鱼"];
+            for (t, label) in tabs.iter().enumerate() {
+                let tr = live_multi_pick_tab_rect(panel, t);
+                let active = lm.picker_tab as usize == t;
+                let thot = matches!(hov, UiHit::LiveMultiPickTab(x) if x == t);
+                let bg = if active { white(0.18) } else if thot { white(0.10) } else { white(0.045) };
+                self.fill_rr(tr.0, tr.1, tr.2, tr.3, 15.0, &bg);
+                if active {
+                    let r2 = d2d::D2D1_ROUNDED_RECT {
+                        rect: d2dc::D2D_RECT_F { left: tr.0 + 0.5, top: tr.1 + 0.5, right: tr.0 + tr.2 - 0.5, bottom: tr.1 + tr.3 - 0.5 },
+                        radiusX: 15.0,
+                        radiusY: 15.0,
+                    };
+                    let _ = self.ctx.DrawRoundedRectangle(&r2, &white(0.22), 1.0, Some(&self.icons.stroke));
+                }
+                let col = if active { self.pal.text.clone() } else { white(0.62) };
+                self.text(label, 13.0, if active { 600 } else { 500 }, 1, 1, false, tr.0, tr.1, tr.2, tr.3, &col);
+            }
+
             let sr = live_multi_pick_search_rect(panel);
             let gr = live_multi_pick_go_rect(panel);
             let sfocus = lm.picker_search_focus;
@@ -15520,7 +16228,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let stext = lm.picker_search_text;
             let stext_w = (sr.2 - 34.0 - if stext.is_empty() { 10.0 } else { 34.0 }).max(20.0);
             if stext.is_empty() && !sfocus {
-                self.text("搜索主播 / 直播间名称", 13.0, 400, 0, 1, false, sr.0 + 34.0, sr.1, stext_w, sr.3, &white(0.38));
+                self.text("搜索主播名 / 房间号 / 粘贴直播间链接", 13.0, 400, 0, 1, false, sr.0 + 34.0, sr.1, stext_w, sr.3, &white(0.38));
                 record_placeholder_geom(InputFieldId::LiveMultiSearch, sr.0 + 34.0, sr.1, stext_w, sr.3);
             } else {
                 self.draw_input_field(
@@ -15555,98 +16263,206 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let glabel = if lm.picker_loading { "搜索中" } else { "搜索" };
             self.text(glabel, 13.0, 600, 1, 1, false, gr.0, gr.1, gr.2, gr.3, &white(if can_go { 1.0 } else { 0.55 }));
 
-            // ── 列表区：分区标题（常看主播 / 关注·推荐 / 搜索结果）+ 行 ──
-            let (row_layout, _) = live_multi_pick_row_layout(&lm.picker_rows);
-            let clip = d2dc::D2D_RECT_F {
-                left: panel.0,
-                top: panel.1 + LIVE_MULTI_PICK_LIST_TOP - 4.0,
-                right: panel.0 + panel.2,
-                bottom: panel.1 + panel.3 - 8.0,
-            };
+            let (tops, _) = live_multi_pick_row_layout(&lm.picker_rows);
+            let max_s = live_multi_pick_max_scroll(cw, ch, &lm.picker_rows);
+            let scroll = lm.picker_scroll.clamp(0.0, max_s);
+            let (clip_top, clip_bottom) = live_multi_pick_view_bounds(panel);
+            let clip = d2dc::D2D_RECT_F { left: panel.0, top: clip_top, right: panel.0 + panel.2, bottom: clip_bottom };
             let _ = self.ctx.PushAxisAlignedClip(&clip, d2d::D2D1_ANTIALIAS_MODE_ALIASED);
-            if nrows == 0 {
+            if lm.picker_rows.is_empty() {
                 let (msg, col) = if lm.picker_loading {
                     ("正在搜索直播间…".to_string(), white(0.68))
                 } else if let Some(err) = lm.picker_error {
                     (err.to_string(), solid(&self.ctx, 1.0, 0.62, 0.62, 0.95))
-                } else if lm.picker_search_mode {
-                    ("没有找到相关直播间，换个关键词试试".to_string(), white(0.6))
                 } else {
-                    ("暂无可选直播间：在上方搜索主播 / 直播间名称".to_string(), white(0.6))
+                    ("暂无可选直播间：在上方搜索主播名、房间号或粘贴直播间链接".to_string(), white(0.6))
                 };
                 let msg = fit_text(&msg, (panel.2 - 48.0).max(80.0), 13.5);
                 self.text(&msg, 13.5, 400, 1, 1, false, panel.0 + 20.0, panel.1 + LIVE_MULTI_PICK_LIST_TOP + 2.0, panel.2 - 40.0, 44.0, &col);
             }
-            for i in 0..nrows {
-                let row = &lm.picker_rows[i];
-                let (rtop, has_head) = row_layout.get(i).copied().unwrap_or((LIVE_MULTI_PICK_LIST_TOP, false));
-                if has_head {
-                    let hl = match row.section {
-                        0 => "常看主播",
-                        1 => "关注 / 推荐",
-                        _ => "搜索结果",
-                    };
-                    self.text(hl, 12.0, 600, 0, 1, false, panel.0 + 22.0, panel.1 + rtop - 26.0, panel.2 - 44.0, 22.0, &white(0.5));
+            for (i, row) in lm.picker_rows.iter().enumerate() {
+                let top = tops.get(i).copied().unwrap_or(LIVE_MULTI_PICK_LIST_TOP) - scroll;
+                let rr = live_multi_pick_row_rect(panel, top, row.kind);
+                if rr.1 + rr.3 < clip_top - 4.0 || rr.1 > clip_bottom + 4.0 {
+                    continue;
                 }
-                let r = live_multi_pick_row_rect(panel, rtop);
                 let hot = matches!(hov, UiHit::LiveMultiPick(x) if x == i);
-                let rcx = r.0 + 22.0;
-                let rcy = r.1 + r.3 * 0.5;
-                // 主播头像（真头像走后 async 图片缓存，未就绪/无地址回退首字圆）
-                let nm_raw = if row.nickname.is_empty() { "未知主播" } else { row.nickname };
-                if hot {
-                    self.fill_circle(rcx, rcy, 17.5, &white(0.20));
-                }
-                self.draw_avatar(row.avatar, nm_raw, rcx, rcy, 16.0);
-                let name_avail = (r.2 - 150.0).max(80.0);
-                let nm = fit_text(nm_raw, name_avail, 14.5);
-                let name_col = if row.live_now { self.pal.text.clone() } else { white(if row.checking { 0.78 } else { 0.55 }) };
-                self.text(&nm, 14.5, 600, 0, 1, false, r.0 + 48.0, r.1 + 4.0, name_avail, 20.0, &name_col);
-                // 开播状态徽标：检测中 = 灰点占位；在播 = 红点 +「直播中」（带在线数）；未开播 = 灰点 +「未开播」
-                let nw = est_text_w(&nm, 14.5);
-                let sx = r.0 + 48.0 + nw + 10.0;
-                if row.checking {
-                    self.fill_circle(sx + 5.0, r.1 + 14.0, 3.5, &white(0.38));
-                    self.text("检测开播状态…", 12.0, 400, 0, 1, false, sx + 13.0, r.1 + 5.0, 120.0, 18.0, &white(0.48));
-                } else if row.live_now {
-                    self.fill_circle(sx + 5.0, r.1 + 14.0, 3.5, &solid(&self.ctx, 1.0, 0.30, 0.42, 0.92));
-                    let lw = est_text_w("直播中", 12.0);
-                    self.text("直播中", 12.0, 500, 0, 1, false, sx + 13.0, r.1 + 5.0, lw + 4.0, 18.0, &solid(&self.ctx, 1.0, 0.44, 0.54, 0.96));
-                    if row.online > 0 {
-                        let ot = format!(" · {} 在线", fmt_count(row.online));
-                        self.text(&ot, 12.0, 400, 0, 1, false, sx + 13.0 + lw + 2.0, r.1 + 5.0, 120.0, 18.0, &white(0.55));
+                match row.kind {
+                    PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND => {
+                        if hot {
+                            self.fill_rr(rr.0, rr.1 + 2.0, rr.2, rr.3 - 4.0, 8.0, &white(0.06));
+                        }
+                        let arrow = if row.expanded { "▾" } else { "▸" };
+                        let acol = if hot { white(0.72) } else { white(0.45) };
+                        self.text(arrow, 12.0, 500, 0, 1, false, rr.0 + 4.0, rr.1, 18.0, rr.3, &acol);
+                        self.text(row.text, 12.0, 600, 0, 1, false, rr.0 + 20.0, rr.1 + 4.0, rr.2 - 28.0, 20.0, &if hot { white(0.72) } else { white(0.52) });
+                        continue;
                     }
-                } else {
-                    self.fill_circle(sx + 5.0, r.1 + 14.0, 3.5, &white(0.30));
-                    self.text("未开播", 12.0, 400, 0, 1, false, sx + 13.0, r.1 + 5.0, 80.0, 18.0, &white(0.46));
+                    PICKER_KIND_HEADER_SEARCH => {
+                        self.text(row.text, 12.0, 600, 0, 1, false, rr.0 + 4.0, rr.1 + 4.0, rr.2 - 8.0, 20.0, &white(0.52));
+                        continue;
+                    }
+                    PICKER_KIND_OFFLINE_FOLD => {
+                        if hot {
+                            self.fill_rr(rr.0, rr.1 + 2.0, rr.2, rr.3 - 4.0, 8.0, &white(0.06));
+                        }
+                        let arrow = if row.expanded { "▾" } else { "▸" };
+                        self.text(arrow, 12.0, 500, 0, 1, false, rr.0 + 6.0, rr.1, 18.0, rr.3, &white(0.45));
+                        self.text(row.text, 12.5, 500, 0, 1, false, rr.0 + 24.0, rr.1, rr.2 - 30.0, rr.3, &white(0.55));
+                        continue;
+                    }
+                    PICKER_KIND_PLACEHOLDER => {
+                        let col = if row.error { solid(&self.ctx, 1.0, 0.62, 0.62, 0.95) } else { white(0.58) };
+                        let msg = fit_text(row.text, (rr.2 - 20.0).max(80.0), 13.0);
+                        self.text(&msg, 13.0, 400, 1, 1, false, rr.0 + 8.0, rr.1, rr.2 - 16.0, rr.3, &col);
+                        continue;
+                    }
+                    PICKER_KIND_SKELETON => {
+                        let rcy = rr.1 + rr.3 * 0.5;
+                        let pulse = 0.075 + 0.03 * ((i as f32 * 0.7) + (cw * 0.01)).sin().abs();
+                        self.fill_circle(rr.0 + 26.0, rcy, 16.0, &white(pulse + 0.02));
+                        self.fill_rr(rr.0 + 52.0, rr.1 + 12.0, 128.0 + (i as f32 * 13.0) % 40.0, 12.0, 6.0, &white(pulse));
+                        self.fill_rr(rr.0 + 190.0 + (i as f32 * 13.0) % 40.0, rr.1 + 14.0, 64.0, 10.0, 5.0, &white(pulse * 0.8));
+                        self.fill_rr(rr.0 + 52.0, rr.1 + 33.0, 210.0, 10.0, 5.0, &white(pulse * 0.85));
+                        continue;
+                    }
+                    PICKER_KIND_OFFLINE_ROOM => {
+                        let rcy = rr.1 + 26.0;
+                        self.draw_avatar(row.avatar, if row.nickname.is_empty() { "?" } else { row.nickname }, rr.0 + 24.0, rcy, 16.0);
+                        self.fill_circle(rr.0 + 24.0, rcy, 16.0, &black(0.35));
+                        let nm = fit_text(if row.nickname.is_empty() { "未知主播" } else { row.nickname }, (rr.2 - 220.0).max(80.0), 14.0);
+                        self.text(&nm, 14.0, 500, 0, 1, false, rr.0 + 48.0, rr.1 + 7.0, rr.2 - 220.0, 20.0, &white(0.42));
+                        let line = if row.category.is_empty() { row.title.to_string() } else { format!("{} · {}", row.title, row.category) };
+                        let tit = fit_text(&line, (rr.2 - 190.0).max(80.0), 12.0);
+                        self.text(&tit, 12.0, 400, 0, 1, false, rr.0 + 48.0, rr.1 + 28.0, rr.2 - 190.0, 18.0, &white(0.30));
+                        if row.can_remove {
+                            let rmr = live_multi_pick_remove_rect(rr);
+                            let rmhot = matches!(hov, UiHit::LiveMultiPickRemove(x) if x == i);
+                            self.fill_rr(rmr.0, rmr.1, rmr.2, rmr.3, 12.0, &white(if rmhot { 0.16 } else { 0.08 }));
+                            self.text("移除", 11.0, 500, 1, 1, false, rmr.0, rmr.1, rmr.2, rmr.3, &white(0.62));
+                        }
+                        continue;
+                    }
+                    _ => {}
                 }
-                let tit = fit_text(row.title, (r.2 - 48.0 - 110.0).max(80.0), 12.0);
-                self.text(&tit, 12.0, 400, 0, 1, false, r.0 + 48.0, r.1 + 23.0, r.2 - 48.0 - 110.0, 17.0, &white(if row.live_now { 0.6 } else { 0.42 }));
-                // 右侧状态
-                if row.in_use {
-                    let tag = "已在多屏中";
-                    let tw = est_text_w(tag, 11.5) + 18.0;
-                    let t = (r.0 + r.2 - tw - 4.0, r.1 + 12.0, tw, 20.0);
-                    self.fill_rr(t.0, t.1, t.2, t.3, 10.0, &white(0.10));
-                    self.text(tag, 11.5, 500, 1, 1, false, t.0, t.1, t.2, t.3, &white(0.62));
+                if hot {
+                    self.fill_rr(rr.0, rr.1 + 1.0, rr.2, rr.3 - 2.0, 10.0, &white(0.06));
+                }
+                let rcy = rr.1 + 26.0;
+                let nm_raw = if row.nickname.is_empty() { "未知主播" } else { row.nickname };
+                self.draw_avatar(row.avatar, nm_raw, rr.0 + 24.0, rcy, 16.0);
+                let action_w = if row.in_use_pane > 0 { 100.0 } else { 88.0 };
+                let action_x = rr.0 + rr.2 - action_w - 4.0;
+                let mut right_limit = action_x - 8.0;
+                if row.can_remove {
+                    right_limit = right_limit.min(live_multi_pick_remove_rect(rr).0 - 4.0);
+                }
+                if row.can_pin {
+                    right_limit = right_limit.min(live_multi_pick_pin_rect(rr).0 - 4.0);
+                }
+                let text_w = (right_limit - (rr.0 + 48.0)).max(90.0);
+                let name_w = (text_w * 0.46).max(70.0);
+                let nm = fit_text(nm_raw, name_w, 14.5);
+                let name_col = if row.in_use_pane > 0 { white(0.55) } else { self.pal.text.clone() };
+                self.text(&nm, 14.5, 600, 0, 1, false, rr.0 + 48.0, rr.1 + 7.0, name_w, 20.0, &name_col);
+                let nw = est_text_w(&nm, 14.5);
+                let sx = rr.0 + 48.0 + nw.min(name_w) + 9.0;
+                if row.live_now {
+                    let dot_col = if row.in_use_pane > 0 { solid(&self.ctx, 0.72, 0.4, 0.45, 0.8) } else { solid(&self.ctx, 1.0, 0.30, 0.42, 0.95) };
+                    self.fill_circle(sx + 4.0, rr.1 + 17.0, 3.5, &dot_col);
+                    let ltxt = "直播中";
+                    let lcol = if row.in_use_pane > 0 { white(0.55) } else { solid(&self.ctx, 1.0, 0.44, 0.54, 0.96) };
+                    self.text(ltxt, 12.0, 500, 0, 1, false, sx + 11.0, rr.1 + 8.0, 44.0, 18.0, &lcol);
+                    if row.online > 0 {
+                        let ot = format!("· {} 在线", fmt_count(row.online));
+                        self.text(&ot, 12.0, 400, 0, 1, false, sx + 11.0 + est_text_w(ltxt, 12.0) + 2.0, rr.1 + 8.0, 96.0, 18.0, &white(0.52));
+                    }
+                }
+                if row.pinned {
+                    let px = rr.0 + 48.0 + text_w - 34.0;
+                    self.fill_rr(px, rr.1 + 8.0, 32.0, 17.0, 8.0, &solid(&self.ctx, 1.0, 0.72, 0.25, 0.20));
+                    self.text("置顶", 10.0, 600, 1, 1, false, px, rr.1 + 8.0, 32.0, 17.0, &solid(&self.ctx, 1.0, 0.78, 0.35, 0.95));
+                }
+                let line = if row.category.is_empty() { row.title.to_string() } else { format!("{} · {}", row.title, row.category) };
+                let tit = fit_text(&line, text_w, 12.0);
+                self.text(&tit, 12.0, 400, 0, 1, false, rr.0 + 48.0, rr.1 + 28.0, text_w, 18.0, &white(if row.in_use_pane > 0 { 0.42 } else { 0.60 }));
+                if row.can_pin {
+                    let pr = live_multi_pick_pin_rect(rr);
+                    let ph = matches!(hov, UiHit::LiveMultiPickPin(x) if x == i);
+                    self.fill_rr(pr.0, pr.1, pr.2, pr.3, 12.0, &white(if ph { 0.18 } else { 0.07 }));
+                    let pl = if row.pinned { "取消置顶" } else { "置顶" };
+                    self.text(pl, 11.0, 500, 1, 1, false, pr.0, pr.1, pr.2, pr.3, &white(if ph { 0.9 } else { 0.62 }));
+                }
+                if row.can_remove {
+                    let rmr = live_multi_pick_remove_rect(rr);
+                    let rh = matches!(hov, UiHit::LiveMultiPickRemove(x) if x == i);
+                    self.fill_rr(rmr.0, rmr.1, rmr.2, rmr.3, 12.0, &white(if rh { 0.18 } else { 0.07 }));
+                    self.text("移除", 11.0, 500, 1, 1, false, rmr.0, rmr.1, rmr.2, rmr.3, &white(if rh { 0.9 } else { 0.62 }));
+                }
+                if row.in_use_pane > 0 {
+                    let tag = format!("已在第 {} 格", row.in_use_pane);
+                    let t = (action_x, rr.1 + 14.0, action_w, 26.0);
+                    self.fill_rr(t.0, t.1, t.2, t.3, 13.0, &white(0.08));
+                    self.text(&tag, 11.5, 500, 1, 1, false, t.0, t.1, t.2, t.3, &white(0.55));
                 } else if row.live_now {
                     let go = "换到此格";
-                    let gw = est_text_w(go, 12.0) + 22.0;
-                    let g = (r.0 + r.2 - gw - 4.0, r.1 + 10.0, gw, 24.0);
-                    self.fill_rr(g.0, g.1, g.2, g.3, 12.0, &white(if hot { 0.32 } else { 0.14 }));
+                    let g = (action_x, rr.1 + 14.0, action_w, 26.0);
+                    self.fill_rr(g.0, g.1, g.2, g.3, 13.0, &white(if hot { 0.30 } else { 0.14 }));
                     self.text(go, 12.0, 600, 1, 1, false, g.0, g.1, g.2, g.3, &self.pal.text);
                 }
-                if i + 1 < nrows {
-                    self.fill_r(r.0, r.1 + r.3 + 1.0, r.2, 1.0, &white(0.05));
+                if i + 1 < lm.picker_rows.len() {
+                    self.fill_r(rr.0 + 4.0, rr.1 + rr.3 - 1.0, rr.2 - 8.0, 1.0, &white(0.04));
                 }
             }
             let _ = self.ctx.PopAxisAlignedClip();
+            if max_s > 0.5 {
+                let view_h = (clip_bottom - clip_top).max(1.0);
+                let track_x = panel.0 + panel.2 - 9.0;
+                self.fill_rr(track_x, clip_top + 4.0, 3.0, view_h - 8.0, 1.5, &white(0.06));
+                let thumb_h = (view_h * view_h / (view_h + max_s)).max(26.0);
+                let thumb_y = clip_top + 4.0 + (scroll / max_s) * (view_h - 8.0 - thumb_h);
+                self.fill_rr(track_x, thumb_y, 3.0, thumb_h, 1.5, &white(0.28));
+            }
         }
 
         // 右上角窗口控制按钮（多屏页自带独立顶栏，需要把最小化/最大化/关闭一并画出来；命中已在 hit_test 顶部处理）
         if !model.fullscreen {
             self.draw_window_buttons(model, cw);
         }
+    }
+
+    unsafe fn draw_online_row(&self, x: f32, y: f32, h: f32, scale: f32, online: u64) -> f32 {
+        let icon_sz = 13.0 * scale;
+        self.icon(
+            &self.icons.nav_group,
+            x,
+            y + (h - icon_sz) * 0.5,
+            icon_sz,
+            &solid(&self.ctx, 1.0, 1.0, 1.0, 0.68),
+            (1.3 * scale).max(0.7),
+        );
+        let label = "在线";
+        let label_fs = 11.5 * scale;
+        let lw = est_text_w(label, label_fs);
+        let lx = x + icon_sz + 3.0 * scale;
+        self.text(label, label_fs, 400, 0, 1, false, lx, y, lw + 2.0 * scale, h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.56));
+        let mut nx = lx + lw + 5.0 * scale;
+        let num_fs = 15.5 * scale;
+        let txt = fmt_online_compact(online);
+        let f = num_fs * font_scale();
+        for c in txt.chars() {
+            let cw = if c.is_ascii_digit() {
+                f * 0.62
+            } else if c == '.' {
+                f * 0.34
+            } else {
+                f * 1.02
+            };
+            let cs = c.to_string();
+            self.text(&cs, num_fs, 700, 0, 1, false, nx, y, cw * 1.35, h, &solid(&self.ctx, 1.0, 1.0, 1.0, 1.0));
+            nx += cw;
+        }
+        nx - x
     }
 
     unsafe fn draw_live_room(&self, model: &UiModel, cw: f32, ch: f32) {
@@ -15730,9 +16546,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let nk = fit_text(&lr.nickname, lay.nick.2, lay.nick_fs);
             self.text(&nk, lay.nick_fs, 600, 0, 1, false, lay.nick.0, lay.nick.1, lay.nick.2, lay.nick.3, &self.pal.text);
         }
-        let sub_raw = live_room_sub_text(lr);
-        let sub = fit_text(&sub_raw, lay.sub.2 - 2.0 * s, lay.sub_fs);
-        self.text(&sub, lay.sub_fs, 400, 0, 1, false, lay.sub.0, lay.sub.1, lay.sub.2 - 2.0 * s, lay.sub.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.60));
         // 关注胶囊：未关注 = 粉色「关注 +」；已关注 = 金色「加粉丝团」+「加会员」（对齐官方两态）
         let fpr = lay.follow;
         let f_hot = in_r(fpr);
@@ -15871,7 +16684,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.fill_rr(row.qual.0 + 2.0 * k, row.qual.1 + 5.0 * k, row.qual.2 - 4.0 * k, row.qual.3 - 10.0 * k, 10.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.16));
             }
             // 清晰度文案 + 右侧下拉小箭头（多档可选时显示；菜单展开时箭头朝上，参考 dy-live 清晰度按钮）
-            let q_multi = lr.quality_opts.len() > 1;
+            let q_multi = !lr.quality_opts.is_empty();
             let q_max_w = row.qual.2 - (if q_multi { 32.0 } else { 20.0 }) * k;
             let qf = fit_text(&qtxt, q_max_w, 16.0 * k);
             // 估算字宽对 ASCII 偏保守（0.56em），实际 600 字重渲染略宽会触发 DWrite 尾部裁剪；
@@ -15889,19 +16702,36 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: ax + 4.5 * k, y: acy + dy1 }, d2dc::D2D_POINT_2F { x: ax + 9.0 * k, y: acy + dy0 }, &acol, 1.8 * k, &st);
             }
             // 清晰度下拉（锚定在右下清晰度胶囊上方；当前档高亮 + 红字）
-            if lr.quality_opts.len() > 1 && lr.quality_menu_open {
+            if !lr.quality_opts.is_empty() && lr.quality_menu_open {
                 let n = lr.quality_opts.len();
-                let mrq = live_quality_menu_rect(cw, row.qual, n, panel_open);
+                let mrq = live_quality_menu_rect(cw, row.qual, n, panel_open, !lr.quality_note.is_empty());
                 self.fill_rr(mrq.0 - 1.0, mrq.1 - 1.0, mrq.2 + 2.0, mrq.3 + 2.0, 11.0 * k, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.42));
                 self.fill_rr(mrq.0, mrq.1, mrq.2, mrq.3, 10.0 * k, &solid(&self.ctx, 0.10, 0.105, 0.145, 0.97));
                 for i in 0..n {
                     let r = live_quality_option_rect(cw, mrq, i);
                     let sel = lr.quality_opts[i] == lr.quality;
-                    if sel || in_r(r) {
+                    let dis = lr.quality_disabled.get(i).copied().unwrap_or(false);
+                    if (sel && !dis) || (in_r(r) && !dis) {
                         self.fill_rr(r.0, r.1, r.2, r.3, 7.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
                     }
-                    let label = fit_text(&lr.quality_opts[i], r.2 - 20.0 * k, 15.0 * k);
-                    self.text(&label, 15.0 * k, if sel { 600 } else { 400 }, 0, 1, false, r.0 + 10.0 * k, r.1, r.2 - 14.0 * k, r.3, if sel { &self.pal.red } else { &self.pal.text });
+                    let login_w = if dis { 56.0 * k } else { 0.0 };
+                    let label = fit_text(&lr.quality_opts[i], r.2 - 20.0 * k - login_w, 15.0 * k);
+                    let col = if dis {
+                        solid(&self.ctx, 1.0, 1.0, 1.0, 0.36)
+                    } else if sel {
+                        self.pal.red.clone()
+                    } else {
+                        self.pal.text.clone()
+                    };
+                    self.text(&label, 15.0 * k, if sel && !dis { 600 } else { 400 }, 0, 1, false, r.0 + 10.0 * k, r.1, r.2 - 14.0 * k - login_w, r.3, &col);
+                    if dis {
+                        let tip = fit_text("需登录", 52.0 * k, 11.0 * k);
+                        self.text(&tip, 11.0 * k, 400, 0, 1, false, r.0 + r.2 - 60.0 * k, r.1, 54.0 * k, r.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.42));
+                    }
+                }
+                if !lr.quality_note.is_empty() {
+                    let note = fit_text(lr.quality_note, mrq.2 - 16.0 * k, 11.0 * k);
+                    self.text(&note, 11.0 * k, 400, 0, 1, false, mrq.0 + 10.0 * k, mrq.1 + n as f32 * 40.0 * k + 4.0 * k, mrq.2 - 16.0 * k, 28.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.55));
                 }
             }
         }
@@ -16096,8 +16926,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let tbh = LIVE_TOP_BLOCK_H * k;
             self.fill_r(px, 0.0, pw, ph, &solid(&self.ctx, 0.145, 0.149, 0.196, 1.0));
             self.fill_r(px, 0.0, 1.0, ph, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.035));
-            // 顶部浅色块（底部圆角）
-            self.fill_rr(px, -18.0 * k, pw, tbh + 18.0 * k, 18.0 * k, &solid(&self.ctx, 0.200, 0.204, 0.247, 1.0));
             // 标题行：折叠侧栏图标（≡ + →，箭头向右表示把侧栏收到右边）+ 在线观众 · N
             let tg = live_panel_toggle_rect(cw);
             let tg_hot = in_r(tg);
@@ -16118,54 +16946,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let _ = self.ctx.DrawLine(pt(4.4, -3.8), pt(8.2, 0.0), &tcol, 1.8 * k, &st);
                 let _ = self.ctx.DrawLine(pt(4.4, 3.8), pt(8.2, 0.0), &tcol, 1.8 * k, &st);
             }
-            let head = if lr.online > 0 { format!("在线观众 · {}", lr.online) } else { "在线观众".to_string() };
             let hx = live_panel_head_x(cw);
-            self.text(&head, 19.0 * k, 500, 0, 1, false, hx, 14.0 * k, (pw - 56.0 * k - 66.0 * k).max(60.0 * k), 36.0 * k, &self.pal.text);
-            // 三个 Tab
-            let tab1 = match lr.rank_counts[0] {
-                Some(n) => format!("1000贡献用户({})", n),
-                None => "1000贡献用户(0)".to_string(),
-            };
-            let tab2 = match lr.rank_counts[1] {
-                Some(n) => format!("高等级用户({})", n),
-                None => "高等级用户".to_string(),
-            };
-            let tabs: [&str; 3] = ["全部", tab1.as_str(), tab2.as_str()];
-            for (i, t) in tabs.iter().enumerate() {
-                let r = live_tab_rect(cw, i);
-                let sel = lr.panel_tab == i as u8;
-                let hot = in_r(r);
-                let bg = if sel {
-                    solid(&self.ctx, 0.29, 0.294, 0.353, 1.0)
-                } else if hot {
-                    solid(&self.ctx, 0.265, 0.27, 0.325, 1.0)
-                } else {
-                    solid(&self.ctx, 0.235, 0.24, 0.295, 1.0)
-                };
-                self.fill_rr(r.0, r.1, r.2, r.3, 9.0 * k, &bg);
-                let tcol = if sel { self.pal.text.clone() } else { solid(&self.ctx, 1.0, 1.0, 1.0, 0.80) };
-                let tf = fit_text(t, r.2 - 12.0 * k, 14.5 * k);
-                self.text(&tf, 14.5 * k, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3, &tcol);
+            if lr.online > 0 {
+                self.draw_online_row(hx, 14.0 * k, 36.0 * k, 1.15 * k, lr.online);
+            } else {
+                self.text("在线观众", 19.0 * k, 500, 0, 1, false, hx, 14.0 * k, (pw - 56.0 * k - 66.0 * k).max(60.0 * k), 36.0 * k, &self.pal.text);
             }
-            // Top3 席位
-            let seats: Vec<&LiveRankUi> = lr.ranks.iter().filter(|r| r.group.is_empty() && !r.nickname.is_empty()).collect();
-            if !seats.is_empty() {
-                for i in 0..3 {
-                    if let Some(rk) = seats.get(i) {
-                        let r = live_rank_seat_rect(cw, i);
-                        self.draw_live_seat(k, r.0, r.1, r.2, r.3, rk);
-                    }
-                }
-            } else if lr.rank_msg.is_none() {
-                self.text("暂无观众榜单数据", 16.0 * k, 400, 1, 1, false, px, 150.0 * k, pw, 32.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.42));
-            }
+            self.draw_live_podium(lr, cw, ch, k);
             // 消息 / 分榜列表区
             let ir = live_input_rect(cw, ch);
             let list_x = px + 22.0 * k;
             let list_w = (pw - 44.0 * k).max(60.0);
             let list_top = tbh + 10.0 * k;
-            let list_bot = (ir.1 - 12.0 * k).max(list_top + 30.0 * k);
-            if lr.panel_tab == 0 {
+            {
                 let sc = live_chat_font_scale(lr.chat_font);
                 let fui = font_scale();
                 let fsize = 16.0 * k * sc * fui;
@@ -16254,75 +17047,12 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         self.fill_rr(th.0, th.1, th.2, th.3, th.2 * 0.5, &solid(&self.ctx, 1.0, 1.0, 1.0, if sb_hot { 0.72 } else { 0.44 }));
                     }
                 }
-            } else if let Some(msg) = lr.rank_msg {
-                let fm = fit_text(msg, list_w, 16.0 * k);
-                self.text(&fm, 16.0 * k, 400, 1, 1, true, list_x, list_top + 30.0 * k, list_w, 60.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.45));
-            } else {
-                // 分榜：Top3 已在上方浅色块展示，剩余席位及分组标题在列表区继续展示
-                let mut y = list_top;
-                let mut seat_idx = 0usize;
-                let mut any = false;
-                let grp_h = 40.0 * k;
-                let row_h = 56.0 * k;
-                for rk in lr.ranks.iter() {
-                    if !rk.group.is_empty() {
-                        if seat_idx >= 3 {
-                            if y + grp_h > list_bot {
-                                break;
-                            }
-                            self.fill_rr(list_x, y + 3.0 * k, list_w, grp_h - 6.0 * k, 8.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
-                            let g = fit_text(rk.group, list_w - 84.0 * k, 14.5 * k);
-                            self.text(&g, 14.5 * k, 600, 0, 1, false, list_x + 10.0 * k, y + 3.0 * k, list_w - 76.0 * k, grp_h - 6.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.72));
-                            let cnt = format!("{}人", rk.group_count);
-                            self.text(&cnt, 13.5 * k, 400, 2, 1, false, list_x + 4.0 * k, y + 3.0 * k, list_w - 14.0 * k, grp_h - 6.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.45));
-                            y += grp_h;
-                        }
-                        continue;
-                    }
-                    if rk.nickname.is_empty() {
-                        continue;
-                    }
-                    if seat_idx < 3 {
-                        seat_idx += 1;
-                        continue;
-                    }
-                    seat_idx += 1;
-                    if y + row_h > list_bot {
-                        break;
-                    }
-                    self.draw_live_seat(k, list_x, y, list_w, row_h, rk);
-                    any = true;
-                    y += row_h;
-                }
-                if !any && seats.len() <= 3 {
-                    self.text("暂无更多榜单数据", 16.0 * k, 400, 1, 1, false, list_x, list_top + 30.0 * k, list_w, 30.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.38));
-                }
-            }
-            // 悬停「在线观众」标题行 → 在 Top3 下方展开完整观众名单浮层（对齐官方 PC 端：第 4 名起「- 头像 昵称 等级」行，
-            // 行悬停高亮，鼠标移开即收起）；仅「全部」页生效（分榜页列表区本身就是名单）。
-            if lr.panel_tab == 0 && in_r((px + 6.0 * k, 8.0 * k, pw - 96.0 * k, 40.0 * k)) {
-                let roster: Vec<&LiveRankUi> = seats.iter().skip(3).copied().collect();
-                if !roster.is_empty() {
-                    let row_h = 34.0 * k;
-                    let cap = (((list_bot - tbh - 14.0 * k) / row_h).floor() as usize).max(1);
-                    let n = roster.len().min(cap);
-                    let oy = tbh + 4.0 * k;
-                    let oh = n as f32 * row_h + 10.0 * k;
-                    self.fill_rr(px + 8.0 * k, oy, pw - 16.0 * k, oh, 12.0 * k, &solid(&self.ctx, 0.170, 0.174, 0.220, 0.985));
-                    for i in 0..n {
-                        let ry = oy + 5.0 * k + i as f32 * row_h;
-                        let rx = px + 16.0 * k;
-                        let rw = pw - 32.0 * k;
-                        if in_r((rx, ry, rw, row_h)) {
-                            self.fill_rr(rx, ry + 1.0 * k, rw, row_h - 2.0 * k, 8.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.07));
-                        }
-                        self.draw_live_roster_row(k, rx, ry, rw, row_h, roster[i]);
-                    }
-                }
             }
             // 输入框（与大家互动一下... + 表情 + 发送）
-            let in_hot = in_r(ir);
-            let in_bg = if lr.input_focus {
+            let in_hot = !lr.input_disabled && in_r(ir);
+            let in_bg = if lr.input_disabled {
+                solid(&self.ctx, 0.235, 0.239, 0.278, 1.0)
+            } else if lr.input_focus {
                 solid(&self.ctx, 0.30, 0.305, 0.35, 1.0)
             } else if in_hot {
                 solid(&self.ctx, 0.275, 0.28, 0.325, 1.0)
@@ -16330,7 +17060,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 solid(&self.ctx, 0.255, 0.259, 0.298, 1.0)
             };
             self.fill_rr(ir.0, ir.1, ir.2, ir.3, 14.0 * k, &in_bg);
-            if lr.input_focus {
+            if lr.input_focus && !lr.input_disabled {
                 let edge = solid(&self.ctx, 1.0, 1.0, 1.0, 0.45);
                 let rrb = d2d::D2D1_ROUNDED_RECT {
                     rect: d2dc::D2D_RECT_F { left: ir.0 + 0.8 * k, top: ir.1 + 0.8 * k, right: ir.0 + ir.2 - 0.8 * k, bottom: ir.1 + ir.3 - 0.8 * k },
@@ -16341,8 +17071,11 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             let tx = ir.0 + 16.0 * k;
             let text_w = (ir.2 - 16.0 * k - 112.0 * k).max(30.0 * k);
-            if lr.input.is_empty() && !lr.input_focus {
-                self.text("与大家互动一下...", 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &solid(&self.ctx, 0.58, 0.60, 0.64, 1.0));
+            let placeholder = if lr.input_placeholder.is_empty() { "与大家互动一下..." } else { lr.input_placeholder };
+            if lr.input_disabled {
+                self.text(placeholder, 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &solid(&self.ctx, 0.56, 0.58, 0.62, 1.0));
+            } else if lr.input.is_empty() && !lr.input_focus {
+                self.text(placeholder, 17.0 * k, 400, 0, 1, false, tx, ir.1, text_w, ir.3, &solid(&self.ctx, 0.58, 0.60, 0.64, 1.0));
                 record_placeholder_geom(InputFieldId::LiveInput, tx, ir.1, (text_w - 4.0 * k).max(20.0), ir.3);
             } else {
                 self.draw_input_field(InputFieldId::LiveInput, "", lr.input, model.edit_view_for(InputFieldId::LiveInput), 17.0 * k, tx, ir.1, text_w - 4.0 * k, ir.3, lr.input_focus, model.ime_for(InputFieldId::LiveInput), model.caret_on);
@@ -16351,10 +17084,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let er = live_emoji_rect(cw, ch);
             let ecx = er.0 + er.2 * 0.5;
             let ecy = er.1 + er.3 * 0.5;
-            if in_r(er) {
+            if !lr.input_disabled && in_r(er) {
                 self.fill_circle(ecx, ecy, 20.0 * k, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
             }
-            let ecol = solid(&self.ctx, 1.0, 1.0, 1.0, 0.64);
+            let ecol = solid(&self.ctx, 1.0, 1.0, 1.0, if lr.input_disabled { 0.32 } else { 0.64 });
             self.stroke_circle(ecx, ecy, 13.5 * k, 1.8 * k, &ecol);
             self.fill_circle(ecx - 4.6 * k, ecy - 3.2 * k, 1.9 * k, &ecol);
             self.fill_circle(ecx + 4.6 * k, ecy - 3.2 * k, 1.9 * k, &ecol);
@@ -16363,8 +17096,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let snd = live_send_rect(cw, ch);
             let scx = snd.0 + snd.2 * 0.5;
             let scy = snd.1 + snd.3 * 0.5;
-            let can_send = !lr.input.trim().is_empty();
-            let s_bg = if can_send { solid(&self.ctx, 0.996, 0.173, 0.333, 1.0) } else { solid(&self.ctx, 0.48, 0.485, 0.53, 1.0) };
+            let can_send = !lr.input_disabled && !lr.input.trim().is_empty();
+            let s_bg = if can_send { solid(&self.ctx, 0.996, 0.173, 0.333, 1.0) } else { solid(&self.ctx, 0.48, 0.485, 0.53, if lr.input_disabled { 0.55 } else { 1.0 }) };
             self.fill_circle(scx, scy, 17.0 * k, &s_bg);
             self.fill_rr(scx - 1.2 * k, scy - 6.8 * k, 2.4 * k, 12.4 * k, 1.2 * k, &self.pal.text);
             let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: scx - 5.2 * k, y: scy - 1.6 * k }, d2dc::D2D_POINT_2F { x: scx, y: scy - 6.6 * k }, &self.pal.text, 2.1 * k, &st);
@@ -16402,7 +17135,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.fill_rr(ix + 14.0 * k, iy - 6.6 * k + j as f32 * 5.0 * k, 11.0 * k, 2.2 * k, 1.1 * k, &ic);
             }
             // Top3 观众头像
-            let e_seats: Vec<&LiveRankUi> = lr.ranks.iter().filter(|r| r.group.is_empty() && !r.nickname.is_empty()).collect();
+            let e_seats: Vec<&LiveRankUi> = lr.ranks.iter().filter(|r| !r.nickname.is_empty()).collect();
             let mut ax = er.0 + 56.0 * k;
             let acy = iy;
             for rk in e_seats.iter().take(3) {
@@ -16411,8 +17144,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 ax += 24.0 * k;
             }
             if lr.online > 0 {
-                let cnt = format!("{}", lr.online);
-                self.text(&cnt, 15.0 * k, 500, 2, 1, false, er.0 + 4.0 * k, er.1, er.2 - 16.0 * k, er.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.90));
+                let ecy = er.1 + er.3 * 0.5;
+                let col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.90);
+                self.draw_live_viewer_metric(er.0 + er.2 - 12.0 * k, ecy, lr.online, &col, k, 11.0 * k, 14.0 * k);
             }
             if top_layer {
                 let _ = self.ctx.PopLayer();
@@ -16482,7 +17216,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             self.draw_window_buttons(model, cw);
         }
         // 底部控制行功能键悬停名称气泡（清晰度 / 评论区字号 / 弹幕 / 礼物特效 / 音量 / 小窗 / 网页全屏 / 全屏）
-        if self.anims.value(AnimKey::Hover) >= 0.985 && self.anims.target(AnimKey::Hover) > 0.5 && model.ctx_menu.is_none() && !lr.share_open {
+        if self.anims.value(AnimKey::Hover) >= 0.985 && self.anims.target(AnimKey::Hover) > 0.5 && model.ctx_menu.is_none() && !lr.share_open && !lr.quality_menu_open {
             if let Some((mx, my)) = model.mouse {
                 let label: Option<String> = match self.hov_hit {
                     UiHit::LiveQuality => Some("清晰度".to_string()),
@@ -16554,7 +17288,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             return;
         }
         let count = model.follow_live.len();
-        let (x, y, w, h) = follow_live_panel_rect(cw, ch, count, nav_lay);
+        let nav_compact = matches!(nav_lay, NavLayout::Main { ox } if ox.abs() < 0.001) && nav_compact_for_page(cw, model.browse_page);
+        let (x, y, w, h) = follow_live_panel_rect_compact(cw, ch, count, nav_lay, nav_compact);
         let _ = self.ctx.PushAxisAlignedClip(
             &d2dc::D2D_RECT_F { left: x.max(0.0), top: y.max(0.0), right: (x + w).min(cw), bottom: (y + h).min(ch) },
             d2d::D2D1_ANTIALIAS_MODE_ALIASED,
@@ -16567,7 +17302,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let pink = solid(&self.ctx, 1.0, 0.44, 0.56, 1.0);
         let vis = count.min(FOLLOW_LIVE_VISIBLE);
         let scroll = model.follow_live_scroll.clamp(0.0, follow_live_max_scroll(count));
-        let (rx0, ry0, rw, rh0) = follow_live_row_rect(cw, ch, count, 0, nav_lay);
+        let (rx0, ry0, rw, rh0) = follow_live_row_rect_compact(cw, ch, count, 0, nav_lay, nav_compact);
         let start = (scroll / FOLLOW_LIVE_ROW_H).floor() as usize;
         let frac = scroll - start as f32 * FOLLOW_LIVE_ROW_H;
         let band_top = ry0;
@@ -16624,7 +17359,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
     /// D9：左侧导航列表（图标/文字/分隔线/底部设置与帮助），供主界面左导航、沉浸页抽屉与搜索页抽屉复用。
     /// `ox` 为水平偏移（搜索页抽屉滑入）；`drawer_mode` = 沉浸页抽屉几何（drawer_item_rect，不画分隔线与底部图标）。
-    unsafe fn draw_nav_list(&self, model: &UiModel, cw: f32, ch: f32, ox: f32, drawer_mode: bool, compact: bool) {
+    unsafe fn draw_nav_list(&self, model: &UiModel, _cw: f32, ch: f32, ox: f32, drawer_mode: bool, compact: bool) {
                 let row_for = |id: usize| -> (f32, f32, f32, f32) {
                     if drawer_mode { drawer_item_rect(id) } else if compact { compact_nav_item_rect(id) } else { nav_item_rect(id) }
                 };
@@ -17274,6 +18009,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             login_modal: model.login_modal,
             login_verify: model.login_verify,
             account_menu: model.account_menu,
+            account_expanded: model.account_expanded,
+            account_rows_len: model.account_rows.len(),
+            qr_login: model.qr_login.is_some(),
+            live_ext_follow_logged_in: model.live_ext_follow_logged_in,
             pick_active: model.pick_active,
             help_open: model.help_open,
             panel_rows,
@@ -17334,6 +18073,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             },
             live_quality_count: model.live_room.quality_opts.len(),
             live_quality_menu_open: model.live_room.quality_menu_open,
+            live_quality_disabled: model.live_room.quality_disabled,
+            live_quality_note: !model.live_room.quality_note.is_empty(),
             live_block_menu_open: model.live_room.open && model.live_room.block_menu_open,
             live_block_btn: if model.live_room.open && model.live_room.ctl_show {
                 let qtxt = live_quality_label(&model.live_room);
@@ -17350,13 +18091,6 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             },
             live_ctl_show: model.live_room.ctl_show,
             live_top_show: live_top_interactive(model.live_room.panel_open, model.live_room.top_show_t),
-            live_follow_pill: if model.live_room.open {
-                Some(with_font_scale(model.font_ui_level, || {
-                    live_follow_pill_rect_ex(cw, model.live_room.nickname, model.live_room.followed)
-                }))
-            } else {
-                None
-            },
             search_users_len: model.search_users.len(),
             search_users_scroll: model.search_users_scroll,
             search_tab: model.search_tab,
@@ -17369,7 +18103,19 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             search_home_retry: model.search_home.map(|h| h.works.is_empty() && !h.works_loading && h.works_error.is_some()).unwrap_or(false),
             live_feat_len: model.live_cards.len().min(4),
             live_grid_len: model.live_grid.len(),
-            live_follows_len: model.follow_live.len().min(LIVE_MAX_FOLLOWS),
+            live_ext_len: model.live_ext_cards.len(),
+            live_ext_error: model.live_ext_error.is_some(),
+            live_ext_more_error: model.live_ext_more_error,
+            live_platform: model.live_platform,
+            live_ext_query_nonempty: !model.live_ext_query.trim().is_empty(),
+            live_ext_hero: model.live_ext_query.trim().is_empty() && !model.live_ext_cards.is_empty(),
+            live_follows_len: if model.browse_page == BROWSE_LIVE_EXT {
+                live_ext_follow_visible_count(model.live_platform, model.live_ext_follow_logged_in, model.live_ext_follow.len())
+            } else if model.live_platform == 0 {
+                model.follow_live.len().min(LIVE_MAX_FOLLOWS)
+            } else {
+                0
+            },
             mix_panel_open: model.mix_panel_open,
             mix_rows_len: model.mix_items.len(),
             im: model.im,
@@ -18023,7 +18769,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     unsafe fn draw_context_menu(&self, model: &UiModel, cw: f32, ch: f32, pos: (f32, f32)) {
-        let live = model.live_room.open;
+        let live = model.live_room.open || model.live_multi.open;
         let items: &[&str] = if live { &LIVE_CTX_MENU_ITEMS } else { &CTX_MENU_ITEMS };
         let count = items.len();
         let (x, y, w, h) = ctx_menu_rect_n(cw, ch, pos, count);
@@ -18050,7 +18796,8 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             }
             // v1.0.87：性能监测开关项（主播放器右键 i=6 / 直播间右键 i=0），与设置页第 0 项共用同一状态（perf_hud_on）。
             if (live && i == 0) || (!live && i == 6) {
-                let (st, col) = if model.perf_hud_on { ("已开启", &self.pal.red) } else { ("已关闭", &self.pal.weak) };
+                let on = if live { model.ctx_perf_on } else { model.perf_hud_on };
+                let (st, col) = if on { ("已开启", &self.pal.red) } else { ("已关闭", &self.pal.weak) };
                 self.text(st, 12.0, 500, 2, 1, false, r.0, r.1, r.2 - 14.0, r.3, col);
             }
         }
@@ -18255,6 +19002,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             BROWSE_SEARCH => self.draw_browse_search(model, cw, ch),
             BROWSE_PICKS => self.draw_browse_picks(model, cw, ch),
             BROWSE_LIVE => self.draw_browse_live(model, cw, ch),
+            BROWSE_LIVE_EXT => self.draw_browse_live_ext(model, cw, ch),
             _ => {}
         }
     }
@@ -18472,7 +19220,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     if ry + rh < clip_top - 2.0 || ry > ch + 2.0 { continue; }
                     if m.related_slot == Some(slot) {
                         self.fill_rr(rx, ry, rw, rh, 8.0, &card_bg);
-                        self.text("相关搜索", m.title_fs, 500, 0, 1, false, rx + 14.0 * k, ry + 12.0 * k, rw - 28.0 * k, (m.title_fs * fs * 1.45), &self.pal.text);
+                        self.text("相关搜索", m.title_fs, 500, 0, 1, false, rx + 14.0 * k, ry + 12.0 * k, rw - 28.0 * k, m.title_fs * fs * 1.45, &self.pal.text);
                         let terms = model.search_related.len().min(8);
                         for i in 0..terms {
                             let r0 = search_related_row_rect(&m, slot, i);
@@ -18698,9 +19446,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let _ = self.draw_image_cover(&it.cover, rx, ry, rw, g.cover_h);
                 self.search_card_badges(rx, ry, rw, g.cover_h, it.digg, it.duration_ms);
                 if it.pinned {
-                    self.fill_rr(rx + (8.0 * k), ry + (8.0 * k), (42.0 * k), (22.0 * k), (6.0 * k), &self.pal.red);
+                    self.fill_rr(rx + 8.0 * k, ry + 8.0 * k, 42.0 * k, 22.0 * k, 6.0 * k, &self.pal.red);
                     let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
-                    self.text("置顶", (10.5 + 2.0) * k, 600, 1, 1, false, rx + (8.0 * k), ry + (8.0 * k), (42.0 * k), (22.0 * k), &white);
+                    self.text("置顶", (10.5 + 2.0) * k, 600, 1, 1, false, rx + 8.0 * k, ry + 8.0 * k, 42.0 * k, 22.0 * k, &white);
                 }
                 let t = fit_text(&it.desc.replace(['\n', '\r'], " "), rw - (6.0 * k), g.title_fs);
                 self.text(&t, g.title_fs, 400, 0, 1, false, rx + (3.0 * k), ry + g.cover_h + (6.0 * k), rw - (6.0 * k), g.title_fs * fs * 1.45, &self.pal.text);
@@ -19011,9 +19759,69 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.fill_circle(ecx, cy, 2.2, brush);
     }
 
+    unsafe fn draw_live_viewer_metric_ex(&self, right: f32, cy: f32, online: u64, label: &str, brush: &d2d::ID2D1SolidColorBrush, s: f32, label_fs: f32, num_fs: f32) -> f32 {
+        let num = fmt_online_compact(online);
+        let lw = est_text_w(label, label_fs);
+        let nw = online_num_width(&num, num_fs);
+        let icon = 10.0 * s;
+        let g1 = 2.5 * s;
+        let g2 = 3.5 * s;
+        let total = icon + g1 + lw + g2 + nw;
+        let x0 = right - total;
+        self.icon(&self.icons.nav_group, x0, cy - icon * 0.5, icon, brush, (1.1 * s).max(0.7));
+        let lh = label_fs * 1.5;
+        self.text(label, label_fs, 400, 0, 1, false, x0 + icon + g1, cy - lh * 0.5, lw + 2.0 * s, lh, brush);
+        let nh = num_fs * 1.5;
+        self.text(&num, num_fs, 700, 0, 1, false, x0 + icon + g1 + lw + g2, cy - nh * 0.5, nw + 2.0 * s, nh, brush);
+        total
+    }
+
+    unsafe fn draw_live_viewer_metric(&self, right: f32, cy: f32, online: u64, brush: &d2d::ID2D1SolidColorBrush, s: f32, label_fs: f32, num_fs: f32) -> f32 {
+        self.draw_live_viewer_metric_ex(right, cy, online, "在线", brush, s, label_fs, num_fs)
+    }
+
+    unsafe fn draw_live_list_metric(&self, right: f32, cy: f32, online: u64, brush: &d2d::ID2D1SolidColorBrush, num_fs: f32) -> f32 {
+        let (num, icon, gap, nw, total) = live_list_metric_layout(online, num_fs);
+        let x0 = right - total;
+        self.icon(&self.icons.fire_flame, x0, cy - icon * 0.5, icon, brush, (icon * 0.096).max(0.7));
+        let nh = num_fs * 1.5;
+        self.text(&num, num_fs, 700, 0, 1, false, x0 + icon + gap, cy - nh * 0.5, nw + 2.0 * font_scale(), nh, brush);
+        total
+    }
+
+    unsafe fn draw_live_list_badge(&self, right: f32, y: f32, h: f32, online: u64, s: f32) -> f32 {
+        let num_fs = 11.5 * s;
+        let mw = live_list_metric_width(online, num_fs);
+        let pad = 7.0 * s;
+        let w = mw + pad * 2.0;
+        let x = right - w;
+        self.fill_rr(x, y, w, h, 5.0 * s, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.58));
+        let white = solid(&self.ctx, 1.0, 1.0, 1.0, 0.94);
+        self.draw_live_list_metric(right - pad, y + h * 0.5, online, &white, num_fs);
+        w
+    }
+
     /// 「直播」tab：官方 PC 客户端式直播广场（频道 tabs + 精选大卡 + 我的关注 + 3 小卡 + 更多直播 5 列网格）。
+    unsafe fn draw_live_platform_tabs(&self, model: &UiModel, cw: f32) {
+        let in_r = |r: (f32, f32, f32, f32)| live_plaza_hover_at(model.side_panel, model.mouse, r);
+        for (i, r) in live_plaza_platform_rects(cw).into_iter().enumerate() {
+            let label = LIVE_PLATFORM_TABS.get(i).copied().unwrap_or("");
+            let sel = model.live_platform == i;
+            let hot = in_r(r);
+            if hot && !sel {
+                self.fill_rr(r.0 + 2.0, r.1 + 6.0, r.2 - 4.0, r.3 - 10.0, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+            }
+            let col = if sel || hot { &self.pal.text } else { &self.pal.sub };
+            self.text(label, 16.0, if sel { 600 } else { 400 }, 1, 1, false, r.0, r.1, r.2, r.3 - 4.0, col);
+            if sel {
+                let lw = est_text_w(label, 16.0).min(r.2 - 18.0);
+                self.fill_rr(r.0 + (r.2 - lw) * 0.5, r.1 + r.3 - 6.0, lw, 3.0, 1.5, &self.pal.red);
+            }
+        }
+    }
+
     unsafe fn draw_browse_live(&self, model: &UiModel, cw: f32, ch: f32) {
-        let nw = nav_width_for(cw);
+        let nw = nav_width_for_page(cw, BROWSE_LIVE);
         // 直播广场已接入统一字号档位（draw_dynamic 顶层 font_scope），单行文本溢出用全局省略号截断。
         let page_bg = solid(&self.ctx, 0.063, 0.071, 0.102, 1.0); // #10121a
         let clip_top = live_plaza_top_for(cw);
@@ -19049,6 +19857,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         }
         let pv_hit = model.live_preview.map(|(h, _)| h);
         let in_r = |r: (f32, f32, f32, f32)| live_plaza_hover_at(model.side_panel, model.mouse, r);
+        self.draw_live_platform_tabs(model, cw);
         // ---- 顶部频道 tabs（固定行，不随内容滚动）
         for (i, r) in live_plaza_chan_rects(cw).into_iter().enumerate() {
             let label = LIVE_CHAN_TABS.get(i).copied().unwrap_or("");
@@ -19299,6 +20108,274 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         // 滚动条
         let max_s = live_plaza_scroll_max(cw, ch, ngrid);
         if let Some(g) = browse_scroll_geom(cw, ch, BROWSE_LIVE, sc, max_s) {
+            self.draw_scrollbar(model, g, false, 0.28);
+        }
+    }
+
+    unsafe fn draw_browse_live_ext(&self, model: &UiModel, cw: f32, ch: f32) {
+        let nw = nav_width_for_page(cw, BROWSE_LIVE_EXT);
+        let page_bg = solid(&self.ctx, 0.063, 0.071, 0.102, 1.0);
+        self.fill_r(nw, TOP_H, (cw - nw).max(0.0), (ch - TOP_H).max(0.0), &page_bg);
+        self.draw_live_platform_tabs(model, cw);
+        let in_r = |r: (f32, f32, f32, f32)| live_plaza_hover_at(model.side_panel, model.mouse, r);
+        let ((_, inner), _) = browse_inner(cw, BROWSE_LIVE_EXT);
+        let (sr, br) = live_plaza_ext_search_rects(cw);
+        let sfocus = model.live_ext_query_focus;
+        self.fill_rr(sr.0, sr.1, sr.2, sr.3, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if sfocus { 0.12 } else { 0.07 }));
+        if sfocus {
+            let edge = solid(&self.ctx, 0.98, 0.98, 0.98, 0.30);
+            let srr = d2d::D2D1_ROUNDED_RECT {
+                rect: d2dc::D2D_RECT_F { left: sr.0 + 0.75, top: sr.1 + 0.75, right: sr.0 + sr.2 - 0.75, bottom: sr.1 + sr.3 - 0.75 },
+                radiusX: 10.0,
+                radiusY: 10.0,
+            };
+            let _ = self.ctx.DrawRoundedRectangle(&srr, &edge, 1.2, None);
+        }
+        self.icon(&self.icons.search, sr.0 + 10.0, sr.1 + 10.0, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.55), 1.5);
+        let qtext = model.live_ext_query;
+        let clear_reserve = if qtext.is_empty() { 10.0 } else { 34.0 };
+        let stext_w = (sr.2 - 34.0 - clear_reserve).max(20.0);
+        if qtext.is_empty() && !sfocus {
+            let ph = if model.live_platform == 2 {
+                "输入房间号 / 粘贴斗鱼链接（本地筛选，无全文搜索）"
+            } else {
+                "搜索主播名 / 房间号 / 粘贴直播间链接"
+            };
+            let ph = fit_text(ph, stext_w, 13.0);
+            self.text(&ph, 13.0, 400, 0, 1, false, sr.0 + 34.0, sr.1, stext_w, sr.3, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.38));
+            record_placeholder_geom(InputFieldId::LivePlazaSearch, sr.0 + 34.0, sr.1, stext_w, sr.3);
+        } else {
+            self.draw_input_field(
+                InputFieldId::LivePlazaSearch,
+                "",
+                qtext,
+                model.edit_view_for(InputFieldId::LivePlazaSearch),
+                13.0,
+                sr.0 + 34.0,
+                sr.1,
+                stext_w,
+                sr.3,
+                sfocus,
+                model.ime_for(InputFieldId::LivePlazaSearch),
+                model.caret_on,
+            );
+        }
+        if !qtext.is_empty() {
+            let cx0 = sr.0 + sr.2 - 30.0;
+            let chot = in_r((cx0, sr.1 + 6.0, 26.0, sr.3 - 12.0));
+            self.fill_circle(cx0 + 12.0, sr.1 + sr.3 * 0.5, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if chot { 0.30 } else { 0.16 }));
+            self.text("✕", 10.0, 600, 1, 1, false, cx0, sr.1 + sr.3 * 0.5 - 12.0, 24.0, 24.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.85));
+        }
+        let ghot = in_r(br);
+        let can_go = !qtext.trim().is_empty();
+        let gbg = if can_go {
+            if ghot { solid(&self.ctx, 1.0, 0.30, 0.42, 1.0) } else { solid(&self.ctx, 0.996, 0.173, 0.333, 1.0) }
+        } else {
+            solid(&self.ctx, 1.0, 1.0, 1.0, if ghot { 0.20 } else { 0.10 })
+        };
+        self.fill_rr(br.0, br.1, br.2, br.3, 10.0, &gbg);
+        let glabel = if model.live_ext_loading { "搜索中" } else if model.live_platform == 2 { "直达" } else { "搜索" };
+        self.text(glabel, 13.0, 600, 1, 1, false, br.0, br.1, br.2, br.3, &solid(&self.ctx, 1.0, 1.0, 1.0, if can_go { 1.0 } else { 0.55 }));
+        let _ = inner;
+        let clip_top = live_plaza_ext_top();
+        let _ = self.ctx.PushAxisAlignedClip(
+            &d2dc::D2D_RECT_F { left: nw, top: clip_top, right: cw, bottom: ch },
+            d2d::D2D1_ANTIALIAS_MODE_ALIASED,
+        );
+        let sc = model.browse_scroll;
+        let n = model.live_ext_cards.len();
+        let show_hero = !model.live_ext_search_mode && n > 0;
+        let footer_h = if !model.live_ext_search_mode && n > 0 && (model.live_ext_loading_more || model.live_ext_more_error || model.live_ext_done) {
+            LIVE_EXT_STATUS_H
+        } else {
+            0.0
+        };
+        let grid_off = if show_hero { live_plaza_ext_grid_offset(cw, n, true) } else { 0 };
+        let grid_n = n.saturating_sub(grid_off);
+        let (gx0, inner_w, _, _col_w, _card_h, cols) = live_plaza_ext_metrics(cw, show_hero);
+        if n == 0 {
+            if model.live_ext_loading {
+                let sk = solid(&self.ctx, 1.0, 1.0, 1.0, 0.055);
+                let sk2 = solid(&self.ctx, 1.0, 1.0, 1.0, 0.032);
+                for gi in 0..(cols * 2) {
+                    let (gx, gy, gw, gh) = live_plaza_ext_card_rect(cw, gi, false);
+                    let y = gy - sc;
+                    if y + gh < clip_top - 2.0 || y > ch + 2.0 { continue; }
+                    let th = (gh - LIVE_EXT_FOOTER_H).max(1.0);
+                    self.fill_rr(gx, y, gw, th, 12.0, &sk);
+                    self.fill_rr(gx + 12.0, y + th + 10.0, gw * 0.72, 14.0, 4.0, &sk2);
+                    self.fill_rr(gx + 12.0, y + th + 34.0, gw * 0.46, 11.0, 4.0, &sk2);
+                }
+            } else {
+                let err_brush = solid(&self.ctx, 1.0, 0.62, 0.62, 0.95);
+                let msg: String = if let Some(e) = model.live_ext_error {
+                    e.to_string()
+                } else if let Some(e) = model.live_ext_empty {
+                    e.to_string()
+                } else {
+                    "暂无直播".to_string()
+                };
+                let col = if model.live_ext_error.is_some() {
+                    &err_brush
+                } else if model.live_ext_empty.is_some() {
+                    &self.pal.sub
+                } else {
+                    &self.pal.weak
+                };
+                let msg = fit_text(&msg, (inner_w - 20.0).max(120.0), 14.0);
+                self.text(&msg, 14.0, 400, 1, 1, true, gx0 + 10.0, clip_top + 150.0, (inner_w - 20.0).max(120.0), 44.0, col);
+                if model.live_ext_error.is_some() {
+                    let rr = live_plaza_ext_retry_rect(cw);
+                    let rhot = in_r(rr);
+                    self.fill_rr(rr.0, rr.1, rr.2, rr.3, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, if rhot { 0.16 } else { 0.09 }));
+                    self.text("重试", 13.0, 600, 1, 1, false, rr.0, rr.1, rr.2, rr.3, &self.pal.text);
+                }
+            }
+        } else {
+            if show_hero {
+                let hg = live_plaza_ext_hero_geo(cw);
+                let by = hg.big_y - sc;
+                let c = &model.live_ext_cards[0];
+                if by + hg.big_h + hg.foot_h > clip_top - 2.0 && by < ch + 2.0 {
+                    self.fill_rr(hg.big_x, by, hg.big_w, hg.big_h + hg.foot_h, 12.0, &self.pal.input);
+                    if by + hg.big_h > clip_top - 2.0 {
+                        let _ = self.draw_cover_blur_contain(&c.cover, hg.big_x, by, hg.big_w, hg.big_h);
+                        self.draw_live_tag(hg.big_x + 14.0, by + 14.0, 68.0, 26.0, "直播中", 12.5);
+                        if in_r((hg.big_x, by, hg.big_w, hg.big_h)) {
+                            self.fill_r(hg.big_x, by, hg.big_w, hg.big_h, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.16));
+                            self.draw_live_hover_pill(hg.big_x + hg.big_w * 0.5, by + hg.big_h * 0.5, 46.0, 16.0);
+                        }
+                    }
+                    let fy = by + hg.big_h;
+                    if fy + hg.foot_h > clip_top - 2.0 && fy < ch + 2.0 {
+                        let title = if c.title.is_empty() { format!("{} 正在直播", c.author) } else { c.title.clone() };
+                        let title = fit_text(&title, hg.big_w - 28.0, 18.0);
+                        self.text(&title, 18.0, 600, 0, 1, false, hg.big_x + 14.0, fy + 7.0, hg.big_w - 28.0, 26.0, &self.pal.text);
+                        let author = if c.author.is_empty() { "主播".to_string() } else { c.author.clone() };
+                        let cat_raw = c.category.trim();
+                        let meta_raw = if cat_raw.is_empty() || cat_raw == "直播" {
+                            format!("@{}", author)
+                        } else {
+                            format!("@{} · {}", author, cat_raw)
+                        };
+                        let ow = if c.online > 0 { live_list_metric_width(c.online, 14.0) } else { 0.0 };
+                        let meta = fit_text(&meta_raw, hg.big_w - 28.0 - ow - if ow > 0.0 { 6.0 } else { 0.0 }, 13.0);
+                        self.text(&meta, 13.0, 400, 0, 1, false, hg.big_x + 14.0, fy + 36.0, hg.big_w - 28.0 - ow - if ow > 0.0 { 6.0 } else { 0.0 }, 20.0, &self.pal.sub);
+                        if c.online > 0 {
+                            self.draw_live_list_metric(hg.big_x + hg.big_w - 14.0, fy + 46.0, c.online, &self.pal.sub, 14.0);
+                        }
+                    }
+                }
+                let ly = hg.follow_label_y - sc;
+                let sy = hg.follow_box_y - sc;
+                if sy + LIVE_EXT_FOLLOW_H > clip_top - 2.0 && ly < ch + 2.0 {
+                    if ly + 26.0 > clip_top - 2.0 && ly < ch + 2.0 {
+                        self.text("我的关注", 16.0, 600, 0, 1, false, hg.right_x, ly, 200.0, 26.0, &self.pal.text);
+                    }
+                    self.fill_rr(hg.right_x, sy, hg.right_w, LIVE_EXT_FOLLOW_H, 10.0, &solid(&self.ctx, 0.114, 0.120, 0.153, 1.0));
+                    let follow_n = live_ext_follow_visible_count(model.live_platform, model.live_ext_follow_logged_in, model.live_ext_follow.len());
+                    if follow_n == 0 {
+                        if !model.live_ext_follow_logged_in || model.live_platform == 0 {
+                            let hint = fit_text("登录后查看", hg.right_w - 24.0, 13.5);
+                            self.text(&hint, 13.5, 500, 1, 1, false, hg.right_x + 12.0, sy, hg.right_w - 24.0, LIVE_EXT_FOLLOW_H, &self.pal.sub);
+                        } else {
+                            let hint = fit_text("关注的主播暂未开播", hg.right_w - 24.0, 13.0);
+                            self.text(&hint, 13.0, 400, 1, 1, false, hg.right_x + 12.0, sy, hg.right_w - 24.0, LIVE_EXT_FOLLOW_H, &self.pal.weak);
+                        }
+                    } else {
+                        let red = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
+                        let panel_bg = solid(&self.ctx, 0.114, 0.120, 0.153, 1.0);
+                        for (i, r) in live_plaza_ext_follow_rects(cw, follow_n).into_iter().enumerate() {
+                            let f = &model.live_ext_follow[i];
+                            let rr = (r.0, sy, r.2, LIVE_EXT_FOLLOW_H);
+                            if rr.1 + rr.3 < clip_top - 2.0 || rr.1 > ch + 2.0 { continue; }
+                            let cx = r.0 + r.2 * 0.5;
+                            let cy = sy + 46.0;
+                            if in_r(rr) {
+                                let hw = (r.2 - 8.0).clamp(44.0, 88.0);
+                                self.fill_rr(cx - hw * 0.5, sy + 6.0, hw, LIVE_EXT_FOLLOW_H - 12.0, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                            }
+                            self.stroke_circle(cx, cy, 29.0, 2.4, &red);
+                            self.fill_circle(cx, cy, 26.0, &panel_bg);
+                            self.draw_avatar(&f.avatar, &f.nickname, cx, cy, 25.0);
+                            self.draw_live_tag(cx - 27.0, cy + 18.0, 54.0, 19.0, "直播中", 10.5);
+                            let nick = fit_text(&f.nickname, r.2 - 6.0, 12.5);
+                            self.text(&nick, 12.5, 400, 1, 1, false, r.0 + 2.0, cy + 44.0, r.2 - 4.0, 20.0, &self.pal.sub);
+                        }
+                    }
+                }
+                for (idx, r) in live_plaza_ext_mini_rects(cw, n) {
+                    let y = r.1 - sc;
+                    if y + r.3 < clip_top - 2.0 || y > ch + 2.0 { continue; }
+                    let c = &model.live_ext_cards[idx];
+                    let (gx, gw, gh) = (r.0, r.2, r.3);
+                    let hot = in_r((gx, y, gw, gh));
+                    self.fill_rr(gx, y, gw, gh, 10.0, &self.pal.input);
+                    let _ = self.draw_cover_blur_contain(&c.cover, gx, y, gw, gh);
+                    let shade_h = (gh * 0.46).clamp(26.0, 42.0);
+                    self.fill_rr(gx + 1.0, y + gh - shade_h - 1.0, gw - 2.0, shade_h, 8.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.56));
+                    let title = if c.title.is_empty() { format!("{} 正在直播", c.author) } else { c.title.clone() };
+                    let title = fit_text(&title, gw - 20.0, 13.0);
+                    self.text(&title, 13.0, 600, 0, 1, false, gx + 10.0, y + gh - 25.0, gw - 20.0, 20.0, &self.pal.text);
+                    self.draw_live_tag(gx + 8.0, y + 8.0, 50.0, 20.0, "直播中", 10.5);
+                    if c.online > 0 {
+                        self.draw_live_list_badge(gx + gw - 8.0, y + 8.0, 20.0, c.online, 0.86);
+                    }
+                    if hot {
+                        self.fill_r(gx, y, gw, gh, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.18));
+                        let ph = 38.0f32.min((gh - 10.0).max(24.0));
+                        self.draw_live_hover_pill(gx + gw * 0.5, y + gh * 0.5, ph, 14.5);
+                    }
+                }
+            }
+            for gi in 0..grid_n {
+                let c = &model.live_ext_cards[gi + grid_off];
+                let (gx, gy0, gw, gh) = live_plaza_ext_card_rect(cw, gi, show_hero);
+                let y = gy0 - sc;
+                if y + gh < clip_top - 2.0 || y > ch + 2.0 { continue; }
+                let hot = in_r((gx, y, gw, gh));
+                let thumb_h = (gh - LIVE_EXT_FOOTER_H).max(1.0);
+                self.fill_rr(gx, y, gw, gh, 12.0, &self.pal.input);
+                let _ = self.draw_cover_blur_contain(&c.cover, gx, y, gw, thumb_h);
+                let title = if c.title.is_empty() { format!("{} 正在直播", c.author) } else { c.title.clone() };
+                let title = fit_text(&title, gw - 24.0, 15.0);
+                self.text(&title, 15.0, 600, 0, 1, false, gx + 12.0, y + thumb_h + 9.0, gw - 24.0, 24.0, &self.pal.text);
+                let author = if c.author.is_empty() { "主播".to_string() } else { c.author.clone() };
+                let cat_raw = c.category.trim();
+                let meta_raw = if cat_raw.is_empty() || cat_raw == "直播" {
+                    format!("@{}", author)
+                } else {
+                    format!("@{} · {}", author, cat_raw)
+                };
+                let meta = fit_text(&meta_raw, gw - 24.0, 12.5);
+                self.text(&meta, 12.5, 400, 0, 1, false, gx + 12.0, y + thumb_h + 34.0, gw - 24.0, 18.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.56));
+                self.draw_live_tag(gx + 10.0, y + 10.0, 62.0, 24.0, "直播中", 12.0);
+                if c.online > 0 {
+                    self.draw_live_list_badge(gx + gw - 10.0, y + 10.0, 24.0, c.online, 1.0);
+                }
+                if hot {
+                    self.fill_r(gx, y, gw, thumb_h, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.22));
+                    self.draw_live_hover_pill(gx + gw * 0.5, y + thumb_h * 0.5, 40.0, 15.0);
+                }
+            }
+        }
+        if footer_h > 0.0 {
+            let fr = live_plaza_ext_footer_rect(cw, grid_n, show_hero, sc);
+            if fr.1 + fr.3 >= clip_top - 2.0 && fr.1 <= ch + 2.0 {
+                if model.live_ext_loading_more {
+                    self.text("加载中…", 12.0, 400, 1, 1, false, fr.0, fr.1, fr.2, fr.3, &self.pal.weak);
+                } else if model.live_ext_more_error {
+                    let fhot = in_r(fr);
+                    let col = solid(&self.ctx, 1.0, 1.0, 1.0, if fhot { 0.92 } else { 0.68 });
+                    self.text("加载失败，点击重试", 12.0, 500, 1, 1, false, fr.0, fr.1, fr.2, fr.3, &col);
+                } else if model.live_ext_done {
+                    self.text("没有更多了", 12.0, 400, 1, 1, false, fr.0, fr.1, fr.2, fr.3, &self.pal.weak);
+                }
+            }
+        }
+        let _ = self.ctx.PopAxisAlignedClip();
+        let max_s = live_plaza_ext_scroll_max(cw, ch, grid_n, show_hero, footer_h);
+        if let Some(g) = browse_scroll_geom(cw, ch, BROWSE_LIVE_EXT, sc, max_s) {
             self.draw_scrollbar(model, g, false, 0.28);
         }
     }
@@ -20027,6 +21104,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             &self.icons.key,
             &self.icons.info,
             &self.icons.download,
+            &self.icons.person,
         ];
         for &tab_id in SETTINGS_TAB_ORDER.iter() {
             let i = tab_id as usize;
@@ -20781,20 +21859,20 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let ver_line = format!("版本 {}", s.version);
                 self.text(&ver_line, 12.5, 400, 1, 0, false, bx, sy(16.0 + wm_h + 12.0 * fs), bw, 18.0 * fs, &t2);
                 self.text(
-                    "Rustreel 是个人开源学习项目，与抖音及字节跳动旗下任何其他产品没有任何官方关联、授权或背书",
+                    "Rustreel 是个人开源学习项目，与抖音、哔哩哔哩、斗鱼及字节跳动、哔哩哔哩、斗鱼旗下任何产品没有任何官方关联、授权或背书；各平台的名称和商标归其所有者所有。解码后端为官方 FFmpeg（LGPL-3.0，运行时动态加载），项目不包含、不加载任何上述平台的闭源组件。",
                     11.5,
                     400,
                     1,
                     0,
-                    false,
+                    true,
                     bx,
                     sy(16.0 + wm_h + 34.0 * fs),
                     bw,
-                    18.0 * fs,
+                    52.0 * fs,
                     &solid(&self.ctx, 1.0, 1.0, 1.0, 0.34),
                 );
 
-                let g0 = 16.0 + wm_h + (56.0 + 24.0) * fs;
+                let g0 = 16.0 + wm_h + (56.0 + 24.0 + 20.0) * fs;
                 group(g0, st_row_h(), &[st_row_h()]);
                 // 仅保留「版本信息」一行
                 row_text(g0, st_row_h(), "版本信息", &format!("当前构建 {}（2026-12-21 设计基线）", s.version), 170.0, false, false);
@@ -20927,7 +22005,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 ));
                 draw_pill(dp, "诊断日志", true);
             }
-            _ => {
+            5 => {
                 // ---- 更新 ----
                 // 每项独立圆角卡片：左侧图标 + 标题/说明，右侧按钮 / 开关 / 下拉。
                 let u = &s.update;
@@ -21087,6 +22165,99 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                     draw_dd(r, px, s.dropdown == ST_DD_PROXY, true);
                 }
             }
+            6 => {
+                let green = solid(&self.ctx, 0.18, 0.82, 0.48, 1.0);
+                for i in 0..3usize {
+                    let row = s.accounts.get(i).cloned().unwrap_or_default();
+                    let ry = sy(i as f32 * ACCOUNT_PAGE_ROW_STEP);
+                    let r = account_page_card_rect(bx, by, scroll, bw, i);
+                    self.fill_rr(r.0, r.1, r.2, r.3, 12.0, &card);
+                    stroke_rr(r.0 + 0.5, r.1 + 0.5, r.2 - 1.0, r.3 - 1.0, 12.0, &card_edge, 1.0);
+                    let cx = bx + 42.0;
+                    let cy = ry + ACCOUNT_PAGE_CARD_H * 0.5;
+                    if row.logged_in {
+                        self.fill_circle(cx, cy, 24.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.07));
+                        if row.avatar.is_empty() || !self.draw_avatar_url(&row.avatar, cx, cy, 23.0) {
+                            self.fill_circle(cx, cy, 23.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.08));
+                            self.icon(&self.icons.person, cx - 12.0, cy - 12.0, 24.0, &self.pal.sub, 1.5);
+                        }
+                    } else {
+                        self.fill_circle(cx, cy, 23.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+                        self.icon(&self.icons.person, cx - 13.0, cy - 13.0, 26.0, &t2, 1.5);
+                    }
+                    let nick = if row.logged_in {
+                        fit_text(if row.nickname.is_empty() { "已登录" } else { row.nickname.as_str() }, 140.0, 14.5)
+                    } else {
+                        String::from("未登录")
+                    };
+                    let ncol = if row.logged_in { &t0 } else { &t2 };
+                    self.text(&nick, 14.5, 600, 0, 1, false, bx + 80.0, ry + 14.0, 150.0, 24.0, ncol);
+                    if row.logged_in {
+                        let scx = bx + 80.0 + est_text_w(&nick, 14.5).min(140.0) + 12.0;
+                        let st_col = if row.expired { &red } else { &green };
+                        self.fill_circle(scx, ry + 26.0, 3.2, st_col);
+                        let st_txt = if row.checking { "检测中…" } else if row.expired { "已过期" } else { "已登录" };
+                        self.text(st_txt, 11.5, 500, 0, 1, false, scx + 8.0, ry + 14.0, 86.0, 24.0, st_col);
+                    }
+                    let line3 = if row.logged_in {
+                        if row.checking {
+                            format!("{} · 正在校验登录态…", row.platform)
+                        } else if row.expired {
+                            format!("{} · 上次登录 {} · 登录态已过期", row.platform, row.last_login)
+                        } else {
+                            format!("{} · 上次登录 {} · 登录态正常", row.platform, row.last_login)
+                        }
+                    } else {
+                        format!("{} · 登录后可看关注主播、发弹幕", row.platform)
+                    };
+                    let l3 = fit_text(&line3, bw - 80.0 - 196.0, 11.5);
+                    self.text(&l3, 11.5, 400, 0, 1, false, bx + 80.0, ry + 43.0, bw - 80.0 - 196.0, 20.0, &t2);
+
+                    let login_r = find(SettingsHit::Button(ST_BTN_ACCOUNT_LOGIN_BASE + i as u8));
+                    let check_r = find(SettingsHit::Button(ST_BTN_ACCOUNT_CHECK_BASE + i as u8));
+                    let logout_r = find(SettingsHit::Button(ST_BTN_ACCOUNT_LOGOUT_BASE + i as u8));
+                    if row.logged_in {
+                        if row.expired {
+                            if let Some(r) = login_r {
+                                draw_primary(r, "重新登录", true);
+                            }
+                        } else if let Some(r) = check_r {
+                            draw_pill(r, if row.checking { "检测中…" } else { "检测" }, !row.checking);
+                        }
+                        if let Some(r) = logout_r {
+                            draw_pill(r, "退出", true);
+                        }
+                    } else if let Some(r) = login_r {
+                        draw_primary(r, "扫码登录", true);
+                    }
+                }
+                let sw = account_page_switch_rect(bx, by, scroll, bw);
+                self.fill_rr(sw.0, sw.1, sw.2, sw.3, 12.0, &card);
+                stroke_rr(sw.0 + 0.5, sw.1 + 0.5, sw.2 - 1.0, sw.3 - 1.0, 12.0, &card_edge, 1.0);
+                let sw_rows: [(&str, &str); 2] = [
+                    ("登录过期时提醒", "某个平台登录失效时在顶栏头像处提示"),
+                    ("清除全部登录信息", "清掉本机保存的三个平台登录态，需重新扫码"),
+                ];
+                for (i, (title, desc)) in sw_rows.iter().enumerate() {
+                    let ry = sw.1 + i as f32 * ACCOUNT_PAGE_SWITCH_ROW_H;
+                    if i > 0 {
+                        self.fill_r(bx + 16.0, ry, bw - 32.0, 1.0, &sep);
+                    }
+                    let is_clear = i == 1;
+                    let tcol = if is_clear { &red } else { &t0 };
+                    self.text(title, 13.5, 600, 0, 1, false, bx + 16.0, ry + 10.0, bw - 80.0, 22.0, tcol);
+                    self.text(desc, 11.5, 400, 0, 1, false, bx + 16.0, ry + 33.0, bw - 80.0, 18.0, &t2);
+                    if !is_clear {
+                        if let Some(r) = find(SettingsHit::Toggle(ST_TOGGLE_ACCOUNT_NOTIFY)) {
+                            draw_toggle(r, s.expire_notify_login, true);
+                        }
+                    } else {
+                        let cr = (bx + bw - 40.0, ry + (ACCOUNT_PAGE_SWITCH_ROW_H - 20.0) * 0.5, 20.0, 20.0);
+                        self.icon(&self.icons.chev_right, cr.0, cr.1, 18.0, &t2, 1.6);
+                    }
+                }
+            }
+            _ => {}
         }
         let _ = self.ctx.PopAxisAlignedClip();
 
@@ -21261,6 +22432,108 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             model.pick_active,
             h.pos,
         );
+        let vals = [
+            if h.display_hz > 0.0 {
+                let mut parts: Vec<String> = Vec::with_capacity(4);
+                if !h.display_dev.is_empty() {
+                    parts.push(
+                        h.display_dev
+                            .rsplit('\\')
+                            .next()
+                            .unwrap_or(&h.display_dev)
+                            .to_string(),
+                    );
+                }
+                parts.push(format!("{:.0}Hz", h.display_hz));
+                if h.pacing_base_hz > 0.0 && (h.pacing_base_hz - h.display_hz).abs() >= 0.5 {
+                    parts.push(format!("基准{:.0}", h.pacing_base_hz));
+                }
+                if h.clock_hz > 0.0 {
+                    parts.push(format!("合成{:.0}", h.clock_hz));
+                }
+                parts.join(" ")
+            } else {
+                "未知".to_string()
+            },
+            format!("{:.1} fps   心跳 {:.1}/s", h.dec_fps, h.hb_fps),
+            format!("vq {} / 12", h.vq),
+            format!("p50 {:.0}  p95 {:.0}  max {:.0} ms", h.gap_p50, h.gap_p95, h.gap_max),
+            format!("{:.1} ms   峰值 {:.1} ms", h.present_ms, h.present_max_ms),
+            format!("{:.2} ms   峰值 {:.2} ms", h.decode_ms, h.decode_max_ms),
+            format!("{:+.1} ms", h.av_ms),
+            format!("late {}  skip {}  错误 {}", h.dropped_late, h.dropped_skip, h.errs),
+            format!("欠载 {}", h.underruns),
+            if h.interp_on {
+                format!(
+                    "{}  目标 {:.0} fps  已生成 {}  光流 {:.1} ms",
+                    h.interp_quality, h.interp_target_hz, h.interp_gen, h.interp_flow_ms
+                )
+            } else {
+                "关闭".to_string()
+            },
+            if h.interp_on {
+                format!("E_static {:.2}   重影 {:.1}%", h.interp_e_static, h.interp_ghost_pct)
+            } else {
+                "-".to_string()
+            },
+            format!("{}  {:.2}x", h.res, h.speed),
+            format!("{} / {}", fmt_time_pad(h.pos_s), fmt_time_pad(h.dur_s)),
+            format!(
+                "等待 {:.1}  光流 {:.1}  合成 {:.1}  送显 {:.1} ms",
+                h.stage_wait_p50, h.stage_flow_p50, h.stage_synth_p50, h.stage_present_p50
+            ),
+            format!(
+                "等待 {:.1}  光流 {:.1}  合成 {:.1}  送显 {:.1} ms",
+                h.stage_wait_p95, h.stage_flow_p95, h.stage_synth_p95, h.stage_present_p95
+            ),
+        ];
+        let target = if h.target_fps > 1.0 { h.target_fps } else { 30.0 };
+        let period = 1000.0 / target;
+        let amber_ms = (period * 1.55).max(55.0);
+        let red_ms = (period * 2.4).max(95.0);
+        let kinds = [
+            0u8,
+            0u8,
+            0u8,
+            if h.gap_p95 > red_ms { 3 } else if h.gap_p95 > amber_ms { 2 } else { 0 },
+            if h.present_max_ms > 25.0 { 2 } else { 0 },
+            if h.decode_max_ms > 25.0 { 2 } else { 0 },
+            if h.av_ms.abs() > 80.0 { 2 } else { 0 },
+            if h.dropped_late + h.dropped_skip + h.errs > 0 { 2 } else { 0 },
+            if h.underruns > 0 { 2 } else { 0 },
+            if h.interp_on && h.interp_flow_ms > 12.0 { 2 } else { 0 },
+            if h.interp_on && h.interp_e_static > 5.0 { 3 } else if h.interp_on && h.interp_e_static > 2.0 { 2 } else { 0 },
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ];
+        let labels = [
+            "显示器", "解码", "队列", "帧间隔", "上屏耗时", "解码耗时", "音画偏差", "丢帧",
+            "音频", "插帧", "画面抖动", "流信息", "播放位置", "分项 p50", "分项 p95",
+        ];
+        let mut rows: Vec<(&str, &str, u8)> = Vec::with_capacity(labels.len());
+        for (i, l) in labels.iter().enumerate() {
+            rows.push((*l, vals[i].as_str(), kinds[i]));
+        }
+        let close_r = perf_hud_close_rect((x, y, w, hh));
+        let close_hot = hover(model.mouse, close_r);
+        let state_txt = if h.paused { "已暂停" } else { "实时" };
+        self.draw_perf_hud_frame(x, y, w, hh, state_txt, close_hot, Some((h.fps, target)), Some(&h.intervals), &rows);
+    }
+
+    unsafe fn draw_perf_hud_frame(
+        &self,
+        x: f32,
+        y: f32,
+        w: f32,
+        hh: f32,
+        state_txt: &str,
+        close_hot: bool,
+        fps_info: Option<(f32, f32)>,
+        intervals: Option<&[f32]>,
+        rows: &[(&str, &str, u8)],
+    ) {
         let pad = 14.0f32;
         let row_h = PERF_HUD_ROW_H;
         let head_h = PERF_HUD_HEAD_H;
@@ -21278,12 +22551,9 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         let green = solid(&self.ctx, 0.32, 0.88, 0.55, 1.0);
         let amber = solid(&self.ctx, 1.0, 0.78, 0.25, 1.0);
         let red = solid(&self.ctx, 1.0, 0.38, 0.38, 1.0);
-        // header: title + state + close × (drag anywhere else on the HUD)
         self.text("性能监测", 12.5, 600, 0, 1, false, x + pad, y + 4.0, 90.0, 22.0, &self.pal.sub);
-        let state_txt = if h.paused { "已暂停" } else { "实时" };
         self.text(state_txt, 11.5, 500, 2, 1, false, x + w - 36.0 - 64.0, y + 4.0, 64.0, 22.0, &self.pal.weak);
         let close_r = perf_hud_close_rect((x, y, w, hh));
-        let close_hot = hover(model.mouse, close_r);
         if close_hot {
             self.fill_rr(close_r.0, close_r.1, close_r.2, close_r.3, 6.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
         }
@@ -21306,150 +22576,55 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             1.4,
             &st,
         );
-        // big fps number, colour reflects how close it is to the stream cadence
-        let target = if h.target_fps > 1.0 { h.target_fps } else { 30.0 };
-        // thresholds follow the stream cadence: a 24/25 fps stream legitimately has 40-42 ms gaps
-        let period = 1000.0 / target;
-        let amber_ms = (period * 1.55).max(55.0);
-        let red_ms = (period * 2.4).max(95.0);
-        let ratio = h.fps / target;
-        let fps_col: &d2d::ID2D1SolidColorBrush = if h.fps <= 0.05 {
-            &self.pal.weak
-        } else if ratio >= 0.85 {
-            &green
-        } else if ratio >= 0.5 {
-            &amber
-        } else {
-            &red
-        };
-        let fps_s = format!("{:.1}", h.fps);
-        self.text_live(&fps_s, 28.0, 700, 0, 1, x + pad - 1.0, y + head_h - 2.0, 110.0, 34.0, fps_col);
-        self.text("FPS", 12.0, 600, 0, 1, false, x + pad + 72.0, y + head_h + 8.0, 40.0, 20.0, &self.pal.sub);
-        let src_s = format!("码流 {:.1} fps", h.target_fps);
-        self.text_live(&src_s, 12.0, 400, 2, 1, x + w - pad - 150.0, y + head_h + 8.0, 150.0, 20.0, &self.pal.sub);
-        // sparkline of the most recent video frame intervals
-        let sy0 = y + head_h + fps_h;
-        let bars_n = 90usize;
-        let gap = 1.0f32;
-        let bw = ((w - pad * 2.0) - gap * (bars_n as f32 - 1.0)) / bars_n as f32;
-        let max_ms = (period * 2.2).max(70.0);
-        let base = sy0 + spark_h - 4.0;
-        let hairl = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10);
-        self.fill_r(x + pad, base, w - pad * 2.0, 1.0, &hairl);
-        let off = bars_n.saturating_sub(h.intervals.len());
-        for (i, &ms) in h.intervals.iter().enumerate() {
-            let bh = ((ms / max_ms).clamp(0.0, 1.0) * (spark_h - 6.0)).max(1.5);
-            let bx = x + pad + (off + i) as f32 * (bw + gap);
-            let col: &d2d::ID2D1SolidColorBrush = if ms > red_ms {
-                &red
-            } else if ms > amber_ms {
+        let mut sy0 = y + head_h + 6.0;
+        if let Some((fps, target)) = fps_info {
+            let target = if target > 1.0 { target } else { 30.0 };
+            let period = 1000.0 / target;
+            let amber_ms = (period * 1.55).max(55.0);
+            let red_ms = (period * 2.4).max(95.0);
+            let ratio = fps / target;
+            let fps_col: &d2d::ID2D1SolidColorBrush = if fps <= 0.05 {
+                &self.pal.weak
+            } else if ratio >= 0.85 {
+                &green
+            } else if ratio >= 0.5 {
                 &amber
             } else {
-                &green
+                &red
             };
-            self.fill_r(bx, base - bh, bw.max(1.0), bh, col);
+            let fps_s = format!("{:.1}", fps);
+            self.text_live(&fps_s, 28.0, 700, 0, 1, x + pad - 1.0, y + head_h - 2.0, 110.0, 34.0, fps_col);
+            self.text("FPS", 12.0, 600, 0, 1, false, x + pad + 72.0, y + head_h + 8.0, 40.0, 20.0, &self.pal.sub);
+            let src_s = format!("码流 {:.1} fps", target);
+            self.text_live(&src_s, 12.0, 400, 2, 1, x + w - pad - 150.0, y + head_h + 8.0, 150.0, 20.0, &self.pal.sub);
+            sy0 = y + head_h + fps_h;
+            if let Some(intervals) = intervals {
+                let bars_n = 90usize;
+                let gap = 1.0f32;
+                let bw = ((w - pad * 2.0) - gap * (bars_n as f32 - 1.0)) / bars_n as f32;
+                let max_ms = (period * 2.2).max(70.0);
+                let base = sy0 + spark_h - 4.0;
+                let hairl = solid(&self.ctx, 1.0, 1.0, 1.0, 0.10);
+                self.fill_r(x + pad, base, w - pad * 2.0, 1.0, &hairl);
+                let off = bars_n.saturating_sub(intervals.len());
+                for (i, &ms) in intervals.iter().enumerate() {
+                    let bh = ((ms / max_ms).clamp(0.0, 1.0) * (spark_h - 6.0)).max(1.5);
+                    let bx = x + pad + (off + i) as f32 * (bw + gap);
+                    let col: &d2d::ID2D1SolidColorBrush = if ms > red_ms {
+                        &red
+                    } else if ms > amber_ms {
+                        &amber
+                    } else {
+                        &green
+                    };
+                    self.fill_r(bx, base - bh, bw.max(1.0), bh, col);
+                }
+                sy0 += spark_h;
+            } else {
+                sy0 += 6.0;
+            }
         }
-        let rows: [(&str, String, u8); 15] = [
-            // v1.0.91：窗口所在屏实测刷新率（不是主屏、也不是估计值）
-            // v1.0.94：同时显示档位基准（合成时钟）——副屏上两者不同（144 屏 / 180 基准）
-            // 行宽有限（320px 小窗），用短标签并去掉 \\.\ 前缀，避免被截断
-            (
-                "显示器",
-                if h.display_hz > 0.0 {
-                    let mut parts: Vec<String> = Vec::with_capacity(4);
-                    if !h.display_dev.is_empty() {
-                        parts.push(
-                            h.display_dev
-                                .rsplit('\\')
-                                .next()
-                                .unwrap_or(&h.display_dev)
-                                .to_string(),
-                        );
-                    }
-                    parts.push(format!("{:.0}Hz", h.display_hz));
-                    if h.pacing_base_hz > 0.0 && (h.pacing_base_hz - h.display_hz).abs() >= 0.5 {
-                        parts.push(format!("基准{:.0}", h.pacing_base_hz));
-                    }
-                    if h.clock_hz > 0.0 {
-                        parts.push(format!("合成{:.0}", h.clock_hz));
-                    }
-                    parts.join(" ")
-                } else {
-                    "未知".to_string()
-                },
-                0,
-            ),
-            ("解码", format!("{:.1} fps   心跳 {:.1}/s", h.dec_fps, h.hb_fps), 0),
-            ("队列", format!("vq {} / 12", h.vq), 0),
-            (
-                "帧间隔",
-                format!("p50 {:.0}  p95 {:.0}  max {:.0} ms", h.gap_p50, h.gap_p95, h.gap_max),
-                // 颜色按 p95 判定（偶发单个 max 尖峰只影响趋势图单根柱，不把整行长期标红）；
-                // 真正持续卡顿时 p95 会越过阈值。max 仍显示在数值里供定位。
-                if h.gap_p95 > red_ms { 3 } else if h.gap_p95 > amber_ms { 2 } else { 0 },
-            ),
-            (
-                "上屏耗时",
-                format!("{:.1} ms   峰值 {:.1} ms", h.present_ms, h.present_max_ms),
-                if h.present_max_ms > 25.0 { 2 } else { 0 },
-            ),
-            (
-                "解码耗时",
-                format!("{:.2} ms   峰值 {:.2} ms", h.decode_ms, h.decode_max_ms),
-                if h.decode_max_ms > 25.0 { 2 } else { 0 },
-            ),
-            (
-                "音画偏差",
-                format!("{:+.1} ms", h.av_ms),
-                if h.av_ms.abs() > 80.0 { 2 } else { 0 },
-            ),
-            (
-                "丢帧",
-                format!("late {}  skip {}  错误 {}", h.dropped_late, h.dropped_skip, h.errs),
-                if h.dropped_late + h.dropped_skip + h.errs > 0 { 2 } else { 0 },
-            ),
-            ("音频", format!("欠载 {}", h.underruns), if h.underruns > 0 { 2 } else { 0 }),
-            (
-                "插帧",
-                if h.interp_on {
-                    format!(
-                        "{}  目标 {:.0} fps  已生成 {}  光流 {:.1} ms",
-                        h.interp_quality, h.interp_target_hz, h.interp_gen, h.interp_flow_ms
-                    )
-                } else {
-                    "关闭".to_string()
-                },
-                if h.interp_on && h.interp_flow_ms > 12.0 { 2 } else { 0 },
-            ),
-            (
-                "画面抖动",
-                if h.interp_on {
-                    format!("E_static {:.2}   重影 {:.1}%", h.interp_e_static, h.interp_ghost_pct)
-                } else {
-                    "-".to_string()
-                },
-                if h.interp_on && h.interp_e_static > 5.0 { 3 } else if h.interp_on && h.interp_e_static > 2.0 { 2 } else { 0 },
-            ),
-            ("流信息", format!("{}  {:.2}x", h.res, h.speed), 0),
-            ("播放位置", format!("{} / {}", fmt_time_pad(h.pos_s), fmt_time_pad(h.dur_s)), 0),
-            (
-                "分项 p50",
-                format!(
-                    "等待 {:.1}  光流 {:.1}  合成 {:.1}  送显 {:.1} ms",
-                    h.stage_wait_p50, h.stage_flow_p50, h.stage_synth_p50, h.stage_present_p50
-                ),
-                0,
-            ),
-            (
-                "分项 p95",
-                format!(
-                    "等待 {:.1}  光流 {:.1}  合成 {:.1}  送显 {:.1} ms",
-                    h.stage_wait_p95, h.stage_flow_p95, h.stage_synth_p95, h.stage_present_p95
-                ),
-                0,
-            ),
-        ];
-        let mut ry = sy0 + spark_h;
+        let mut ry = sy0;
         for (label, value, kind) in rows.iter() {
             let bb: &d2d::ID2D1SolidColorBrush = match kind {
                 1 => &green,
@@ -22549,6 +23724,74 @@ self.draw_im_scrollbar(model, ScrollBarId::ImList, px, pw, list_top, list_h, n a
         self.text(&ver, 12.5, 400, 1, 1, false, cx - 200.0, top + wm_h + gap, 400.0, text_h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.45));
     }
 
+    unsafe fn draw_qr_login_overlay(&self, model: &UiModel, cw: f32, ch: f32) {
+        let Some(q) = model.qr_login else { return };
+        self.fill_r(0.0, 0.0, cw, ch, &self.pal.black_a);
+        let (mx, my, mw, mh) = qr_modal_rect(cw, ch);
+        self.fill_rr(mx + 1.0, my + 4.0, mw, mh, 16.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.4));
+        self.fill_rr(mx, my, mw, mh, 16.0, &solid(&self.ctx, 0.082, 0.090, 0.118, 0.98));
+        self.stroke_rr(mx + 0.5, my + 0.5, mw - 1.0, mh - 1.0, 16.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.12), 1.0);
+        let title = format!("{}扫码登录", q.platform);
+        self.text(&title, 18.0, 700, 0, 1, false, mx + 24.0, my + 18.0, mw - 80.0, 30.0, &self.pal.text);
+        let cr = qr_close_rect(cw, ch);
+        let ch_hover = model.mouse.map(|(x, y)| x >= cr.0 && x <= cr.0 + cr.2 && y >= cr.1 && y <= cr.1 + cr.3).unwrap_or(false);
+        if ch_hover {
+            self.fill_circle(cr.0 + cr.2 * 0.5, cr.1 + cr.3 * 0.5, 15.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+        }
+        self.text("×", 22.0, 400, 1, 1, false, cr.0, cr.1, cr.2, cr.3, &self.pal.sub);
+        self.text("请使用对应平台手机客户端扫描二维码", 12.0, 400, 0, 1, false, mx + 24.0, my + 50.0, mw - 48.0, 20.0, &self.pal.sub);
+        let qs = 240.0f32.min(mw - 80.0);
+        let qx = mx + (mw - qs) * 0.5;
+        let qy = my + 92.0;
+        let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
+        self.fill_rr(qx - 12.0, qy - 12.0, qs + 24.0, qs + 24.0, 12.0, &white);
+        if let Some(code) = q.qr {
+            let n = code.size.max(1);
+            if code.modules.len() >= n * n {
+                let cell = qs / n as f32;
+                let black = solid(&self.ctx, 0.0, 0.0, 0.0, 1.0);
+                for r in 0..n {
+                    let mut c = 0usize;
+                    while c < n {
+                        if code.modules[r * n + c] {
+                            let start = c;
+                            while c < n && code.modules[r * n + c] {
+                                c += 1;
+                            }
+                            self.fill_r(qx + start as f32 * cell, qy + r as f32 * cell, (c - start) as f32 * cell, cell, &black);
+                        } else {
+                            c += 1;
+                        }
+                    }
+                }
+            }
+            if q.expired || q.busy {
+                self.fill_rr(qx - 12.0, qy - 12.0, qs + 24.0, qs + 24.0, 12.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.42));
+                let tip = if q.expired { "二维码已过期" } else { "正在刷新…" };
+                self.text(tip, 15.0, 600, 1, 1, false, qx, qy, qs, qs, &solid(&self.ctx, 1.0, 1.0, 1.0, 1.0));
+            }
+        } else {
+            self.text(if q.busy { "二维码生成中…" } else { "二维码不可用" }, 14.0, 500, 1, 1, false, qx, qy, qs, qs, &self.pal.sub);
+        }
+        let status_col = if q.status_bad { &self.pal.red } else { &self.pal.sub };
+        self.text(q.status, 13.0, 500, 1, 1, false, mx + 24.0, qy + qs + 32.0, mw - 48.0, 24.0, status_col);
+        let cnt = if q.expired {
+            String::from("请点击下方刷新二维码")
+        } else {
+            format!("二维码 {} 秒后过期", q.remaining)
+        };
+        self.text(&cnt, 12.0, 400, 1, 1, false, mx + 24.0, qy + qs + 58.0, mw - 48.0, 20.0, &self.pal.weak);
+        let rr = qr_refresh_rect(cw, ch);
+        let hover = model.mouse.map(|(x, y)| x >= rr.0 && x <= rr.0 + rr.2 && y >= rr.1 && y <= rr.1 + rr.3).unwrap_or(false);
+        let bg = if q.expired {
+            solid(&self.ctx, 0.9961, 0.1725, 0.3333, if hover { 1.0 } else { 0.9 })
+        } else {
+            solid(&self.ctx, if hover { 0.25 } else { 0.19 }, if hover { 0.26 } else { 0.20 }, if hover { 0.31 } else { 0.24 }, 1.0)
+        };
+        self.fill_rr(rr.0, rr.1, rr.2, rr.3, rr.3 * 0.5, &bg);
+        self.text("刷新二维码", 13.5, 600, 1, 1, false, rr.0, rr.1, rr.2, rr.3, &self.pal.text);
+    }
+
     unsafe fn draw_login_overlay(&self, model: &UiModel, cw: f32, ch: f32) {
         let white = solid(&self.ctx, 1.0, 1.0, 1.0, 1.0);
         let ink = solid(&self.ctx, 0.086, 0.094, 0.137, 1.0);
@@ -22557,21 +23800,78 @@ self.draw_im_scrollbar(model, ScrollBarId::ImList, px, pw, list_top, list_h, n a
         let line = solid(&self.ctx, 0.898, 0.906, 0.925, 1.0);
         let green = solid(&self.ctx, 0.0, 0.71, 0.47, 1.0);
 
-        // Account popup under avatar (logged in only).
-        if model.account_menu && model.logged_in && !model.fullscreen {
-            let (mx, my, mw, mh) = account_menu_rect(cw);
-            self.fill_rr(mx + 1.0, my + 2.0, mw, mh, 10.0, &self.pal.black_a);
-            self.fill_rr(mx, my, mw, mh, 10.0, &self.pal.panel);
-            let nm = if model.auth_name.is_empty() { "抖音用户" } else { model.auth_name };
-            let name_col = if model.login_expired { &self.pal.weak } else { &self.pal.text };
-            self.text(nm, 14.0, 600, 0, 1, false, mx + 14.0, my + 6.0, mw - 28.0, 34.0, name_col);
-            if model.login_expired {
-                self.text("登录已过期", 11.5, 500, 2, 1, false, mx + 14.0, my + 6.0, mw - 28.0, 34.0, &self.pal.red);
+        if model.account_menu && !model.fullscreen && !model.login_modal && !model.settings_open {
+            let (mx, my, mw, mh) = account_menu_rect(cw, model.account_expanded);
+            self.fill_rr(mx + 1.0, my + 4.0, mw, mh, 14.0, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.45));
+            let panel_bg = solid(&self.ctx, 0.035, 0.039, 0.051, 0.85);
+            self.fill_rr(mx, my, mw, mh, 14.0, &panel_bg);
+            self.stroke_rr(mx + 0.5, my + 0.5, mw - 1.0, mh - 1.0, 14.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.12), 1.0);
+            let _ = my;
+            for i in 0..3usize {
+                let row = model.account_rows.get(i).cloned().unwrap_or_default();
+                let r = account_row_rect(cw, model.account_expanded, i);
+                let hover = model.mouse.map(|(mx0, my0)| mx0 >= r.0 && mx0 <= r.0 + r.2 && my0 >= r.1 && my0 <= r.1 + r.3).unwrap_or(false);
+                let current = model.account_current == i as u8;
+                if current {
+                    self.fill_rr(r.0, r.1, r.2, r.3, 10.0, &solid(&self.ctx, 0.9961, 0.1725, 0.3333, 0.14));
+                } else if hover {
+                    self.fill_rr(r.0, r.1, r.2, r.3, 10.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+                }
+                let av_r = 21.0;
+                let acx = r.0 + 12.0 + av_r;
+                let acy = r.1 + 34.0;
+                if row.logged_in {
+                    self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+                    if row.avatar.is_empty() || !self.draw_avatar_url(&row.avatar, acx, acy, av_r - 0.5) {
+                        self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 0.20, 0.21, 0.25, 1.0));
+                        self.icon(&self.icons.person, acx - av_r * 0.55, acy - av_r * 0.55, av_r * 1.1, &self.pal.sub, 1.5);
+                    }
+                    if current {
+                        self.stroke_circle(acx, acy, av_r + 0.6, 1.6, &solid(&self.ctx, 0.9961, 0.1725, 0.3333, 1.0));
+                    }
+                } else {
+                    self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 0.23, 0.24, 0.28, 1.0));
+                    self.icon(&self.icons.person, acx - av_r * 0.58, acy - av_r * 0.58, av_r * 1.16, &solid(&self.ctx, 0.62, 0.64, 0.69, 1.0), 1.5);
+                }
+                let tx = acx + av_r + 12.0;
+                let tw = r.0 + r.2 - tx - 34.0;
+                let nick = if row.logged_in {
+                    if row.nickname.is_empty() { "已登录" } else { row.nickname.as_str() }
+                } else {
+                    "未登录"
+                };
+                let nick = fit_text(nick, tw.max(60.0), 14.5);
+                let ncol = if row.logged_in {
+                    if row.expired { &self.pal.weak } else { &self.pal.text }
+                } else {
+                    &self.pal.weak
+                };
+                self.text(&nick, 14.5, 600, 0, 1, false, tx, r.1 + 12.0, tw, 24.0, ncol);
+                let mut sub = row.platform.to_string();
+                if current { sub.push_str(" · 当前"); }
+                if !row.logged_in { sub.push_str(" · 点击登录"); }
+                if row.logged_in && row.expired { sub.push_str(" · 登录已过期"); }
+                let sub = fit_text(&sub, tw.max(60.0), 11.5);
+                let scol = if !row.logged_in && current { &self.pal.red } else { &self.pal.weak };
+                self.text(&sub, 11.5, 400, 0, 1, false, tx, r.1 + 37.0, tw, 20.0, scol);
+                let expanded = model.account_expanded == Some(i as u8);
+                let g = if expanded { &self.icons.chev_down } else { &self.icons.chev_right };
+                self.icon(g, r.0 + r.2 - 28.0, r.1 + 28.0, 14.0, &self.pal.sub, 1.5);
+                if expanded && row.logged_in {
+                    let lr = account_logout_rect(cw, model.account_expanded);
+                    let lh = model.mouse.map(|(mx0, my0)| mx0 >= lr.0 && mx0 <= lr.0 + lr.2 && my0 >= lr.1 && my0 <= lr.1 + lr.3).unwrap_or(false);
+                    let bg = if lh { solid(&self.ctx, 0.27, 0.28, 0.33, 1.0) } else { solid(&self.ctx, 0.19, 0.20, 0.24, 1.0) };
+                    self.fill_rr(lr.0, lr.1, lr.2, lr.3, 8.0, &bg);
+                    self.text("退出登录", 13.5, 500, 1, 1, false, lr.0, lr.1, lr.2, lr.3, &self.pal.text);
+                }
             }
-            self.fill_r(0.0 + mx + 12.0, my + 42.0, mw - 24.0, 1.0, &self.pal.hairline);
-            let br = logout_btn_rect(cw);
-            self.fill_rr(br.0, br.1, br.2, br.3, 6.0, &self.pal.input);
-            self.text("退出登录", 13.0, 500, 1, 1, false, br.0, br.1, br.2, br.3, &self.pal.text);
+            let mr = account_manage_rect(cw, model.account_expanded);
+            self.fill_r(mx + 14.0, mr.1 - 7.0, mw - 28.0, 1.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.10));
+            let mh_hover = model.mouse.map(|(mx0, my0)| mx0 >= mr.0 && mx0 <= mr.0 + mr.2 && my0 >= mr.1 && my0 <= mr.1 + mr.3).unwrap_or(false);
+            if mh_hover {
+                self.fill_rr(mr.0, mr.1, mr.2, mr.3, 8.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.06));
+            }
+            self.text("账号管理 ›", 13.0, 500, 0, 1, false, mr.0 + 10.0, mr.1, mr.2 - 20.0, mr.3, &self.pal.sub);
         }
 
         if !model.login_modal {
@@ -22835,7 +24135,6 @@ self.draw_im_scrollbar(model, ScrollBarId::ImList, px, pw, list_top, list_h, n a
 
             let list_top = py + COMMENT_HEADER;
             let list_bottom = py + ph - COMMENT_BOTTOM;
-            let view_h = (list_bottom - list_top).max(1.0);
             let in_rect = |r: (f32, f32, f32, f32)| {
                 if PANEL_CACHE_PASS.with(|c| c.get()) {
                     return false;
@@ -23863,13 +25162,13 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                             let fit = fit_text_ellipsis(ip.search_title, 14.0, avail);
                             self.text(&fit, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.text);
                         } else {
-                            self.text("搜索你感兴趣的内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
+                            self.text("搜索抖音内容", 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
                         }
                     }
                 } else {
                 let show_placeholder = !model.search_focus && (model.search_text.is_empty() || model.browse_detail);
                 if show_placeholder {
-                    let ph = if model.browse_detail { "搜索你感兴趣的内容" } else { "搜索" };
+                    let ph = if model.browse_detail { "搜索抖音内容" } else { "搜索" };
                     self.text(ph, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.sub);
                     record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
                 } else {
@@ -23953,7 +25252,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 self.icon(&self.icons.search, qx + 11.0, ty, 13.0, &self.pal.sub, 1.5);
                 let tw = (qw - 26.0 - 80.0).max(40.0);
                 if model.search_text.is_empty() && !model.search_focus {
-                    self.text("搜索你感兴趣的内容", 13.5, 400, 0, 1, false, qx + 26.0, qy, tw, qh, &self.pal.weak);
+                    self.text("搜索抖音内容", 13.5, 400, 0, 1, false, qx + 26.0, qy, tw, qh, &self.pal.weak);
                     // 占位态也登记输入框矩形（左侧内边距按 16 计，覆盖整条搜索框），供聚焦/右键菜单命中。
                     record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (tw + 10.0).max(20.0), qh);
                 } else {
@@ -23974,7 +25273,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 }
             } else {
                 if model.search_text.is_empty() && !model.search_focus {
-                    let ph = fit_text("搜索你感兴趣的内容", (qw - 110.0).max(20.0), 14.0);
+                    let ph = fit_text("搜索抖音内容", (qw - 110.0).max(20.0), 14.0);
                     self.text(&ph, 14.0, 400, 0, 1, false, qx + 16.0, qy, (qw - 110.0).max(20.0), qh, &self.pal.weak);
                     record_placeholder_geom(InputFieldId::Search, qx + 16.0, qy, (qw - 110.0).max(20.0), qh);
                 } else {
@@ -24020,24 +25319,22 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                     self.text(&label, fs, 600, 1, 1, false, bx, by, bw, bh, &self.pal.text);
                 }
             }
-            // avatar (logged in) / single red 登录 pill in avatar slot (logged out)
             let ar = avatar_rect(cw);
             let acx = ar.0 + ar.2 * 0.5;
             let acy = ar.1 + ar.3 * 0.5;
-            let lr = login_btn_rect(cw);
-            if model.logged_in {
-                let av_r = (ar.2 * 0.5 - 1.0).max(12.0);
-                self.fill_circle(acx, acy, av_r + 1.0, &self.pal.pill);
-                if model.auth_avatar.is_empty() || !self.draw_avatar_url(model.auth_avatar, acx, acy, av_r) {
-                    self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.08));
-                    self.icon(&self.icons.person, acx - av_r * 0.56, acy - av_r * 0.56, av_r * 1.12, &self.pal.sub, 1.5);
-                }
-                self.stroke_circle(acx, acy, av_r + 0.5, 1.0, &self.pal.track);
-            } else {
-                self.fill_rr(lr.0, lr.1, lr.2, lr.3, lr.3 * 0.5, &self.pal.red);
-                let lfs = if compact_chrome(cw) { 12.5 } else { 14.5 };
-                self.text("登录", lfs, 600, 1, 1, false, lr.0, lr.1, lr.2, lr.3, &self.pal.text);
+            let av_r = (ar.2 * 0.5 - 1.0).max(12.0);
+            self.fill_circle(acx, acy, av_r + 1.0, &self.pal.pill);
+            if !model.topbar_account_logged_in || model.topbar_account_avatar.is_empty() || !self.draw_avatar_url(model.topbar_account_avatar, acx, acy, av_r) {
+                self.fill_circle(acx, acy, av_r, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.12));
+                let pc = if model.topbar_account_logged_in { &self.pal.sub } else { &self.pal.weak };
+                self.icon(&self.icons.person, acx - av_r * 0.56, acy - av_r * 0.56, av_r * 1.12, pc, 1.5);
             }
+            let ring = if model.topbar_account_logged_in {
+                solid(&self.ctx, 0.9961, 0.1725, 0.3333, 1.0)
+            } else {
+                solid(&self.ctx, 1.0, 1.0, 1.0, 0.22)
+            };
+            self.stroke_circle(acx, acy, av_r + 0.8, if model.topbar_account_logged_in { 1.8 } else { 1.0 }, &ring);
             // Official pin button + vertical separator before the caption buttons.
             let win_left = cw - WIN_BTN_COUNT as f32 * WIN_BTN_W;
             let sep_x = win_left - 30.0;
@@ -24063,12 +25360,12 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
             } else {
                 // Left nav and bottom chrome extend to the window edge; 10px bottom margin
                 // sits below the rounded stage.
-                let nav_w = nav_width_for(cw);
+                let nav_w = nav_width_for_page(cw, model.browse_page);
                 let ntop = top_h_for(cw);
                 self.fill_r(0.0, ntop, nav_w, (ch - ntop).max(1.0), &self.pal.bg0);
                 self.fill_r(nav_w, sy + sh, cw - nav_w, (ch - (sy + sh)).max(0.0), &self.pal.bg0);
             }
-            let compact_nav = !model.immersive && nav_compact_for(cw);
+            let compact_nav = !model.immersive && nav_compact_for_page(cw, model.browse_page);
             self.draw_nav_list(model, cw, ch, 0.0, model.immersive, compact_nav);
         }
 
@@ -25111,15 +26408,27 @@ impl Ui {
     /// 1:1 复刻（D17）：图文模糊底 —— 把原图 box 降采样到约 48px 宽并做两轮 3×3 盒式模糊后上传为小位图，
     /// 绘制时用线性插值拉伸铺满整页（等价于官方的 CSS/Skia 高斯模糊背景）。缓存键 `B:{url}`。
     unsafe fn bitmap_for_blur(&self, url: &str) -> Option<d2d::ID2D1Bitmap1> {
+        self.bitmap_for_blur_mode(url, true)
+    }
+
+    unsafe fn bitmap_for_blur_thumb(&self, url: &str) -> Option<d2d::ID2D1Bitmap1> {
+        self.bitmap_for_blur_mode(url, false)
+    }
+
+    unsafe fn bitmap_for_blur_mode(&self, url: &str, prefer_large: bool) -> Option<d2d::ID2D1Bitmap1> {
         if url.is_empty() {
             return None;
         }
-        let key = format!("B:{}", url);
+        let key = if prefer_large { format!("B:{}", url) } else { format!("BT:{}", url) };
         if let Some(v) = self.imgs.borrow().get(&key) {
             return v.clone();
         }
-        let src = if let Some(path) = crate::imgcache::request_large(url) {
-            crate::imgcache::load_bgra_large(&path)
+        let src = if prefer_large {
+            if let Some(path) = crate::imgcache::request_large(url) {
+                crate::imgcache::load_bgra_large(&path)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -25552,6 +26861,58 @@ unsafe fn draw_image_rect(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> b
         let dst = d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
         let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
         true
+    }
+
+    unsafe fn draw_image_contain(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if url.is_empty() || w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        let Some(bmp1) = self.bitmap_for_url(url) else { return false };
+        let bmp: d2d::ID2D1Bitmap = match bmp1.cast::<d2d::ID2D1Bitmap>() {
+            Ok(b) => b,
+            Err(_) => return false,
+        };
+        let (iw, ih) = unsafe {
+            let sz = bmp.GetSize();
+            (sz.width.max(1.0), sz.height.max(1.0))
+        };
+        let scale = (w / iw).min(h / ih);
+        let dw = (iw * scale).max(1.0);
+        let dh = (ih * scale).max(1.0);
+        let fx = x + (w - dw) * 0.5;
+        let fy = y + (h - dh) * 0.5;
+        let dst = d2dc::D2D_RECT_F { left: fx, top: fy, right: fx + dw, bottom: fy + dh };
+        let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+        true
+    }
+
+    unsafe fn draw_cover_blur_contain(&self, url: &str, x: f32, y: f32, w: f32, h: f32) -> bool {
+        if url.is_empty() || w <= 1.0 || h <= 1.0 {
+            return false;
+        }
+        self.fill_r(x, y, w, h, &solid(&self.ctx, 0.075, 0.08, 0.105, 1.0));
+        if let Some(bb) = self.bitmap_for_blur_thumb(url) {
+            if let Ok(bmp) = bb.cast::<d2d::ID2D1Bitmap>() {
+                let (iw, ih) = {
+                    let sz = bmp.GetSize();
+                    (sz.width.max(1.0), sz.height.max(1.0))
+                };
+                let target_ar = w / h;
+                let src_ar = iw / ih;
+                let (sx, sy, sw, sh) = if src_ar > target_ar {
+                    let sw = ih * target_ar;
+                    ((iw - sw) * 0.5, 0.0, sw, ih)
+                } else {
+                    let sh = iw / target_ar;
+                    (0.0, (ih - sh) * 0.5, iw, sh)
+                };
+                let src = d2dc::D2D_RECT_F { left: sx, top: sy, right: sx + sw, bottom: sy + sh };
+                let dst = d2dc::D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h };
+                let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_LINEAR, Some(&src), None);
+                self.fill_r(x, y, w, h, &solid(&self.ctx, 0.0, 0.0, 0.0, 0.14));
+            }
+        }
+        self.draw_image_contain(url, x, y, w, h)
     }
 
     unsafe fn draw_avatar_url(&self, url: &str, cx: f32, cy: f32, r: f32) -> bool {
@@ -26925,6 +28286,25 @@ mod nav_layout_tests {
     }
 
     #[test]
+    fn live_page_nav_collapses_early_but_fullscreen_stays_expanded() {
+        assert!(!nav_compact_for(1399.0));
+        assert!(nav_compact_for_page(1399.0, BROWSE_LIVE));
+        assert!(nav_compact_for_page(1399.0, BROWSE_LIVE_EXT));
+        assert!(!nav_compact_for_page(1399.0, BROWSE_PICKS));
+        assert!(!nav_compact_for_page(1400.0, BROWSE_LIVE));
+        assert!(!nav_compact_for_page(1400.0, BROWSE_LIVE_EXT));
+        assert_eq!(nav_width_for_page(1300.0, BROWSE_LIVE_EXT), NAV_COMPACT_W);
+        assert_eq!(nav_width_for_page(1500.0, BROWSE_LIVE_EXT), NAV_W);
+        assert_eq!(nav_width_for_page(2560.0, BROWSE_LIVE), NAV_W);
+        let (x0_1500, inner_1500) = browse_inner(1500.0, BROWSE_LIVE_EXT).0;
+        assert!((x0_1500 - (NAV_W + 22.0)).abs() < 0.01);
+        assert!((inner_1500 - (1500.0 - 22.0 - NAV_W - 22.0)).abs() < 0.01);
+        let (x0_1300, inner_1300) = browse_inner(1300.0, BROWSE_LIVE_EXT).0;
+        assert!((x0_1300 - (NAV_COMPACT_W + 22.0)).abs() < 0.01);
+        assert!((inner_1300 - (1300.0 - 22.0 - NAV_COMPACT_W - 22.0)).abs() < 0.01);
+    }
+
+    #[test]
     fn follow_live_panel_anchor_follows_layout() {
         let m = follow_live_panel_rect(1280.0, 720.0, 3, NavLayout::Main { ox: 0.0 });
         assert!((m.0 - (nav_item_rect(3).0 + nav_item_rect(3).2 + 4.0)).abs() < 0.01);
@@ -27031,6 +28411,7 @@ mod live_room_chrome_tests {
             assert!(avatar_left > b.0 + b.2, "头像不得压住返回键 cw={cw}");
             // 昵称盒按完整文案展开，宽度足够显示整串昵称（不触发省略号截断）
             assert!(lay.nick.2 >= est_text_w(nick, lay.nick_fs), "昵称盒宽度不足 cw={cw}");
+            assert!((lay.nick.1 + lay.nick.3 * 0.5 - lay.cy).abs() < 0.01, "昵称应在主播胶囊垂直居中 cw={cw}");
             assert!(lay.nick.0 + lay.nick.2 <= lay.follow.0 + 0.01, "昵称不得压到关注按钮 cw={cw}");
             // 整组缩小半档：字号/返回键/胶囊高度均小于原设计尺寸
             assert!(lay.s < lay.k && (lay.s - lay.k * LIVE_TOP_COMPACT).abs() < 0.001);
@@ -28501,6 +29882,7 @@ mod comment_layout_tests {
             "45 fps".to_string(),
         ];
         let s = SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 1, scroll: 0.0, dropdown: ST_DD_TARGET, auto_clean: false, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 2,
@@ -28549,6 +29931,7 @@ fn settings_ui_size_five_levels_and_layout() {
             cache_dir: String::new(), downloads_dir: String::new(),
         };
         let base_s = SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 0, scroll: 0.0, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
@@ -28615,6 +29998,7 @@ fn settings_ui_size_five_levels_and_layout() {
             cache_dir: String::new(), downloads_dir: String::new(),
         };
         let base_s = SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 1, scroll: 0.0, dropdown: 0, auto_clean: true, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: true, interp_quality: 1,
@@ -28729,6 +30113,7 @@ fn settings_ui_size_five_levels_and_layout() {
             cache_dir: String::new(), downloads_dir: String::new(),
         };
         let s4 = SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 4, scroll: 0.0, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
@@ -28805,6 +30190,7 @@ fn settings_ui_size_five_levels_and_layout() {
             cache_dir: String::new(), downloads_dir: String::new(),
         };
         let base_s = SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 5, scroll: 0.0, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
@@ -28868,6 +30254,7 @@ fn settings_ui_size_five_levels_and_layout() {
             cache_dir: String::new(), downloads_dir: String::new(),
         };
         let mk = |ui_size: u8, scroll: f32| SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 0, scroll, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
@@ -28910,6 +30297,7 @@ fn settings_ui_size_five_levels_and_layout() {
             cache_dir: String::new(), downloads_dir: String::new(),
         };
         let s = SettingsUi {
+            accounts: &[], expire_notify_login: false,
             tab: 0, scroll: 0.0, dropdown: 0, auto_clean: false, cap_choice: 0, last_clean_text: "",
             cache: &cache, confirm: None, keys_tab: 0, tray_close: false, remember_window: false,
             remember_settings: false, autostart: false, interp_on: false, interp_quality: 0,
@@ -31328,3 +32716,154 @@ mod live_plaza_hover_tests {
         assert!(!live_plaza_hover_at(PANEL_NONE, Some((50.0, 150.0)), r));
     }
 }
+
+#[cfg(test)]
+mod online_compact_tests {
+    use super::*;
+
+    #[test]
+    fn online_compact_examples_and_tabular_width() {
+        assert_eq!(fmt_online_compact(1231), "1231");
+        assert_eq!(fmt_online_compact(13455), "1.35w");
+        assert_eq!(fmt_online_compact(15674), "1.57w");
+        assert_eq!(fmt_online_compact(4892877), "489.29w");
+        assert_eq!(fmt_online_compact(10000), "1.00w");
+        assert_eq!(fmt_podium_score(2000), "2000");
+        assert_eq!(fmt_podium_score(13455), "1.35w");
+        assert_eq!(fmt_podium_score(4892877), "489.29w");
+        assert_eq!(fmt_podium_score(100000000), "1.00亿");
+        assert_eq!(fmt_podium_score(360000000), "3.60亿");
+        assert_eq!(fmt_podium_score(36000000), "0.36亿");
+        assert_ne!(fmt_podium_score(36000000), "3600.00w");
+        let a = online_num_width("1234", 15.5);
+        let b = online_num_width("5678", 15.5);
+        assert!((a - b).abs() < 0.001);
+        let w = online_row_width(4892877, 0.86);
+        let mut need = 0.0f32;
+        need += w;
+        assert!(need > 0.0);
+    }
+}
+
+#[cfg(test)]
+mod live_ext_card_metrics_tests {
+    use super::*;
+
+    #[test]
+    fn ext_card_cols_cap_and_min_width() {
+        let widths = [700.0f32, 900.0, 1200.0, 1440.0, 1500.0, 1920.0, 2549.0, 2560.0, 3840.0];
+        let mut prev_cols = 0;
+        for w in widths {
+            let (_, inner, _, col_w, card_h, cols) = live_plaza_ext_metrics(w, false);
+            assert!(cols <= LIVE_EXT_MAX_COLS, "w={} cols={}", w, cols);
+            assert!(col_w >= LIVE_EXT_CARD_MIN_W || cols == 1, "w={} cols={} col_w={}", w, cols, col_w);
+            assert!((card_h - ((col_w * 9.0 / 16.0).round() + LIVE_EXT_FOOTER_H)).abs() < 0.01);
+            assert!(inner > 0.0);
+            assert!(cols >= prev_cols);
+            prev_cols = cols;
+        }
+        let (_, _, _, col_w_2k, _, cols_2k) = live_plaza_ext_metrics(2549.0, false);
+        assert_eq!(cols_2k, LIVE_EXT_MAX_COLS);
+        assert!((col_w_2k - 388.0).abs() < 20.0);
+        let (_, _, _, col_w_small, _, cols_small) = live_plaza_ext_metrics(1200.0, false);
+        assert!(cols_small < cols_2k);
+        assert!(col_w_small >= LIVE_EXT_CARD_MIN_W);
+        let (_, _, _, _, _, cols_1500) = live_plaza_ext_metrics(1500.0, true);
+        assert_eq!(cols_1500, 4);
+        let (_, _, _, _, _, cols_2560) = live_plaza_ext_metrics(2560.0, true);
+        assert_eq!(cols_2560, 6);
+    }
+
+    #[test]
+    fn ext_search_row_aligns_with_platform_tabs() {
+        for w in [1500.0f32, 2560.0] {
+            let tabs = live_plaza_platform_rects(w);
+            let (sr, br) = live_plaza_ext_search_rects(w);
+            assert!((sr.1 - tabs[0].1).abs() < 0.01, "w={}", w);
+            assert!((sr.3 - tabs[0].3).abs() < 0.01, "w={}", w);
+            let tabs_right = tabs.last().unwrap().0 + tabs.last().unwrap().2;
+            assert!(sr.0 > tabs_right + 100.0, "w={} sr={} tabs_right={}", w, sr.0, tabs_right);
+            let (x0, inner) = browse_inner(w, BROWSE_LIVE_EXT).0;
+            assert!((br.0 + br.2 - (x0 + inner)).abs() < 0.01, "w={}", w);
+            assert!(live_plaza_ext_top() > sr.1 + sr.3 + 10.0, "w={}", w);
+        }
+    }
+
+    #[test]
+    fn ext_hero_geometry_and_follow_slots() {
+        for w in [960.0f32, 1200.0, 1440.0, 1920.0, 2549.0, 2560.0] {
+            let hg = live_plaza_ext_hero_geo(w);
+            assert!((hg.big_w / hg.big_h - 16.0 / 9.0).abs() < 0.03, "w={} ratio={}", w, hg.big_w / hg.big_h);
+            assert!((hg.bottom - (hg.y + hg.big_h + LIVE_EXT_HERO_FOOT_H)).abs() < 0.01);
+            assert!(hg.right_x > hg.big_x + hg.big_w);
+            assert!((hg.big_w - hg.right_w).abs() < 0.01, "w={} big={} right={}", w, hg.big_w, hg.right_w);
+            assert!((hg.follow_box_y - (hg.follow_label_y + LIVE_EXT_FOLLOW_LABEL_H + LIVE_EXT_FOLLOW_LABEL_GAP)).abs() < 0.01);
+            assert!((hg.mini_top - (hg.follow_box_y + LIVE_EXT_FOLLOW_H + 12.0)).abs() < 0.01);
+            let (_, _, top, _, _, cols) = live_plaza_ext_metrics(w, true);
+            let gate = hg.bottom.max(live_plaza_ext_mini_bottom(w)) + 24.0;
+            assert!((top - gate).abs() < 0.01, "w={} top={} gate={}", w, top, gate);
+            assert!(cols <= LIVE_EXT_MAX_COLS);
+            if w >= 2549.0 {
+                assert_eq!(cols, 6);
+            }
+            let fr = live_plaza_ext_follow_rects(w, 8);
+            assert_eq!(fr.len(), 6);
+            for i in 0..6 {
+                assert!((fr[i].1 - hg.follow_box_y).abs() < 0.01, "w={} i={}", w, i);
+                assert!((fr[i].3 - LIVE_EXT_FOLLOW_H).abs() < 0.01);
+                assert!(fr[i].0 >= hg.right_x + LIVE_EXT_FOLLOW_PAD_X - 0.01);
+                assert!(fr[i].0 + fr[i].2 <= hg.right_x + hg.right_w + 0.01);
+                assert!(fr[i].1 + fr[i].3 <= hg.follow_box_y + LIVE_EXT_FOLLOW_H + 0.01);
+                if i > 0 {
+                    assert!((fr[i].0 - (fr[i - 1].0 + fr[i - 1].2) - LIVE_EXT_FOLLOW_GAP_X).abs() < 0.01);
+                }
+            }
+            let mini = live_plaza_ext_mini_rects(w, 24);
+            assert_eq!(mini.len(), 6, "w={} mini={}", w, mini.len());
+            assert_eq!(mini[0].0, 1);
+            let mut max_bottom = 0.0f32;
+            for (k, (idx, r)) in mini.iter().enumerate() {
+                assert_eq!(*idx, k + 1);
+                assert!(r.0 >= hg.right_x - 0.01);
+                assert!(r.0 + r.2 <= hg.right_x + hg.right_w + 0.01);
+                assert!(r.1 >= hg.follow_box_y + LIVE_EXT_FOLLOW_H + 12.0 - 0.01);
+                assert!((r.2 / r.3 - 16.0 / 9.0).abs() < 0.03, "w={} mini ar", w);
+                max_bottom = max_bottom.max(r.1 + r.3);
+                let row = k / 3;
+                let col = k % 3;
+                if col > 0 {
+                    assert!(r.0 > mini[k - 1].1 .0 + mini[k - 1].1 .2);
+                    assert!((r.1 - mini[k - 1].1 .1).abs() < 0.01);
+                }
+                if row > 0 {
+                    assert!((r.0 - mini[k - 3].1 .0).abs() < 0.01);
+                    assert!(r.1 > mini[k - 3].1 .1);
+                }
+            }
+            assert!((max_bottom - live_plaza_ext_mini_bottom(w)).abs() <= 0.01, "w={}", w);
+            let rects = live_plaza_ext_card_rects(w, 24, true);
+            assert_eq!(rects.len(), 24 - 1 - 6);
+            assert_eq!(rects[0].0, 7);
+            assert!(rects[0].1 .1 >= top);
+            for (k, (idx, r)) in rects.iter().enumerate() {
+                assert_eq!(*idx, 7 + k);
+                assert!(r.1 >= top - 0.01);
+            }
+            let all = live_plaza_ext_card_rects(w, 5, false);
+            assert_eq!(all.len(), 5);
+            assert_eq!(all[0].0, 0);
+            assert!(all[0].1 .1 < top);
+        }
+    }
+
+    #[test]
+    fn ext_first_grid_row_fits_small_and_full_windows() {
+        let (_, _, top_s, _, card_h_s, cols_s) = live_plaza_ext_metrics(1500.0, true);
+        assert_eq!(cols_s, 4);
+        assert!(top_s + card_h_s <= 975.0, "small first row bottom {}", top_s + card_h_s);
+        let (_, _, top_l, _, card_h_l, cols_l) = live_plaza_ext_metrics(2560.0, true);
+        assert_eq!(cols_l, 6);
+        assert!(top_l + card_h_l <= 1379.0, "full first row bottom {}", top_l + card_h_l);
+    }
+}
+
