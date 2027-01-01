@@ -57,6 +57,49 @@ thread_local! {
     static DIAG: DiagTls = DiagTls::new();
 }
 
+static DIAG_SHARED: Mutex<Vec<(usize, ReadDiag)>> = Mutex::new(Vec::new());
+
+fn publish_shared(d: &DiagTls) {
+    let ic = d.ic.get();
+    if ic == 0 {
+        return;
+    }
+    let snap = read_tls(d);
+    if let Ok(mut g) = DIAG_SHARED.lock() {
+        if let Some(e) = g.iter_mut().find(|x| x.0 == ic) {
+            e.1 = snap;
+        } else {
+            if g.len() >= 16 {
+                g.remove(0);
+            }
+            g.push((ic, snap));
+        }
+    }
+}
+
+pub fn diag_snapshot_for(ic: Vp) -> Option<ReadDiag> {
+    if ic.is_null() {
+        return None;
+    }
+    let addr = ic as usize;
+    DIAG_SHARED.lock().ok().and_then(|g| g.iter().find(|x| x.0 == addr).map(|x| x.1.clone()))
+}
+
+pub fn diag_forget_session(ic: Vp) {
+    if ic.is_null() {
+        return;
+    }
+    let addr = ic as usize;
+    if let Ok(mut g) = DIAG_SHARED.lock() {
+        g.retain(|x| x.0 != addr);
+    }
+}
+
+#[cfg(test)]
+fn diag_shared_len() -> usize {
+    DIAG_SHARED.lock().map(|g| g.len()).unwrap_or(0)
+}
+
 fn parse_i32_after(s: &str, marker: &str) -> Option<i32> {
     let i = s.find(marker)?;
     let rest = &s[i + marker.len()..];
@@ -100,6 +143,7 @@ fn diag_ingest(d: &DiagTls, line: &str, level: i32) {
         if let Ok(mut g) = d.last_err.try_borrow_mut() {
             g.clear();
         }
+        publish_shared(d);
         return;
     }
     if let Some((a, b)) = parse_premature(line) {
@@ -126,6 +170,7 @@ fn diag_ingest(d: &DiagTls, line: &str, level: i32) {
             }
         }
     }
+    publish_shared(d);
 }
 
 unsafe extern "C" fn ff_log_trampoline(avcl: *mut std::ffi::c_void, level: i32, fmt: *const std::ffi::c_char, vl: *mut std::ffi::c_void) {
@@ -240,6 +285,7 @@ pub fn diag_bind_session(ic: Vp, req0: u32, status0: i32, _opened_at: Instant) {
         if let Ok(mut g) = d.last_err.try_borrow_mut() {
             g.clear();
         }
+        publish_shared(d);
     });
 }
 
@@ -648,7 +694,7 @@ impl Session {
         attempts: u32,
         timeout_ms: u32,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, None, None, None)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, None, None, None, false)
     }
 
     /// 与 `open_retries_timeout` 相同，但额外支持：
@@ -667,7 +713,7 @@ impl Session {
         prio: Option<OpenPrio>,
         cancel: Option<OpenCancelArc>,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, None)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, None, false)
     }
 
     pub unsafe fn open_retries_timeout_cancel_headers(
@@ -683,7 +729,23 @@ impl Session {
         cancel: Option<OpenCancelArc>,
         headers: Option<&StreamHeaders>,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, headers)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, headers, false)
+    }
+
+    pub unsafe fn open_retries_timeout_cancel_headers_vod(
+        f: &Ffi,
+        url: &str,
+        hw: bool,
+        extra_hw_frames: i32,
+        threads: i32,
+        hwdev_in: Option<Vp>,
+        attempts: u32,
+        timeout_ms: u32,
+        prio: Option<OpenPrio>,
+        cancel: Option<OpenCancelArc>,
+        headers: Option<&StreamHeaders>,
+    ) -> Result<Session, String> {
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, 0, prio, cancel, headers, true)
     }
 
     /// Stage 0：探针用的同一打开路径，但 hw frames 池的 `sw_format` 由调用方指定
@@ -699,7 +761,7 @@ impl Session {
         timeout_ms: u32,
         sw_format: i32,
     ) -> Result<Session, String> {
-        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, sw_format, None, None, None)
+        Session::open_inner(f, url, hw, extra_hw_frames, threads, hwdev_in, attempts, timeout_ms, sw_format, None, None, None, false)
     }
 
     unsafe fn open_inner(
@@ -715,6 +777,7 @@ impl Session {
         prio: Option<OpenPrio>,
         cancel: Option<OpenCancelArc>,
         headers: Option<&StreamHeaders>,
+        vod_reconnect: bool,
     ) -> Result<Session, String> {
         diag_init(f);
         diag_begin_open();
@@ -754,6 +817,19 @@ impl Session {
                 let k_to = CString::new("timeout").unwrap();
                 (f.av_dict_set)(&mut opts, k_rw.as_ptr(), tv.as_ptr(), 0);
                 (f.av_dict_set)(&mut opts, k_to.as_ptr(), tv.as_ptr(), 0);
+            }
+            if vod_reconnect {
+                for (k, v) in [
+                    ("reconnect", "1"),
+                    ("reconnect_at_eof", "0"),
+                    ("reconnect_on_network_error", "1"),
+                    ("reconnect_delay_max", "2"),
+                    ("reconnect_max_retries", "1"),
+                ] {
+                    let ck = CString::new(k).unwrap();
+                    let cv = CString::new(v).unwrap();
+                    (f.av_dict_set)(&mut opts, ck.as_ptr(), cv.as_ptr(), 0);
+                }
             }
         }
         // Stage 1 A/B: optional probesize / analyzeduration override (microseconds for duration).
@@ -1165,12 +1241,19 @@ impl Session {
             self.hwdev = std::ptr::null_mut();
         }
         if !self.ic.is_null() {
+            diag_forget_session(self.ic);
             set_interrupt_callback(self.ic, None);
             (f.avformat_close_input)(&mut self.ic);
             self.ic = std::ptr::null_mut();
         }
         // 帧池与解码器全部释放后再归还并发名额。
         self.gate_permit = None;
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        diag_forget_session(self.ic);
     }
 }
 
@@ -2375,3 +2458,49 @@ mod read_stall_watch_tests {
     }
 }
 
+#[cfg(test)]
+mod diag_shared_tests {
+    use super::*;
+
+    #[test]
+    fn diag_shared_forgets_on_close_and_reused_address_reads_fresh_data() {
+        let addr = 0x0000_7f00_1234_0000usize as Vp;
+        diag_forget_session(addr);
+        diag_bind_session(addr, 7, 206, Instant::now());
+        DIAG.with(|d| {
+            d.mode.set(2);
+            diag_ingest(d, "[http] Stream ends prematurely at 123, should be 456", 24);
+        });
+        let a = diag_snapshot_for(addr).expect("bound session visible");
+        assert_eq!(a.requests, 7);
+        assert_eq!(a.http_status, 206);
+        assert_eq!(a.premature_at, 123);
+        assert_eq!(a.premature_end, 456);
+
+        diag_forget_session(addr);
+        assert!(diag_snapshot_for(addr).is_none(), "closed session entry must be removed");
+
+        diag_bind_session(addr, 1, 0, Instant::now());
+        let b = diag_snapshot_for(addr).expect("new session at same address visible");
+        assert_eq!(b.requests, 1);
+        assert_eq!(b.http_status, 0);
+        assert_eq!(b.premature_at, -1);
+        assert_eq!(b.premature_end, -1);
+        assert_ne!(a.requests, b.requests);
+        diag_forget_session(addr);
+    }
+
+    #[test]
+    fn diag_shared_entries_stay_bounded_and_cleanup_empties_map() {
+        let base = 0x0000_7f00_2345_0000usize;
+        let addrs: Vec<Vp> = (0..40).map(|i| (base + i * 0x10) as Vp).collect();
+        for a in &addrs {
+            diag_bind_session(*a, 1, 200, Instant::now());
+        }
+        assert!(diag_shared_len() <= 16, "shared map must stay bounded");
+        for a in &addrs {
+            diag_forget_session(*a);
+        }
+        assert_eq!(diag_shared_len(), 0);
+    }
+}

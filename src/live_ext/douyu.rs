@@ -527,6 +527,16 @@ pub fn fetch_room_detail(agent: &ureq::Agent, id_or_link: &str) -> Result<LiveEx
     }
 }
 
+pub fn fetch_room_status(agent: &ureq::Agent, room_id: &str) -> Result<Option<LiveExtRoom>, String> {
+    let rid = parse_douyu_input(room_id)?;
+    let open_url = format!("https://open.douyucdn.cn/api/RoomApi/room/{}", rid);
+    match get_json(agent, &open_url, LIVE_REFERER).and_then(|v| detail_from_open(&v, &rid)) {
+        Ok(r) => Ok(Some(r)),
+        Err(e) if e.contains("未开播") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn fetch_room_by_input(agent: &ureq::Agent, raw: &str) -> Result<LiveExtRoom, String> {
     fetch_room_detail(agent, raw)
 }
@@ -1112,6 +1122,19 @@ mod tests {
         assert!(parse_douyu_input("https://www.bilibili.com/10001").is_err());
         assert!(parse_douyu_input("王者荣耀").is_err());
         assert!(parse_douyu_input("").is_err());
+    }
+
+    #[test]
+    fn room_status_open_payload_live_and_offline() {
+        let live = serde_json::json!({"data":{"room_status":"1","room_id":"20002","room_name":"标题","owner_name":"主播","owner_uid":"11","avatar":"https://apic.douyucdn.cn/upload/a_big.jpg","room_thumb":"","cate_name":"游戏","online":321}});
+        let r = detail_from_open(&live, "20002").expect("live room");
+        assert_eq!(r.room_id, "20002");
+        assert_eq!(r.nickname, "主播");
+        assert_eq!(r.hot, 321);
+        assert_eq!(r.category, "游戏");
+        let off = serde_json::json!({"data":{"room_status":"2","room_name":"标题"}});
+        let e = detail_from_open(&off, "20002").expect_err("offline");
+        assert!(e.contains("未开播"));
     }
 
     #[test]

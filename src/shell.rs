@@ -2400,6 +2400,7 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar, lates
         .name("comment-worker".into())
         .spawn(move || {
             let mut st: Option<feed::FeedState> = None;
+            let mut guest_st: Option<feed::FeedState> = None;
             let mut login_cookie: String = String::new();
             let mut login_uid: String = String::new();
             while let Ok(cmd) = cmd_rx.recv() {
@@ -2644,17 +2645,14 @@ fn spawn_comments_worker(state_dir: PathBuf, jar: crate::login::CookieJar, lates
                     }
                     FeedCmd::FetchUserLiveStatus { sec_uid, reply } => {
                         let r: Result<Option<Value>, String> = (|| {
-                            if st.is_none() {
-                                let mut s = feed::FeedState::new_with_jar(state_dir.clone(), false, jar.clone())?;
-                                if !login_cookie.trim().is_empty() {
-                                    s.set_login_cookie(login_cookie.clone());
-                                }
-                                if !login_uid.trim().is_empty() {
-                                    s.set_login_uid(login_uid.clone());
-                                }
-                                st = Some(s);
+                            if guest_st.is_none() {
+                                guest_st = Some(feed::FeedState::new_with_jar(
+                                    state_dir.clone(),
+                                    false,
+                                    crate::login::CookieJar::new(),
+                                )?);
                             }
-                            feed::fetch_user_live_item(st.as_mut().unwrap(), &sec_uid)
+                            feed::fetch_user_live_item(guest_st.as_mut().unwrap(), &sec_uid)
                         })();
                         let _ = reply.send(r);
                     }
@@ -3867,6 +3865,216 @@ struct CandReq {
     source: String,
     expect_short: i32,
     keep_from_us: i64,
+    codec: String,
+    w: i32,
+    h: i32,
+    predecode_frames: u16,
+    vod_reconnect: bool,
+}
+
+#[derive(Clone, Debug)]
+struct QualityTarget {
+    url: String,
+    label: String,
+    gear: String,
+    source: String,
+    codec: String,
+    w: i32,
+    h: i32,
+    short: i32,
+    manual: bool,
+}
+
+fn normalize_codec_name(v: &str) -> String {
+    let l = v.to_ascii_lowercase();
+    if l.contains("hevc") || l.contains("h265") || l.contains("265") {
+        "hevc".to_string()
+    } else if l.contains("264") || l.contains("avc") {
+        "h264".to_string()
+    } else {
+        l
+    }
+}
+
+fn cand_quality_meta(v: &VideoItem, gear: &str, url: &str, expect_short: i32) -> (String, i32, i32) {
+    if let Some(g) = v
+        .gears
+        .iter()
+        .find(|g| g.gear == gear && g.url == url)
+        .or_else(|| v.gears.iter().find(|g| g.gear == gear))
+    {
+        let codec = if g.is_h265 { "hevc" } else { "h264" };
+        return (codec.to_string(), g.w.max(0), g.h.max(0));
+    }
+    if gear.starts_with("ratio") {
+        return ("h264".to_string(), 0, expect_short.max(0));
+    }
+    if gear == "persistent" || gear == "default" {
+        return ("h264".to_string(), 0, 1080);
+    }
+    let l = gear.to_ascii_lowercase();
+    let codec = if l.contains("hevc") || l.contains("265") { "hevc" } else { "h264" };
+    (codec.to_string(), 0, expect_short.max(0))
+}
+
+fn cand_short_side(w: i32, h: i32) -> i32 {
+    if w > 0 && h > 0 {
+        w.min(h)
+    } else if h > 0 {
+        h
+    } else {
+        w.max(0)
+    }
+}
+
+fn res_degraded(actual_short: i32, target_short: i32) -> bool {
+    target_short > 0 && actual_short > 0 && actual_short + 32 < target_short
+}
+
+fn url_host_only(u: &str) -> String {
+    let rest = match u.find("://") {
+        Some(p) => &u[p + 3..],
+        None => u,
+    };
+    let end = rest.find(|c| c == '/' || c == '?' || c == '#').unwrap_or(rest.len());
+    rest[..end].to_string()
+}
+
+fn classify_cand_tier(c: &CandReq, target: &QualityTarget) -> u8 {
+    let cs = cand_short_side(c.w, c.h);
+    if target.short > 0 {
+        if cs > target.short {
+            return 0;
+        }
+        if cs == target.short {
+            if !target.codec.is_empty() && c.codec == target.codec {
+                1
+            } else {
+                2
+            }
+        } else if cs > 0 {
+            3
+        } else if !target.codec.is_empty() && c.codec == target.codec {
+            2
+        } else {
+            3
+        }
+    } else if !target.codec.is_empty() && c.codec == target.codec {
+        1
+    } else {
+        2
+    }
+}
+
+fn net_rank(c: &CandReq, cur_host: &str, cur_source: &str) -> (u8, u8) {
+    let host = url_host_only(&c.url);
+    let hd = if !cur_host.is_empty() && host != cur_host { 0 } else { 1 };
+    let sd = if !cur_source.is_empty() && c.source != cur_source { 0 } else { 1 };
+    (hd, sd)
+}
+
+#[cfg(test)]
+mod eio_recovery_policy_tests {
+    use super::*;
+
+    fn cand(url: &str, gear: &str, codec: &str, w: i32, h: i32, source: &str) -> CandReq {
+        CandReq {
+            url: url.into(),
+            label: String::new(),
+            gear: gear.into(),
+            source: source.into(),
+            expect_short: 0,
+            keep_from_us: 0,
+            codec: codec.into(),
+            w,
+            h,
+            predecode_frames: 0,
+            vod_reconnect: true,
+        }
+    }
+
+    fn target() -> QualityTarget {
+        QualityTarget {
+            url: "http://a.example:443/v720".into(),
+            label: "H.264 720p".into(),
+            gear: "720_1_1".into(),
+            source: "signed_gear".into(),
+            codec: "h264".into(),
+            w: 1280,
+            h: 720,
+            short: 720,
+            manual: false,
+        }
+    }
+
+    #[test]
+    fn eio_tier_classification_prefers_same_resolution_same_codec() {
+        let t = target();
+        assert_eq!(classify_cand_tier(&cand("http://b.example/v", "720_2_1", "h264", 1280, 720, "signed_gear"), &t), 1);
+        assert_eq!(classify_cand_tier(&cand("http://b.example/v", "720_3_1", "hevc", 1280, 720, "ratio"), &t), 2);
+        assert_eq!(classify_cand_tier(&cand("http://b.example/v", "540_1_1", "h264", 960, 540, "signed_gear"), &t), 3);
+        assert_eq!(classify_cand_tier(&cand("http://b.example/v", "1080_1_1", "h264", 1920, 1080, "signed_gear"), &t), 0);
+    }
+
+    #[test]
+    fn eio_tier_classification_handles_unknown_resolution_by_codec() {
+        let t = target();
+        assert_eq!(classify_cand_tier(&cand("http://b.example/v", "default", "h264", 0, 0, "default"), &t), 2);
+        assert_eq!(classify_cand_tier(&cand("http://b.example/v", "default", "hevc", 0, 0, "default"), &t), 3);
+    }
+
+    #[test]
+    fn eio_res_degraded_uses_short_side_tolerance() {
+        assert!(res_degraded(540, 720));
+        assert!(res_degraded(576, 720));
+        assert!(!res_degraded(720, 720));
+        assert!(!res_degraded(688, 720));
+        assert!(res_degraded(687, 720));
+        assert!(!res_degraded(720, 0));
+    }
+
+    #[test]
+    fn eio_host_only_strips_scheme_path_and_query() {
+        assert_eq!(url_host_only("https://v3.example.com:443/path/to/file.mp4?a=1&token=secret"), "v3.example.com:443");
+        assert_eq!(url_host_only("http://127.0.0.1:8080/v720.mp4"), "127.0.0.1:8080");
+        assert_eq!(url_host_only("no-scheme.example/x"), "no-scheme.example");
+    }
+
+    #[test]
+    fn eio_net_rank_prefers_different_host_then_different_source() {
+        let same = cand("http://a.example:443/x", "720_1_1", "h264", 1280, 720, "signed_gear");
+        let diff_host = cand("http://b.example:443/x", "720_2_1", "h264", 1280, 720, "signed_gear");
+        let diff_src = cand("http://a.example:443/y", "720_1_2", "h264", 1280, 720, "ratio");
+        assert!(net_rank(&diff_host, "a.example:443", "signed_gear") < net_rank(&same, "a.example:443", "signed_gear"));
+        assert!(net_rank(&diff_src, "a.example:443", "signed_gear") < net_rank(&same, "a.example:443", "signed_gear"));
+        assert!(net_rank(&diff_host, "a.example:443", "signed_gear") < net_rank(&diff_src, "a.example:443", "signed_gear"));
+    }
+}
+
+#[derive(Clone)]
+struct EioRaceCand {
+    cand: CandReq,
+    tier: u8,
+    wave: u8,
+    host: String,
+}
+
+#[derive(Clone)]
+struct EioRacePlan {
+    ev: u64,
+    tag: String,
+    target_label: String,
+    target_gear: String,
+    target_codec: String,
+    target_w: i32,
+    target_h: i32,
+    target_short: i32,
+    racers: Vec<EioRaceCand>,
+    expand_ms: u64,
+    total_budget_ms: u64,
+    open_timeout_ms: u32,
+    max_concurrent: usize,
+    max_attempts: usize,
 }
 
 struct OpenReq {
@@ -3878,6 +4086,7 @@ struct OpenReq {
     resume_us: i64,
     hedged: bool,
     open_budget_ms: u32,
+    eio_plan: Option<EioRacePlan>,
 }
 
 struct OpenFrame {
@@ -3917,6 +4126,93 @@ struct OpenReady {
     gear: String,
     source: String,
     seek_rc: i32,
+    codec: String,
+    w: i32,
+    h: i32,
+    http_reqs: u32,
+    eio_tier: u8,
+    eio_ev: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BackfillPhase {
+    Idle,
+    Waiting,
+    Attempting,
+    Armed,
+    Locked,
+}
+
+struct BackfillAttempt {
+    id: u64,
+    ev: u64,
+    idx: usize,
+    aweme_id: String,
+    x_us: i64,
+    started: Instant,
+}
+
+struct BackfillReady {
+    sess: Session,
+    frames: Vec<OpenFrame>,
+    audio_chunks: Vec<(i64, Vec<f32>)>,
+    url: String,
+    label: String,
+    gear: String,
+    source: String,
+    codec: String,
+    w: i32,
+    h: i32,
+    x_us: i64,
+    target_audio_ms: f64,
+    open_elapsed_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct BackfillPresentTrack {
+    until: Instant,
+    prev_wall: Instant,
+    max_gap_ms: f64,
+    first_logged: bool,
+}
+
+struct EioEventCtx {
+    ev: u64,
+    started: Instant,
+    trigger: String,
+    resume_us: i64,
+    old_label: String,
+    old_gear: String,
+    old_source: String,
+    old_codec: String,
+    old_w: i32,
+    old_h: i32,
+    bytes_read: i64,
+    total_bytes: i64,
+    avio_pos: i64,
+    http_requests: u32,
+    conn_age_ms: u64,
+    premature_at: i64,
+    premature_end: i64,
+    last_read_gap_ms: u64,
+    queue_wait_ms: u64,
+    winner_label: String,
+    winner_gear: String,
+    winner_source: String,
+    winner_codec: String,
+    winner_w: i32,
+    winner_h: i32,
+    winner_tier: u8,
+    winner_http_reqs: u32,
+    degraded: bool,
+    recovered: bool,
+    summary_logged: bool,
+    first_pts_us: i64,
+    wall_gap_ms: f64,
+    eio_to_resume_ms: f64,
+    underruns_base: u64,
+    dropped_late_base: u64,
+    window_until: Option<Instant>,
 }
 
 unsafe impl Send for OpenReady {}
@@ -4123,7 +4419,7 @@ unsafe fn decode_first_frame(
     sess: &Session,
     cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
 ) -> Result<(Vec<OpenFrame>, Vec<OpenAudio>), String> {
-    decode_first_frame_min(f, sess, cancel, i64::MIN)
+    decode_first_frame_min(f, sess, cancel, i64::MIN, 0)
 }
 
 unsafe fn decode_first_frame_min(
@@ -4131,8 +4427,9 @@ unsafe fn decode_first_frame_min(
     sess: &Session,
     cancel: Option<&(dyn Fn() -> bool + Send + Sync)>,
     min_pts_us: i64,
+    target_frames: usize,
 ) -> Result<(Vec<OpenFrame>, Vec<OpenAudio>), String> {
-    let target = predecode_target();
+    let target = if target_frames == 0 { predecode_target() } else { target_frames };
     let pkt = (f.av_packet_alloc)();
     if pkt.is_null() {
         return Err("av_packet_alloc null".into());
@@ -4722,6 +5019,13 @@ struct DemuxStats {
     read_ns_total: AtomicU64,
     read_ns_max: AtomicU64,
     read_errors: AtomicU64,
+    read_inflight: AtomicBool,
+    read_start_ms: AtomicU64,
+    last_ok_ms: AtomicU64,
+    last_read_gap_ms: AtomicU64,
+    last_queue_wait_ms: AtomicU64,
+    queue_wait_total_ms: AtomicU64,
+    corrupt_drops: AtomicU64,
 }
 
 struct Demux {
@@ -4742,11 +5046,12 @@ struct Demux {
     max_pts_us: Arc<AtomicI64>,
     loop_flags: Arc<AtomicU8>,
     loop_seen: Arc<AtomicU32>,
+    gone_reported: bool,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Demux {
-    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>, req0: u32, status0: i32, opened_at: Instant) -> Demux {
+    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>, req0: u32, status0: i32, opened_at: Instant, expected_dur_us: i64) -> Demux {
         let (ctx, crx) = mpsc::channel::<DemuxCmd>();
         let (otx, orx) = mpsc::channel::<DemuxMsg>();
         let fptr = f as *const Ffi as usize;
@@ -4806,6 +5111,8 @@ impl Demux {
                         let (lock, cv) = &*wk;
                         let mut seek_now: Option<(i64, u32, mpsc::Sender<i32>)> = None;
                         let mut stop_now = false;
+                        let wait_t0 = Instant::now();
+                        let mut parked = false;
                         {
                             let g = lock.lock().unwrap();
                             match crx.try_recv() {
@@ -4822,7 +5129,13 @@ impl Demux {
                             let ow_now = ow.load(Ordering::Acquire);
                             if seek_now.is_none() && !stop_now && ow_now >= cap2 && ow_now > DEMUX_WAKE_LOW_PKTS {
                                 let _ = cv.wait_timeout(g, Duration::from_millis(500));
+                                parked = true;
                             }
+                        }
+                        if parked {
+                            let ms = wait_t0.elapsed().as_millis().min(u64::MAX as u128) as u64;
+                            st.last_queue_wait_ms.store(ms, Ordering::Relaxed);
+                            st.queue_wait_total_ms.fetch_add(ms, Ordering::Relaxed);
                         }
                         if stop_now {
                             break 'outer;
@@ -4853,13 +5166,28 @@ impl Demux {
                         w.touch();
                     }
                     let read_t0 = Instant::now();
+                    st.read_start_ms.store(mono_ms() + 1, Ordering::Relaxed);
+                    st.read_inflight.store(true, Ordering::Release);
                     let r = (f.av_read_frame)(ic, pkt);
+                    st.read_inflight.store(false, Ordering::Release);
                     let read_ns = read_t0.elapsed().as_nanos().min(u64::MAX as u128) as u64;
                     st.read_calls.fetch_add(1, Ordering::Relaxed);
                     st.read_ns_total.fetch_add(read_ns, Ordering::Relaxed);
                     st.read_ns_max.fetch_max(read_ns, Ordering::Relaxed);
+                    let read_now1 = mono_ms() + 1;
                     if r >= 0 {
+                        st.last_ok_ms.store(read_now1, Ordering::Relaxed);
                         let sz = crate::ffi::packet(pkt).size.max(0) as u64;
+                        let flags = crate::ffi::packet(pkt).flags;
+                        if flags & 2 != 0 {
+                            let n = st.corrupt_drops.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n <= 3 {
+                                crate::logln!("[demux] drop corrupt packet epoch={} size={} total={}", epoch, sz, n);
+                            }
+                            let mut p = pkt;
+                            (f.av_packet_free)(&mut p);
+                            continue;
+                        }
                         st.pkts.fetch_add(1, Ordering::Relaxed);
                         st.bytes.fetch_add(sz, Ordering::Relaxed);
                         let pk = crate::ffi::packet(pkt);
@@ -4873,6 +5201,9 @@ impl Demux {
                         }
                     } else {
                         st.read_errors.fetch_add(1, Ordering::Relaxed);
+                        let last = st.last_ok_ms.load(Ordering::Relaxed);
+                        let gap = if last == 0 { read_now1 } else { read_now1.saturating_sub(last) };
+                        st.last_read_gap_ms.store(gap, Ordering::Relaxed);
                     }
                     if r < 0 {
                         let mut p = pkt;
@@ -4943,7 +5274,51 @@ impl Demux {
                                     }
                                     _ => {}
                                 }
+                                let eof_early = act == 2
+                                    && expected_dur_us > 1_000_000
+                                    && mp.load(Ordering::Relaxed) + 1_000_000 < expected_dur_us;
+                                if eof_early {
+                                    crate::logln!(
+                                        "[demux] eof_early epoch={} max_pts_s={:.3} dur_s={:.3}",
+                                        epoch,
+                                        mp.load(Ordering::Relaxed) as f64 / 1e6,
+                                        expected_dur_us as f64 / 1e6
+                                    );
+                                    act = 1;
+                                }
                                 if act == 1 {
+                                    let dg = crate::session::diag_snapshot();
+                                    let near_end = expected_dur_us <= 1_000_000
+                                        || mp.load(Ordering::Relaxed) + 1_000_000 >= expected_dur_us;
+                                    let premature_failed = dg.premature_at >= 0
+                                        && dg.premature_end > dg.premature_at
+                                        && dg.requests > 1
+                                        && !near_end;
+                                    if premature_failed {
+                                        let (bytes_read, total_bytes, avio_pos, avio_err, avio_seeks) = crate::session::avio_diag(ic, f);
+                                        crate::logln!(
+                                            "[demux] reconnect_failed_as_eio epoch={} bytes_read={} total_bytes={} avio_pos={} avio_err={} avio_seeks={} conn_age_ms={} http_requests={} http_status={} premature_at={} premature_end={} last_read_gap_ms={} queue_wait_ms={} queue_wait_total_ms={} corrupt_drops={} ff_msg=\"{}\"",
+                                            epoch, bytes_read, total_bytes, avio_pos, avio_err, avio_seeks,
+                                            opened_at.elapsed().as_millis(), dg.requests, dg.http_status,
+                                            dg.premature_at, dg.premature_end,
+                                            st.last_read_gap_ms.load(Ordering::Relaxed),
+                                            st.last_queue_wait_ms.load(Ordering::Relaxed),
+                                            st.queue_wait_total_ms.load(Ordering::Relaxed),
+                                            st.corrupt_drops.load(Ordering::Relaxed),
+                                            jesc(&dg.last_err)
+                                        );
+                                        let _ = otx.send(DemuxMsg::Err("Input/output error".into()));
+                                        match crx.recv() {
+                                            Ok(DemuxCmd::Seek { units, gen: g2, ack }) => {
+                                                gen = g2;
+                                                mp.store(0, Ordering::Release);
+                                                let rc = (f.av_seek_frame)(ic, vidx, units, 1);
+                                                let _ = ack.send(rc);
+                                                continue 'outer;
+                                            }
+                                            _ => break 'outer,
+                                        }
+                                    }
                                     let _ = otx.send(DemuxMsg::Eof);
                                     match crx.recv() {
                                         Ok(DemuxCmd::Seek { units, gen: g2, ack }) => {
@@ -4981,7 +5356,7 @@ impl Demux {
                             let (bytes_read, total_bytes, avio_pos, avio_err, avio_seeks) = crate::session::avio_diag(ic, f);
                             let dg = crate::session::diag_snapshot();
                             crate::logln!(
-                                "[demux] eio_diag epoch={} err={} bytes_read={} total_bytes={} avio_pos={} avio_err={} avio_seeks={} conn_age_ms={} http_requests={} conn_reused={} http_status={} req_age_ms={} premature_at={} premature_end={} max_pts_us={} ff_msg=\"{}\"",
+                                "[demux] eio_diag epoch={} err={} bytes_read={} total_bytes={} avio_pos={} avio_err={} avio_seeks={} conn_age_ms={} http_requests={} conn_reused={} http_status={} req_age_ms={} premature_at={} premature_end={} last_read_gap_ms={} queue_wait_ms={} queue_wait_total_ms={} corrupt_drops={} max_pts_us={} ff_msg=\"{}\"",
                                 epoch,
                                 r,
                                 bytes_read,
@@ -4996,6 +5371,10 @@ impl Demux {
                                 dg.req_age_ms,
                                 dg.premature_at,
                                 dg.premature_end,
+                                st.last_read_gap_ms.load(Ordering::Relaxed),
+                                st.last_queue_wait_ms.load(Ordering::Relaxed),
+                                st.queue_wait_total_ms.load(Ordering::Relaxed),
+                                st.corrupt_drops.load(Ordering::Relaxed),
                                 mp.load(Ordering::Relaxed),
                                 jesc(&dg.last_err)
                             );
@@ -5065,7 +5444,7 @@ impl Demux {
                 );
             })
             .ok();
-        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, max_pts_us: max_pts, loop_flags, loop_seen, join }
+        Demux { cmd: ctx, out: orx, outstanding, wake, gen: 0, epoch, interrupt, stats, max_pts_us: max_pts, loop_flags, loop_seen, gone_reported: false, join }
     }
 
     fn set_loop_flags(&self, armable: bool, armed: bool, rush: bool) {
@@ -5101,7 +5480,14 @@ impl Demux {
                 Some(m)
             }
             Err(mpsc::TryRecvError::Empty) => None,
-            Err(mpsc::TryRecvError::Disconnected) => Some(DemuxMsg::Err("demux thread gone".into())),
+            Err(mpsc::TryRecvError::Disconnected) => {
+                if self.gone_reported {
+                    None
+                } else {
+                    self.gone_reported = true;
+                    Some(DemuxMsg::Err("demux thread gone".into()))
+                }
+            }
         }
     }
 
@@ -5149,6 +5535,35 @@ impl Demux {
             self.wake.1.notify_all();
         }
         rx.recv_timeout(Duration::from_secs(3)).unwrap_or(-1)
+    }
+
+    fn read_inflight_age_ms(&self) -> u64 {
+        if !self.stats.read_inflight.load(Ordering::Acquire) {
+            return 0;
+        }
+        (mono_ms() + 1).saturating_sub(self.stats.read_start_ms.load(Ordering::Relaxed))
+    }
+
+    fn note_read_deadline_gap(&self) -> (u64, u64) {
+        let now1 = mono_ms() + 1;
+        let st = self.stats.read_start_ms.load(Ordering::Relaxed);
+        let age = now1.saturating_sub(st);
+        let last = self.stats.last_ok_ms.load(Ordering::Relaxed);
+        let gap = if last == 0 { now1 } else { now1.saturating_sub(last) };
+        self.stats.last_read_gap_ms.store(gap, Ordering::Relaxed);
+        (age, gap)
+    }
+
+    fn last_read_gap_ms(&self) -> u64 {
+        self.stats.last_read_gap_ms.load(Ordering::Relaxed)
+    }
+
+    fn last_queue_wait_ms(&self) -> u64 {
+        self.stats.last_queue_wait_ms.load(Ordering::Relaxed)
+    }
+
+    fn queue_wait_total_ms(&self) -> u64 {
+        self.stats.queue_wait_total_ms.load(Ordering::Relaxed)
     }
 
     fn stop(&mut self) {
@@ -5497,12 +5912,34 @@ const SPLICE_TOTAL_RETRY_BUDGET_MS: u64 = 12000;
 const SPLICE_RETRY_ATTEMPT_TIMEOUT_MS: u64 = SPLICE_OPEN_BUDGET_MS as u64 + 1000;
 const M5_RACE_TIMEOUT_MS: u32 = 1250;
 const M5_FALLBACK_TIMEOUT_MS: u32 = 700;
+const VOD_RECONNECT_READ_DEADLINE_MS: u64 = 3500;
+const VOD_READ_WATCHDOG_YIELD_MS: u64 = 1000;
+const EIO_RACE_WAVE1_MS: u64 = 1000;
+const EIO_RACE_TIER1_EXPAND_MS: u64 = 3500;
+const EIO_RACE_NO_TIER1_EXPAND_MS: u64 = 2500;
+const EIO_RACE_MAX_CONCURRENT: usize = 4;
+const EIO_RACE_MAX_ATTEMPTS: usize = 6;
+const EIO_RACE_CANCEL_DRAIN_MS: u64 = 400;
+const BACKFILL_STABLE_MS: u64 = 10_000;
+const BACKFILL_LEAD_US: i64 = 5_000_000;
+const BACKFILL_OPEN_BUDGET_MS: u64 = 3200;
+const BACKFILL_PREDECODE_FRAMES: u16 = 24;
+const BACKFILL_CUTOVER_LEAD_US: i64 = 80_000;
+const BACKFILL_AUDIO_MIN_MS: f64 = RECONNECT_AUDIO_PREBUFFER_MS as f64;
+
+fn mono_ms() -> u64 {
+    static BASE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(Instant::now).elapsed().as_millis().min(u64::MAX as u128) as u64
+}
 
 struct RaceMsg {
     cidx: usize,
     ready: Result<OpenReady, String>,
     logs: Vec<String>,
     ms: f64,
+    done_at: Instant,
+    requests: u32,
+    canceled: bool,
 }
 
 unsafe fn close_open_ready_addr(ffi_addr: usize, mut r: OpenReady) {
@@ -5545,10 +5982,18 @@ unsafe fn open_one_candidate(
     // Stage 1 ③: 16 base + 8 extra slices so decoding up to 3 pre-decode frames on the open/prefetch
 // worker never starves the pool (NV12 1080p ≈ +6 MB vs old 6-extra; P010 ≈ +12 MB per session).
     let stream_hdrs = ext_headers_for_url(&cand.url);
-    match Session::open_retries_timeout_cancel_headers(
-        f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms,
-        Some(open_prio_for(kind)), Some(cancel.clone()), stream_hdrs.as_ref(),
-    ) {
+    let open_res = if cand.vod_reconnect {
+        Session::open_retries_timeout_cancel_headers_vod(
+            f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms,
+            Some(open_prio_for(kind)), Some(cancel.clone()), stream_hdrs.as_ref(),
+        )
+    } else {
+        Session::open_retries_timeout_cancel_headers(
+            f, &cand.url, true, 8, 1, Some(hwdev), 1, timeout_ms,
+            Some(open_prio_for(kind)), Some(cancel.clone()), stream_hdrs.as_ref(),
+        )
+    };
+    match open_res {
         Ok(mut sess) => {
             // 名额随候选存活到本次 open_one_candidate 返回（含解码首帧）；返回即释放，
             // 已交付/安装的会话不再占用并发名额。
@@ -5586,8 +6031,8 @@ unsafe fn open_one_candidate(
             }
             let dff_res = {
                 let _cancel_scope = crate::session::OpenCancelScope::new(&sess, Some(cancel.clone()));
-                if cand.keep_from_us > 0 {
-                    decode_first_frame_min(f, &sess, Some(cancel.as_ref()), cand.keep_from_us)
+                if cand.keep_from_us > 0 || cand.predecode_frames > 0 {
+                    decode_first_frame_min(f, &sess, Some(cancel.as_ref()), cand.keep_from_us, cand.predecode_frames as usize)
                 } else {
                     decode_first_frame(f, &sess, Some(cancel.as_ref()))
                 }
@@ -5626,6 +6071,10 @@ unsafe fn open_one_candidate(
                     }
                     let sw_name = crate::ffi::cstr((f.av_get_pix_fmt_name)(sess.sw_format));
                     let vcodec_name = sess.vcodec_name.clone();
+                    let ready_codec = normalize_codec_name(&vcodec_name);
+                    let ready_w = if sess.width > 0 { sess.width } else { frames.first().map(|fr| fr.fw).unwrap_or(0) };
+                    let ready_h = if sess.height > 0 { sess.height } else { frames.first().map(|fr| fr.fh).unwrap_or(0) };
+                    let http_reqs = crate::session::diag_snapshot().requests;
                     logs.push(format!(
                         "[switch] worker open ok idx={} kind={:?} quality={} gear={} src={} ms={:.0} predecode_v={} predecode_a={} pool_slices={} sw={} sw_pix={} vcodec={}",
                         idx, kind, cand.label, cand.gear, cand.source, ms, frames.len(), audio.len(), sess.pool_slices, sess.sw_format, sw_name, vcodec_name
@@ -5640,6 +6089,12 @@ unsafe fn open_one_candidate(
                             gear: cand.gear.clone(),
                             source: cand.source.clone(),
                             seek_rc,
+                            codec: ready_codec,
+                            w: ready_w,
+                            h: ready_h,
+                            http_reqs,
+                            eio_tier: 0,
+                            eio_ev: 0,
                         }),
                         logs,
                         ms,
@@ -5821,6 +6276,7 @@ fn spawn_race_candidate(
     cancel: OpenCancelFn,
 ) {
     let _ = std::thread::Builder::new().name("open-race".into()).spawn(move || {
+        let req_before = crate::session::diag_snapshot().requests;
         let (mut ready, logs, ms) = if cancel() {
             (Err("open canceled".into()), Vec::new(), 0.0)
         } else {
@@ -5828,14 +6284,17 @@ fn spawn_race_candidate(
                 open_one_candidate(ffi_addr, hwdev_addr, idx, kind, resume_us, &cand, timeout_ms, &cancel)
             }
         };
+        let done_at = Instant::now();
+        let requests = crate::session::diag_snapshot().requests.saturating_sub(req_before);
+        let was_canceled = cancel();
         // 结果刚产生就被取消/被同场竞速胜出取代：立即释放已建好的帧池，不再送回主线程。
-        if cancel() {
+        if was_canceled {
             if let Ok(r) = ready {
                 unsafe { close_open_ready_addr(ffi_addr, r) };
             }
             ready = Err("open canceled".into());
         }
-        let msg = RaceMsg { cidx, ready, logs, ms };
+        let msg = RaceMsg { cidx, ready, logs, ms, done_at, requests, canceled: was_canceled };
         if let Err(e) = tx.send(msg) {
             let m = e.0;
             if let Ok(r) = m.ready {
@@ -5843,6 +6302,283 @@ fn spawn_race_candidate(
             }
         }
     });
+}
+
+unsafe fn run_eio_race(
+    ffi_addr: usize,
+    hwdev_addr: usize,
+    req_id: u64,
+    req_idx: usize,
+    req_aweme: String,
+    req_kind: OpenKind,
+    resume_us: i64,
+    plan: EioRacePlan,
+    t0: Instant,
+    superseded: OpenCancelFn,
+) -> OpenResp {
+    let mut logs: Vec<String> = Vec::new();
+    let race_cancel = Arc::new(AtomicBool::new(false));
+    let _guard = CancelOnDrop(race_cancel.clone());
+    let cand_cancel: OpenCancelFn = {
+        let rc = race_cancel.clone();
+        let sup = superseded.clone();
+        Arc::new(move || rc.load(Ordering::SeqCst) || sup())
+    };
+    let (rtx, rrx) = mpsc::channel::<RaceMsg>();
+    let race_t0 = Instant::now();
+    let total_budget = plan.total_budget_ms.max(500);
+    let deadline = race_t0 + Duration::from_millis(total_budget);
+    let max_attempts = plan.max_attempts.min(EIO_RACE_MAX_ATTEMPTS);
+    let max_concurrent = plan.max_concurrent.min(EIO_RACE_MAX_CONCURRENT).max(1);
+    let mut waves: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    for (i, r) in plan.racers.iter().enumerate() {
+        waves[(r.wave as usize).min(2)].push(i);
+    }
+    let mut infos: Vec<Option<(u8, u8)>> = vec![None; plan.racers.len()];
+    let mut active = 0usize;
+    let mut total_spawned = 0usize;
+    let mut request_sum = 0u32;
+    let mut last_err = String::from("no winner");
+    logs.push(format!(
+        "[eio_race] ev={} tag={} target={}/{} res={}x{} codec={} short={} racers={} expand_ms={} budget_ms={} max_conc={} max_attempts={}",
+        plan.ev, plan.tag, plan.target_label, plan.target_gear, plan.target_w, plan.target_h,
+        plan.target_codec, plan.target_short, plan.racers.len(), plan.expand_ms, total_budget,
+        max_concurrent, max_attempts
+    ));
+    let make_err_resp = |logs: Vec<String>, err: String, canceled: bool| OpenResp {
+        id: req_id,
+        idx: req_idx,
+        aweme_id: req_aweme.clone(),
+        kind: req_kind,
+        ready: Err(err),
+        logs,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        canceled,
+    };
+    loop {
+        let now = Instant::now();
+        if superseded() {
+            break;
+        }
+        if now >= deadline {
+            break;
+        }
+        loop {
+            if active >= max_concurrent || total_spawned >= max_attempts {
+                break;
+            }
+            let elapsed_ms = now.saturating_duration_since(race_t0).as_millis() as u64;
+            let mut picked: Option<(usize, usize)> = None;
+            for w in 0..3usize {
+                if waves[w].is_empty() {
+                    continue;
+                }
+                let due = match w {
+                    0 => 0,
+                    1 => EIO_RACE_WAVE1_MS,
+                    _ => plan.expand_ms,
+                };
+                if due == u64::MAX || elapsed_ms < due {
+                    continue;
+                }
+                picked = Some((w, waves[w].remove(0)));
+                break;
+            }
+            let Some((w, idx)) = picked else { break };
+            let rc = &plan.racers[idx];
+            infos[idx] = Some((rc.tier, w as u8));
+            logs.push(format!(
+                "[eio_race] ev={} tag={} cidx={} tier={} wave={} start_ms={} resume_ms={} gear={} src={} label={} res={}x{} codec={} host={}",
+                plan.ev, plan.tag, idx, rc.tier, w, elapsed_ms, resume_us, rc.cand.gear,
+                rc.cand.source, rc.cand.label, rc.cand.w, rc.cand.h, rc.cand.codec, rc.host
+            ));
+            spawn_race_candidate(
+                ffi_addr, hwdev_addr, req_idx, req_kind, resume_us, rc.cand.clone(), idx,
+                rtx.clone(), plan.open_timeout_ms, cand_cancel.clone(),
+            );
+            active += 1;
+            total_spawned += 1;
+        }
+        if active == 0 && waves.iter().all(|v| v.is_empty()) {
+            break;
+        }
+        let now2 = Instant::now();
+        let mut next_due = deadline;
+        let e2 = now2.saturating_duration_since(race_t0).as_millis() as u64;
+        for w in 0..3usize {
+            if waves[w].is_empty() {
+                continue;
+            }
+            let due_ms = match w {
+                0 => 0,
+                1 => EIO_RACE_WAVE1_MS,
+                _ => plan.expand_ms,
+            };
+            if due_ms == u64::MAX {
+                continue;
+            }
+            let rem = due_ms.saturating_sub(e2);
+            let t = now2 + Duration::from_millis(rem);
+            if t < next_due {
+                next_due = t;
+            }
+        }
+        let wait = next_due.saturating_duration_since(now2).min(Duration::from_millis(40));
+        match rrx.recv_timeout(wait) {
+            Ok(m) => {
+                active = active.saturating_sub(1);
+                request_sum = request_sum.saturating_add(m.requests);
+                let (tier, wave) = infos.get(m.cidx).and_then(|x| *x).unwrap_or((9, 9));
+                let since_spawn_ms = race_t0.elapsed().as_secs_f64() * 1000.0;
+                logs.extend(m.logs);
+                if m.ready.is_ok() && !m.canceled && !superseded() {
+                    let mut ready = match m.ready {
+                        Ok(r) => r,
+                        Err(_) => unreachable!(),
+                    };
+                    let actual_short = cand_short_side(ready.w, ready.h);
+                    let degraded = tier == 3 || res_degraded(actual_short, plan.target_short);
+                    ready.eio_tier = tier;
+                    ready.eio_ev = plan.ev;
+                    logs.push(format!(
+                        "[eio_race] ev={} tag={} winner cidx={} tier={} wave={} degraded={} gear={} src={} label={} res={}x{} codec={} open_ms={:.0} started_ms={:.0} requests={}",
+                        plan.ev, plan.tag, m.cidx, tier, wave, if degraded { 1 } else { 0 },
+                        ready.gear, ready.source, ready.label, ready.w, ready.h, ready.codec,
+                        m.ms, since_spawn_ms, m.requests
+                    ));
+                    race_cancel.store(true, Ordering::SeqCst);
+                    let cancel_at = Instant::now();
+                    let ev_t = plan.ev;
+                    let tag_t = plan.tag.clone();
+                    let pending0 = active;
+                    let req_sum0 = request_sum;
+                    let spawned_t = total_spawned;
+                    let win_cidx_t = m.cidx;
+                    let win_tier_t = tier;
+                    let deg_t = degraded;
+                    let race_t0_t = race_t0;
+                    let rc_t = race_cancel.clone();
+                    let _ = std::thread::Builder::new().name("eio-drain".into()).spawn(move || {
+                        let _ = &rc_t;
+                        let drain_deadline = cancel_at + Duration::from_millis(EIO_RACE_CANCEL_DRAIN_MS);
+                        let mut pending = pending0;
+                        let mut req_sum = req_sum0;
+                        let mut max_cancel_done_ms = 0.0f64;
+                        while pending > 0 {
+                            let left = drain_deadline.saturating_duration_since(Instant::now());
+                            if left.is_zero() {
+                                break;
+                            }
+                            match rrx.recv_timeout(left) {
+                                Ok(lm) => {
+                                    pending -= 1;
+                                    req_sum = req_sum.saturating_add(lm.requests);
+                                    for l in &lm.logs {
+                                        crate::logln!("{}", l);
+                                    }
+                                    let cd = lm.done_at.saturating_duration_since(cancel_at).as_secs_f64() * 1000.0;
+                                    max_cancel_done_ms = max_cancel_done_ms.max(cd);
+                                    if lm.ready.is_ok() {
+                                        unsafe { close_open_ready_addr(ffi_addr, lm.ready.unwrap()) };
+                                    }
+                                    crate::logln!(
+                                        "[eio_race] ev={} tag={} cidx={} result=canceled done_ms={:.0} cancel_done_ms={:.0} requests={}",
+                                        ev_t, tag_t, lm.cidx, lm.ms, cd, lm.requests
+                                    );
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        if pending > 0 {
+                            crate::logln!(
+                                "[eio_race] ev={} tag={} cancel_pending n={} wait_ms={}",
+                                ev_t, tag_t, pending, EIO_RACE_CANCEL_DRAIN_MS
+                            );
+                        }
+                        crate::logln!(
+                            "[eio_race] ev={} tag={} summary attempts={} requests={} winner_cidx={} winner_tier={} degraded={} elapsed_ms={:.0} cancel_done_ms={:.0} unfinished={}",
+                            ev_t, tag_t, spawned_t, req_sum, win_cidx_t, win_tier_t,
+                            if deg_t { 1 } else { 0 }, race_t0_t.elapsed().as_secs_f64() * 1000.0,
+                            max_cancel_done_ms, pending
+                        );
+                    });
+                    return OpenResp {
+                        id: req_id,
+                        idx: req_idx,
+                        aweme_id: req_aweme,
+                        kind: req_kind,
+                        ready: Ok(ready),
+                        logs,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        canceled: false,
+                    };
+                }
+                match m.ready {
+                    Ok(r) => {
+                        close_open_ready_addr(ffi_addr, r);
+                        logs.push(format!(
+                            "[eio_race] ev={} tag={} cidx={} tier={} wave={} result=late_drop done_ms={:.0}",
+                            plan.ev, plan.tag, m.cidx, tier, wave, m.ms
+                        ));
+                    }
+                    Err(e) => {
+                        if m.canceled {
+                            logs.push(format!(
+                                "[eio_race] ev={} tag={} cidx={} tier={} wave={} result=canceled done_ms={:.0} requests={}",
+                                plan.ev, plan.tag, m.cidx, tier, wave, m.ms, m.requests
+                            ));
+                        } else {
+                            last_err = e.clone();
+                            logs.push(format!(
+                                "[eio_race] ev={} tag={} cidx={} tier={} wave={} result=fail done_ms={:.0} requests={} err={}",
+                                plan.ev, plan.tag, m.cidx, tier, wave, m.ms, m.requests, e
+                            ));
+                        }
+                    }
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let was_superseded = superseded();
+    let timed_out = Instant::now() >= deadline;
+    let reason = if was_superseded { "superseded" } else if timed_out { "timeout" } else { "exhausted" };
+    race_cancel.store(true, Ordering::SeqCst);
+    let cancel_at = Instant::now();
+    let drain_deadline = cancel_at + Duration::from_millis(EIO_RACE_CANCEL_DRAIN_MS);
+    let mut pending = active;
+    let mut max_cancel_done_ms = 0.0f64;
+    while pending > 0 {
+        let left = drain_deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match rrx.recv_timeout(left) {
+            Ok(lm) => {
+                pending -= 1;
+                request_sum = request_sum.saturating_add(lm.requests);
+                logs.extend(lm.logs);
+                let cd = lm.done_at.saturating_duration_since(cancel_at).as_secs_f64() * 1000.0;
+                max_cancel_done_ms = max_cancel_done_ms.max(cd);
+                if let Ok(r) = lm.ready {
+                    close_open_ready_addr(ffi_addr, r);
+                }
+                logs.push(format!(
+                    "[eio_race] ev={} tag={} cidx={} result=canceled done_ms={:.0} cancel_done_ms={:.0} requests={}",
+                    plan.ev, plan.tag, lm.cidx, lm.ms, cd, lm.requests
+                ));
+            }
+            Err(_) => break,
+        }
+    }
+    logs.push(format!(
+        "[eio_race] ev={} tag={} no_winner reason={} attempts={} requests={} elapsed_ms={:.0} cancel_done_ms={:.0} unfinished={} err={}",
+        plan.ev, plan.tag, reason, total_spawned, request_sum,
+        race_t0.elapsed().as_secs_f64() * 1000.0, max_cancel_done_ms, pending, last_err
+    ));
+    let err = format!("eio race {} ({}ms): {}", reason, race_t0.elapsed().as_millis(), last_err);
+    make_err_resp(logs, err, was_superseded)
 }
 
 /// 回收 race 通道里已经到达但未被选中的候选结果（避免队列中的帧池泄漏）。
@@ -5888,6 +6624,12 @@ unsafe fn run_open_req(
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         canceled: true,
     };
+    if let Some(plan) = req.eio_plan.clone() {
+        return run_eio_race(
+            ffi_addr, hwdev_addr, req_id, req_idx, req_aweme.clone(), req_kind,
+            req.resume_us, plan, t0, superseded,
+        );
+    }
 
     // v1.0.46：Hedged 并行打开：候选 0 立即开始，随后按 500/900/1200/1500ms 梯次启动
     // 后续候选，谁先成功就用谁；单条 CDN 卡死（实测 HEVC 可卡 12s）不再阻塞首帧。
@@ -6173,10 +6915,16 @@ mod open_worker_guard_tests {
                 source: "test".into(),
                 expect_short: 0,
                 keep_from_us: 0,
+                codec: "h264".into(),
+                w: 0,
+                h: 0,
+                predecode_frames: 0,
+                vod_reconnect: false,
             }],
             resume_us: 0,
             hedged: true,
             open_budget_ms: 0,
+            eio_plan: None,
         };
         let big_id1 = 9_000_000_201u64;
         let big_id2 = 9_000_000_202u64;
@@ -7087,7 +7835,6 @@ impl LiveMultiPane {
     }
 }
 
-/// 常看主播（本地观看统计：次数 + 最近观看时间；持久化到 state_dir/live_recent.json）。
 #[derive(Clone)]
 struct LiveRecent {
     platform: String,
@@ -7101,28 +7848,205 @@ struct LiveRecent {
     count: u32,
     last_ts: u64,
     pinned: bool,
+    pinned_ts: u64,
+}
+
+fn live_recent_pinned_sorted(v: &[LiveRecent], platform: &str) -> Vec<LiveRecent> {
+    let mut out: Vec<LiveRecent> = v
+        .iter()
+        .filter(|r| r.platform == platform && r.pinned)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        b.pinned_ts
+            .cmp(&a.pinned_ts)
+            .then(b.last_ts.cmp(&a.last_ts))
+            .then(b.count.cmp(&a.count))
+            .then(a.room_id.cmp(&b.room_id))
+    });
+    out
+}
+
+fn live_recent_frequent_sorted(v: &[LiveRecent], platform: &str) -> Vec<LiveRecent> {
+    let mut out: Vec<LiveRecent> = v
+        .iter()
+        .filter(|r| r.platform == platform && !r.pinned && r.count >= LIVE_MULTI_FREQUENT_MIN)
+        .cloned()
+        .collect();
+    out.sort_by(|a, b| {
+        b.last_ts
+            .cmp(&a.last_ts)
+            .then(b.count.cmp(&a.count))
+            .then(a.room_id.cmp(&b.room_id))
+    });
+    out.truncate(LIVE_MULTI_FREQUENT_MAX);
+    out
+}
+
+fn live_recent_probe_records(v: &[LiveRecent], platform: &str) -> Vec<LiveRecent> {
+    let mut out = live_recent_pinned_sorted(v, platform);
+    out.extend(live_recent_frequent_sorted(v, platform));
+    out
 }
 
 fn live_recent_sort(v: &mut Vec<LiveRecent>) {
     v.sort_by(|a, b| {
         b.pinned
             .cmp(&a.pinned)
-            .then(b.last_ts.cmp(&a.last_ts))
-            .then(b.count.cmp(&a.count))
+            .then_with(|| if a.pinned && b.pinned { b.pinned_ts.cmp(&a.pinned_ts) } else { std::cmp::Ordering::Equal })
+            .then_with(|| if !a.pinned && !b.pinned { b.last_ts.cmp(&a.last_ts) } else { std::cmp::Ordering::Equal })
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.room_id.cmp(&b.room_id))
     });
 }
 
-fn live_recent_cap_platform(v: &mut Vec<LiveRecent>, platform: &str) {
-    let mut kept = 0usize;
-    v.retain(|r| {
-        if r.platform == platform {
-            if kept >= LIVE_MULTI_RECENT_MAX {
-                return false;
-            }
-            kept += 1;
-        }
-        true
+fn live_recent_prune_platform(v: &mut Vec<LiveRecent>, platform: &str) {
+    let pinned: std::collections::HashSet<(String, String)> = v
+        .iter()
+        .filter(|r| r.platform == platform && r.pinned)
+        .map(|r| (r.platform.clone(), r.room_id.clone()))
+        .collect();
+    let frequent: std::collections::HashSet<(String, String)> = live_recent_frequent_sorted(v, platform)
+        .into_iter()
+        .map(|r| (r.platform.clone(), r.room_id.clone()))
+        .collect();
+    let mut candidates: Vec<&LiveRecent> = v
+        .iter()
+        .filter(|r| r.platform == platform && !r.pinned && r.count < LIVE_MULTI_FREQUENT_MIN)
+        .collect();
+    candidates.sort_by(|a, b| {
+        b.last_ts
+            .cmp(&a.last_ts)
+            .then(b.count.cmp(&a.count))
+            .then(a.room_id.cmp(&b.room_id))
     });
+    let background: std::collections::HashSet<(String, String)> = candidates
+        .into_iter()
+        .take(LIVE_MULTI_CANDIDATE_MAX)
+        .map(|r| (r.platform.clone(), r.room_id.clone()))
+        .collect();
+    v.retain(|r| {
+        if r.platform != platform {
+            return true;
+        }
+        if r.pinned {
+            return pinned.contains(&(r.platform.clone(), r.room_id.clone()));
+        }
+        if r.count >= LIVE_MULTI_FREQUENT_MIN {
+            frequent.contains(&(r.platform.clone(), r.room_id.clone()))
+        } else {
+            background.contains(&(r.platform.clone(), r.room_id.clone()))
+        }
+    });
+    live_recent_sort(v);
+}
+
+fn live_recent_record_watch(
+    v: &mut Vec<LiveRecent>,
+    platform: &str,
+    room_id: &str,
+    nickname: &str,
+    avatar: &str,
+    title: &str,
+    category: &str,
+    online: u64,
+    sec_uid: &str,
+    now_s: u64,
+) -> Option<String> {
+    let rid = room_id.trim().trim_start_matches("live_").to_string();
+    if rid.is_empty() {
+        return None;
+    }
+    let platform = if platform.is_empty() { "douyin" } else { platform };
+    if let Some(it) = v.iter_mut().find(|r| r.platform == platform && r.room_id == rid) {
+        it.count = it.count.saturating_add(1);
+        it.last_ts = now_s;
+        if !nickname.is_empty() {
+            it.nickname = nickname.to_string();
+        }
+        if !avatar.is_empty() {
+            it.avatar = avatar.to_string();
+        }
+        if !title.is_empty() {
+            it.title = title.to_string();
+        }
+        if !category.is_empty() {
+            it.category = category.to_string();
+        }
+        if online > 0 {
+            it.online = online;
+        }
+        if !sec_uid.is_empty() {
+            it.sec_uid = sec_uid.to_string();
+        }
+    } else {
+        v.push(LiveRecent {
+            platform: platform.to_string(),
+            room_id: rid.clone(),
+            nickname: nickname.to_string(),
+            avatar: avatar.to_string(),
+            title: title.to_string(),
+            category: category.to_string(),
+            online,
+            sec_uid: sec_uid.to_string(),
+            count: 1,
+            last_ts: now_s,
+            pinned: false,
+            pinned_ts: 0,
+        });
+    }
+    live_recent_sort(v);
+    live_recent_prune_platform(v, platform);
+    Some(rid)
+}
+
+fn live_recent_toggle_pin(v: &mut Vec<LiveRecent>, meta: &LiveRecent, now_s: u64) -> Option<bool> {
+    let platform = if meta.platform.is_empty() { "douyin" } else { meta.platform.as_str() };
+    let rid = meta.room_id.trim().trim_start_matches("live_");
+    if rid.is_empty() {
+        return None;
+    }
+    if let Some(idx) = v.iter().position(|r| r.platform == platform && r.room_id == rid) {
+        if v[idx].pinned {
+            v[idx].pinned = false;
+            v[idx].pinned_ts = 0;
+            if v[idx].count == 0 {
+                v.remove(idx);
+            }
+            live_recent_sort(v);
+            live_recent_prune_platform(v, platform);
+            Some(false)
+        } else {
+            v[idx].pinned = true;
+            v[idx].pinned_ts = now_s;
+            live_recent_sort(v);
+            live_recent_prune_platform(v, platform);
+            Some(true)
+        }
+    } else {
+        if meta.pinned {
+            return None;
+        }
+        let mut rec = meta.clone();
+        rec.platform = platform.to_string();
+        rec.room_id = rid.to_string();
+        rec.count = 0;
+        rec.last_ts = 0;
+        rec.pinned = true;
+        rec.pinned_ts = now_s;
+        v.push(rec);
+        live_recent_sort(v);
+        live_recent_prune_platform(v, platform);
+        Some(true)
+    }
+}
+
+fn live_recent_remove(v: &mut Vec<LiveRecent>, platform: &str, room_id: &str) -> bool {
+    let platform = if platform.is_empty() { "douyin" } else { platform };
+    let rid = room_id.trim().trim_start_matches("live_");
+    let before = v.len();
+    v.retain(|r| !(r.platform == platform && r.room_id == rid));
+    v.len() != before
 }
 
 fn live_recent_path(state_dir: &std::path::Path) -> std::path::PathBuf {
@@ -7146,6 +8070,12 @@ fn load_live_recent(state_dir: &std::path::Path) -> Vec<LiveRecent> {
         if rid.is_empty() || out.iter().any(|r: &LiveRecent| r.platform == platform && r.room_id == rid) {
             continue;
         }
+        let pinned = it.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false);
+        let last_ts = it.get("last_ts").and_then(|x| x.as_u64()).unwrap_or(0);
+        let pinned_ts = it
+            .get("pinned_ts")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(if pinned { last_ts } else { 0 });
         out.push(LiveRecent {
             platform,
             room_id: rid,
@@ -7155,20 +8085,24 @@ fn load_live_recent(state_dir: &std::path::Path) -> Vec<LiveRecent> {
             category: it.get("category").and_then(|x| x.as_str()).unwrap_or("").to_string(),
             online: it.get("online").and_then(|x| x.as_u64()).unwrap_or(0),
             sec_uid: it.get("sec_uid").and_then(|x| x.as_str()).unwrap_or("").to_string(),
-            count: it.get("count").and_then(|x| x.as_u64()).unwrap_or(1).clamp(1, u32::MAX as u64) as u32,
-            last_ts: it.get("last_ts").and_then(|x| x.as_u64()).unwrap_or(0),
-            pinned: it.get("pinned").and_then(|x| x.as_bool()).unwrap_or(false),
+            count: it.get("count").and_then(|x| x.as_u64()).unwrap_or(1).min(u32::MAX as u64) as u32,
+            last_ts,
+            pinned,
+            pinned_ts,
         });
     }
     live_recent_sort(&mut out);
-    live_recent_cap_platform(&mut out, "douyin");
-    live_recent_cap_platform(&mut out, "bilibili");
-    live_recent_cap_platform(&mut out, "douyu");
+    live_recent_prune_platform(&mut out, "douyin");
+    live_recent_prune_platform(&mut out, "bilibili");
+    live_recent_prune_platform(&mut out, "douyu");
     out
 }
 
-const LIVE_MULTI_RECENT_MAX: usize = 15;
+const LIVE_MULTI_FREQUENT_MIN: u32 = 5;
+const LIVE_MULTI_FREQUENT_MAX: usize = 15;
+const LIVE_MULTI_CANDIDATE_MAX: usize = 15;
 const LIVE_MULTI_PICKER_STATUS_TIMEOUT: Duration = Duration::from_secs(10);
+const PICKER_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 enum PickerLiveState {
@@ -7194,6 +8128,8 @@ struct LiveMultiPickRow {
     pinned: bool,
     can_pin: bool,
     can_remove: bool,
+    followed: bool,
+    source_tag: String,
     offline_count: usize,
     expanded: bool,
     error: bool,
@@ -7217,6 +8153,8 @@ impl LiveMultiPickRow {
             pinned: false,
             can_pin: false,
             can_remove: false,
+            followed: false,
+            source_tag: String::new(),
             offline_count: 0,
             expanded: false,
             error: false,
@@ -7245,6 +8183,12 @@ const PICKER_ROW_SEARCH_HEADER: u8 = 6;
 const PICKER_ROW_SEARCH_LIVE: u8 = 7;
 const PICKER_ROW_SKELETON: u8 = 8;
 const PICKER_ROW_PLACEHOLDER: u8 = 9;
+const PICKER_ROW_PINNED_HEADER: u8 = 10;
+const PICKER_ROW_PINNED_LIVE: u8 = 11;
+const PICKER_ROW_FOLLOW_HEADER: u8 = 12;
+const PICKER_ROW_FOLLOW_LIVE: u8 = 13;
+const PICKER_ROW_UNKNOWN_FOLD: u8 = 14;
+const PICKER_ROW_UNKNOWN_ROOM: u8 = 15;
 
 struct LiveMulti {
     /// 2 / 3 / 4
@@ -7259,13 +8203,14 @@ struct LiveMulti {
     picker_target: usize,
     picker_tab: u8,
     picker_display: Vec<LiveMultiPickRow>,
-    picker_douyin_follow: Vec<VideoItem>,
+    picker_follow: Vec<VideoItem>,
     picker_douyin_rec: Vec<VideoItem>,
     picker_bili_rec: Vec<VideoItem>,
     picker_bili_rec_loading: bool,
     picker_bili_rec_error: Option<String>,
     picker_bili_rec_rx: Option<Receiver<Result<Vec<crate::live_ext::LiveExtRoom>, String>>>,
     picker_status: std::collections::HashMap<String, PickerLiveState>,
+    picker_status_cache: std::collections::HashMap<String, (Instant, PickerLiveState)>,
     picker_status_rx: Option<Receiver<(u64, String, String, Result<Option<VideoItem>, String>)>>,
     picker_status_pending: usize,
     picker_status_epoch: u64,
@@ -7273,7 +8218,10 @@ struct LiveMulti {
     picker_status_deadline: Option<Instant>,
     picker_status_cancel: Option<Arc<AtomicBool>>,
     picker_offline_expanded: bool,
+    picker_unknown_expanded: bool,
+    picker_pinned_collapsed: bool,
     picker_recent_collapsed: bool,
+    picker_follow_collapsed: bool,
     picker_recommend_collapsed: bool,
     picker_scroll: f32,
     search_text: String,
@@ -7326,13 +8274,14 @@ impl LiveMulti {
             picker_target: 0,
             picker_tab: 0,
             picker_display: Vec::new(),
-            picker_douyin_follow: Vec::new(),
+            picker_follow: Vec::new(),
             picker_douyin_rec: Vec::new(),
             picker_bili_rec: Vec::new(),
             picker_bili_rec_loading: false,
             picker_bili_rec_error: None,
             picker_bili_rec_rx: None,
             picker_status: std::collections::HashMap::new(),
+            picker_status_cache: std::collections::HashMap::new(),
             picker_status_rx: None,
             picker_status_pending: 0,
             picker_status_epoch: 0,
@@ -7340,7 +8289,10 @@ impl LiveMulti {
             picker_status_deadline: None,
             picker_status_cancel: None,
             picker_offline_expanded: false,
+            picker_unknown_expanded: false,
+            picker_pinned_collapsed: false,
             picker_recent_collapsed: false,
+            picker_follow_collapsed: false,
             picker_recommend_collapsed: false,
             picker_scroll: 0.0,
             search_text: String::new(),
@@ -7510,10 +8462,16 @@ impl LiveMulti {
     }
 
     fn picker_status_mark_pending_unknown(&mut self) {
-        for v in self.picker_status.values_mut() {
+        let now = Instant::now();
+        let mut unknown_keys: Vec<String> = Vec::new();
+        for (k, v) in self.picker_status.iter_mut() {
             if matches!(v, PickerLiveState::Pending) {
                 *v = PickerLiveState::Unknown;
+                unknown_keys.push(k.clone());
             }
+        }
+        for k in unknown_keys {
+            self.picker_status_cache.insert(k, (now, PickerLiveState::Unknown));
         }
         self.picker_status_pending = 0;
     }
@@ -7532,7 +8490,7 @@ impl LiveMulti {
         self.picker_open = false;
         self.picker_tab = 0;
         self.picker_display.clear();
-        self.picker_douyin_follow.clear();
+        self.picker_follow.clear();
         self.picker_douyin_rec.clear();
         self.picker_bili_rec.clear();
         self.picker_bili_rec_loading = false;
@@ -7540,7 +8498,10 @@ impl LiveMulti {
         self.picker_bili_rec_rx = None;
         self.picker_status.clear();
         self.picker_offline_expanded = false;
+        self.picker_unknown_expanded = false;
+        self.picker_pinned_collapsed = false;
         self.picker_recent_collapsed = false;
+        self.picker_follow_collapsed = false;
         self.picker_recommend_collapsed = false;
         self.picker_scroll = 0.0;
         self.search_text.clear();
@@ -7880,6 +8841,8 @@ fn live_multi_ui_view<'a>(lm: Option<&'a LiveMulti>, muted_global: bool, search_
                 pinned: r.pinned,
                 can_pin: r.can_pin,
                 can_remove: r.can_remove,
+                followed: r.followed,
+                source_tag: r.source_tag.as_str(),
                 offline_count: r.offline_count,
                 expanded: r.expanded,
                 error: r.error,
@@ -7951,8 +8914,8 @@ fn picker_recent_bucket(state: Option<&PickerLiveState>, in_use_pane: u8, refres
     match state {
         Some(PickerLiveState::Live(_)) => 1,
         Some(PickerLiveState::Offline) => 2,
-        Some(PickerLiveState::Pending) if refreshing => 3,
-        _ => 0,
+        Some(PickerLiveState::Pending) if refreshing => 0,
+        _ => 3,
     }
 }
 
@@ -7972,25 +8935,21 @@ fn live_multi_picker_apply_status(
     let code = if in_use {
         4
     } else {
-        match res {
+        let (state, code) = match res {
             Ok(Some(mut item)) => {
                 item.is_live = true;
                 item.platform = platform.to_string();
                 if live_room_key_of(&item).is_empty() {
                     item.live_room_id = rid.to_string();
                 }
-                lm.picker_status.insert(key, PickerLiveState::Live(item));
-                1
+                (PickerLiveState::Live(item), 1)
             }
-            Ok(None) => {
-                lm.picker_status.insert(key, PickerLiveState::Offline);
-                2
-            }
-            Err(_) => {
-                lm.picker_status.insert(key, PickerLiveState::Unknown);
-                3
-            }
-        }
+            Ok(None) => (PickerLiveState::Offline, 2),
+            Err(_) => (PickerLiveState::Unknown, 3),
+        };
+        lm.picker_status_cache.insert(key.clone(), (Instant::now(), state.clone()));
+        lm.picker_status.insert(key, state);
+        code
     };
     if lm.picker_status_pending == 0 {
         lm.picker_status_finish();
@@ -8043,6 +9002,463 @@ fn picker_synth_live_item(
     it
 }
 
+struct PickerBuildInput<'a> {
+    tab: u8,
+    search_mode: bool,
+    search_loading: bool,
+    search_error: Option<&'a str>,
+    search_rows: &'a [VideoItem],
+    records: &'a [LiveRecent],
+    status: &'a std::collections::HashMap<String, PickerLiveState>,
+    refreshing: bool,
+    panes: &'a [(u8, String, String)],
+    follow: &'a [VideoItem],
+    rec_dy: &'a [VideoItem],
+    rec_bili: &'a [VideoItem],
+    rec_bili_loading: bool,
+    rec_bili_error: Option<&'a str>,
+    unknown_expanded: bool,
+    offline_expanded: bool,
+}
+
+fn picker_room_norm(s: &str) -> String {
+    s.trim().trim_start_matches("live_").to_string()
+}
+
+fn picker_platform_for_tab(tab: u8) -> &'static str {
+    match tab {
+        1 => "bilibili",
+        2 => "douyu",
+        _ => "douyin",
+    }
+}
+
+fn picker_in_use(panes: &[(u8, String, String)], platform: &str, rid: &str) -> u8 {
+    let n = picker_room_norm(rid);
+    panes
+        .iter()
+        .find(|(_, pl, pr)| pl == platform && pr == &n)
+        .map(|(pane, _, _)| *pane)
+        .unwrap_or(0)
+}
+
+fn picker_record_live_row(
+    rec: &LiveRecent,
+    item: VideoItem,
+    kind: u8,
+    pinned: bool,
+    can_remove: bool,
+    in_use: u8,
+    followed: bool,
+) -> LiveMultiPickRow {
+    let mut row = LiveMultiPickRow::blank(kind);
+    row.platform = rec.platform.clone();
+    row.room_id = picker_room_norm(&rec.room_id);
+    row.nickname = if item.author.trim().is_empty() { rec.nickname.clone() } else { item.author.clone() };
+    row.title = if item.desc.trim().is_empty() { rec.title.clone() } else { item.desc.clone() };
+    row.category = if item.live_category.trim().is_empty() { rec.category.clone() } else { item.live_category.clone() };
+    row.avatar = if item.author_avatar.is_empty() { rec.avatar.clone() } else { item.author_avatar.clone() };
+    row.online = if item.live_online > 0 { item.live_online } else { rec.online };
+    row.live_now = true;
+    row.in_use_pane = in_use;
+    row.pinned = pinned;
+    row.can_pin = true;
+    row.can_remove = can_remove;
+    row.followed = followed;
+    row.item = Some(item);
+    row
+}
+
+fn picker_record_unknown_row(
+    rec: &LiveRecent,
+    pinned: bool,
+    can_remove: bool,
+    followed: bool,
+) -> LiveMultiPickRow {
+    let item = picker_synth_live_item(
+        &rec.platform,
+        &rec.room_id,
+        &rec.nickname,
+        &rec.avatar,
+        &rec.title,
+        &rec.category,
+        rec.online,
+        None,
+    );
+    let mut row = picker_record_live_row(rec, item, PICKER_ROW_UNKNOWN_ROOM, pinned, can_remove, 0, followed);
+    row.live_now = false;
+    if !pinned {
+        row.source_tag = "常看".to_string();
+    }
+    row
+}
+
+fn picker_record_offline_row(rec: &LiveRecent, pinned_source: bool, can_remove: bool, followed: bool) -> LiveMultiPickRow {
+    let mut row = LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_ROOM);
+    row.platform = rec.platform.clone();
+    row.room_id = picker_room_norm(&rec.room_id);
+    row.nickname = rec.nickname.clone();
+    row.avatar = rec.avatar.clone();
+    row.title = rec.title.clone();
+    row.category = rec.category.clone();
+    row.online = rec.online;
+    row.pinned = pinned_source;
+    row.can_pin = pinned_source;
+    row.can_remove = can_remove;
+    row.followed = followed;
+    row.source_tag = if pinned_source { "置顶".to_string() } else { "常看".to_string() };
+    row
+}
+
+fn picker_item_row(
+    kind: u8,
+    item: &VideoItem,
+    platform: &str,
+    rid: &str,
+    pinned: bool,
+    in_use: u8,
+    followed: bool,
+) -> LiveMultiPickRow {
+    let mut row = LiveMultiPickRow::blank(kind);
+    row.platform = platform.to_string();
+    row.room_id = picker_room_norm(rid);
+    row.nickname = item.author.clone();
+    row.title = item.desc.clone();
+    row.category = item.live_category.clone();
+    row.avatar = item.author_avatar.clone();
+    row.online = item.live_online;
+    row.live_now = true;
+    row.in_use_pane = in_use;
+    row.pinned = pinned;
+    row.can_pin = true;
+    row.can_remove = false;
+    row.followed = followed;
+    row.item = Some(item.clone());
+    row
+}
+
+fn picker_pin_toggle_record(
+    lm: &mut LiveMulti,
+    records: &mut Vec<LiveRecent>,
+    r: &LiveMultiPickRow,
+    now_s: u64,
+) -> Option<bool> {
+    if !r.can_pin || r.room_id.trim().is_empty() {
+        return None;
+    }
+    let platform = if r.platform.is_empty() { "douyin" } else { r.platform.as_str() };
+    let rid = picker_room_norm(&r.room_id);
+    let item = r.item.as_ref();
+    let meta = LiveRecent {
+        platform: platform.to_string(),
+        room_id: rid.clone(),
+        nickname: if r.nickname.is_empty() {
+            item.map(|v| v.author.clone()).unwrap_or_default()
+        } else {
+            r.nickname.clone()
+        },
+        avatar: if r.avatar.is_empty() {
+            item.map(|v| v.author_avatar.clone()).unwrap_or_default()
+        } else {
+            r.avatar.clone()
+        },
+        title: if r.title.is_empty() {
+            item.map(|v| v.desc.clone()).unwrap_or_default()
+        } else {
+            r.title.clone()
+        },
+        category: if r.category.is_empty() {
+            item.map(|v| v.live_category.clone()).unwrap_or_default()
+        } else {
+            r.category.clone()
+        },
+        online: if r.online > 0 { r.online } else { item.map(|v| v.live_online).unwrap_or(0) },
+        sec_uid: item.map(|v| v.author_sec_uid.clone()).unwrap_or_default(),
+        count: 0,
+        last_ts: 0,
+        pinned: r.pinned,
+        pinned_ts: 0,
+    };
+    let new_state = live_recent_toggle_pin(records, &meta, now_s)?;
+    if new_state && r.live_now {
+        if let Some(it) = r.item.clone() {
+            lm.picker_status
+                .insert(live_platform_key(platform, &rid), PickerLiveState::Live(it));
+        }
+    }
+    Some(new_state)
+}
+
+fn picker_is_section_boundary(kind: u8) -> bool {
+    matches!(
+        kind,
+        PICKER_ROW_PINNED_HEADER
+            | PICKER_ROW_HEADER
+            | PICKER_ROW_FOLLOW_HEADER
+            | PICKER_ROW_RECOMMEND_HEADER
+            | PICKER_ROW_SEARCH_HEADER
+            | PICKER_ROW_UNKNOWN_FOLD
+            | PICKER_ROW_OFFLINE_FOLD
+    )
+}
+
+fn picker_is_section_live(kind: u8) -> bool {
+    matches!(
+        kind,
+        PICKER_ROW_PINNED_LIVE
+            | PICKER_ROW_RECENT_LIVE
+            | PICKER_ROW_FOLLOW_LIVE
+            | PICKER_ROW_RECOMMEND_LIVE
+            | PICKER_ROW_SEARCH_LIVE
+    )
+}
+
+fn build_picker_rows(input: &PickerBuildInput<'_>) -> Vec<LiveMultiPickRow> {
+    let mut rows: Vec<LiveMultiPickRow> = Vec::new();
+    if input.search_mode {
+        rows.push(LiveMultiPickRow::header(PICKER_ROW_SEARCH_HEADER, "搜索结果（直播中）"));
+        if input.search_loading {
+            for _ in 0..4 {
+                rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+            }
+        } else if let Some(err) = input.search_error {
+            let mut r = LiveMultiPickRow::placeholder(format!("{}，点击重试", err));
+            r.error = true;
+            rows.push(r);
+        } else {
+            let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+            for v in input.search_rows.iter().filter(|v| v.is_live) {
+                let pl = live_item_platform(v).to_string();
+                let rid = picker_room_norm(&live_room_key_of(v));
+                let key = live_platform_key(&pl, &rid);
+                if !seen.insert(key) {
+                    continue;
+                }
+                let inu = picker_in_use(input.panes, &pl, &rid);
+                let pinned = input
+                    .records
+                    .iter()
+                    .find(|r| r.platform == pl && picker_room_norm(&r.room_id) == rid)
+                    .map(|r| r.pinned)
+                    .unwrap_or(false);
+                rows.push(picker_item_row(PICKER_ROW_SEARCH_LIVE, v, &pl, &rid, pinned, inu, false));
+            }
+            if rows.len() == 1 {
+                rows.push(LiveMultiPickRow::placeholder("没有找到直播中的直播间，试试粘贴直播间链接"));
+            }
+        }
+        return rows;
+    }
+    let platform = picker_platform_for_tab(input.tab);
+    let follow_keys: std::collections::HashSet<String> = input
+        .follow
+        .iter()
+        .filter(|v| v.is_live)
+        .filter_map(|v| {
+            let rid = picker_room_norm(&live_room_key_of(v));
+            if rid.is_empty() {
+                None
+            } else {
+                Some(live_platform_key(live_item_platform(v), &rid))
+            }
+        })
+        .collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut unknown_entries: Vec<LiveMultiPickRow> = Vec::new();
+    let mut offline_entries: Vec<LiveMultiPickRow> = Vec::new();
+    let mut pinned_section: Vec<LiveMultiPickRow> = Vec::new();
+    let mut pinned_skeletons = 0usize;
+    for rec in live_recent_pinned_sorted(input.records, platform) {
+        let rid = picker_room_norm(&rec.room_id);
+        if rid.is_empty() {
+            continue;
+        }
+        let key = live_platform_key(platform, &rid);
+        if !used.insert(key.clone()) {
+            continue;
+        }
+        let inu = picker_in_use(input.panes, platform, &rid);
+        let followed = follow_keys.contains(&key);
+        match picker_recent_bucket(input.status.get(&key), inu, input.refreshing) {
+            1 => {
+                let status_item = match input.status.get(&key) {
+                    Some(PickerLiveState::Live(v)) => Some(v),
+                    _ => None,
+                };
+                let item = picker_synth_live_item(
+                    platform,
+                    &rec.room_id,
+                    &rec.nickname,
+                    &rec.avatar,
+                    &rec.title,
+                    &rec.category,
+                    rec.online,
+                    status_item,
+                );
+                pinned_section.push(picker_record_live_row(&rec, item, PICKER_ROW_PINNED_LIVE, true, false, inu, followed));
+            }
+            0 => {
+                pinned_skeletons += 1;
+                if pinned_skeletons <= 5 {
+                    pinned_section.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+                }
+            }
+            2 => offline_entries.push(picker_record_offline_row(&rec, true, false, followed)),
+            _ => unknown_entries.push(picker_record_unknown_row(&rec, true, false, followed)),
+        }
+    }
+    if !pinned_section.is_empty() {
+        rows.push(LiveMultiPickRow::header(PICKER_ROW_PINNED_HEADER, "置顶（直播中）"));
+        rows.extend(pinned_section);
+    }
+    let mut recent_section: Vec<LiveMultiPickRow> = Vec::new();
+    let mut recent_skeletons = 0usize;
+    for rec in live_recent_frequent_sorted(input.records, platform) {
+        let rid = picker_room_norm(&rec.room_id);
+        if rid.is_empty() {
+            continue;
+        }
+        let key = live_platform_key(platform, &rid);
+        if !used.insert(key.clone()) {
+            continue;
+        }
+        let inu = picker_in_use(input.panes, platform, &rid);
+        let followed = follow_keys.contains(&key);
+        match picker_recent_bucket(input.status.get(&key), inu, input.refreshing) {
+            1 => {
+                let status_item = match input.status.get(&key) {
+                    Some(PickerLiveState::Live(v)) => Some(v),
+                    _ => None,
+                };
+                let item = picker_synth_live_item(
+                    platform,
+                    &rec.room_id,
+                    &rec.nickname,
+                    &rec.avatar,
+                    &rec.title,
+                    &rec.category,
+                    rec.online,
+                    status_item,
+                );
+                recent_section.push(picker_record_live_row(&rec, item, PICKER_ROW_RECENT_LIVE, false, inu == 0, inu, followed));
+            }
+            0 => {
+                recent_skeletons += 1;
+                if recent_skeletons <= 5 {
+                    recent_section.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+                }
+            }
+            2 => offline_entries.push(picker_record_offline_row(&rec, false, true, followed)),
+            _ => unknown_entries.push(picker_record_unknown_row(&rec, false, true, followed)),
+        }
+    }
+    if !recent_section.is_empty() {
+        rows.push(LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看（直播中）"));
+        rows.extend(recent_section);
+    }
+    let mut follow_section: Vec<LiveMultiPickRow> = Vec::new();
+    for v in input.follow.iter() {
+        if !v.is_live {
+            continue;
+        }
+        let pl = live_item_platform(v).to_string();
+        if pl != platform {
+            continue;
+        }
+        let rid = picker_room_norm(&live_room_key_of(v));
+        if rid.is_empty() {
+            continue;
+        }
+        let key = live_platform_key(platform, &rid);
+        if !used.insert(key) {
+            continue;
+        }
+        let inu = picker_in_use(input.panes, platform, &rid);
+        follow_section.push(picker_item_row(PICKER_ROW_FOLLOW_LIVE, v, platform, &rid, false, inu, false));
+    }
+    if !follow_section.is_empty() {
+        rows.push(LiveMultiPickRow::header(PICKER_ROW_FOLLOW_HEADER, "关注（直播中）"));
+        rows.extend(follow_section);
+    }
+    let mut rec_section: Vec<LiveMultiPickRow> = Vec::new();
+    let mut rec_placeholder: Option<LiveMultiPickRow> = None;
+    if input.tab == 0 {
+        for v in input.rec_dy.iter().filter(|v| v.is_live) {
+            let pl = live_item_platform(v);
+            if pl != platform {
+                continue;
+            }
+            let rid = picker_room_norm(&live_room_key_of(v));
+            if rid.is_empty() {
+                continue;
+            }
+            let key = live_platform_key(platform, &rid);
+            if !used.insert(key) {
+                continue;
+            }
+            let inu = picker_in_use(input.panes, platform, &rid);
+            rec_section.push(picker_item_row(PICKER_ROW_RECOMMEND_LIVE, v, platform, &rid, false, inu, false));
+        }
+    } else if input.tab == 1 {
+        if input.rec_bili_loading {
+            for _ in 0..4 {
+                rec_section.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
+            }
+        } else if let Some(err) = input.rec_bili_error {
+            let mut r = LiveMultiPickRow::placeholder(format!("{}，点击重试", err));
+            r.error = true;
+            rec_placeholder = Some(r);
+        } else {
+            for v in input.rec_bili.iter().filter(|v| v.is_live) {
+                let pl = live_item_platform(v);
+                if pl != platform {
+                    continue;
+                }
+                let rid = picker_room_norm(&live_room_key_of(v));
+                if rid.is_empty() {
+                    continue;
+                }
+                let key = live_platform_key(platform, &rid);
+                if !used.insert(key) {
+                    continue;
+                }
+                let inu = picker_in_use(input.panes, platform, &rid);
+                rec_section.push(picker_item_row(PICKER_ROW_RECOMMEND_LIVE, v, platform, &rid, false, inu, false));
+            }
+        }
+    }
+    if !rec_section.is_empty() || rec_placeholder.is_some() {
+        rows.push(LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"));
+        rows.extend(rec_section);
+        if let Some(p) = rec_placeholder {
+            rows.push(p);
+        }
+    }
+    if !unknown_entries.is_empty() {
+        let n = unknown_entries.len();
+        let mut fold = LiveMultiPickRow::blank(PICKER_ROW_UNKNOWN_FOLD);
+        fold.text = format!("状态未知（{}）", n);
+        fold.offline_count = n;
+        fold.expanded = input.unknown_expanded && n > 0;
+        rows.push(fold);
+        if input.unknown_expanded && n > 0 {
+            rows.extend(unknown_entries);
+        }
+    }
+    if !offline_entries.is_empty() {
+        let n = offline_entries.len();
+        let mut fold = LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_FOLD);
+        fold.text = format!("未开播（{}）", n);
+        fold.offline_count = n;
+        fold.expanded = input.offline_expanded && n > 0;
+        rows.push(fold);
+        if input.offline_expanded && n > 0 {
+            rows.extend(offline_entries);
+        }
+    }
+    rows
+}
+
 fn bili_default_qn(layout: u8) -> u32 {
     match layout {
         0..=2 => 10000,
@@ -8050,7 +9466,6 @@ fn bili_default_qn(layout: u8) -> u32 {
         _ => 250,
     }
 }
-
 fn bili_login_max_qn() -> u32 {
     10000
 }
@@ -8596,6 +10011,13 @@ struct PendingSpliceSwap {
     gear: String,
     source: String,
     seek_rc: i32,
+    codec: String,
+    w: i32,
+    h: i32,
+    http_reqs: u32,
+    eio_tier: u8,
+    eio_ev: u64,
+    degraded: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -10376,6 +11798,20 @@ struct Shell {
     splice_clock_frozen: bool,
     splice_retry_began: Option<Instant>,
     eio_splice_failed: bool,
+    eio_ev_seq: u64,
+    eio_event: Option<EioEventCtx>,
+    quality_target: Option<QualityTarget>,
+    degraded_active: bool,
+    backfill_phase: BackfillPhase,
+    backfill_attempt: Option<BackfillAttempt>,
+    backfill_ready: Option<BackfillReady>,
+    backfill_done_episode: bool,
+    backfill_stable_since: Option<Instant>,
+    backfill_present_track: Option<BackfillPresentTrack>,
+    audio_feed_limit_us: Option<i64>,
+    audio_feed_limit_reached: bool,
+    backfill_audio_pushed: bool,
+    prebuffer_gate_ev: u64,
     last_present_wall: Option<(i64, Instant)>,
     /// 直播非 403 读错/早 EOF 有限重连状态（与 VOD stall 看门狗隔离）。
     live_read_err_streak: u32,
@@ -14998,7 +16434,16 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             None => v.pick_candidates(),
         };
         let mut out: Vec<CandReq> = Vec::new();
-        let add = |url: String, label: &str, gear: &str, source: &str, expect_short: i32, out: &mut Vec<CandReq>| {
+        let add = |url: String,
+                   label: &str,
+                   gear: &str,
+                   source: &str,
+                   expect_short: i32,
+                   codec: String,
+                   w: i32,
+                   h: i32,
+                   vod_reconnect: bool,
+                   out: &mut Vec<CandReq>| {
             if url.is_empty() || url.contains("/play/dash/") || out.iter().any(|c| c.url == url) {
                 return;
             }
@@ -15012,6 +16457,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 source: source.to_string(),
                 expect_short,
                 keep_from_us: 0,
+                codec,
+                w,
+                h,
+                predecode_frames: 0,
+                vod_reconnect,
             });
         };
         for p in picks {
@@ -15026,7 +16476,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             } else {
                 "signed_gear"
             };
-            add(p.url.clone(), &p.label, &p.gear, src, p.expect_short, &mut out);
+            let (codec, w, h) = cand_quality_meta(v, &p.gear, &p.url, p.expect_short);
+            let vod_reconnect = src != "live" && !(v.is_live || !v.live_room_id.is_empty());
+            add(p.url.clone(), &p.label, &p.gear, src, p.expect_short, codec, w, h, vod_reconnect, &mut out);
             // unsigned_rebuild was verified to 403 on every HEVC 1080p and most H.264 probes;
             // dropped to cut the 403 fallback chain latency.
         }
@@ -15591,7 +17043,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         } else {
             (0, false)
         };
-        let use_resume_path = resume_us > 0 || resume_paused || reason == "stall_retry";
+        let use_resume_path = resume_us > 0 || resume_paused || reason == "stall_retry" || reason == "degraded_loop_replay";
 
         // Already prefetched? Install on the UI thread right away (no network wait).
         if !use_resume_path {
@@ -15638,8 +17090,23 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 }
             }
         }
-        let candidates = self.candidates_for(&v);
-        if candidates.is_empty() {
+        let mut eio_plan: Option<EioRacePlan> = None;
+        if reason == "degraded_loop_replay" && !v.is_live {
+            if let Some(tgt) = self.quality_target.clone() {
+                self.eio_ev_seq += 1;
+                let ev = self.eio_ev_seq;
+                if let Some(plan) = self.build_eio_plan(&v, &tgt, 0, ev, "loop_replay", 2, SPLICE_TOTAL_RETRY_BUDGET_MS) {
+                    crate::logln!(
+                        "[eio] ev={} loop_replay_start idx={} target_gear={} target_label={} target_res={}x{} target_codec={} racers={} expand_ms={} budget_ms={}",
+                        ev, idx, tgt.gear, tgt.label, tgt.w, tgt.h, tgt.codec, plan.racers.len(),
+                        plan.expand_ms, plan.total_budget_ms
+                    );
+                    eio_plan = Some(plan);
+                }
+            }
+        }
+        let candidates = if eio_plan.is_some() { Vec::new() } else { self.candidates_for(&v) };
+        if candidates.is_empty() && eio_plan.is_none() {
             crate::logln!("[switch] open failed idx={} no playable candidates", idx);
             self.loading_since = None;
             self.switch_t0 = None;
@@ -15663,8 +17130,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             kind: OpenKind::Switch,
             candidates,
             resume_us,
-            hedged: !v.is_live,
+            hedged: !v.is_live && eio_plan.is_none(),
             open_budget_ms: stall_retry_budget_ms,
+            eio_plan,
         };
         self.pending_switch = Some(PendingSwitch {
             id: req_id,
@@ -15710,6 +17178,15 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             let signed_still_ok = matches!(&resp.ready, Ok(r) if r.source == "signed_gear");
             if signed_403_seen && !signed_still_ok && self.signed_403.insert(resp.aweme_id.clone()) {
                 crate::logln!("[quality] remember signed 403 aweme_id={} (skip on next prefetch)", resp.aweme_id);
+            }
+            let bf_hit = self
+                .backfill_attempt
+                .as_ref()
+                .map(|at| at.id == resp.id && at.idx == resp.idx && at.aweme_id == resp.aweme_id)
+                .unwrap_or(false);
+            if bf_hit {
+                self.handle_backfill_resp(resp);
+                continue;
             }
             if resp.kind == OpenKind::Prefetch {
                 prefetch_seen = true;
@@ -15769,6 +17246,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                                 } else {
                                     0
                                 },
+                                eio_plan: None,
                             };
                             // P0-C：改派专用 open 必须换新票据，否则新请求的响应会被当成旧票丢弃。
                             let mut pend = pend;
@@ -15900,6 +17378,8 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 return;
             }
         };
+        self.cancel_backfill("install_new", false);
+        let recovery_install = is_stall_retry_reason(&pend.reason) || pend.reason == "degraded_loop_replay";
         // 作者二级页返回主推荐：首帧已经就绪，这里先恢复主推荐队列再安装新会话。
         // 旧详情会话仍走下方统一 reaper 回收，不阻塞 UI 线程；旧帧保留做转场首帧前的最后画面。
         if pend.reason == "author_detail_back" && self.author_detail_return.is_some() {
@@ -15942,7 +17422,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             // 转场条件（pts_us < 500_000），不保留旧帧做 slide，否则 slide_prev_held 永不清除：
             // 音频一直被暂停、看门狗也因 slide_prev_held.is_some() 不再布防。
             if preserve_slide_prev_for_switch(
-                pend.kind == OpenKind::Switch,
+                pend.kind == OpenKind::Switch && pend.reason != "degraded_loop_replay",
                 live_switch,
                 self.follow_page.open,
                 pend.resume_us,
@@ -16010,11 +17490,22 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let resume_us = pend.resume_us;
         let ready_label = ready.label.clone();
         let ready_vcodec = ready.sess.0.vcodec_name.clone();
+        let ready_actual_codec = normalize_codec_name(&ready_vcodec);
+        let ready_w = ready.sess.0.width.max(0);
+        let ready_h = ready.sess.0.height.max(0);
+        let ready_actual_short = cand_short_side(ready_w, ready_h);
+        let ready_has_acodec = !ready.sess.0.actx.is_null();
+        let ready_arate = ready.sess.0.a_sample_rate;
+        let ready_url = ready.url.clone();
+        let ready_gear = ready.gear.clone();
+        let ready_source = ready.source.clone();
+        let ready_ev = ready.eio_ev;
+        let ready_tier = ready.eio_tier;
         let seek_rc = ready.seek_rc;
         self.s = Some(ready.sess.0);
         self.refresh_interp_target_hint();
         self.spawn_demux();
-        if pend.kind == OpenKind::Switch {
+        if pend.kind == OpenKind::Switch && pend.reason != "degraded_loop_replay" {
             // prepare slide: old frame kept until animation finishes; direction from index delta
             self.slide_prev_held = preserved_old;
             self.slide = None;
@@ -16025,6 +17516,9 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             if self.slide_prev_held.is_none() {
                 self.pending_slide_dir = 0;
             }
+        } else if pend.reason == "degraded_loop_replay" {
+            self.slide_prev_held = None;
+            self.pending_slide_dir = 0;
         }
         // 简介「展开 / 收起」按视频重置：无论是 Switch 还是其他 OpenKind，只要换成另一个作品就恢复默认收起。
         if self.title_expanded_for.as_deref() != Some(pend.aweme_id.as_str()) {
@@ -16056,6 +17550,113 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             self.quality_label = pend.quality_canon.clone();
         } else {
             self.quality_label = ready_label.clone();
+        }
+        let manual_flag = self.quality_pref.is_some();
+        if pend.reason == "degraded_loop_replay" {
+            let tgt = self.quality_target.clone();
+            let degraded = tgt
+                .as_ref()
+                .map(|t| {
+                    ready_tier == 3
+                        || res_degraded(ready_actual_short, t.short)
+                        || (t.short > 0 && ready_actual_short == t.short && !t.codec.is_empty() && ready_actual_codec != t.codec)
+                })
+                .unwrap_or(false);
+            let tgt_desc = tgt
+                .as_ref()
+                .map(|t| format!("{}/{} {}x{} {}", t.gear, t.label, t.w, t.h, t.codec))
+                .unwrap_or_else(|| "none".to_string());
+            if degraded && tgt.is_some() {
+                self.degraded_active = true;
+                self.backfill_phase = BackfillPhase::Waiting;
+                self.backfill_done_episode = false;
+                self.backfill_stable_since = None;
+                crate::logln!(
+                    "[eio] ev={} loop_replay_installed degraded=1 tier={} actual={}x{} codec={} target={}",
+                    ready_ev, ready_tier, ready_w, ready_h, ready_actual_codec, tgt_desc
+                );
+            } else {
+                self.degraded_active = false;
+                self.backfill_phase = BackfillPhase::Idle;
+                self.backfill_done_episode = false;
+                self.backfill_stable_since = None;
+                let keep_manual = tgt.as_ref().map(|t| t.manual).unwrap_or(manual_flag);
+                self.quality_target = Some(QualityTarget {
+                    url: ready_url.clone(),
+                    label: self.quality_label.clone(),
+                    gear: ready_gear.clone(),
+                    source: ready_source.clone(),
+                    codec: ready_actual_codec.clone(),
+                    w: ready_w,
+                    h: ready_h,
+                    short: ready_actual_short,
+                    manual: keep_manual,
+                });
+                crate::logln!(
+                    "[eio] ev={} loop_replay_installed degraded=0 tier={} actual={}x{} codec={} target={}",
+                    ready_ev, ready_tier, ready_w, ready_h, ready_actual_codec, tgt_desc
+                );
+            }
+            self.audio_feed_limit_us = None;
+            self.audio_feed_limit_reached = false;
+        } else if is_stall_retry_reason(&pend.reason) && self.degraded_active {
+            let tgt = self.quality_target.clone();
+            let still_deg = tgt
+                .as_ref()
+                .map(|t| {
+                    res_degraded(ready_actual_short, t.short)
+                        || (t.short > 0 && ready_actual_short == t.short && !t.codec.is_empty() && ready_actual_codec != t.codec)
+                })
+                .unwrap_or(false);
+            if !still_deg {
+                let keep_manual = tgt.as_ref().map(|t| t.manual).unwrap_or(manual_flag);
+                self.degraded_active = false;
+                self.backfill_phase = BackfillPhase::Idle;
+                self.backfill_done_episode = false;
+                self.backfill_stable_since = None;
+                self.audio_feed_limit_us = None;
+                self.audio_feed_limit_reached = false;
+                self.quality_target = Some(QualityTarget {
+                    url: ready_url.clone(),
+                    label: self.quality_label.clone(),
+                    gear: ready_gear.clone(),
+                    source: ready_source.clone(),
+                    codec: ready_actual_codec.clone(),
+                    w: ready_w,
+                    h: ready_h,
+                    short: ready_actual_short,
+                    manual: keep_manual,
+                });
+                crate::logln!(
+                    "[eio] ev={} stall_retry_restored degraded=0 actual={}x{} codec={}",
+                    ready_ev, ready_w, ready_h, ready_actual_codec
+                );
+            }
+        } else {
+            self.degraded_active = false;
+            self.backfill_phase = BackfillPhase::Idle;
+            self.backfill_done_episode = false;
+            self.backfill_stable_since = None;
+            self.audio_feed_limit_us = None;
+            self.audio_feed_limit_reached = false;
+            self.quality_target = Some(QualityTarget {
+                url: ready_url.clone(),
+                label: self.quality_label.clone(),
+                gear: ready_gear.clone(),
+                source: ready_source.clone(),
+                codec: ready_actual_codec.clone(),
+                w: ready_w,
+                h: ready_h,
+                short: ready_actual_short,
+                manual: manual_flag,
+            });
+            if pend.kind != OpenKind::Prefetch && pend.reason != "stall_retry" {
+                crate::logln!(
+                    "[eio] target_updated reason={} label={} gear={} src={} res={}x{} codec={} manual={}",
+                    pend.reason, self.quality_label, ready_gear, ready_source, ready_w, ready_h, ready_actual_codec,
+                    if manual_flag { 1 } else { 0 }
+                );
+            }
         }
         for fr in ready.frames {
             if resume_us > 0 && fr.pts_us < resume_us {
@@ -16108,6 +17709,23 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             // finishes (finish_slide resumes it), otherwise the first few audio frames drain
             // before the transition animation holds the decoder.
             a.set_paused(self.paused || self.ended || (pend.kind == OpenKind::Switch && self.slide_prev_held.is_some()));
+        }
+        if recovery_install && self.opts.audio && ready_has_acodec && ready_arate > 0 {
+            if let Some(a) = &self.audio {
+                a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
+            }
+            self.reconnect_prebuffer_wait = true;
+            self.prebuffer_gate_ev = ready_ev;
+            self.reconnect_prebuffer_until = Some(Instant::now() + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS));
+            self.reconnect_audio_reset_done = false;
+            self.reconnect_audio_arm = false;
+            crate::logln!(
+                "[eio] ev={} recovery_prebuffer reason={} gate=1 min_ms={} max_wait_ms={}",
+                ready_ev, pend.reason, RECONNECT_AUDIO_PREBUFFER_MS, RECONNECT_PREBUFFER_MAX_WAIT_MS
+            );
+        } else if recovery_install {
+            self.reconnect_prebuffer_wait = false;
+            self.reconnect_prebuffer_until = None;
         }
         let sr_now = self.s.as_ref().map(|s| s.a_sample_rate).unwrap_or(48000).max(8000) as u32;
         let sr_hz = sr_now as f64;
@@ -18589,6 +20207,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             Some(i) => i,
             None => return,
         };
+        self.cancel_backfill("manual_quality", true);
         let v = self.videos[idx].clone();
         let cands = v.pick_candidates();
         // 1.0.10: 菜单第 0 项「智能」= 自动使用当前视频的最高画质（候选链第一项）；
@@ -18635,6 +20254,18 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let pick_cat = quality_cat(&pick.label);
         if !cur_cat.is_empty() && !pick_cat.is_empty() && cur_cat == pick_cat {
             // 当前流已经是目标档位，不重开（避免无谓的黑屏/中断），但补一次预取。
+            self.degraded_active = false;
+            self.backfill_phase = BackfillPhase::Idle;
+            self.backfill_done_episode = false;
+            self.backfill_stable_since = None;
+            if let Some(mut t) = self.target_from_current() {
+                t.manual = self.quality_pref.is_some();
+                self.quality_target = Some(t);
+            }
+            crate::logln!(
+                "[quality] manual same-as-current -> degraded=0 target={} manual={}",
+                self.quality_label, if self.quality_pref.is_some() { 1 } else { 0 }
+            );
             if prev_pref != self.quality_pref {
                 self.preload_next(idx);
             }
@@ -18680,6 +20311,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             resume_us,
             hedged: !v.is_live,
             open_budget_ms: 0,
+            eio_plan: None,
         };
         self.pending_switch = Some(PendingSwitch {
             id: self.open_seq,
@@ -18732,6 +20364,27 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     unsafe fn replay_action(&mut self) {
         if !self.ended {
             return;
+        }
+        if self.degraded_active {
+            if let Some(idx) = self.current {
+                crate::logln!(
+                    "[play] replay degraded_active -> target-first reopen idx={} target={}",
+                    idx,
+                    self.quality_target
+                        .as_ref()
+                        .map(|t| format!("{}/{} {}x{}", t.gear, t.label, t.w, t.h))
+                        .unwrap_or_else(|| "none".to_string())
+                );
+                self.log_ctl("\"ev\":\"replay\"");
+                self.eof_time = None;
+                self.eof_pending = false;
+                self.demux_eof = false;
+                self.ended = false;
+                self.paused = false;
+                self.load_video_async(idx, "degraded_loop_replay");
+                self.ui_dirty = true;
+                return;
+            }
         }
         self.ended = false;
         self.paused = false;
@@ -18807,7 +20460,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
     fn sync_demux_loop_armed(&self) {
         let Some(d) = self.demux.as_ref() else { return };
         let duration_s = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
-        let replay_branch = self.auto_replay && !(self.follow_page.open && self.auto_next);
+        let replay_branch = self.auto_replay && !(self.follow_page.open && self.auto_next) && !self.degraded_active;
         let base_ok = self.s.is_some()
             && duration_s > 0.0
             && self.pending_switch.is_none()
@@ -19034,6 +20687,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 resume_us: 0,
                 hedged,
                 open_budget_ms: 0,
+                eio_plan: None,
             };
             self.pref_inflight[slot] = Some((t, aid.clone(), self.open_seq));
             self.pref_started[slot] = Some(Instant::now());
@@ -19139,6 +20793,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                         source: "gear_url_rebuild(video_id+file_id)".into(),
                         expect_short: 0,
                         keep_from_us: 0,
+                        codec: "h264".into(),
+                        w: 0,
+                        h: 0,
+                        predecode_frames: 0,
+                        vod_reconnect: true,
                     });
                 }
             }
@@ -19151,6 +20810,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     source: "persistent_url".into(),
                     expect_short: 0,
                     keep_from_us: 0,
+                    codec: "h264".into(),
+                    w: 0,
+                    h: 0,
+                    predecode_frames: 0,
+                    vod_reconnect: true,
                 });
             }
         }
@@ -19176,6 +20840,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             resume_us,
             hedged,
             open_budget_ms: 0,
+            eio_plan: None,
         };
         self.pending_switch = Some(PendingSwitch {
             id: self.open_seq,
@@ -19252,6 +20917,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                             source: "feed_by_aweme_id".into(),
                             expect_short: pick.expect_short,
                             keep_from_us: 0,
+                            codec: normalize_codec_name(&pick.label),
+                            w: 0,
+                            h: pick.expect_short.max(0),
+                            predecode_frames: 0,
+                            vod_reconnect: true,
                         });
                     }
                     for c in cands {
@@ -19344,6 +21014,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if render::is_minimized() {
             return false;
         }
+        if !self.stall_live_context() {
+            if let Some(d) = self.demux.as_ref() {
+                if d.read_inflight_age_ms() >= VOD_READ_WATCHDOG_YIELD_MS {
+                    return false;
+                }
+            }
+        }
         true
     }
 
@@ -19405,7 +21082,57 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         );
     }
 
+    fn clear_vod_prebuffer_gate(&mut self, why: &str) {
+        if !self.reconnect_prebuffer_wait {
+            return;
+        }
+        self.reconnect_prebuffer_wait = false;
+        self.reconnect_prebuffer_until = None;
+        self.reconnect_audio_reset_done = false;
+        self.reconnect_audio_arm = false;
+        if let Some(a) = &self.audio {
+            a.set_prebuffer_ms(0);
+        }
+        let ev = self.prebuffer_gate_ev;
+        self.prebuffer_gate_ev = 0;
+        crate::logln!("[eio] ev={} prebuffer_gate_cleared why={}", ev, why);
+    }
+
+    fn cancel_backfill(&mut self, why: &str, lock: bool) {
+        if let Some(at) = self.backfill_attempt.take() {
+            self.switch_mb.cancel_id(at.id);
+            SWITCH_SUPERSEDE_BEFORE.fetch_max(at.id, Ordering::Relaxed);
+            let age_ms = at.started.elapsed().as_secs_f64() * 1000.0;
+            crate::logln!(
+                "[eio] ev={} backfill_canceled id={} idx={} x_s={:.3} reason={} age_ms={:.0}",
+                at.ev, at.id, at.idx, at.x_us as f64 / 1e6, why, age_ms
+            );
+        }
+        if let Some(rd) = self.backfill_ready.take() {
+            let frames: Vec<Vp> = rd.frames.into_iter().map(|fr| fr.frm).collect();
+            let job = ReapJob { frames, sess: Some(rd.sess), demux: None, barrier: None, delay_ms: 0 };
+            let _ = REAP_TX.get().and_then(|tx| tx.lock().ok().and_then(|g| g.send(job).ok()));
+            let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+            crate::logln!(
+                "[eio] ev={} backfill_ready_dropped x_s={:.3} audio_ms={:.1} why={}",
+                ev, rd.x_us as f64 / 1e6, rd.target_audio_ms, why
+            );
+        }
+        self.audio_feed_limit_us = None;
+        self.audio_feed_limit_reached = false;
+        self.backfill_audio_pushed = false;
+        self.backfill_stable_since = None;
+        if lock {
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+        } else if matches!(self.backfill_phase, BackfillPhase::Attempting | BackfillPhase::Armed | BackfillPhase::Waiting) && !self.backfill_done_episode {
+            self.backfill_phase = if self.degraded_active { BackfillPhase::Waiting } else { BackfillPhase::Idle };
+        }
+    }
+
     fn cancel_stall_splice(&mut self, why: &str) {
+        self.cancel_backfill(why, false);
+        self.clear_vod_prebuffer_gate(why);
         let took = self.stall_splice.take();
         self.stall_splice_track = None;
         if let Some(sp) = took {
@@ -19417,6 +21144,19 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 sp.resume_us as f64 / 1e6,
                 why
             );
+            if let Some(ev) = self.eio_event.as_mut() {
+                if !ev.summary_logged {
+                    let now = Instant::now();
+                    crate::logln!(
+                        "[eio] ev={} canceled recovered=0 why={} trigger={} old_gear={} old_src={} old_label={} old_res={}x{} old_codec={} bytes_read={} total_bytes={} avio_pos={} http_requests={} conn_age_ms={} premature_at={} premature_end={} last_read_gap_ms={} queue_wait_ms={} wall_gap_ms=-1 underrun_2s=0 dropped_late_2s=0 elapsed_ms={:.0}",
+                        ev.ev, why, ev.trigger, ev.old_gear, ev.old_source, ev.old_label, ev.old_w, ev.old_h,
+                        ev.old_codec, ev.bytes_read, ev.total_bytes, ev.avio_pos, ev.http_requests, ev.conn_age_ms,
+                        ev.premature_at, ev.premature_end, ev.last_read_gap_ms, ev.queue_wait_ms,
+                        now.saturating_duration_since(ev.started).as_secs_f64() * 1000.0
+                    );
+                    ev.summary_logged = true;
+                }
+            }
         }
         if let Some(sw) = self.splice_swap.take() {
             let mut frames = Vec::new();
@@ -19528,7 +21268,291 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.begin_switch(idx, "stall_retry");
     }
 
-    unsafe fn try_start_stall_splice(&mut self, dur: f64, demux_max_s: f64, pos_s: f64) -> bool {
+    fn target_from_current(&self) -> Option<QualityTarget> {
+        let s = self.s.as_ref()?;
+        if self.active_url.is_empty() {
+            return None;
+        }
+        let (gear, source) = match self.current_gear.split_once('@') {
+            Some((g, so)) => (g.to_string(), so.to_string()),
+            None => (
+                if self.current_gear.is_empty() { "default".to_string() } else { self.current_gear.clone() },
+                "default".to_string(),
+            ),
+        };
+        let codec = normalize_codec_name(&s.vcodec_name);
+        let w = s.width.max(0);
+        let h = s.height.max(0);
+        let short = cand_short_side(w, h);
+        Some(QualityTarget {
+            url: self.active_url.clone(),
+            label: if self.quality_label.is_empty() { "default".to_string() } else { self.quality_label.clone() },
+            gear,
+            source,
+            codec,
+            w,
+            h,
+            short,
+            manual: self.quality_pref.is_some(),
+        })
+    }
+
+    fn build_eio_plan(
+        &self,
+        v: &VideoItem,
+        target: &QualityTarget,
+        resume_us: i64,
+        ev: u64,
+        tag: &str,
+        mode: u8,
+        total_budget_ms: u64,
+    ) -> Option<EioRacePlan> {
+        let cur_host = url_host_only(&target.url);
+        let cur_source = target.source.as_str();
+        let mk_plan = |racers: Vec<EioRaceCand>, expand_ms: u64, open_timeout_ms: u32, max_conc: usize, max_att: usize| EioRacePlan {
+            ev,
+            tag: tag.to_string(),
+            target_label: target.label.clone(),
+            target_gear: target.gear.clone(),
+            target_codec: target.codec.clone(),
+            target_w: target.w,
+            target_h: target.h,
+            target_short: target.short,
+            racers,
+            expand_ms,
+            total_budget_ms,
+            open_timeout_ms,
+            max_concurrent: max_conc,
+            max_attempts: max_att,
+        };
+        if mode == 0 {
+            let old = self.s.as_ref()?;
+            if self.active_url.is_empty() {
+                return None;
+            }
+            let (gear, source) = match self.current_gear.split_once('@') {
+                Some((g, so)) => (g.to_string(), so.to_string()),
+                None => (
+                    if self.current_gear.is_empty() { "default".to_string() } else { self.current_gear.clone() },
+                    "default".to_string(),
+                ),
+            };
+            let cur = CandReq {
+                url: self.active_url.clone(),
+                label: if self.quality_label.is_empty() { "default".to_string() } else { self.quality_label.clone() },
+                gear,
+                source,
+                expect_short: 0,
+                keep_from_us: resume_us,
+                codec: normalize_codec_name(&old.vcodec_name),
+                w: old.width.max(0),
+                h: old.height.max(0),
+                predecode_frames: 0,
+                vod_reconnect: true,
+            };
+            let mut cur_tier = classify_cand_tier(&cur, target);
+            if cur_tier == 0 {
+                cur_tier = 3;
+            }
+            let mut racers: Vec<EioRaceCand> = Vec::new();
+            let mut used: Vec<String> = vec![cur.url.clone()];
+            racers.push(EioRaceCand {
+                host: url_host_only(&cur.url),
+                cand: cur,
+                tier: cur_tier,
+                wave: 0,
+            });
+            let mut tier1: Vec<CandReq> = Vec::new();
+            let mut exp: Vec<(u8, CandReq)> = Vec::new();
+            for c0 in self.candidates_for(v) {
+                if used.iter().any(|u| u == &c0.url) {
+                    continue;
+                }
+                let mut c = c0;
+                c.keep_from_us = resume_us;
+                c.predecode_frames = 0;
+                let t = classify_cand_tier(&c, target);
+                if t == 0 {
+                    continue;
+                }
+                if t == 1 {
+                    tier1.push(c);
+                } else {
+                    exp.push((t, c));
+                }
+            }
+            tier1.sort_by_key(|c| net_rank(c, &cur_host, cur_source));
+            let w1 = tier1.len().min(2);
+            for c in tier1.drain(..w1) {
+                used.push(c.url.clone());
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: 1, wave: 1, host });
+            }
+            exp.sort_by_key(|(t, c)| {
+                let net = net_rank(c, &cur_host, cur_source);
+                let order = if *t == 2 { 0u8 } else { 1u8 };
+                let nshort = -cand_short_side(c.w, c.h);
+                let res_key = if *t == 3 { nshort } else { 0 };
+                (order, res_key, net.0, net.1)
+            });
+            let remain = EIO_RACE_MAX_ATTEMPTS.saturating_sub(racers.len());
+            for (t, c) in exp.into_iter().take(remain) {
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: t, wave: 2, host });
+            }
+            let expand_ms = if w1 > 0 { EIO_RACE_TIER1_EXPAND_MS } else { EIO_RACE_NO_TIER1_EXPAND_MS };
+            return Some(mk_plan(racers, expand_ms, SPLICE_OPEN_BUDGET_MS, EIO_RACE_MAX_CONCURRENT, EIO_RACE_MAX_ATTEMPTS));
+        }
+        if mode == 1 {
+            if target.url.is_empty() {
+                return None;
+            }
+            let keep_base = (resume_us - 100_000).max(0);
+            let prim = CandReq {
+                url: target.url.clone(),
+                label: target.label.clone(),
+                gear: target.gear.clone(),
+                source: target.source.clone(),
+                expect_short: 0,
+                keep_from_us: keep_base,
+                codec: target.codec.clone(),
+                w: target.w,
+                h: target.h,
+                predecode_frames: BACKFILL_PREDECODE_FRAMES,
+                vod_reconnect: true,
+            };
+            let mut racers = vec![EioRaceCand {
+                host: url_host_only(&prim.url),
+                cand: prim.clone(),
+                tier: 1,
+                wave: 0,
+            }];
+            let mut backups: Vec<CandReq> = Vec::new();
+            for c0 in self.candidates_for(v) {
+                if c0.url == prim.url {
+                    continue;
+                }
+                let mut c = c0;
+                c.keep_from_us = keep_base;
+                c.predecode_frames = BACKFILL_PREDECODE_FRAMES;
+                c.vod_reconnect = true;
+                if classify_cand_tier(&c, target) != 1 {
+                    continue;
+                }
+                backups.push(c);
+            }
+            backups.sort_by_key(|c| net_rank(c, &cur_host, cur_source));
+            for c in backups.into_iter().take(2) {
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: 1, wave: 1, host });
+            }
+            let max_att = racers.len();
+            return Some(mk_plan(racers, u64::MAX, BACKFILL_OPEN_BUDGET_MS as u32, 3, max_att));
+        }
+        let mut cands: Vec<CandReq> = Vec::new();
+        if !target.url.is_empty() {
+            cands.push(CandReq {
+                url: target.url.clone(),
+                label: target.label.clone(),
+                gear: target.gear.clone(),
+                source: target.source.clone(),
+                expect_short: 0,
+                keep_from_us: 0,
+                codec: target.codec.clone(),
+                w: target.w,
+                h: target.h,
+                predecode_frames: 0,
+                vod_reconnect: true,
+            });
+        }
+        for c0 in self.candidates_for(v) {
+            if cands.iter().any(|x| x.url == c0.url) {
+                continue;
+            }
+            let mut c = c0;
+            c.keep_from_us = 0;
+            c.predecode_frames = 0;
+            c.vod_reconnect = true;
+            cands.push(c);
+        }
+        let mut t1: Vec<CandReq> = Vec::new();
+        let mut t2: Vec<CandReq> = Vec::new();
+        let mut t3: Vec<CandReq> = Vec::new();
+        for c in cands {
+            match classify_cand_tier(&c, target) {
+                1 => t1.push(c),
+                2 => t2.push(c),
+                3 => t3.push(c),
+                _ => {}
+            }
+        }
+        t1.sort_by_key(|c| net_rank(c, &cur_host, cur_source));
+        t2.sort_by_key(|c| net_rank(c, &cur_host, cur_source));
+        t3.sort_by_key(|c| {
+            let net = net_rank(c, &cur_host, cur_source);
+            (-cand_short_side(c.w, c.h), net.0, net.1)
+        });
+        let mut racers: Vec<EioRaceCand> = Vec::new();
+        let mut expand_ms = EIO_RACE_NO_TIER1_EXPAND_MS;
+        if !t1.is_empty() {
+            if let Some(p) = t1.iter().position(|c| c.url == target.url) {
+                let c = t1.remove(p);
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: 1, wave: 0, host });
+            } else {
+                let c = t1.remove(0);
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: 1, wave: 0, host });
+            }
+            let w1 = t1.len().min(2);
+            for c in t1.drain(..w1) {
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: 1, wave: 1, host });
+            }
+            if w1 > 0 {
+                expand_ms = EIO_RACE_TIER1_EXPAND_MS;
+            }
+            let remain = EIO_RACE_MAX_ATTEMPTS.saturating_sub(racers.len());
+            let mut rest: Vec<(u8, CandReq)> = Vec::new();
+            for c in t2.drain(..) {
+                rest.push((2, c));
+            }
+            for c in t3.drain(..) {
+                rest.push((3, c));
+            }
+            for (t, c) in rest.into_iter().take(remain) {
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: t, wave: 2, host });
+            }
+        } else if !t2.is_empty() || !t3.is_empty() {
+            let mut rest: Vec<(u8, CandReq)> = Vec::new();
+            for c in t2.drain(..) {
+                rest.push((2, c));
+            }
+            for c in t3.drain(..) {
+                rest.push((3, c));
+            }
+            let first = rest.remove(0);
+            let host = url_host_only(&first.1.url);
+            racers.push(EioRaceCand { cand: first.1, tier: first.0, wave: 0, host });
+            let w1 = rest.len().min(2);
+            for (t, c) in rest.drain(..w1) {
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: t, wave: 1, host });
+            }
+            let remain = EIO_RACE_MAX_ATTEMPTS.saturating_sub(racers.len());
+            for (t, c) in rest.into_iter().take(remain) {
+                let host = url_host_only(&c.url);
+                racers.push(EioRaceCand { cand: c, tier: t, wave: 2, host });
+            }
+        }
+        if racers.is_empty() {
+            return None;
+        }
+        Some(mk_plan(racers, expand_ms, SPLICE_OPEN_BUDGET_MS, EIO_RACE_MAX_CONCURRENT, EIO_RACE_MAX_ATTEMPTS))
+    }
+
+    unsafe fn try_start_stall_splice(&mut self, trigger: &str, dur: f64, demux_max_s: f64, pos_s: f64) -> bool {
         if self.paused
             || self.ended
             || self.stall_live_context()
@@ -19551,8 +21575,15 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         if v.is_live || !v.live_room_id.is_empty() || self.active_url.is_empty() {
             return false;
         }
-        let (ic_ok, dur_s) = match self.s.as_ref() {
-            Some(s) => (!s.ic.is_null(), s.duration_s),
+        let (ic_ok, dur_s, sess_w, sess_h, sess_codec, sess_opened_age_ms) = match self.s.as_ref() {
+            Some(s) => (
+                !s.ic.is_null(),
+                s.duration_s,
+                s.width.max(0),
+                s.height.max(0),
+                normalize_codec_name(&s.vcodec_name),
+                s.opened_at.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            ),
             None => return false,
         };
         if !ic_ok || self.demux.is_none() {
@@ -19571,11 +21602,104 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             return false;
         }
         let now = Instant::now();
+        let (frozen_now_ms, gap_ms, queue_wait_ms, queue_total_ms) = {
+            let d = self.demux.as_ref().unwrap();
+            let (frozen, gap) = if trigger == "read_deadline" { d.note_read_deadline_gap() } else { (0, d.last_read_gap_ms()) };
+            (frozen, gap, d.last_queue_wait_ms(), d.queue_wait_total_ms())
+        };
+        let _ = frozen_now_ms;
+        let ic_cur = self.s.as_ref().unwrap().ic;
+        let (bytes_read, total_bytes, avio_pos, avio_err, avio_seeks) = crate::session::avio_diag(ic_cur, &self.f);
+        let dg = crate::session::diag_snapshot_for(ic_cur).unwrap_or_else(crate::session::diag_snapshot);
+        let mut quality_target = if self.degraded_active {
+            self.quality_target.clone().or_else(|| self.target_from_current())
+        } else {
+            self.target_from_current().or_else(|| self.quality_target.clone())
+        };
+        if quality_target.is_none() {
+            return false;
+        }
+        if !self.degraded_active {
+            self.quality_target = quality_target.clone();
+        }
+        let target = quality_target.take().unwrap();
+        let began = *self.splice_retry_began.get_or_insert(now);
+        let elapsed_budget = now.saturating_duration_since(began).as_millis().min(u64::MAX as u128) as u64;
+        let remaining_budget = SPLICE_TOTAL_RETRY_BUDGET_MS.saturating_sub(elapsed_budget).saturating_sub(200).max(500);
+        self.eio_splice_failed = true;
         self.stall_fail_count += 1;
         let attempt = self.stall_fail_count;
+        self.eio_ev_seq = self.eio_ev_seq.wrapping_add(1);
+        let ev = self.eio_ev_seq;
+        let plan = match self.build_eio_plan(v, &target, resume_us, ev, trigger, 0, remaining_budget) {
+            Some(p) if !p.racers.is_empty() => p,
+            _ => {
+                self.stall_fail_count = self.stall_fail_count.saturating_sub(1);
+                return false;
+            }
+        };
+        let (old_gear, old_source) = match self.current_gear.split_once('@') {
+            Some((g, so)) => (g.to_string(), so.to_string()),
+            None => (
+                if self.current_gear.is_empty() { "unknown".to_string() } else { self.current_gear.clone() },
+                "unknown".to_string(),
+            ),
+        };
+        let old_label = if self.quality_label.is_empty() { "default".to_string() } else { self.quality_label.clone() };
+        let queue_wait_line = queue_wait_ms;
+        crate::logln!(
+            "[eio] ev={} trigger={} pos_s={:.2} demux_max_s={:.2} resume_s={:.3} bytes_read={} total_bytes={} avio_pos={} avio_err={} avio_seeks={} http_requests={} http_status={} conn_age_ms={} last_read_gap_ms={} queue_wait_ms={} queue_wait_total_ms={} premature_at={} premature_end={} old_gear={} old_src={} old_label={} old_res={}x{} old_codec={} target_gear={} target_label={} target_res={}x{} target_codec={} budget_ms={}",
+            ev, trigger, pos_s, demux_max_s, resume_us as f64 / 1e6, bytes_read, total_bytes,
+            avio_pos, avio_err, avio_seeks, dg.requests, dg.http_status, sess_opened_age_ms,
+            gap_ms, queue_wait_line, queue_total_ms, dg.premature_at, dg.premature_end,
+            old_gear, old_source, old_label, sess_w, sess_h, sess_codec,
+            target.gear, target.label, target.w, target.h, target.codec, remaining_budget
+        );
+        self.eio_event = Some(EioEventCtx {
+            ev,
+            started: now,
+            trigger: trigger.to_string(),
+            resume_us,
+            old_label: old_label.clone(),
+            old_gear: old_gear.clone(),
+            old_source,
+            old_codec: sess_codec,
+            old_w: sess_w,
+            old_h: sess_h,
+            bytes_read,
+            total_bytes,
+            avio_pos,
+            http_requests: dg.requests,
+            conn_age_ms: sess_opened_age_ms,
+            premature_at: dg.premature_at,
+            premature_end: dg.premature_end,
+            last_read_gap_ms: gap_ms,
+            queue_wait_ms: queue_wait_line,
+            winner_label: String::new(),
+            winner_gear: String::new(),
+            winner_source: String::new(),
+            winner_codec: String::new(),
+            winner_w: 0,
+            winner_h: 0,
+            winner_tier: 0,
+            winner_http_reqs: 0,
+            degraded: false,
+            recovered: false,
+            summary_logged: false,
+            first_pts_us: 0,
+            wall_gap_ms: 0.0,
+            eio_to_resume_ms: 0.0,
+            underruns_base: 0,
+            dropped_late_base: 0,
+            window_until: None,
+        });
+        if trigger == "read_deadline" {
+            if let Some(d) = self.demux.as_mut() {
+                d.interrupt.store(true, Ordering::Release);
+            }
+        }
         self.stall_resume_us = resume_us;
         self.stall_detected_at.get_or_insert(now);
-        self.splice_retry_began.get_or_insert(now);
         self.stall_phase = StallPhase::Retrying { started: now };
         self.stall_recover_track = StallRecoverTrack::default();
         self.stall_progress_at = now;
@@ -19585,24 +21709,16 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let id = self.open_seq;
         let old_epoch = self.demux.as_ref().map(|d| d.epoch).unwrap_or(0);
         let aweme_id = v.aweme_id.clone();
-        let (gear, source) = match self.current_gear.split_once('@') {
-            Some((g, so)) => (g.to_string(), so.to_string()),
-            None => (
-                if self.current_gear.is_empty() { "splice".to_string() } else { self.current_gear.clone() },
-                "splice".to_string(),
-            ),
-        };
-        let label = if self.quality_label.is_empty() { "default".to_string() } else { self.quality_label.clone() };
-        let cand = CandReq { url: self.active_url.clone(), label, gear, source, expect_short: 0, keep_from_us: resume_us };
         let req = OpenReq {
             id,
             idx,
             aweme_id: aweme_id.clone(),
             kind: OpenKind::Switch,
-            candidates: vec![cand],
+            candidates: Vec::new(),
             resume_us,
             hedged: false,
             open_budget_ms: SPLICE_OPEN_BUDGET_MS,
+            eio_plan: Some(plan),
         };
         self.stall_splice = Some(StallSplice {
             id,
@@ -19639,15 +21755,20 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         );
         self.stall_splice_track = None;
         let now = Instant::now();
+        if let Some(ev) = self.eio_event.as_mut() {
+            if !ev.summary_logged {
+                crate::logln!(
+                    "[eio] ev={} failed recovered=0 err=\"{}\" wall_gap_ms=-1 underrun_2s=0 dropped_late_2s=0 elapsed_ms={:.0}",
+                    ev.ev, jesc(err), now.saturating_duration_since(ev.started).as_secs_f64() * 1000.0
+                );
+                ev.summary_logged = true;
+            }
+        }
         if !self.stall_context_ok() {
             self.reset_stall_state("splice_failed_context_invalid");
             return;
         }
-        if stall_can_auto_retry(self.stall_fail_count) {
-            self.start_stall_retry(now, false);
-        } else {
-            self.stall_give_up(now, err);
-        }
+        self.stall_give_up(now, err);
     }
 
     unsafe fn handle_stall_splice_resp(&mut self, resp: OpenResp) {
@@ -19682,6 +21803,34 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         let frames_pre = ready.frames.len();
         let audio_pre = ready.audio.len();
         let seek_rc = ready.seek_rc;
+        let ready_codec = ready.codec.clone();
+        let ready_w = ready.w;
+        let ready_h = ready.h;
+        let ready_http_reqs = ready.http_reqs;
+        let ready_tier = ready.eio_tier;
+        let ready_ev = ready.eio_ev;
+        let actual_short = cand_short_side(ready_w, ready_h);
+        let target_short = self.quality_target.as_ref().map(|t| t.short).unwrap_or(0);
+        let degraded = ready_tier == 3 || res_degraded(actual_short, target_short);
+        if let Some(ev) = self.eio_event.as_mut() {
+            if ev.ev == ready_ev {
+                ev.winner_label = ready_label.clone();
+                ev.winner_gear = ready.gear.clone();
+                ev.winner_source = ready.source.clone();
+                ev.winner_codec = ready_codec.clone();
+                ev.winner_w = ready_w;
+                ev.winner_h = ready_h;
+                ev.winner_tier = ready_tier;
+                ev.winner_http_reqs = ready_http_reqs;
+                ev.degraded = degraded;
+            }
+        }
+        crate::logln!(
+            "[eio] ev={} winner_ready tier={} degraded={} gear={} src={} label={} res={}x{} codec={} http_reqs={} open_ms={:.0} since_eio_ms={:.0}",
+            ready_ev, ready_tier, if degraded { 1 } else { 0 }, ready.gear, ready.source,
+            ready_label, ready_w, ready_h, ready_codec, ready_http_reqs, open_elapsed_ms,
+            now.saturating_duration_since(sp.started).as_secs_f64() * 1000.0
+        );
         crate::logln!(
             "[watchdog] {{\"ev\":\"stall_splice_ready\",\"id\":{},\"attempt\":{},\"old_epoch\":{},\"resume_s\":{:.3},\"seek_rc\":{},\"open_ms\":{:.0},\"since_start_ms\":{:.0},\"frames_pre\":{},\"audio_pre\":{},\"vq\":{},\"vpkts\":{}}}",
             sp.id,
@@ -19714,6 +21863,13 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             gear: ready.gear,
             source: ready.source,
             seek_rc,
+            codec: ready_codec,
+            w: ready_w,
+            h: ready_h,
+            http_reqs: ready_http_reqs,
+            eio_tier: ready_tier,
+            eio_ev: ready_ev,
+            degraded,
         });
     }
 
@@ -19756,6 +21912,61 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         self.good_url = sw.url.clone();
         self.current_gear = format!("{}@{}", sw.gear, sw.source);
         self.quality_label = sw.label.clone();
+        let sw_codec = sw.codec.clone();
+        let sw_w = sw.w;
+        let sw_h = sw.h;
+        let sw_tier = sw.eio_tier;
+        let sw_ev = sw.eio_ev;
+        let sw_http_reqs = sw.http_reqs;
+        let sw_degraded = sw.degraded;
+        let was_degraded = self.degraded_active;
+        let manual_flag = self.quality_target.as_ref().map(|t| t.manual).unwrap_or(self.quality_pref.is_some());
+        let sw_short = cand_short_side(sw_w, sw_h);
+        if sw_degraded {
+            self.degraded_active = true;
+            let keep_locked = was_degraded && (self.backfill_phase == BackfillPhase::Locked || self.backfill_done_episode);
+            if !keep_locked {
+                self.backfill_phase = BackfillPhase::Waiting;
+                self.backfill_done_episode = false;
+            } else {
+                self.backfill_phase = BackfillPhase::Locked;
+                self.backfill_done_episode = true;
+            }
+            self.backfill_stable_since = None;
+            self.audio_feed_limit_us = None;
+            self.audio_feed_limit_reached = false;
+            let tgt_desc = self
+                .quality_target
+                .as_ref()
+                .map(|t| format!("{}/{} {}x{}", t.gear, t.label, t.w, t.h))
+                .unwrap_or_else(|| "none".to_string());
+            crate::logln!(
+                "[eio] ev={} splice_installed degraded=1 tier={} actual={}x{} codec={} target={} was_degraded={} backfill_phase={:?}",
+                sw_ev, sw_tier, sw_w, sw_h, sw_codec, tgt_desc, if was_degraded { 1 } else { 0 }, self.backfill_phase
+            );
+        } else {
+            self.degraded_active = false;
+            self.backfill_phase = BackfillPhase::Idle;
+            self.backfill_done_episode = false;
+            self.backfill_stable_since = None;
+            self.audio_feed_limit_us = None;
+            self.audio_feed_limit_reached = false;
+            self.quality_target = Some(QualityTarget {
+                url: sw.url.clone(),
+                label: sw.label.clone(),
+                gear: sw.gear.clone(),
+                source: sw.source.clone(),
+                codec: sw_codec.clone(),
+                w: sw_w,
+                h: sw_h,
+                short: sw_short,
+                manual: manual_flag,
+            });
+            crate::logln!(
+                "[eio] ev={} splice_installed degraded=0 tier={} actual={}x{} codec={} target_updated=1 was_degraded={}",
+                sw_ev, sw_tier, sw_w, sw_h, sw_codec, if was_degraded { 1 } else { 0 }
+            );
+        }
         let mut v_kept = 0usize;
         let mut v_drop = 0usize;
         for fr in sw.frames {
@@ -19781,9 +21992,24 @@ fn request_feed_more(&mut self, force: bool) -> bool {
         }
         let sr_now = self.s.as_ref().map(|s| s.a_sample_rate).unwrap_or(48000).max(8000) as u32;
         let sr_hz = sr_now as f64;
-        if clock_frozen {
+        let has_audio = self.s.as_ref().map(|s| !s.actx.is_null() && s.a_sample_rate > 0).unwrap_or(false);
+        let gate_used = self.opts.audio && has_audio && self.audio.is_some();
+        if gate_used {
             if let Some(a) = &self.audio {
-                a.reset();
+                a.reset_with_prebuffer_ms(RECONNECT_AUDIO_PREBUFFER_MS);
+            }
+            self.reconnect_prebuffer_wait = true;
+            self.prebuffer_gate_ev = sw_ev;
+            self.reconnect_prebuffer_until = Some(now + Duration::from_millis(RECONNECT_PREBUFFER_MAX_WAIT_MS));
+            self.reconnect_audio_reset_done = false;
+            self.reconnect_audio_arm = false;
+        } else {
+            self.reconnect_prebuffer_wait = false;
+            self.reconnect_prebuffer_until = None;
+            if clock_frozen {
+                if let Some(a) = &self.audio {
+                    a.reset();
+                }
             }
         }
         let mut audio_dropped = 0usize;
@@ -19809,6 +22035,11 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 a.set_paused(false);
             }
         }
+        crate::logln!(
+            "[eio] ev={} prebuffer_gate armed={} min_ms={} max_wait_ms={} predecoded_audio={} http_reqs={}",
+            sw_ev, if gate_used { 1 } else { 0 }, RECONNECT_AUDIO_PREBUFFER_MS,
+            RECONNECT_PREBUFFER_MAX_WAIT_MS, audio_kept, sw_http_reqs
+        );
         self.drop_v_before_us = None;
         self.drop_a_before_us = None;
         self.wc_base = None;
@@ -20049,14 +22280,14 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                     return;
                 }
                 if self.stall_splice.is_some() {
-                    if now.saturating_duration_since(started) > Duration::from_millis(SPLICE_RETRY_ATTEMPT_TIMEOUT_MS) {
+                    if now.saturating_duration_since(started) > Duration::from_millis(SPLICE_TOTAL_RETRY_BUDGET_MS + 2000) {
                         self.cancel_stall_splice("splice attempt timeout");
                         self.on_stall_attempt_failed(now, "splice attempt timeout");
                     }
                     return;
                 }
                 if self.splice_swap.is_some() {
-                    if now.saturating_duration_since(started) > Duration::from_millis(SPLICE_RETRY_ATTEMPT_TIMEOUT_MS) {
+                    if now.saturating_duration_since(started) > Duration::from_millis(SPLICE_TOTAL_RETRY_BUDGET_MS + 2000) {
                         self.cancel_stall_splice("splice swap timeout");
                         self.on_stall_attempt_failed(now, "splice swap timeout");
                     }
@@ -20145,6 +22376,526 @@ fn request_feed_more(&mut self, force: bool) -> bool {
                 }
             }
             StallPhase::GaveUp => {}
+        }
+    }
+
+    unsafe fn tick_vod_read_deadline(&mut self, now: Instant) {
+        if self.stall_live_context() {
+            return;
+        }
+        if self.paused
+            || self.ended
+            || self.pending_switch.is_some()
+            || self.pending_seek.is_some()
+            || self.eof_pending
+            || self.demux_eof
+            || self.stall_splice.is_some()
+            || self.splice_swap.is_some()
+            || self.reconnect_prebuffer_wait
+            || matches!(self.stall_phase, StallPhase::Retrying { .. } | StallPhase::Backoff { .. })
+        {
+            return;
+        }
+        if self.last_presented_pts_us.is_none() {
+            return;
+        }
+        let age = match self.demux.as_ref() {
+            Some(d) => d.read_inflight_age_ms(),
+            None => return,
+        };
+        if age < VOD_RECONNECT_READ_DEADLINE_MS {
+            return;
+        }
+        let dur = self.duration_s();
+        let demux_max_s = self.demux_max_pts_us as f64 / 1e6;
+        let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
+        if dur <= 1.0 || demux_max_s >= dur - 0.5 {
+            return;
+        }
+        let _ = now;
+        self.eio_splice_failed = true;
+        let _ = self.try_start_stall_splice("read_deadline", dur, demux_max_s, pos_s);
+    }
+
+    fn tick_eio_window(&mut self, now: Instant) {
+        let Some(ev) = self.eio_event.as_mut() else { return };
+        if ev.summary_logged {
+            return;
+        }
+        let Some(until) = ev.window_until else { return };
+        if now < until {
+            return;
+        }
+        let ub = self.audio.as_ref().map(|a| a.underruns()).unwrap_or(0);
+        let dl = self.dropped_late;
+        let du = ub.saturating_sub(ev.underruns_base);
+        let dd = dl.saturating_sub(ev.dropped_late_base);
+        ev.summary_logged = true;
+        crate::logln!(
+            "[eio] ev={} recover_2s underrun={} dropped_late={} first_pts_s={:.3} resume_s={:.3} first_pts_lag_ms={:.1} wall_gap_ms={:.1} eio_to_resume_ms={:.0} winner_tier={} winner_gear={} winner_src={} winner_label={} winner_res={}x{} winner_codec={} winner_http_reqs={} degraded={}",
+            ev.ev, du, dd, ev.first_pts_us as f64 / 1e6, ev.resume_us as f64 / 1e6,
+            (ev.first_pts_us - ev.resume_us) as f64 / 1000.0, ev.wall_gap_ms, ev.eio_to_resume_ms,
+            ev.winner_tier, ev.winner_gear, ev.winner_source, ev.winner_label, ev.winner_w, ev.winner_h,
+            ev.winner_codec, ev.winner_http_reqs, if ev.degraded { 1 } else { 0 }
+        );
+    }
+
+    unsafe fn start_backfill_attempt(&mut self, now: Instant) {
+        if !self.degraded_active || self.backfill_done_episode {
+            return;
+        }
+        if matches!(self.backfill_phase, BackfillPhase::Attempting | BackfillPhase::Armed | BackfillPhase::Locked) {
+            return;
+        }
+        let Some(idx) = self.current else { return };
+        let Some(v) = self.videos.get(idx).cloned() else { return };
+        let Some(tgt) = self.quality_target.clone() else {
+            self.cancel_backfill("no_target", true);
+            return;
+        };
+        let base = self
+            .last_presented_pts_us
+            .unwrap_or(0)
+            .max(self.audio.as_ref().and_then(|a| a.master_us_smooth()).unwrap_or(0))
+            .max(0);
+        let dur = self.duration_s();
+        if dur > 0.0 && (base as f64 / 1e6 + BACKFILL_LEAD_US as f64 / 1e6 + 2.0) >= dur {
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+            crate::logln!(
+                "[eio] ev={} backfill_skipped reason=near_end base_s={:.3} dur_s={:.3}",
+                ev, base as f64 / 1e6, dur
+            );
+            return;
+        }
+        let x_us = base + BACKFILL_LEAD_US;
+        self.eio_ev_seq += 1;
+        let ev = self.eio_ev_seq;
+        let Some(plan) = self.build_eio_plan(&v, &tgt, x_us, ev, "backfill", 1, BACKFILL_OPEN_BUDGET_MS) else {
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            crate::logln!("[eio] ev={} backfill_fail reason=no_plan", ev);
+            return;
+        };
+        let racers = plan.racers.len();
+        self.open_seq += 1;
+        let id = self.open_seq;
+        let req = OpenReq {
+            id,
+            idx,
+            aweme_id: v.aweme_id.clone(),
+            kind: OpenKind::Switch,
+            candidates: Vec::new(),
+            resume_us: x_us,
+            hedged: false,
+            open_budget_ms: 0,
+            eio_plan: Some(plan),
+        };
+        self.backfill_attempt = Some(BackfillAttempt {
+            id,
+            ev,
+            idx,
+            aweme_id: v.aweme_id.clone(),
+            x_us,
+            started: now,
+        });
+        self.backfill_phase = BackfillPhase::Attempting;
+        self.switch_mb.submit(req);
+        crate::logln!(
+            "[eio] ev={} backfill_start id={} idx={} x_s={:.3} target_gear={} target_label={} target_res={}x{} target_codec={} racers={} budget_ms={} stable_ms={}",
+            ev, id, idx, x_us as f64 / 1e6, tgt.gear, tgt.label, tgt.w, tgt.h, tgt.codec, racers,
+            BACKFILL_OPEN_BUDGET_MS, BACKFILL_STABLE_MS
+        );
+    }
+
+    unsafe fn handle_backfill_resp(&mut self, resp: OpenResp) {
+        let Some(at) = self.backfill_attempt.take() else {
+            Self::drop_resp(resp);
+            return;
+        };
+        if resp.canceled {
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            let _ = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+            crate::logln!(
+                "[eio] ev={} backfill_fail id={} x_s={:.3} reason=canceled elapsed_ms={:.0}",
+                at.ev, at.id, at.x_us as f64 / 1e6, resp.elapsed_ms
+            );
+            Self::drop_resp(resp);
+            return;
+        }
+        let open_ms = resp.elapsed_ms;
+        let ready = match resp.ready {
+            Ok(r) => r,
+            Err(e) => {
+                self.backfill_phase = BackfillPhase::Locked;
+                self.backfill_done_episode = true;
+                crate::logln!(
+                    "[eio] ev={} backfill_fail id={} x_s={:.3} reason=open_err elapsed_ms={:.0} err={}",
+                    at.ev, at.id, at.x_us as f64 / 1e6, open_ms, e
+                );
+                return;
+            }
+        };
+        let mut ready = ready;
+        let codec = normalize_codec_name(&ready.codec);
+        let short = cand_short_side(ready.w, ready.h);
+        let tgt = self.quality_target.clone();
+        let state_ok = self.degraded_active
+            && self.current == Some(at.idx)
+            && self.pending_switch.is_none()
+            && !self.paused
+            && !self.ended;
+        let meta_ok = tgt
+            .as_ref()
+            .map(|t| {
+                !res_degraded(short, t.short)
+                    && (t.short == 0 || short == t.short)
+                    && (t.codec.is_empty() || codec == t.codec)
+            })
+            .unwrap_or(false);
+        if !state_ok || !meta_ok || ready.eio_tier != 1 {
+            crate::logln!(
+                "[eio] ev={} backfill_fail id={} x_s={:.3} reason=meta state_ok={} meta_ok={} tier={} actual={}x{} codec={}",
+                at.ev, at.id, at.x_us as f64 / 1e6, if state_ok { 1 } else { 0 }, if meta_ok { 1 } else { 0 },
+                ready.eio_tier, ready.w, ready.h, codec
+            );
+            Self::reap_ready(ready);
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            return;
+        }
+        let has_frame = ready.frames.iter().any(|fr| fr.pts_us >= at.x_us);
+        if !has_frame {
+            crate::logln!(
+                "[eio] ev={} backfill_fail id={} x_s={:.3} reason=no_frame frames={} open_ms={:.0}",
+                at.ev, at.id, at.x_us as f64 / 1e6, ready.frames.len(), open_ms
+            );
+            Self::reap_ready(ready);
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            return;
+        }
+        let sr_hz = ready.sess.0.a_sample_rate.max(8000) as f64;
+        let mut frames_keep: Vec<OpenFrame> = Vec::new();
+        let mut old_frames_dropped = 0usize;
+        for fr in ready.frames.drain(..) {
+            if fr.pts_us < at.x_us {
+                (self.f.av_frame_unref)(fr.frm);
+                let mut p = fr.frm;
+                (self.f.av_frame_free)(&mut p);
+                old_frames_dropped += 1;
+            } else {
+                frames_keep.push(fr);
+            }
+        }
+        let cut_us = frames_keep.iter().map(|fr| fr.pts_us).min().unwrap_or(at.x_us);
+        let mut audio_chunks: Vec<(i64, Vec<f32>)> = Vec::new();
+        let mut total_audio_ms = 0.0f64;
+        for chunk in ready.audio.drain(..) {
+            let nfr = (chunk.pcm.len() / 2) as i64;
+            if let Some((apts, skip)) = align_predecoded_audio(chunk.pts_us, nfr, sr_hz, cut_us) {
+                let pcm = chunk.pcm[skip * 2..].to_vec();
+                if pcm.len() >= 2 {
+                    let ms = (pcm.len() / 2) as f64 / sr_hz * 1000.0;
+                    total_audio_ms += ms;
+                    audio_chunks.push((apts, pcm));
+                }
+            }
+        }
+        if total_audio_ms < BACKFILL_AUDIO_MIN_MS {
+            for fr in frames_keep {
+                (self.f.av_frame_unref)(fr.frm);
+                let mut p = fr.frm;
+                (self.f.av_frame_free)(&mut p);
+            }
+            ready.sess.0.close();
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            crate::logln!(
+                "[eio] ev={} backfill_fail id={} x_s={:.3} reason=audio_short audio_ms={:.1} min_ms={:.1} open_ms={:.0}",
+                at.ev, at.id, at.x_us as f64 / 1e6, total_audio_ms, BACKFILL_AUDIO_MIN_MS, open_ms
+            );
+            return;
+        }
+        let master_us = self.audio.as_ref().and_then(|a| a.master_us_smooth()).unwrap_or(cut_us);
+        let ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
+        let ring_end_us = master_us + (ring_ms * 1000.0) as i64;
+        let margin_us = cut_us - ring_end_us;
+        if margin_us < 200_000 {
+            for fr in frames_keep {
+                (self.f.av_frame_unref)(fr.frm);
+                let mut p = fr.frm;
+                (self.f.av_frame_free)(&mut p);
+            }
+            ready.sess.0.close();
+            self.backfill_phase = BackfillPhase::Locked;
+            self.backfill_done_episode = true;
+            crate::logln!(
+                "[eio] ev={} backfill_fail id={} x_s={:.3} reason=too_close master_s={:.3} ring_ms={:.1} ring_end_s={:.3} margin_ms={:.0} open_ms={:.0}",
+                at.ev, at.id, cut_us as f64 / 1e6, master_us as f64 / 1e6, ring_ms, ring_end_us as f64 / 1e6, margin_us as f64 / 1000.0, open_ms
+            );
+            return;
+        }
+        let frame_count = frames_keep.len();
+        self.backfill_ready = Some(BackfillReady {
+            sess: ready.sess.0,
+            frames: frames_keep,
+            audio_chunks,
+            url: ready.url,
+            label: ready.label,
+            gear: ready.gear,
+            source: ready.source,
+            codec,
+            w: ready.w,
+            h: ready.h,
+            x_us: cut_us,
+            target_audio_ms: total_audio_ms,
+            open_elapsed_ms: open_ms,
+        });
+        self.backfill_phase = BackfillPhase::Armed;
+        self.audio_feed_limit_us = Some(cut_us);
+        self.audio_feed_limit_reached = false;
+        let rd = self.backfill_ready.as_ref().unwrap();
+        crate::logln!(
+            "[eio] ev={} backfill_ready id={} open_ms={:.0} x_req_s={:.3} x_s={:.3} frames={} old_frames_dropped={} audio_ms={:.1} audio_chunks={} res={}x{} codec={} gear={} src={} label={} ring_end_s={:.3} margin_ms={:.0}",
+            at.ev, at.id, rd.open_elapsed_ms, at.x_us as f64 / 1e6, cut_us as f64 / 1e6, frame_count, old_frames_dropped, total_audio_ms,
+            rd.audio_chunks.len(), rd.w, rd.h, rd.codec, rd.gear, rd.source, rd.label,
+            ring_end_us as f64 / 1e6, margin_us as f64 / 1000.0
+        );
+    }
+
+    unsafe fn activate_backfill_swap(&mut self, now: Instant) {
+        let Some(rd) = self.backfill_ready.take() else { return };
+        let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+        let x_us = rd.x_us;
+        let manual_flag = self.quality_target.as_ref().map(|t| t.manual).unwrap_or(self.quality_pref.is_some());
+        let dbg_master_s = self.audio.as_ref().and_then(|a| a.master_us_smooth()).unwrap_or(0) as f64 / 1e6;
+        let dbg_ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
+        let dbg_last_pts_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
+        let dbg_last_age_ms = self.last_present_wall.map(|(_, t)| now.saturating_duration_since(t).as_secs_f64() * 1000.0).unwrap_or(-1.0);
+        let dbg_front_s = self.vq.front().map(|q| q.pts_us as f64 / 1e6).unwrap_or(-1.0);
+        let audio_prepushed = self.backfill_audio_pushed;
+        let mut old_demux = self.demux.take();
+        if let Some(d) = old_demux.as_mut() {
+            d.stop();
+        }
+        let old_sess = self.s.take();
+        let mut reaped_frames: Vec<Vp> = Vec::new();
+        while let Some(mut p) = self.vpkts.pop_front() {
+            (self.f.av_packet_free)(&mut p);
+        }
+        while let Some(mut p) = self.apakts.pop_front() {
+            (self.f.av_packet_free)(&mut p);
+        }
+        self.vpkts_bytes = 0;
+        self.apakts_bytes = 0;
+        let kept_old = 0usize;
+        let mut dropped_old = 0usize;
+        let old_vq = std::mem::take(&mut self.vq);
+        for q in old_vq {
+            reaped_frames.push(q.frm);
+            dropped_old += 1;
+        }
+        if !reaped_frames.is_empty() || old_sess.is_some() || old_demux.is_some() {
+            let job = ReapJob { frames: reaped_frames, sess: old_sess, demux: old_demux, barrier: None, delay_ms: 0 };
+            let sent = match REAP_TX.get() {
+                Some(tx) => tx.lock().ok().and_then(|g| g.send(job).ok()),
+                None => None,
+            };
+            if sent.is_none() {
+                crate::logln!("[eio] ev={} backfill_reaper_unavailable", ev);
+            }
+        }
+        let mut frames_pushed = 0usize;
+        for fr in rd.frames {
+            if fr.pts_us < x_us {
+                (self.f.av_frame_unref)(fr.frm);
+                let mut p = fr.frm;
+                (self.f.av_frame_free)(&mut p);
+                continue;
+            }
+            self.vq.push_back(QFrame {
+                frm: fr.frm,
+                pts_us: fr.pts_us,
+                fmt: fr.fmt,
+                fw: fr.fw,
+                fh: fr.fh,
+                cs: fr.cs,
+                cr: fr.cr,
+                trc: fr.trc,
+                prim: fr.prim,
+            });
+            frames_pushed += 1;
+        }
+        let mut audio_pushed = 0usize;
+        let mut audio_pcm_ms = 0.0f64;
+        let sr_hz = rd.sess.a_sample_rate.max(8000) as f64;
+        if let Some(a) = &self.audio {
+            if !audio_prepushed {
+                for (pts, pcm) in &rd.audio_chunks {
+                    a.push(pcm, *pts);
+                    audio_pushed += 1;
+                    audio_pcm_ms += (pcm.len() / 2) as f64 / sr_hz * 1000.0;
+                }
+            } else {
+                audio_pushed = rd.audio_chunks.len();
+                audio_pcm_ms = rd.target_audio_ms;
+            }
+        }
+        self.backfill_audio_pushed = false;
+        self.s = Some(rd.sess);
+        self.refresh_interp_target_hint();
+        self.demux_max_pts_us = 0;
+        self.spawn_demux_inner(true);
+        self.active_url = rd.url.clone();
+        self.good_url = rd.url.clone();
+        self.current_gear = format!("{}@{}", rd.gear, rd.source);
+        self.quality_label = rd.label.clone();
+        self.quality_target = Some(QualityTarget {
+            url: rd.url.clone(),
+            label: rd.label.clone(),
+            gear: rd.gear.clone(),
+            source: rd.source.clone(),
+            codec: rd.codec.clone(),
+            w: rd.w,
+            h: rd.h,
+            short: cand_short_side(rd.w, rd.h),
+            manual: manual_flag,
+        });
+        self.degraded_active = false;
+        self.backfill_phase = BackfillPhase::Idle;
+        self.backfill_done_episode = false;
+        self.backfill_stable_since = None;
+        self.audio_feed_limit_us = None;
+        self.audio_feed_limit_reached = false;
+        self.drop_v_before_us = None;
+        self.drop_a_before_us = None;
+        self.wc_base = None;
+        self.last_master = None;
+        self.master_prev = None;
+        self.eof_time = None;
+        self.eof_pending = false;
+        self.demux_eof = false;
+        self.ended = false;
+        self.decode_wait_since = None;
+        self.audio_was_rebuffering = false;
+        self.stall_progress_at = now;
+        let prev_wall = self.last_present_wall.map(|(_, t)| t).unwrap_or(now);
+        self.backfill_present_track = Some(BackfillPresentTrack {
+            until: now + Duration::from_millis(500),
+            prev_wall,
+            max_gap_ms: 0.0,
+            first_logged: false,
+        });
+        crate::logln!(
+            "[eio] ev={} backfill_swapped at_s={:.3} x_s={:.3} kept_old_vq={} dropped_old_vq={} frames_pushed={} audio_chunks_pushed={} audio_ms={:.1} audio_prepushed={} master_s={:.3} ring_ms={:.1} last_pts_s={:.3} last_age_ms={:.1} front_s={:.3} gear={} src={} label={} res={}x{} codec={} manual={}",
+            ev, now.duration_since(self.t_start).as_secs_f64(), x_us as f64 / 1e6,
+            kept_old, dropped_old, frames_pushed, audio_pushed, audio_pcm_ms, if audio_prepushed { 1 } else { 0 },
+            dbg_master_s, dbg_ring_ms, dbg_last_pts_s, dbg_last_age_ms, dbg_front_s,
+            rd.gear, rd.source, rd.label, rd.w, rd.h, rd.codec, if manual_flag { 1 } else { 0 }
+        );
+    }
+
+    unsafe fn tick_backfill(&mut self, now: Instant) {
+        if let Some(bt) = self.backfill_present_track {
+            if now >= bt.until {
+                let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+                crate::logln!(
+                    "[eio] ev={} backfill_present_gap window_ms=500 max_gap_ms={:.1} first_logged={}",
+                    ev, bt.max_gap_ms, if bt.first_logged { 1 } else { 0 }
+                );
+                self.backfill_present_track = None;
+            }
+        }
+        if !self.degraded_active || self.backfill_done_episode {
+            self.backfill_stable_since = None;
+            return;
+        }
+        match self.backfill_phase {
+            BackfillPhase::Waiting => {
+                if self.paused
+                    || self.ended
+                    || self.pending_switch.is_some()
+                    || self.pending_seek.is_some()
+                    || self.eof_pending
+                    || self.reconnect_prebuffer_wait
+                    || !self.stall_context_ok()
+                    || matches!(self.stall_phase, StallPhase::Retrying { .. } | StallPhase::Backoff { .. } | StallPhase::GaveUp)
+                    || self.audio.as_ref().map(|a| a.is_rebuffering()).unwrap_or(false)
+                {
+                    self.backfill_stable_since = None;
+                    return;
+                }
+                let presenting = self
+                    .last_present_wall
+                    .map(|(_, t)| now.saturating_duration_since(t) < Duration::from_millis(800))
+                    .unwrap_or(false);
+                if !presenting {
+                    self.backfill_stable_since = None;
+                    return;
+                }
+                let since = *self.backfill_stable_since.get_or_insert(now);
+                if now.saturating_duration_since(since) >= Duration::from_millis(BACKFILL_STABLE_MS) {
+                    self.start_backfill_attempt(now);
+                }
+            }
+            BackfillPhase::Attempting => {
+                let age = self.backfill_attempt.as_ref().map(|a| now.saturating_duration_since(a.started)).unwrap_or_default();
+                if self.paused
+                    || self.ended
+                    || self.pending_switch.is_some()
+                    || self.pending_seek.is_some()
+                    || !self.degraded_active
+                {
+                    self.cancel_backfill("interrupt", false);
+                    return;
+                }
+                if age > Duration::from_millis(BACKFILL_OPEN_BUDGET_MS + 2500) {
+                    let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+                    crate::logln!("[eio] ev={} backfill_fail reason=timeout age_ms={:.0}", ev, age.as_secs_f64() * 1000.0);
+                    self.cancel_backfill("timeout", true);
+                }
+            }
+            BackfillPhase::Armed => {
+                if self.paused
+                    || self.ended
+                    || self.pending_switch.is_some()
+                    || self.pending_seek.is_some()
+                    || !self.degraded_active
+                {
+                    self.cancel_backfill("interrupt", false);
+                    return;
+                }
+                if self.audio_feed_limit_reached {
+                    if !self.backfill_audio_pushed {
+                        if let (Some(rd), Some(a)) = (self.backfill_ready.as_ref(), self.audio.as_ref()) {
+                            for (pts, pcm) in &rd.audio_chunks {
+                                a.push(pcm, *pts);
+                            }
+                            let chunks = rd.audio_chunks.len();
+                            let x_us = rd.x_us;
+                            let audio_ms = rd.target_audio_ms;
+                            let master_s = a.master_us_smooth().unwrap_or(0) as f64 / 1e6;
+                            let ring_ms = a.ring_ms();
+                            let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+                            self.backfill_audio_pushed = true;
+                            crate::logln!(
+                                "[eio] ev={} backfill_audio_prearmed chunks={} audio_ms={:.1} x_s={:.3} master_s={:.3} ring_ms={:.1}",
+                                ev, chunks, audio_ms, x_us as f64 / 1e6, master_s, ring_ms
+                            );
+                        }
+                    }
+                    let master = self.audio.as_ref().and_then(|a| a.master_us_smooth()).unwrap_or(0);
+                    let x_us = self.backfill_ready.as_ref().map(|r| r.x_us).unwrap_or(i64::MAX);
+                    let old_front_ok = self.vq.front().map(|q| q.pts_us >= x_us).unwrap_or(true);
+                    if master >= x_us - BACKFILL_CUTOVER_LEAD_US && old_front_ok {
+                        self.activate_backfill_swap(now);
+                    }
+                }
+            }
+            BackfillPhase::Idle | BackfillPhase::Locked => {}
         }
     }
 
@@ -23858,6 +26609,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             resume_us: 0,
             hedged: !v.is_live,
             open_budget_ms: 0,
+            eio_plan: None,
         };
         self.pref_inflight[slot] = Some((pool, aid.clone(), id));
         self.pref_started[slot] = Some(Instant::now());
@@ -24356,6 +27108,7 @@ fn request_feed_more(&mut self, force: bool) -> bool {
             resume_us: 0,
             hedged: !v.is_live,
             open_budget_ms: 0,
+            eio_plan: None,
         };
         let retry_used = self.author_detail_return.as_ref().map(|r| r.retry_used).unwrap_or(false);
         self.pending_switch = Some(PendingSwitch {
@@ -26781,7 +29534,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         } else {
             None
         };
-        let d = Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at);
+        let expected_dur_us = self.s.as_ref().map(|s| (s.duration_s.max(0.0) * 1e6) as i64).unwrap_or(0);
+        let d = Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at, expected_dur_us);
         if let Some(limit_ms) = read_watch_limit {
             crate::logln!("[live] read stall watch armed epoch={} limit_ms={}", d.epoch, limit_ms);
         }
@@ -27146,6 +29900,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             let max_a = max_pkts.min(8);
             let mut a_fed = 0usize;
             while a_fed < max_a {
+                if self.audio_feed_limit_reached {
+                    break;
+                }
                 let ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
                 if ring_ms >= PUMP_AUDIO_TARGET_MS {
                     break;
@@ -27211,6 +29968,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// 读包 EOF / 网络错误的统一处理（原主循环内联逻辑原样提取，供有界喂包泵返回错误时复用）。
     unsafe fn handle_pump_read_error(&mut self, e: String) {
+        if self.stall_splice.is_some() || self.splice_swap.is_some() {
+            crate::logln!(
+                "[eio] old_demux_msg_ignored during splice={} swap={} msg={}",
+                if self.stall_splice.is_some() { 1 } else { 0 },
+                if self.splice_swap.is_some() { 1 } else { 0 },
+                e.chars().take(80).collect::<String>()
+            );
+            return;
+        }
         if e == "__eof__" {
             let dur = self.s.as_ref().map(|s| s.duration_s).unwrap_or(0.0);
             let pos_s = self.last_presented_pts_us.unwrap_or(0) as f64 / 1e6;
@@ -27227,6 +29993,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             } else {
                 crate::logln!("[play] early EOF at {:.2}s of {:.1}s -> reconnect", pos_s, dur);
+                if !self.stall_live_context() && dur > 1.0 && demux_max_s < dur - 0.5 {
+                    let was_demux_eof = self.demux_eof;
+                    self.demux_eof = false;
+                    self.eio_splice_failed = true;
+                    if self.try_start_stall_splice("eof_early", dur, demux_max_s, pos_s) {
+                        return;
+                    }
+                    self.demux_eof = was_demux_eof;
+                }
                 self.handle_playback_error(&format!("eof_early(at {:.1}s of {:.1}s)", pos_s, dur));
             }
         } else {
@@ -27245,9 +30020,15 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 "[play] read_end kind={} code={} pos_s={:.2} demux_max_s={:.2} dur_s={:.1} decision={}",
                 kind, code_s, pos_s, demux_max_s, dur, decision.label()
             );
-            if code == Some(AVERROR_EIO) {
+            let is_live = self.stall_live_context();
+            let vod_recoverable = !is_live
+                && dur > 1.0
+                && decision == ReadEndDecision::StallRetry
+                && demux_max_s < dur - 0.5;
+            if code == Some(AVERROR_EIO) || (vod_recoverable && code != Some(AVERROR_EOF) && !e.contains("open canceled")) {
                 self.eio_splice_failed = true;
-                if self.try_start_stall_splice(dur, demux_max_s, pos_s) {
+                let trig = if code == Some(AVERROR_EIO) { "eio" } else { "read_err" };
+                if self.try_start_stall_splice(trig, dur, demux_max_s, pos_s) {
                     self.errs = self.errs.saturating_sub(1);
                 } else {
                     self.handle_playback_error(&e);
@@ -30246,7 +33027,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let rec_title = item.as_ref().map(|v| v.desc.clone()).unwrap_or_default();
         let rec_online = item.as_ref().map(|v| v.live_online).unwrap_or(0);
         let rec_sec = item.as_ref().map(|v| v.author_sec_uid.clone()).unwrap_or_default();
-        self.record_live_recent(&plat, &room_id_for_state, &nickname, &rec_avatar, &rec_title, item.as_ref().map(|v| v.live_category.as_str()).unwrap_or(""), rec_online, &rec_sec, false);
+        if !keep_return {
+            self.record_live_recent(&plat, &room_id_for_state, &nickname, &rec_avatar, &rec_title, item.as_ref().map(|v| v.live_category.as_str()).unwrap_or(""), rec_online, &rec_sec);
+        }
         let ext_logged = self.ext_platform_logged_in(&plat);
         let ext_default_req = ext_default_request(&plat, 2, ext_logged);
         let mut st = LiveRoomState::new(live_idx, room_id_for_state.clone(), nickname, avatar);
@@ -31461,67 +34244,36 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.ui_dirty = true;
     }
 
-    fn picker_live_row(
-        kind: u8,
-        item: &VideoItem,
-        platform: &str,
-        room_id: &str,
-        pinned: bool,
-        can_pin: bool,
-        can_remove: bool,
-        in_use_pane: u8,
-    ) -> LiveMultiPickRow {
-        let mut row = LiveMultiPickRow::blank(kind);
-        row.platform = platform.to_string();
-        row.room_id = room_id.to_string();
-        row.nickname = item.author.clone();
-        row.title = item.desc.clone();
-        row.category = item.live_category.clone();
-        row.avatar = item.author_avatar.clone();
-        row.online = item.live_online;
-        row.live_now = true;
-        row.in_use_pane = in_use_pane;
-        row.pinned = pinned;
-        row.can_pin = can_pin;
-        row.can_remove = can_remove;
-        row.item = Some(item.clone());
-        row
-    }
-
-    fn picker_apply_section_collapse(rows: &mut Vec<LiveMultiPickRow>, recent_collapsed: bool, recommend_collapsed: bool) {
-        let Some(rec_hdr) = rows.iter().position(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER) else {
-            return;
-        };
-        let rec_end = rows[rec_hdr + 1..]
-            .iter()
-            .position(|r| r.kind == PICKER_ROW_OFFLINE_FOLD)
-            .map(|i| rec_hdr + 1 + i)
-            .unwrap_or(rows.len());
-        let rec_count = rows[rec_hdr + 1..rec_end].iter().filter(|r| r.kind == PICKER_ROW_RECOMMEND_LIVE).count();
-        rows[rec_hdr].expanded = !recommend_collapsed;
-        rows[rec_hdr].text = if recommend_collapsed {
-            format!("推荐（直播中）· {}", rec_count)
-        } else {
-            "推荐（直播中）".to_string()
-        };
-        if recommend_collapsed && rec_end > rec_hdr + 1 {
-            rows.drain(rec_hdr + 1..rec_end);
-        }
-        let Some(recent_hdr) = rows.iter().position(|r| r.kind == PICKER_ROW_HEADER) else {
-            return;
-        };
-        let Some(rec_hdr) = rows.iter().position(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER) else {
-            return;
-        };
-        let recent_count = rows[recent_hdr + 1..rec_hdr].iter().filter(|r| r.kind == PICKER_ROW_RECENT_LIVE).count();
-        rows[recent_hdr].expanded = !recent_collapsed;
-        rows[recent_hdr].text = if recent_collapsed {
-            format!("常看 · 关注（直播中）· {}", recent_count)
-        } else {
-            "常看 · 关注（直播中）".to_string()
-        };
-        if recent_collapsed && rec_hdr > recent_hdr + 1 {
-            rows.drain(recent_hdr + 1..rec_hdr);
+    fn picker_apply_section_collapse(
+        rows: &mut Vec<LiveMultiPickRow>,
+        pinned_collapsed: bool,
+        recent_collapsed: bool,
+        follow_collapsed: bool,
+        recommend_collapsed: bool,
+    ) {
+        let specs = [
+            (PICKER_ROW_PINNED_HEADER, "置顶（直播中）", pinned_collapsed),
+            (PICKER_ROW_HEADER, "常看（直播中）", recent_collapsed),
+            (PICKER_ROW_FOLLOW_HEADER, "关注（直播中）", follow_collapsed),
+            (PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）", recommend_collapsed),
+        ];
+        for (kind, title, collapsed) in specs {
+            let Some(hdr) = rows.iter().position(|r| r.kind == kind) else { continue };
+            let end = rows[hdr + 1..]
+                .iter()
+                .position(|r| picker_is_section_boundary(r.kind))
+                .map(|i| hdr + 1 + i)
+                .unwrap_or(rows.len());
+            let count = rows[hdr + 1..end].iter().filter(|r| picker_is_section_live(r.kind)).count();
+            rows[hdr].expanded = !collapsed;
+            rows[hdr].text = if collapsed {
+                format!("{}· {}", title, count)
+            } else {
+                title.to_string()
+            };
+            if collapsed && end > hdr + 1 {
+                rows.drain(hdr + 1..end);
+            }
         }
     }
 
@@ -31534,282 +34286,58 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let search_rows = lm.search_rows.clone();
         let status = lm.picker_status.clone();
         let refreshing = lm.picker_status_loading;
-        let follow = lm.picker_douyin_follow.clone();
+        let follow = lm.picker_follow.clone();
         let rec_dy = lm.picker_douyin_rec.clone();
         let rec_bili = lm.picker_bili_rec.clone();
         let rec_loading = lm.picker_bili_rec_loading;
         let rec_err = lm.picker_bili_rec_error.clone();
+        let unknown_expanded = lm.picker_unknown_expanded;
         let offline_expanded = lm.picker_offline_expanded;
+        let pinned_collapsed = lm.picker_pinned_collapsed;
         let recent_collapsed = lm.picker_recent_collapsed;
+        let follow_collapsed = lm.picker_follow_collapsed;
         let recommend_collapsed = lm.picker_recommend_collapsed;
-        let pane_keys: Vec<(String, String)> = lm
-            .panes
-            .iter()
-            .filter(|p| p.has_room())
-            .map(|p| (p.platform.clone(), p.room_id.clone()))
-            .collect();
-        let pane_metas: Vec<(u8, String, String, String, String, String, String, u64, Option<VideoItem>)> = lm
+        let panes: Vec<(u8, String, String)> = lm
             .panes
             .iter()
             .enumerate()
             .filter(|(_, p)| p.has_room())
-            .map(|(i, p)| {
-                (
-                    i as u8 + 1,
-                    p.platform.clone(),
-                    p.room_id.clone(),
-                    p.nickname.clone(),
-                    p.avatar.clone(),
-                    p.title.clone(),
-                    p.item.as_ref().map(|v| v.live_category.clone()).unwrap_or_default(),
-                    p.online,
-                    p.item.clone(),
-                )
-            })
+            .map(|(i, p)| (i as u8 + 1, p.platform.clone(), picker_room_norm(&p.room_id)))
             .collect();
-        let norm = |s: &str| s.trim().trim_start_matches("live_").to_string();
-        let in_use = |platform: &str, room_id: &str| -> u8 {
-            let rid = norm(room_id);
-            pane_keys
-                .iter()
-                .position(|(pl, pr)| pl == platform && norm(pr) == rid)
-                .map(|i| i as u8 + 1)
-                .unwrap_or(0)
+        let input = PickerBuildInput {
+            tab,
+            search_mode,
+            search_loading,
+            search_error: search_error.as_deref(),
+            search_rows: search_rows.as_slice(),
+            records: self.live_recent.as_slice(),
+            status: &status,
+            refreshing,
+            panes: panes.as_slice(),
+            follow: follow.as_slice(),
+            rec_dy: rec_dy.as_slice(),
+            rec_bili: rec_bili.as_slice(),
+            rec_bili_loading: rec_loading,
+            rec_bili_error: rec_err.as_deref(),
+            unknown_expanded,
+            offline_expanded,
         };
-        let platform_str = match tab {
-            1 => "bilibili",
-            2 => "douyu",
-            _ => "douyin",
-        };
-        let mut rows: Vec<LiveMultiPickRow> = Vec::new();
-        if search_mode {
-            rows.push(LiveMultiPickRow::header(PICKER_ROW_SEARCH_HEADER, "搜索结果（直播中）"));
-            if search_loading {
-                for _ in 0..4 {
-                    rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
-                }
-            } else if let Some(err) = search_error {
-                let mut r = LiveMultiPickRow::placeholder(format!("{}，点击重试", err));
-                r.error = true;
-                rows.push(r);
-            } else {
-                let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-                for v in search_rows.iter().filter(|v| v.is_live) {
-                    let key = live_item_key(v);
-                    if !seen.insert(key) {
-                        continue;
-                    }
-                    let pl = live_item_platform(v).to_string();
-                    let rid = live_room_key_of(v);
-                    let inu = in_use(&pl, &rid);
-                    rows.push(Self::picker_live_row(PICKER_ROW_SEARCH_LIVE, v, &pl, &rid, false, false, false, inu));
-                }
-                if rows.len() == 1 {
-                    rows.push(LiveMultiPickRow::placeholder("没有找到直播中的直播间，试试粘贴直播间链接"));
-                }
-            }
-        } else if tab == 2 {
-            rows.push(LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看（直播中）"));
-            let mut recent: Vec<LiveRecent> = self.live_recent.iter().filter(|r| r.platform == "douyu").cloned().collect();
-            live_recent_sort(&mut recent);
-            recent.truncate(LIVE_MULTI_RECENT_MAX);
-            let mut shown: std::collections::HashSet<String> = std::collections::HashSet::new();
-            for r in &recent {
-                let rid = norm(&r.room_id);
-                let key = live_platform_key("douyu", &rid);
-                if !shown.insert(key) {
-                    continue;
-                }
-                let inu = in_use("douyu", &rid);
-                let item = picker_synth_live_item("douyu", &r.room_id, &r.nickname, &r.avatar, &r.title, &r.category, r.online, None);
-                rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, "douyu", &r.room_id, r.pinned, true, true, inu));
-            }
-            for m in pane_metas.iter().filter(|m| m.1 == "douyu") {
-                let key = live_platform_key("douyu", &norm(&m.2));
-                if !shown.insert(key) {
-                    continue;
-                }
-                let item = picker_synth_live_item("douyu", &m.2, &m.3, &m.4, &m.5, &m.6, m.7, m.8.as_ref());
-                rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, "douyu", &m.2, false, false, false, m.0));
-            }
-            if rows.len() == 1 {
-                rows.push(LiveMultiPickRow::placeholder("搜索主播名、房间号或粘贴斗鱼直播间链接"));
-            }
-            rows.push(LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"));
-            rows.push(LiveMultiPickRow::placeholder("输入关键词后点击搜索，或粘贴斗鱼直播间链接"));
-        } else {
-            rows.push(LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看 · 关注（直播中）"));
-            let mut recent: Vec<LiveRecent> = self.live_recent.iter().filter(|r| r.platform == platform_str).cloned().collect();
-            live_recent_sort(&mut recent);
-            recent.truncate(LIVE_MULTI_RECENT_MAX);
-            let mut shown_live: std::collections::HashSet<String> = std::collections::HashSet::new();
-            let mut offline_entries: Vec<LiveRecent> = Vec::new();
-            let mut skeletons = 0usize;
-            for r in &recent {
-                let key = live_platform_key(&r.platform, &r.room_id);
-                let inu = in_use(&r.platform, &r.room_id);
-                let bucket = picker_recent_bucket(status.get(&key), inu, refreshing);
-                match bucket {
-                    1 => {
-                        if inu > 0 {
-                            let meta = pane_metas.iter().find(|m| m.1 == r.platform && norm(&m.2) == norm(&r.room_id));
-                            let (nick, avatar, title, cat, online, itemref) = match meta {
-                                Some(m) => (m.3.as_str(), m.4.as_str(), m.5.as_str(), m.6.as_str(), m.7, m.8.as_ref()),
-                                None => (r.nickname.as_str(), r.avatar.as_str(), r.title.as_str(), r.category.as_str(), r.online, None),
-                            };
-                            let item = picker_synth_live_item(
-                                &r.platform,
-                                &r.room_id,
-                                if nick.is_empty() { &r.nickname } else { nick },
-                                if avatar.is_empty() { &r.avatar } else { avatar },
-                                if title.is_empty() { &r.title } else { title },
-                                if cat.is_empty() { &r.category } else { cat },
-                                if online == 0 { r.online } else { online },
-                                itemref,
-                            );
-                            rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, &r.platform, &r.room_id, r.pinned, true, true, inu));
-                        } else if let Some(PickerLiveState::Live(v)) = status.get(&key) {
-                            let mut item = v.clone();
-                            if item.author.trim().is_empty() {
-                                item.author = r.nickname.clone();
-                            }
-                            if item.author_avatar.is_empty() {
-                                item.author_avatar = r.avatar.clone();
-                            }
-                            if item.desc.trim().is_empty() {
-                                item.desc = r.title.clone();
-                            }
-                            if item.live_online == 0 {
-                                item.live_online = r.online;
-                            }
-                            if item.live_category.trim().is_empty() {
-                                item.live_category = r.category.clone();
-                            }
-                            item.platform = r.platform.clone();
-                            let rid = live_room_key_of(&item);
-                            let rid = if rid.is_empty() { r.room_id.clone() } else { rid };
-                            rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, &r.platform, &rid, r.pinned, true, true, inu));
-                        }
-                        shown_live.insert(live_platform_key(&r.platform, &norm(&r.room_id)));
-                    }
-                    2 => offline_entries.push(r.clone()),
-                    3 => {
-                        skeletons += 1;
-                        if skeletons <= 5 {
-                            rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            for m in pane_metas.iter().filter(|m| m.1 == platform_str) {
-                let key = live_platform_key(&m.1, &norm(&m.2));
-                if !shown_live.insert(key) {
-                    continue;
-                }
-                let item = picker_synth_live_item(&m.1, &m.2, &m.3, &m.4, &m.5, &m.6, m.7, m.8.as_ref());
-                rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, &m.1, &m.2, false, false, false, m.0));
-            }
-            let offline_keys: std::collections::HashSet<String> = offline_entries
-                .iter()
-                .map(|r| live_platform_key(&r.platform, &norm(&r.room_id)))
-                .collect();
-            if tab == 0 {
-                for v in follow.iter().filter(|v| v.is_live) {
-                    let rid = live_room_key_of(v);
-                    let key = live_platform_key("douyin", &norm(&rid));
-                    if offline_keys.contains(&key) || !shown_live.insert(key) {
-                        continue;
-                    }
-                    let inu = in_use("douyin", &rid);
-                    let item = picker_synth_live_item("douyin", &rid, &v.author, &v.author_avatar, &v.desc, &v.live_category, v.live_online, Some(v));
-                    rows.push(Self::picker_live_row(PICKER_ROW_RECENT_LIVE, &item, "douyin", &rid, false, false, false, inu));
-                }
-            }
-            if rows.len() == 1 && skeletons == 0 {
-                rows.push(LiveMultiPickRow::placeholder("暂无直播中的常看主播或关注主播"));
-            }
-            rows.push(LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"));
-            let rec_start = rows.len();
-            if tab == 0 {
-                for v in rec_dy.iter().filter(|v| v.is_live) {
-                    let rid = live_room_key_of(v);
-                    let key = live_platform_key("douyin", &norm(&rid));
-                    if offline_keys.contains(&key) || !shown_live.insert(key) {
-                        continue;
-                    }
-                    let inu = in_use("douyin", &rid);
-                    let item = picker_synth_live_item("douyin", &rid, &v.author, &v.author_avatar, &v.desc, &v.live_category, v.live_online, Some(v));
-                    rows.push(Self::picker_live_row(PICKER_ROW_RECOMMEND_LIVE, &item, "douyin", &rid, false, false, false, inu));
-                }
-                if rows.len() == rec_start {
-                    rows.push(LiveMultiPickRow::placeholder("暂无直播中的推荐直播间，试试搜索主播名或房间号"));
-                }
-            } else if rec_loading {
-                for _ in 0..4 {
-                    rows.push(LiveMultiPickRow::blank(PICKER_ROW_SKELETON));
-                }
-            } else if let Some(err) = rec_err {
-                let mut r = LiveMultiPickRow::placeholder(format!("{}，点击重试", err));
-                r.error = true;
-                rows.push(r);
-            } else {
-                for v in rec_bili.iter().filter(|v| v.is_live) {
-                    let rid = live_room_key_of(v);
-                    let key = live_platform_key("bilibili", &norm(&rid));
-                    if offline_keys.contains(&key) || !shown_live.insert(key) {
-                        continue;
-                    }
-                    let inu = in_use("bilibili", &rid);
-                    let item = picker_synth_live_item("bilibili", &rid, &v.author, &v.author_avatar, &v.desc, &v.live_category, v.live_online, Some(v));
-                    rows.push(Self::picker_live_row(PICKER_ROW_RECOMMEND_LIVE, &item, "bilibili", &rid, false, false, false, inu));
-                }
-                if rows.len() == rec_start {
-                    rows.push(LiveMultiPickRow::placeholder("暂无可选直播间：搜索主播名、房间号或粘贴直播间链接"));
-                }
-            }
-            let n_off = offline_entries.len();
-            let mut fold = LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_FOLD);
-            fold.text = format!("未开播（{}）", n_off);
-            fold.offline_count = n_off;
-            fold.expanded = offline_expanded && n_off > 0;
-            rows.push(fold);
-            if offline_expanded && n_off > 0 {
-                for r in offline_entries {
-                    let mut row = LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_ROOM);
-                    row.platform = r.platform.clone();
-                    row.room_id = r.room_id.clone();
-                    row.nickname = r.nickname.clone();
-                    row.avatar = r.avatar.clone();
-                    row.title = r.title.clone();
-                    row.category = r.category.clone();
-                    row.online = r.online;
-                    row.can_remove = true;
-                    rows.push(row);
-                }
-            }
-        }
-        Self::picker_apply_section_collapse(&mut rows, recent_collapsed, recommend_collapsed);
+        let mut rows = build_picker_rows(&input);
+        Self::picker_apply_section_collapse(
+            &mut rows,
+            pinned_collapsed,
+            recent_collapsed,
+            follow_collapsed,
+            recommend_collapsed,
+        );
         if let Some(lm) = self.live_multi.as_mut() {
             lm.picker_display = rows;
         }
     }
 
     fn live_multi_refresh_statuses(&mut self, tab: u8) {
-        let platform = match tab {
-            1 => "bilibili",
-            2 => "douyu",
-            _ => "douyin",
-        };
-        let mut recent: Vec<LiveRecent> = self
-            .live_recent
-            .iter()
-            .filter(|r| r.platform == platform && !r.room_id.is_empty())
-            .cloned()
-            .collect();
-        live_recent_sort(&mut recent);
-        recent.truncate(LIVE_MULTI_RECENT_MAX);
-        let norm = |s: &str| s.trim().trim_start_matches("live_").to_string();
+        let platform = picker_platform_for_tab(tab);
+        let records = live_recent_probe_records(&self.live_recent, platform);
         let pane_keys: Vec<(String, String)> = self
             .live_multi
             .as_ref()
@@ -31817,23 +34345,41 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 lm.panes
                     .iter()
                     .filter(|p| p.has_room())
-                    .map(|p| (p.platform.clone(), norm(&p.room_id)))
+                    .map(|p| (p.platform.clone(), picker_room_norm(&p.room_id)))
                     .collect()
             })
             .unwrap_or_default();
         let in_use = |rid: &str| -> bool {
-            let n = norm(rid);
+            let n = picker_room_norm(rid);
             pane_keys.iter().any(|(pl, pr)| pl == platform && *pr == n)
         };
+        let now = Instant::now();
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_status_cache.retain(|_, (t, _)| now.duration_since(*t) < PICKER_STATUS_CACHE_TTL);
+        }
         let mut pending_keys: Vec<String> = Vec::new();
         let mut tasks_dy: Vec<(String, String)> = Vec::new();
         let mut tasks_bili: Vec<(String, String, String, String)> = Vec::new();
+        let mut tasks_douyu: Vec<(String, String, String, String)> = Vec::new();
         let mut immediate_unknown: Vec<String> = Vec::new();
+        let mut cached_inserts: Vec<(String, PickerLiveState)> = Vec::new();
+        let mut cache_hits = 0usize;
         let mut skipped_in_use = 0usize;
-        for r in &recent {
+        for r in &records {
             let key = live_platform_key(&r.platform, &r.room_id);
             if in_use(&r.room_id) {
                 skipped_in_use += 1;
+                continue;
+            }
+            let cached = self
+                .live_multi
+                .as_ref()
+                .and_then(|lm| lm.picker_status_cache.get(&key))
+                .filter(|(t, _)| now.duration_since(*t) < PICKER_STATUS_CACHE_TTL)
+                .map(|(_, state)| state.clone());
+            if let Some(state) = cached {
+                cache_hits += 1;
+                cached_inserts.push((key, state));
                 continue;
             }
             if platform == "douyin" {
@@ -31846,22 +34392,35 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             } else if platform == "bilibili" {
                 pending_keys.push(key);
                 tasks_bili.push((r.room_id.clone(), r.nickname.clone(), r.avatar.clone(), r.title.clone()));
+            } else {
+                pending_keys.push(key);
+                tasks_douyu.push((r.room_id.clone(), r.nickname.clone(), r.avatar.clone(), r.title.clone()));
             }
         }
-        let has_tasks = if platform == "douyin" { !tasks_dy.is_empty() } else { !tasks_bili.is_empty() };
+        let has_tasks = match platform {
+            "douyin" => !tasks_dy.is_empty(),
+            "bilibili" => !tasks_bili.is_empty(),
+            _ => !tasks_douyu.is_empty(),
+        };
         let mut epoch = 0u64;
         if let Some(lm) = self.live_multi.as_mut() {
             lm.picker_cancel_status_refresh();
             epoch = lm.picker_status_epoch;
             lm.picker_status.retain(|k, _| !k.starts_with(&format!("{}:", platform)));
+            for (k, state) in cached_inserts {
+                lm.picker_status.insert(k, state);
+            }
             for k in &pending_keys {
                 lm.picker_status.insert(k.clone(), PickerLiveState::Pending);
             }
             for k in &immediate_unknown {
                 lm.picker_status.insert(k.clone(), PickerLiveState::Unknown);
+                lm.picker_status_cache.insert(k.clone(), (now, PickerLiveState::Unknown));
             }
             if has_tasks {
                 lm.picker_status_pending = pending_keys.len();
+            } else {
+                lm.picker_status_finish();
             }
         }
         if has_tasks {
@@ -31909,7 +34468,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         }
                     }
                 })
-            } else {
+            } else if platform == "bilibili" {
                 let state_dir = self.opts.state_dir.clone();
                 let cancel_worker = cancel.clone();
                 std::thread::Builder::new().name("bili-status".into()).spawn(move || {
@@ -31941,6 +34500,39 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         }
                     }
                 })
+            } else {
+                let cancel_worker = cancel.clone();
+                std::thread::Builder::new().name("douyu-status".into()).spawn(move || {
+                    let agent = crate::live_ext::bilibili::http_agent();
+                    for (rid, nick, avatar, title) in tasks_douyu {
+                        if cancel_worker.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let res = match crate::live_ext::douyu::fetch_room_status(&agent, &rid) {
+                            Ok(Some(room)) => {
+                                let mut it = video_item_from_ext_room(&room);
+                                if it.live_online == 0 {
+                                    it.live_online = room.online.max(room.hot);
+                                }
+                                if it.author.trim().is_empty() {
+                                    it.author = nick;
+                                }
+                                if it.author_avatar.is_empty() {
+                                    it.author_avatar = avatar;
+                                }
+                                if it.desc.trim().is_empty() {
+                                    it.desc = title;
+                                }
+                                Ok(Some(it))
+                            }
+                            Ok(None) => Ok(None),
+                            Err(e) => Err(e),
+                        };
+                        if tx.send((epoch, "douyu".to_string(), rid, res)).is_err() {
+                            break;
+                        }
+                    }
+                })
             };
             let spawn_failed = spawned.is_err();
             if let Some(lm) = self.live_multi.as_mut() {
@@ -31955,22 +34547,25 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
             }
         }
-        if skipped_in_use > 0 {
-            crate::logln!("[live_multi] picker status skip in_use platform={} count={}", platform, skipped_in_use);
-        }
         if has_tasks {
             crate::logln!(
-                "[live_multi] picker status start platform={} tasks={} skipped_in_use={} timeout_ms={}",
+                "[live_multi] picker status start platform={} probe_records={} tasks={} cache_hit={} skipped_in_use={} missing_sec={} timeout_ms={} concurrency=1",
                 platform,
+                records.len(),
                 pending_keys.len(),
+                cache_hits,
                 skipped_in_use,
+                immediate_unknown.len(),
                 LIVE_MULTI_PICKER_STATUS_TIMEOUT.as_millis()
             );
         } else {
             crate::logln!(
-                "[live_multi] picker status done platform={} tasks=0 skipped_in_use={}",
+                "[live_multi] picker status done platform={} probe_records={} tasks=0 cache_hit={} skipped_in_use={} missing_sec={}",
                 platform,
-                skipped_in_use
+                records.len(),
+                cache_hits,
+                skipped_in_use,
+                immediate_unknown.len()
             );
         }
     }
@@ -31996,16 +34591,46 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn live_multi_refresh_douyin_picker_data(&mut self) {
-        let (rows, rec) = {
+        let rec = {
             let Some(lm) = self.live_multi.as_ref() else { return };
-            (self.live_multi_candidates_for(lm), self.live_multi_candidates_for(lm))
+            self.live_multi_candidates_for(lm)
         };
-        let _ = rows;
-        let follow: Vec<VideoItem> = self.follow_live_items.iter().filter(|v| v.is_live).cloned().collect();
         let rec_live: Vec<VideoItem> = rec.into_iter().filter(|v| v.is_live).collect();
         if let Some(lm) = self.live_multi.as_mut() {
-            lm.picker_douyin_follow = follow;
             lm.picker_douyin_rec = rec_live;
+        }
+    }
+
+    fn live_multi_refresh_picker_follow(&mut self, tab: u8) {
+        let platform = picker_platform_for_tab(tab);
+        let items: Vec<VideoItem> = match platform {
+            "douyin" => self.follow_live_items.iter().filter(|v| v.is_live).cloned().collect(),
+            "bilibili" => ext_follow_ref(&self.ext_follows, 1)
+                .map(|f| {
+                    let mut seen = std::collections::HashSet::new();
+                    f.rooms
+                        .iter()
+                        .filter(|r| r.is_live)
+                        .filter(|r| seen.insert(picker_room_norm(&r.room_id)))
+                        .map(video_item_from_ext_room)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            "douyu" => ext_follow_ref(&self.ext_follows, 2)
+                .map(|f| {
+                    let mut seen = std::collections::HashSet::new();
+                    f.rooms
+                        .iter()
+                        .filter(|r| r.is_live)
+                        .filter(|r| seen.insert(picker_room_norm(&r.room_id)))
+                        .map(video_item_from_ext_room)
+                        .collect()
+                })
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        };
+        if let Some(lm) = self.live_multi.as_mut() {
+            lm.picker_follow = items;
         }
     }
 
@@ -32967,6 +35592,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         lm.enqueue(target);
         lm.flash_msg(format!("{}直播间已放入第 {} 格", crate::live_ext::platform_label(&room.platform), target + 1));
         crate::logln!("[live_multi] fill ext pane={} platform={} room={}", target, room.platform, room.room_id);
+        self.record_live_recent(
+            &room.platform,
+            &room.room_id,
+            &room.nickname,
+            &room.avatar,
+            &room.title,
+            &room.category,
+            room.online.max(room.hot),
+            "",
+        );
         self.ui_dirty = true;
     }
 
@@ -32977,12 +35612,14 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             lm.search_reset_mode();
             lm.search_text.clear();
             lm.picker_offline_expanded = false;
+            lm.picker_unknown_expanded = false;
             lm.picker_scroll = 0.0;
             lm.picker_cancel_status_refresh();
         }
         if self.focused(ui::InputFieldId::LiveMultiSearch) {
             self.blur(ui::InputFieldId::LiveMultiSearch);
         }
+        self.live_multi_refresh_picker_follow(tab);
         match tab {
             0 => {
                 self.live_multi_refresh_douyin_picker_data();
@@ -32992,7 +35629,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.live_multi_refresh_bili_rec();
                 self.live_multi_refresh_statuses(1);
             }
-            _ => {}
+            _ => {
+                self.live_multi_refresh_statuses(2);
+            }
         }
         self.live_multi_rebuild_picker_display();
         crate::logln!("[live_multi] picker tab={}", tab);
@@ -33005,7 +35644,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             lm.picker_open = true;
             lm.picker_tab = 0;
             lm.picker_offline_expanded = false;
+            lm.picker_unknown_expanded = false;
+            lm.picker_pinned_collapsed = false;
             lm.picker_recent_collapsed = false;
+            lm.picker_follow_collapsed = false;
             lm.picker_recommend_collapsed = false;
             lm.picker_scroll = 0.0;
             lm.picker_cancel_status_refresh();
@@ -33017,6 +35659,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             lm.search_text.clear();
             lm.search_reset_mode();
         }
+        self.live_multi_refresh_picker_follow(0);
         self.live_multi_refresh_douyin_picker_data();
         self.live_multi_refresh_statuses(0);
         self.live_multi_rebuild_picker_display();
@@ -33185,15 +35828,31 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             (lm.picker_target.min(3), r)
         };
         match row_data.kind {
-            PICKER_ROW_HEADER | PICKER_ROW_RECOMMEND_HEADER => {
-                let which = if row_data.kind == PICKER_ROW_HEADER { "recent" } else { "recommend" };
+            PICKER_ROW_PINNED_HEADER | PICKER_ROW_HEADER | PICKER_ROW_FOLLOW_HEADER | PICKER_ROW_RECOMMEND_HEADER => {
+                let which = match row_data.kind {
+                    PICKER_ROW_PINNED_HEADER => "pinned",
+                    PICKER_ROW_HEADER => "recent",
+                    PICKER_ROW_FOLLOW_HEADER => "follow",
+                    _ => "recommend",
+                };
                 let collapsed = if let Some(lm) = self.live_multi.as_mut() {
-                    let v = if row_data.kind == PICKER_ROW_HEADER {
-                        lm.picker_recent_collapsed = !lm.picker_recent_collapsed;
-                        lm.picker_recent_collapsed
-                    } else {
-                        lm.picker_recommend_collapsed = !lm.picker_recommend_collapsed;
-                        lm.picker_recommend_collapsed
+                    let v = match row_data.kind {
+                        PICKER_ROW_PINNED_HEADER => {
+                            lm.picker_pinned_collapsed = !lm.picker_pinned_collapsed;
+                            lm.picker_pinned_collapsed
+                        }
+                        PICKER_ROW_HEADER => {
+                            lm.picker_recent_collapsed = !lm.picker_recent_collapsed;
+                            lm.picker_recent_collapsed
+                        }
+                        PICKER_ROW_FOLLOW_HEADER => {
+                            lm.picker_follow_collapsed = !lm.picker_follow_collapsed;
+                            lm.picker_follow_collapsed
+                        }
+                        _ => {
+                            lm.picker_recommend_collapsed = !lm.picker_recommend_collapsed;
+                            lm.picker_recommend_collapsed
+                        }
                     };
                     lm.picker_scroll = 0.0;
                     v
@@ -33215,6 +35874,16 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 self.ui_dirty = true;
                 return;
             }
+            PICKER_ROW_UNKNOWN_FOLD => {
+                if let Some(lm) = self.live_multi.as_mut() {
+                    if row_data.offline_count > 0 {
+                        lm.picker_unknown_expanded = !lm.picker_unknown_expanded;
+                    }
+                }
+                self.live_multi_rebuild_picker_display();
+                self.ui_dirty = true;
+                return;
+            }
             PICKER_ROW_PLACEHOLDER => {
                 if row_data.error {
                     let is_search = self.live_multi.as_ref().map(|lm| !lm.search_kw.is_empty()).unwrap_or(false);
@@ -33226,7 +35895,12 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                 }
                 return;
             }
-            PICKER_ROW_RECENT_LIVE | PICKER_ROW_RECOMMEND_LIVE | PICKER_ROW_SEARCH_LIVE => {}
+            PICKER_ROW_PINNED_LIVE
+            | PICKER_ROW_RECENT_LIVE
+            | PICKER_ROW_FOLLOW_LIVE
+            | PICKER_ROW_RECOMMEND_LIVE
+            | PICKER_ROW_SEARCH_LIVE
+            | PICKER_ROW_UNKNOWN_ROOM => {}
             _ => return,
         }
         if row_data.in_use_pane > 0 {
@@ -33251,43 +35925,43 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     fn live_multi_picker_pin(&mut self, row: usize) {
         let Some(r) = self.live_multi.as_ref().and_then(|lm| lm.picker_display.get(row)).cloned() else { return };
-        if !r.can_pin || r.room_id.is_empty() {
-            return;
-        }
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let mut new_state = false;
-        if let Some(rec) = self.live_recent.iter_mut().find(|x| x.platform == r.platform && x.room_id == r.room_id) {
-            rec.pinned = !rec.pinned;
-            new_state = rec.pinned;
-            if new_state {
-                rec.last_ts = now_s;
-            }
-        }
-        live_recent_sort(&mut self.live_recent);
+        let Some(new_state) = self
+            .live_multi
+            .as_mut()
+            .and_then(|lm| picker_pin_toggle_record(lm, &mut self.live_recent, &r, now_s))
+        else {
+            return;
+        };
+        let platform = if r.platform.is_empty() { "douyin" } else { r.platform.as_str() };
+        let rid = picker_room_norm(&r.room_id);
         if let Some(lm) = self.live_multi.as_mut() {
-            lm.flash_msg(if new_state { "已置顶到常看最前" } else { "已取消置顶" });
+            lm.flash_msg(if new_state { "已置顶" } else { "已取消置顶" });
         }
         self.save_live_recent();
         self.live_multi_rebuild_picker_display();
-        crate::logln!("[live_multi] picker pin room={} pinned={}", r.room_id, new_state);
+        crate::logln!("[live_multi] picker pin platform={} room={} pinned={}", platform, rid, new_state);
         self.ui_dirty = true;
     }
 
     fn live_multi_picker_remove(&mut self, row: usize) {
         let Some(r) = self.live_multi.as_ref().and_then(|lm| lm.picker_display.get(row)).cloned() else { return };
-        if !r.can_remove || r.room_id.is_empty() {
+        if !r.can_remove || r.room_id.trim().is_empty() {
             return;
         }
-        self.live_recent.retain(|x| !(x.platform == r.platform && x.room_id == r.room_id));
-        crate::logln!("[live_multi] picker remove room={} platform={}", r.room_id, r.platform);
-        if let Some(lm) = self.live_multi.as_mut() {
-            lm.flash_msg("已从常看移除");
+        let platform = if r.platform.is_empty() { "douyin" } else { r.platform.as_str() };
+        let rid = picker_room_norm(&r.room_id);
+        if live_recent_remove(&mut self.live_recent, platform, &rid) {
+            crate::logln!("[live_multi] picker remove platform={} room={}", platform, rid);
+            if let Some(lm) = self.live_multi.as_mut() {
+                lm.flash_msg("已从常看移除");
+            }
+            self.save_live_recent();
+            self.live_multi_rebuild_picker_display();
         }
-        self.save_live_recent();
-        self.live_multi_rebuild_picker_display();
         self.ui_dirty = true;
     }
 
@@ -33340,60 +36014,29 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.ui_dirty = true;
         }
         crate::logln!("[live_multi] assign pane={} platform={} room={}", i, platform, room_id);
-        self.record_live_recent(&platform, &room_id, &rec.0, &rec.1, &rec.2, &category, rec.3, &rec.4, true);
+        self.record_live_recent(&platform, &room_id, &rec.0, &rec.1, &rec.2, &category, rec.3, &rec.4);
     }
 
-    fn record_live_recent(&mut self, platform: &str, room_id: &str, nickname: &str, avatar: &str, title: &str, category: &str, online: u64, sec_uid: &str, auto_pin: bool) {
-        let rid = room_id.trim().trim_start_matches("live_").to_string();
-        if rid.is_empty() {
-            return;
-        }
-        let platform = if platform.is_empty() { "douyin" } else { platform };
+    fn record_live_recent(&mut self, platform: &str, room_id: &str, nickname: &str, avatar: &str, title: &str, category: &str, online: u64, sec_uid: &str) {
         let now_s = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        if let Some(it) = self.live_recent.iter_mut().find(|r| r.platform == platform && r.room_id == rid) {
-            it.count = it.count.saturating_add(1);
-            it.last_ts = now_s;
-            if auto_pin {
-                it.pinned = true;
-            }
-            if !nickname.is_empty() {
-                it.nickname = nickname.to_string();
-            }
-            if !avatar.is_empty() {
-                it.avatar = avatar.to_string();
-            }
-            if !title.is_empty() {
-                it.title = title.to_string();
-            }
-            if !category.is_empty() {
-                it.category = category.to_string();
-            }
-            if online > 0 {
-                it.online = online;
-            }
-            if !sec_uid.is_empty() {
-                it.sec_uid = sec_uid.to_string();
-            }
-        } else {
-            self.live_recent.push(LiveRecent {
-                platform: platform.to_string(),
-                room_id: rid.clone(),
-                nickname: nickname.to_string(),
-                avatar: avatar.to_string(),
-                title: title.to_string(),
-                category: category.to_string(),
-                online,
-                sec_uid: sec_uid.to_string(),
-                count: 1,
-                last_ts: now_s,
-                pinned: auto_pin,
-            });
-        }
-        live_recent_sort(&mut self.live_recent);
-        live_recent_cap_platform(&mut self.live_recent, platform);
+        let platform = if platform.is_empty() { "douyin" } else { platform };
+        let Some(rid) = live_recent_record_watch(
+            &mut self.live_recent,
+            platform,
+            room_id,
+            nickname,
+            avatar,
+            title,
+            category,
+            online,
+            sec_uid,
+            now_s,
+        ) else {
+            return;
+        };
         self.save_live_recent();
         crate::logln!("[live_recent] record platform={} room={} total={}", platform, rid, self.live_recent.len());
     }
@@ -33415,6 +36058,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     "count": r.count,
                     "last_ts": r.last_ts,
                     "pinned": r.pinned,
+                    "pinned_ts": r.pinned_ts,
                 })
             })
             .collect();
@@ -34268,6 +36912,8 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                     r.pinned.hash(&mut h);
                     r.can_pin.hash(&mut h);
                     r.can_remove.hash(&mut h);
+                    r.followed.hash(&mut h);
+                    r.source_tag.hash(&mut h);
                     r.offline_count.hash(&mut h);
                     r.expanded.hash(&mut h);
                     r.error.hash(&mut h);
@@ -41871,7 +44517,41 @@ unsafe fn submit_search(&mut self) {
                     self.dropped_late
                 );
                 self.stall_splice_track = None;
+                let ub = self.audio.as_ref().map(|a| a.underruns()).unwrap_or(0);
+                let dl = self.dropped_late;
+                let ev_opt = self.eio_event.as_mut();
+                if let Some(ev) = ev_opt {
+                    if !ev.summary_logged {
+                        ev.recovered = true;
+                        ev.first_pts_us = pts_us;
+                        ev.wall_gap_ms = wall_gap_ms;
+                        ev.eio_to_resume_ms = wall_now.saturating_duration_since(ev.started).as_secs_f64() * 1000.0;
+                        ev.underruns_base = ub;
+                        ev.dropped_late_base = dl;
+                        ev.window_until = Some(wall_now + Duration::from_millis(2000));
+                        crate::logln!(
+                            "[eio] ev={} resumed resume_s={:.3} first_pts_s={:.3} first_pts_lag_ms={:.1} wall_gap_ms={:.1} eio_to_resume_ms={:.0} underrun_base={} dropped_late_base={}",
+                            ev.ev, ev.resume_us as f64 / 1e6, pts_us as f64 / 1e6,
+                            (pts_us - ev.resume_us) as f64 / 1000.0, wall_gap_ms, ev.eio_to_resume_ms, ub, dl
+                        );
+                    }
+                }
             }
+        }
+        if let Some(bt) = self.backfill_present_track.as_mut() {
+            let gap_ms = wall_now.saturating_duration_since(bt.prev_wall).as_secs_f64() * 1000.0;
+            if gap_ms > bt.max_gap_ms {
+                bt.max_gap_ms = gap_ms;
+            }
+            if !bt.first_logged {
+                bt.first_logged = true;
+                let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+                crate::logln!(
+                    "[eio] ev={} backfill_first_present pts_s={:.3} gap_ms={:.1}",
+                    ev, pts_us as f64 / 1e6, gap_ms
+                );
+            }
+            bt.prev_wall = wall_now;
         }
         self.last_present_wall = Some((pts_us, wall_now));
         let first_after_retry = self.last_presented_pts_us.is_none() && self.stall_resume_us > 0;
@@ -42193,11 +44873,46 @@ unsafe fn submit_search(&mut self) {
             return;
         }
         self.pcm.clear();
-        let (ns, _fmt, _sr, _ch) = audio_frame_to_stereo(frame, &mut self.pcm);
+        let (ns, _fmt, sr, _ch) = audio_frame_to_stereo(frame, &mut self.pcm);
         if ns > 0 {
-            if let Some(a) = &self.audio {
-                let start_us = pts_us.unwrap_or_else(|| self.last_presented_pts_us.unwrap_or(0));
-                a.push(&self.pcm, start_us);
+            let start_us = pts_us.unwrap_or_else(|| self.last_presented_pts_us.unwrap_or(0));
+            let mut pushed = false;
+            if let Some(lim) = self.audio_feed_limit_us {
+                pushed = true;
+                if self.audio_feed_limit_reached {
+                } else if start_us >= lim {
+                    self.audio_feed_limit_reached = true;
+                    let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+                    crate::logln!(
+                        "[eio] ev={} backfill_audio_limited start_s={:.3} limit_s={:.3} kept_samples=0 pushed=0",
+                        ev, start_us as f64 / 1e6, lim as f64 / 1e6
+                    );
+                } else {
+                    let frames = ns as i64;
+                    let sr_hz = sr.max(1) as f64;
+                    let max_frames = (((lim - start_us) as f64 * sr_hz / 1e6).floor() as i64).clamp(0, frames);
+                    if max_frames < frames {
+                        let keep = max_frames as usize;
+                        if keep > 0 {
+                            if let Some(a) = &self.audio {
+                                a.push(&self.pcm[..keep * 2], start_us);
+                            }
+                        }
+                        self.audio_feed_limit_reached = true;
+                        let ev = self.eio_event.as_ref().map(|e| e.ev).unwrap_or(0);
+                        crate::logln!(
+                            "[eio] ev={} backfill_audio_limited start_s={:.3} limit_s={:.3} kept_samples={} dropped_samples={} pushed={}",
+                            ev, start_us as f64 / 1e6, lim as f64 / 1e6, keep, frames - max_frames, if keep > 0 { 1 } else { 0 }
+                        );
+                    } else if let Some(a) = &self.audio {
+                        a.push(&self.pcm, start_us);
+                    }
+                }
+            }
+            if !pushed {
+                if let Some(a) = &self.audio {
+                    a.push(&self.pcm, start_us);
+                }
             }
         }
         (self.f.av_frame_unref)(frame);
@@ -46925,6 +49640,9 @@ unsafe fn submit_search(&mut self) {
             drop(_sg_poll);
             // P0 读包停滞看门狗：必须在 s.is_none() 空闲分支之前推进，退避等待期间 s 为空。
             let wd_now = Instant::now();
+            self.tick_vod_read_deadline(wd_now);
+            self.tick_backfill(wd_now);
+            self.tick_eio_window(wd_now);
             self.tick_stall_watchdog(wd_now);
             self.tick_live_reconnect(wd_now);
             self.tick_live_audio_stall_watchdog(wd_now);
@@ -47270,6 +49988,27 @@ unsafe fn submit_search(&mut self) {
                 }
             }
 
+            if self.reconnect_prebuffer_wait && !self.stall_live_context() {
+                let anchored = self.audio.as_ref().map(|a| a.master_us().is_some()).unwrap_or(false);
+                let expired = self.reconnect_prebuffer_until.map(|t| Instant::now() >= t).unwrap_or(true);
+                if anchored || expired {
+                    self.reconnect_prebuffer_wait = false;
+                    self.reconnect_prebuffer_until = None;
+                    self.reconnect_audio_reset_done = false;
+                    self.reconnect_audio_arm = false;
+                    if let Some(a) = &self.audio {
+                        a.set_prebuffer_ms(0);
+                    }
+                    let ev = self.prebuffer_gate_ev;
+                    self.prebuffer_gate_ev = 0;
+                    let master_s = self.audio.as_ref().and_then(|a| a.master_us()).map(|m| m as f64 / 1e6).unwrap_or(-1.0);
+                    let ring_ms = self.audio.as_ref().map(|a| a.ring_ms()).unwrap_or(0.0);
+                    crate::logln!(
+                        "[eio] ev={} prebuffer_gate_clear anchored={} expired={} master_s={:.3} ring_ms={:.1}",
+                        ev, if anchored { 1 } else { 0 }, if expired { 1 } else { 0 }, master_s, ring_ms
+                    );
+                }
+            }
             if self.reconnect_prebuffer_wait {
                 let anchored = self.audio.as_ref().map(|a| a.master_us().is_some()).unwrap_or(false);
                 let expired = self.reconnect_prebuffer_until.map(|t| Instant::now() >= t).unwrap_or(true);
@@ -48813,6 +51552,20 @@ pub fn cmd_shell(
             splice_clock_frozen: false,
             splice_retry_began: None,
             eio_splice_failed: false,
+            eio_ev_seq: 0,
+            eio_event: None,
+            quality_target: None,
+            degraded_active: false,
+            backfill_phase: BackfillPhase::Idle,
+            backfill_attempt: None,
+            backfill_ready: None,
+            backfill_done_episode: false,
+            backfill_stable_since: None,
+            backfill_present_track: None,
+            audio_feed_limit_us: None,
+            audio_feed_limit_reached: false,
+            backfill_audio_pushed: false,
+            prebuffer_gate_ev: 0,
             last_present_wall: None,
             live_read_err_streak: 0,
             live_reconnect_at: None,
@@ -51605,6 +54358,59 @@ mod live_ext_picker_tests {
         assert!(crate::live_ext::bilibili::WEB_UA.contains("Chrome/131"));
     }
 
+    fn lr(platform: &str, room_id: &str, count: u32, last_ts: u64, pinned: bool, pinned_ts: u64) -> LiveRecent {
+        LiveRecent {
+            platform: platform.into(),
+            room_id: room_id.into(),
+            nickname: String::new(),
+            avatar: String::new(),
+            title: String::new(),
+            category: String::new(),
+            online: 0,
+            sec_uid: String::new(),
+            count,
+            last_ts,
+            pinned,
+            pinned_ts,
+        }
+    }
+
+    fn picker_test_item(platform: &str, room_id: &str, nick: &str) -> VideoItem {
+        picker_synth_live_item(platform, room_id, nick, "", "标题", "分类", 12, None)
+    }
+
+    fn picker_test_rows(
+        tab: u8,
+        records: &[LiveRecent],
+        status: &std::collections::HashMap<String, PickerLiveState>,
+        refreshing: bool,
+        panes: &[(u8, String, String)],
+        follow: &[VideoItem],
+        unknown_expanded: bool,
+        offline_expanded: bool,
+    ) -> Vec<LiveMultiPickRow> {
+        let empty: &[VideoItem] = &[];
+        let input = PickerBuildInput {
+            tab,
+            search_mode: false,
+            search_loading: false,
+            search_error: None,
+            search_rows: empty,
+            records,
+            status,
+            refreshing,
+            panes,
+            follow,
+            rec_dy: empty,
+            rec_bili: empty,
+            rec_bili_loading: false,
+            rec_bili_error: None,
+            unknown_expanded,
+            offline_expanded,
+        };
+        build_picker_rows(&input)
+    }
+
     #[test]
     fn live_recent_migrates_default_douyin_and_namespaces_platforms() {
         let dir = std::env::temp_dir().join(format!("rustreel-recent-mig-{}", std::process::id()));
@@ -51620,7 +54426,7 @@ mod live_ext_picker_tests {
         assert_eq!(v[0].platform, "douyin");
         assert_eq!(v[0].pinned, false);
         let mut mixed = v.clone();
-        mixed.push(LiveRecent { platform: "bilibili".into(), room_id: "111".into(), nickname: "B同号".into(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 300, pinned: false });
+        mixed.push(LiveRecent { platform: "bilibili".into(), room_id: "111".into(), nickname: "B同号".into(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 300, pinned: false, pinned_ts: 0 });
         let mut round = mixed.clone();
         live_recent_sort(&mut round);
         assert_eq!(round[0].room_id, "111");
@@ -51630,30 +54436,484 @@ mod live_ext_picker_tests {
     }
 
     #[test]
-    fn live_recent_sort_pin_cap_per_platform() {
+    fn live_recent_manual_pin_only_and_cancel_sticks_on_reenter() {
         let mut v: Vec<LiveRecent> = Vec::new();
-        for i in 0..25u64 {
-            v.push(LiveRecent { platform: "douyin".into(), room_id: format!("{}", 1000 + i), nickname: String::new(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: i, pinned: i == 5 });
+        assert_eq!(live_recent_record_watch(&mut v, "bilibili", "live_20001", "主播甲", "", "标题", "分类", 0, "", 900).as_deref(), Some("20001"));
+        assert_eq!(v.len(), 1);
+        assert!(!v[0].pinned);
+        assert_eq!(v[0].count, 1);
+        live_recent_record_watch(&mut v, "bilibili", "20001", "", "", "", "", 0, "", 950);
+        assert_eq!(v[0].count, 2);
+        let meta = v[0].clone();
+        assert_eq!(live_recent_toggle_pin(&mut v, &meta, 1000), Some(true));
+        assert!(v[0].pinned);
+        assert_eq!(v[0].pinned_ts, 1000);
+        assert_eq!(v[0].last_ts, 950);
+        assert_eq!(v[0].count, 2);
+        assert_eq!(live_recent_toggle_pin(&mut v, &meta, 1050), Some(false));
+        assert!(!v[0].pinned);
+        assert_eq!(v[0].pinned_ts, 0);
+        assert_eq!(v[0].last_ts, 950);
+        assert_eq!(v[0].count, 2);
+        live_recent_record_watch(&mut v, "bilibili", "20001", "", "", "", "", 0, "", 1100);
+        assert!(!v[0].pinned);
+        assert_eq!(v[0].pinned_ts, 0);
+        assert_eq!(v[0].count, 3);
+        assert_eq!(v[0].last_ts, 1100);
+    }
+
+    #[test]
+    fn live_recent_frequent_threshold_four_not_listed_five_listed() {
+        let mut v: Vec<LiveRecent> = Vec::new();
+        for i in 0..4u64 {
+            live_recent_record_watch(&mut v, "bilibili", "20002", "主播乙", "", "标题", "分类", 0, "", 100 + i);
         }
-        v.push(LiveRecent { platform: "bilibili".into(), room_id: "10001".into(), nickname: String::new(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 999, pinned: false });
-        assert_eq!(v.last().unwrap().platform, "bilibili");
-        live_recent_sort(&mut v);
-        live_recent_cap_platform(&mut v, "douyin");
-        live_recent_cap_platform(&mut v, "bilibili");
-        let dy: Vec<&LiveRecent> = v.iter().filter(|r| r.platform == "douyin").collect();
-        let bili: Vec<&LiveRecent> = v.iter().filter(|r| r.platform == "bilibili").collect();
-        assert_eq!(dy.len(), 15);
-        assert_eq!(bili.len(), 1);
-        assert_eq!(dy[0].room_id, "1005");
-        assert!(dy[0].pinned);
-        assert_eq!(dy[1].room_id, "1024");
-        let mut after_add: Vec<LiveRecent> = dy.iter().map(|r| (*r).clone()).collect();
-        for r in after_add.iter_mut() { r.pinned = false; }
-        after_add.push(LiveRecent { platform: "douyin".into(), room_id: "9999".into(), nickname: String::new(), avatar: String::new(), title: String::new(), category: String::new(), online: 0, sec_uid: String::new(), count: 1, last_ts: 5000, pinned: true });
-        live_recent_sort(&mut after_add);
-        live_recent_cap_platform(&mut after_add, "douyin");
-        assert_eq!(after_add[0].room_id, "9999");
-        assert_eq!(after_add.len(), 15);
+        assert_eq!(v[0].count, 4);
+        assert!(live_recent_frequent_sorted(&v, "bilibili").is_empty());
+        assert!(live_recent_probe_records(&v, "bilibili").is_empty());
+        let status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        let rows = picker_test_rows(1, &v, &status, false, &[], &[], false, false);
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_HEADER));
+        assert!(rows.iter().all(|r| r.room_id != "20002"));
+        live_recent_record_watch(&mut v, "bilibili", "20002", "", "", "", "", 0, "", 200);
+        assert_eq!(v[0].count, 5);
+        assert_eq!(live_recent_frequent_sorted(&v, "bilibili").len(), 1);
+        assert_eq!(live_recent_probe_records(&v, "bilibili").len(), 1);
+        let mut status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status.insert("bilibili:20002".into(), PickerLiveState::Live(picker_test_item("bilibili", "20002", "主播乙")));
+        let rows = picker_test_rows(1, &v, &status, false, &[], &[], false, false);
+        let hdr = rows.iter().find(|r| r.kind == PICKER_ROW_HEADER).expect("frequent header");
+        assert_eq!(hdr.text, "常看（直播中）");
+        let row = rows.iter().find(|r| r.kind == PICKER_ROW_RECENT_LIVE).expect("frequent row");
+        assert_eq!(row.room_id, "20002");
+        assert!(row.can_pin);
+        assert!(row.can_remove);
+        assert!(!row.pinned);
+    }
+
+    #[test]
+    fn live_recent_frequent_cap_fifteen_pinned_not_occupying_quota() {
+        let mut v: Vec<LiveRecent> = Vec::new();
+        for i in 0..20u64 {
+            v.push(lr("bilibili", &format!("{}", 21000 + i), 5, 100 + i, false, 0));
+        }
+        for i in 0..3u64 {
+            v.push(lr("bilibili", &format!("{}", 22000 + i), 1, 1 + i, true, 500 + i));
+        }
+        v.push(lr("douyin", "23001", 4, 999, false, 0));
+        live_recent_prune_platform(&mut v, "bilibili");
+        let pinned = live_recent_pinned_sorted(&v, "bilibili");
+        let frequent = live_recent_frequent_sorted(&v, "bilibili");
+        assert_eq!(pinned.len(), 3);
+        assert_eq!(pinned[0].room_id, "22002");
+        assert_eq!(pinned[1].room_id, "22001");
+        assert_eq!(pinned[2].room_id, "22000");
+        assert_eq!(frequent.len(), 15);
+        assert_eq!(frequent[0].room_id, "21019");
+        assert_eq!(frequent[14].room_id, "21005");
+        let bili_count = v.iter().filter(|r| r.platform == "bilibili").count();
+        assert_eq!(bili_count, 18);
+        assert!(!v.iter().any(|r| r.platform == "bilibili" && matches!(r.room_id.as_str(), "21000" | "21001" | "21002" | "21003" | "21004")));
+        assert!(v.iter().any(|r| r.platform == "douyin" && r.room_id == "23001"));
+        let probes = live_recent_probe_records(&v, "bilibili");
+        assert_eq!(probes.len(), 18);
+        assert_eq!(probes.iter().filter(|r| r.pinned).count(), 3);
+        assert_eq!(probes.iter().filter(|r| !r.pinned && r.count >= 5).count(), 15);
+    }
+
+    #[test]
+    fn live_recent_background_candidates_keep_latest_fifteen() {
+        let mut v: Vec<LiveRecent> = (0..20u64)
+            .map(|i| lr("douyin", &format!("{}", 31000 + i), 4, 100 + i, false, 0))
+            .collect();
+        live_recent_prune_platform(&mut v, "douyin");
+        assert_eq!(v.len(), 15);
+        assert!(v.iter().all(|r| r.count == 4 && !r.pinned));
+        assert!(v.iter().any(|r| r.room_id == "31005"));
+        assert!(v.iter().any(|r| r.room_id == "31019"));
+        assert!(!v.iter().any(|r| matches!(r.room_id.as_str(), "31000" | "31001" | "31002" | "31003" | "31004")));
+        assert!(live_recent_frequent_sorted(&v, "douyin").is_empty());
+        assert!(live_recent_probe_records(&v, "douyin").is_empty());
+    }
+
+    #[test]
+    fn live_recent_old_json_compat_keeps_pinned_and_fallback_pinned_ts() {
+        let dir = std::env::temp_dir().join(format!("rustreel-recent-old-json-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = serde_json::json!([
+            {"room_id":"live_20001","nickname":"甲","count":7,"last_ts":123,"pinned":true},
+            {"room_id":"20001","nickname":"重复","count":7,"last_ts":999,"pinned":false},
+            {"platform":"bilibili","room_id":"live_20002","nickname":"乙","count":0,"last_ts":55,"pinned":false},
+            {"platform":"bilibili","room_id":"20003","nickname":"丙","count":4,"last_ts":66,"pinned":false},
+            {"platform":"bilibili","room_id":"20004","nickname":"丁","count":20,"last_ts":77,"pinned":true,"pinned_ts":88},
+            {"platform":"bilibili","room_id":"20005","nickname":"戊","count":7,"last_ts":99,"pinned":true}
+        ]);
+        std::fs::write(dir.join("live_recent.json"), old.to_string()).unwrap();
+        let v = load_live_recent(&dir);
+        assert_eq!(v.len(), 5);
+        let dy = v.iter().find(|r| r.platform == "douyin" && r.room_id == "20001").unwrap();
+        assert!(dy.pinned);
+        assert_eq!(dy.pinned_ts, 123);
+        assert_eq!(dy.count, 7);
+        assert_eq!(dy.last_ts, 123);
+        let zero = v.iter().find(|r| r.platform == "bilibili" && r.room_id == "20002").unwrap();
+        assert_eq!(zero.count, 0);
+        assert!(!zero.pinned);
+        assert_eq!(zero.pinned_ts, 0);
+        let four = v.iter().find(|r| r.platform == "bilibili" && r.room_id == "20003").unwrap();
+        assert_eq!(four.count, 4);
+        let p88 = v.iter().find(|r| r.platform == "bilibili" && r.room_id == "20004").unwrap();
+        assert!(p88.pinned);
+        assert_eq!(p88.pinned_ts, 88);
+        let p77 = v.iter().find(|r| r.platform == "bilibili" && r.room_id == "20005").unwrap();
+        assert!(p77.pinned);
+        assert_eq!(p77.pinned_ts, 99);
+        assert_eq!(live_recent_pinned_sorted(&v, "bilibili").len(), 2);
+        assert_eq!(live_recent_pinned_sorted(&v, "bilibili")[0].room_id, "20005");
+        assert!(live_recent_frequent_sorted(&v, "bilibili").is_empty());
+        assert_eq!(live_recent_probe_records(&v, "bilibili").len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn picker_pin_priority_follow_row_no_remove_and_followed_badge() {
+        let item = picker_test_item("bilibili", "20002", "主播乙");
+        let follow = vec![item.clone()];
+        let empty_records: Vec<LiveRecent> = Vec::new();
+        let status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        let panes = vec![(2u8, "bilibili".to_string(), "20002".to_string())];
+        let rows = picker_test_rows(1, &empty_records, &status, false, &panes, &follow, false, false);
+        let fh = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_HEADER).expect("follow header");
+        assert_eq!(fh.text, "关注（直播中）");
+        let fr = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_LIVE).expect("follow row");
+        assert_eq!(fr.room_id, "20002");
+        assert!(fr.can_pin);
+        assert!(!fr.can_remove);
+        assert!(!fr.pinned);
+        assert!(!fr.followed);
+        assert_eq!(fr.in_use_pane, 2);
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_PINNED_HEADER && r.kind != PICKER_ROW_HEADER));
+
+        let meta = lr("bilibili", &fr.room_id, 0, 0, false, 0);
+        let mut records: Vec<LiveRecent> = Vec::new();
+        assert_eq!(live_recent_toggle_pin(&mut records, &meta, 420), Some(true));
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].count, 0);
+        assert_eq!(records[0].last_ts, 0);
+        assert_eq!(records[0].pinned_ts, 420);
+        let mut status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status.insert("bilibili:20002".into(), PickerLiveState::Live(item));
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, false, false);
+        let ph = rows.iter().find(|r| r.kind == PICKER_ROW_PINNED_HEADER).expect("pinned header");
+        assert_eq!(ph.text, "置顶（直播中）");
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_FOLLOW_HEADER));
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_HEADER));
+        let pr = rows.iter().find(|r| r.kind == PICKER_ROW_PINNED_LIVE).expect("pinned row");
+        assert_eq!(pr.room_id, "20002");
+        assert!(pr.followed);
+        assert!(pr.pinned);
+        assert!(pr.can_pin);
+        assert!(!pr.can_remove);
+        assert!(pr.item.is_some());
+
+        let meta2 = lr("bilibili", "20002", 0, 0, true, 420);
+        assert_eq!(live_recent_toggle_pin(&mut records, &meta2, 500), Some(false));
+        assert!(records.is_empty());
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, false, false);
+        assert!(rows.iter().any(|r| r.kind == PICKER_ROW_FOLLOW_HEADER));
+        let fr = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_LIVE).expect("back to follow");
+        assert_eq!(fr.room_id, "20002");
+        assert!(!fr.can_remove);
+    }
+
+    #[test]
+    fn picker_follow_row_pin_seeds_live_status_and_moves_to_pinned_with_badge() {
+        let item = picker_test_item("bilibili", "20002", "主播乙");
+        let follow = vec![item.clone()];
+        let status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        let mut records: Vec<LiveRecent> = Vec::new();
+        let mut lm = LiveMulti::new();
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, false, false);
+        let fr = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_LIVE).expect("follow row");
+        assert!(!fr.pinned);
+        assert!(!fr.can_remove);
+        assert!(fr.can_pin);
+        assert_eq!(picker_pin_toggle_record(&mut lm, &mut records, fr, 420), Some(true));
+        assert_eq!(records.len(), 1);
+        assert!(records[0].pinned);
+        assert_eq!(records[0].count, 0);
+        assert_eq!(records[0].last_ts, 0);
+        assert_eq!(records[0].pinned_ts, 420);
+        assert!(matches!(lm.picker_status.get("bilibili:20002"), Some(PickerLiveState::Live(_))));
+        let rows = picker_test_rows(1, &records, &lm.picker_status, false, &[], &follow, false, false);
+        assert_eq!(rows.iter().filter(|r| r.room_id == "20002").count(), 1);
+        let ph = rows.iter().find(|r| r.kind == PICKER_ROW_PINNED_HEADER).expect("pinned header");
+        assert_eq!(ph.text, "置顶（直播中）");
+        let pr = rows.iter().find(|r| r.kind == PICKER_ROW_PINNED_LIVE).expect("pinned live row");
+        assert_eq!(pr.room_id, "20002");
+        assert!(pr.followed);
+        assert!(pr.pinned);
+        assert!(pr.can_pin);
+        assert!(!pr.can_remove);
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_FOLLOW_HEADER && r.kind != PICKER_ROW_HEADER));
+        assert_eq!(picker_pin_toggle_record(&mut lm, &mut records, pr, 500), Some(false));
+        assert!(records.is_empty());
+        let rows = picker_test_rows(1, &records, &lm.picker_status, false, &[], &follow, false, false);
+        assert!(rows.iter().any(|r| r.kind == PICKER_ROW_FOLLOW_HEADER));
+        let fr = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_LIVE).expect("back to follow");
+        assert_eq!(fr.room_id, "20002");
+        assert!(!fr.can_remove);
+    }
+
+    #[test]
+    fn picker_frequent_remove_deletes_local_only_and_followed_returns_to_follow() {
+        let item = picker_test_item("bilibili", "20002", "主播乙");
+        let follow = vec![item.clone()];
+        let mut status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status.insert("bilibili:20002".into(), PickerLiveState::Live(item));
+        let mut records = vec![lr("bilibili", "20002", 5, 300, false, 0)];
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, false, false);
+        assert!(rows.iter().any(|r| r.kind == PICKER_ROW_HEADER));
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_FOLLOW_HEADER));
+        let rr = rows.iter().find(|r| r.kind == PICKER_ROW_RECENT_LIVE).expect("frequent row");
+        assert!(rr.followed);
+        assert!(rr.can_pin);
+        assert!(rr.can_remove);
+        assert!(!rr.pinned);
+        assert!(live_recent_remove(&mut records, "bilibili", "20002"));
+        assert!(records.is_empty());
+        assert!(!live_recent_remove(&mut records, "bilibili", "20002"));
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, false, false);
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_HEADER));
+        let fh = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_HEADER).expect("follow header restored");
+        assert_eq!(fh.text, "关注（直播中）");
+        let fr = rows.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_LIVE).expect("follow row restored");
+        assert_eq!(fr.room_id, "20002");
+        assert!(!fr.can_remove);
+        live_recent_record_watch(&mut records, "bilibili", "20002", "", "", "", "", 0, "", 700);
+        assert_eq!(records[0].count, 1);
+    }
+
+    #[test]
+    fn picker_offline_pinned_can_unpin_and_unfollowed_candidate_hidden() {
+        let mut records = vec![lr("bilibili", "20003", 2, 50, true, 90)];
+        let mut status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status.insert("bilibili:20003".into(), PickerLiveState::Offline);
+        let rows = picker_test_rows(1, &records, &status, false, &[], &[], false, true);
+        let fold = rows.iter().find(|r| r.kind == PICKER_ROW_OFFLINE_FOLD).expect("offline fold");
+        assert_eq!(fold.text, "未开播（1）");
+        let or = rows.iter().find(|r| r.kind == PICKER_ROW_OFFLINE_ROOM).expect("offline row");
+        assert_eq!(or.room_id, "20003");
+        assert!(or.pinned);
+        assert!(or.can_pin);
+        assert!(!or.can_remove);
+        assert_eq!(or.source_tag, "置顶");
+        assert!(or.item.is_none());
+        let meta = lr("bilibili", "20003", 2, 50, true, 90);
+        assert_eq!(live_recent_toggle_pin(&mut records, &meta, 200), Some(false));
+        assert_eq!(records.len(), 1);
+        assert!(!records[0].pinned);
+        assert_eq!(records[0].pinned_ts, 0);
+        assert_eq!(records[0].count, 2);
+        assert_eq!(records[0].last_ts, 50);
+        let rows = picker_test_rows(1, &records, &status, false, &[], &[], false, true);
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_OFFLINE_FOLD && r.kind != PICKER_ROW_OFFLINE_ROOM));
+        let mut frequent_pinned = vec![lr("bilibili", "20006", 5, 60, true, 95)];
+        let meta2 = lr("bilibili", "20006", 5, 60, true, 95);
+        assert_eq!(live_recent_toggle_pin(&mut frequent_pinned, &meta2, 300), Some(false));
+        assert_eq!(live_recent_frequent_sorted(&frequent_pinned, "bilibili").len(), 1);
+        let live_item = picker_test_item("bilibili", "20006", "主播己");
+        let mut status2: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status2.insert("bilibili:20006".into(), PickerLiveState::Live(live_item));
+        let rows = picker_test_rows(1, &frequent_pinned, &status2, false, &[], &[], false, false);
+        assert!(rows.iter().any(|r| r.kind == PICKER_ROW_HEADER));
+        assert!(rows.iter().any(|r| r.kind == PICKER_ROW_RECENT_LIVE && r.room_id == "20006"));
+    }
+
+    #[test]
+    fn picker_unknown_fold_keeps_assignable_rows_and_source_buttons() {
+        let records = vec![
+            lr("bilibili", "20004", 1, 40, true, 90),
+            lr("bilibili", "20005", 6, 70, false, 0),
+        ];
+        let mut status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status.insert("bilibili:20004".into(), PickerLiveState::Unknown);
+        status.insert("bilibili:20005".into(), PickerLiveState::Unknown);
+        let follow = vec![picker_test_item("bilibili", "20005", "主播戊")];
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, false, false);
+        let fold = rows.iter().find(|r| r.kind == PICKER_ROW_UNKNOWN_FOLD).expect("unknown fold");
+        assert_eq!(fold.text, "状态未知（2）");
+        assert!(!fold.expanded);
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_UNKNOWN_ROOM));
+        assert!(rows.iter().all(|r| r.kind != PICKER_ROW_OFFLINE_FOLD));
+        let rows = picker_test_rows(1, &records, &status, false, &[], &follow, true, false);
+        let pin = rows.iter().find(|r| r.kind == PICKER_ROW_UNKNOWN_ROOM && r.room_id == "20004").expect("unknown pinned row");
+        assert!(pin.pinned);
+        assert!(pin.can_pin);
+        assert!(!pin.can_remove);
+        assert!(!pin.live_now);
+        let pit = pin.item.as_ref().expect("synth item for assign");
+        assert!(pit.is_live);
+        assert_eq!(live_room_key_of(pit), "20004");
+        let freq = rows.iter().find(|r| r.kind == PICKER_ROW_UNKNOWN_ROOM && r.room_id == "20005").expect("unknown frequent row");
+        assert!(!freq.pinned);
+        assert!(freq.can_pin);
+        assert!(freq.can_remove);
+        assert!(!freq.live_now);
+        assert!(freq.followed);
+        assert_eq!(freq.source_tag, "常看");
+        assert!(freq.item.is_some());
+        let rows_off: Vec<LiveRecent> = vec![
+            lr("bilibili", "20007", 1, 41, true, 91),
+            lr("bilibili", "20008", 8, 71, false, 0),
+        ];
+        let mut status_off: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status_off.insert("bilibili:20007".into(), PickerLiveState::Offline);
+        status_off.insert("bilibili:20008".into(), PickerLiveState::Offline);
+        let off_rows = picker_test_rows(1, &rows_off, &status_off, false, &[], &[], false, true);
+        let off = off_rows.iter().find(|r| r.kind == PICKER_ROW_OFFLINE_FOLD).expect("offline fold");
+        assert_eq!(off.text, "未开播（2）");
+        let p = off_rows.iter().find(|r| r.kind == PICKER_ROW_OFFLINE_ROOM && r.room_id == "20007").expect("offline pinned");
+        assert_eq!(p.source_tag, "置顶");
+        assert!(p.can_pin);
+        assert!(!p.can_remove);
+        let f = off_rows.iter().find(|r| r.kind == PICKER_ROW_OFFLINE_ROOM && r.room_id == "20008").expect("offline freq");
+        assert_eq!(f.source_tag, "常看");
+        assert!(!f.can_pin);
+        assert!(f.can_remove);
+        let mut recs = records.clone();
+        assert_eq!(live_recent_toggle_pin(&mut recs, &lr("bilibili", "20005", 6, 70, false, 0), 999), Some(true));
+        let up = recs.iter().find(|r| r.room_id == "20005").unwrap();
+        assert!(up.pinned);
+        assert_eq!(up.count, 6);
+        assert_eq!(up.last_ts, 70);
+        assert_eq!(live_recent_toggle_pin(&mut recs, &lr("bilibili", "20005", 6, 70, true, 999), 1000), Some(false));
+        assert!(live_recent_remove(&mut recs, "bilibili", "20005"));
+        assert!(recs.iter().all(|r| r.room_id != "20005"));
+        assert_eq!(live_recent_toggle_pin(&mut recs, &lr("bilibili", "20004", 1, 40, true, 90), 1001), Some(false));
+        assert_eq!(recs.iter().find(|r| r.room_id == "20004").unwrap().pinned, false);
+        assert_eq!(recs.iter().find(|r| r.room_id == "20004").unwrap().count, 1);
+    }
+
+    #[test]
+    fn picker_search_and_recommend_rows_only_offer_pin() {
+        let item = picker_test_item("douyin", "40001", "主播辛");
+        let records: Vec<LiveRecent> = Vec::new();
+        let input = PickerBuildInput {
+            tab: 0,
+            search_mode: true,
+            search_loading: false,
+            search_error: None,
+            search_rows: std::slice::from_ref(&item),
+            records: &records,
+            status: &std::collections::HashMap::new(),
+            refreshing: false,
+            panes: &[],
+            follow: &[],
+            rec_dy: &[],
+            rec_bili: &[],
+            rec_bili_loading: false,
+            rec_bili_error: None,
+            unknown_expanded: false,
+            offline_expanded: false,
+        };
+        let rows = build_picker_rows(&input);
+        let sr = rows.iter().find(|r| r.kind == PICKER_ROW_SEARCH_LIVE).expect("search row");
+        assert!(sr.can_pin);
+        assert!(!sr.can_remove);
+        let mut lm = LiveMulti::new();
+        let mut recs: Vec<LiveRecent> = Vec::new();
+        assert_eq!(picker_pin_toggle_record(&mut lm, &mut recs, sr, 700), Some(true));
+        assert!(recs[0].pinned);
+        assert_eq!(recs[0].count, 0);
+        assert!(matches!(lm.picker_status.get("douyin:40001"), Some(PickerLiveState::Live(_))));
+        let rec = vec![item.clone()];
+        let input2 = PickerBuildInput {
+            tab: 0,
+            search_mode: false,
+            search_loading: false,
+            search_error: None,
+            search_rows: &[],
+            records: &recs,
+            status: &lm.picker_status,
+            refreshing: false,
+            panes: &[],
+            follow: &[],
+            rec_dy: &rec,
+            rec_bili: &[],
+            rec_bili_loading: false,
+            rec_bili_error: None,
+            unknown_expanded: false,
+            offline_expanded: false,
+        };
+        let rows = build_picker_rows(&input2);
+        assert_eq!(rows.iter().filter(|r| r.room_id == "40001").count(), 1);
+        assert_eq!(rows.iter().find(|r| r.room_id == "40001").unwrap().kind, PICKER_ROW_PINNED_LIVE);
+        let mut lm2 = LiveMulti::new();
+        let mut recs2: Vec<LiveRecent> = Vec::new();
+        let input3 = PickerBuildInput {
+            tab: 0,
+            search_mode: false,
+            search_loading: false,
+            search_error: None,
+            search_rows: &[],
+            records: &recs2,
+            status: &std::collections::HashMap::new(),
+            refreshing: false,
+            panes: &[],
+            follow: &[],
+            rec_dy: &rec,
+            rec_bili: &[],
+            rec_bili_loading: false,
+            rec_bili_error: None,
+            unknown_expanded: false,
+            offline_expanded: false,
+        };
+        let rows3 = build_picker_rows(&input3);
+        let rr = rows3.iter().find(|r| r.kind == PICKER_ROW_RECOMMEND_LIVE).expect("recommend row");
+        assert!(rr.can_pin);
+        assert!(!rr.can_remove);
+        assert_eq!(picker_pin_toggle_record(&mut lm2, &mut recs2, rr, 701), Some(true));
+        assert!(recs2[0].pinned);
+        assert_eq!(recs2[0].count, 0);
+    }
+
+    #[test]
+    fn picker_priority_dedup_records_over_follow_and_recommend() {
+        let item = picker_test_item("bilibili", "20009", "主播庚");
+        let mut status: std::collections::HashMap<String, PickerLiveState> = std::collections::HashMap::new();
+        status.insert("bilibili:20009".into(), PickerLiveState::Live(item.clone()));
+        let records = vec![lr("bilibili", "20009", 5, 500, false, 0)];
+        let follow = vec![item.clone()];
+        let empty: &[VideoItem] = &[];
+        let rec = vec![item];
+        let input = PickerBuildInput {
+            tab: 1,
+            search_mode: false,
+            search_loading: false,
+            search_error: None,
+            search_rows: empty,
+            records: &records,
+            status: &status,
+            refreshing: false,
+            panes: &[],
+            follow: &follow,
+            rec_dy: empty,
+            rec_bili: rec.as_slice(),
+            rec_bili_loading: false,
+            rec_bili_error: None,
+            unknown_expanded: false,
+            offline_expanded: false,
+        };
+        let rows = build_picker_rows(&input);
+        assert_eq!(rows.iter().filter(|r| r.room_id == "20009").count(), 1);
+        let r = rows.iter().find(|r| r.room_id == "20009").unwrap();
+        assert_eq!(r.kind, PICKER_ROW_RECENT_LIVE);
+        assert!(r.followed);
+        assert!(rows.iter().all(|x| x.kind != PICKER_ROW_FOLLOW_HEADER && x.kind != PICKER_ROW_RECOMMEND_HEADER));
+        let rows = picker_test_rows(1, &[], &status, false, &[], &[], false, false);
+        assert!(rows.iter().all(|x| x.kind != PICKER_ROW_HEADER));
     }
 
     #[test]
@@ -51744,14 +55004,17 @@ mod live_ext_picker_tests {
         let unknown = PickerLiveState::Unknown;
         let offline = PickerLiveState::Offline;
         let pending = PickerLiveState::Pending;
-        assert_eq!(picker_recent_bucket(Some(&unknown), 0, true), 0);
-        assert_eq!(picker_recent_bucket(Some(&unknown), 0, false), 0);
-        assert_eq!(picker_recent_bucket(Some(&pending), 0, true), 3);
-        assert_eq!(picker_recent_bucket(Some(&pending), 0, false), 0);
+        let live = PickerLiveState::Live(picker_test_item("bilibili", "20001", "主播"));
+        assert_eq!(picker_recent_bucket(Some(&unknown), 0, true), 3);
+        assert_eq!(picker_recent_bucket(Some(&unknown), 0, false), 3);
+        assert_eq!(picker_recent_bucket(Some(&pending), 0, true), 0);
+        assert_eq!(picker_recent_bucket(Some(&pending), 0, false), 3);
         assert_eq!(picker_recent_bucket(Some(&offline), 0, true), 2);
-        assert_eq!(picker_recent_bucket(None, 0, true), 0);
+        assert_eq!(picker_recent_bucket(None, 0, true), 3);
         assert_eq!(picker_recent_bucket(Some(&offline), 2, false), 1);
         assert_eq!(picker_recent_bucket(Some(&unknown), 1, true), 1);
+        assert_eq!(picker_recent_bucket(Some(&live), 0, false), 1);
+        assert_eq!(picker_recent_bucket(Some(&live), 0, true), 1);
     }
 
     #[test]
@@ -51775,6 +55038,8 @@ mod live_ext_picker_tests {
         let code2 = live_multi_picker_apply_status(&mut lm, 7, "bilibili", "10007", Ok(None));
         assert_eq!(code2, 2);
         assert!(matches!(lm.picker_status.get("bilibili:10007"), Some(PickerLiveState::Offline)));
+        assert!(matches!(lm.picker_status_cache.get("bilibili:10007"), Some((_, PickerLiveState::Offline))));
+        assert!(!lm.picker_status_cache.contains_key("bilibili:10001"));
         assert_eq!(lm.picker_status_pending, 0);
         assert!(!lm.picker_status_loading);
         assert!(lm.picker_status_rx.is_none());
@@ -51833,6 +55098,8 @@ mod live_ext_picker_tests {
             offline_count: 0,
             expanded: false,
             error: false,
+            followed: false,
+            source_tag: "",
         };
         let rows = vec![row; 25];
         for (cw, ch) in [(1024.0f32, 640.0f32), (1920.0, 1080.0), (2560.0, 1440.0)] {
@@ -51858,49 +55125,87 @@ mod live_ext_picker_tests {
     fn picker_section_collapse_updates_headers_and_keeps_offline_rows() {
         let make = || {
             vec![
-                LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看 · 关注（直播中）"),
+                LiveMultiPickRow::header(PICKER_ROW_PINNED_HEADER, "置顶（直播中）"),
+                LiveMultiPickRow::blank(PICKER_ROW_PINNED_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_PINNED_LIVE),
+                LiveMultiPickRow::header(PICKER_ROW_HEADER, "常看（直播中）"),
                 LiveMultiPickRow::blank(PICKER_ROW_RECENT_LIVE),
                 LiveMultiPickRow::blank(PICKER_ROW_SKELETON),
                 LiveMultiPickRow::blank(PICKER_ROW_RECENT_LIVE),
                 LiveMultiPickRow::blank(PICKER_ROW_PLACEHOLDER),
+                LiveMultiPickRow::header(PICKER_ROW_FOLLOW_HEADER, "关注（直播中）"),
+                LiveMultiPickRow::blank(PICKER_ROW_FOLLOW_LIVE),
                 LiveMultiPickRow::header(PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"),
                 LiveMultiPickRow::blank(PICKER_ROW_RECOMMEND_LIVE),
                 LiveMultiPickRow::blank(PICKER_ROW_SKELETON),
                 LiveMultiPickRow::blank(PICKER_ROW_RECOMMEND_LIVE),
                 LiveMultiPickRow::blank(PICKER_ROW_RECOMMEND_LIVE),
+                LiveMultiPickRow::blank(PICKER_ROW_UNKNOWN_FOLD),
+                LiveMultiPickRow::blank(PICKER_ROW_UNKNOWN_ROOM),
                 LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_FOLD),
                 LiveMultiPickRow::blank(PICKER_ROW_OFFLINE_ROOM),
             ]
         };
-        let mut both = make();
-        Shell::picker_apply_section_collapse(&mut both, true, true);
-        let kinds: Vec<u8> = both.iter().map(|r| r.kind).collect();
-        assert_eq!(kinds, vec![PICKER_ROW_HEADER, PICKER_ROW_RECOMMEND_HEADER, PICKER_ROW_OFFLINE_FOLD, PICKER_ROW_OFFLINE_ROOM]);
-        assert_eq!(both[0].text, "常看 · 关注（直播中）· 2");
-        assert!(!both[0].expanded);
-        assert_eq!(both[1].text, "推荐（直播中）· 3");
-        assert!(!both[1].expanded);
+        let mut all_collapsed = make();
+        Shell::picker_apply_section_collapse(&mut all_collapsed, true, true, true, true);
+        let kinds: Vec<u8> = all_collapsed.iter().map(|r| r.kind).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                PICKER_ROW_PINNED_HEADER,
+                PICKER_ROW_HEADER,
+                PICKER_ROW_FOLLOW_HEADER,
+                PICKER_ROW_RECOMMEND_HEADER,
+                PICKER_ROW_UNKNOWN_FOLD,
+                PICKER_ROW_UNKNOWN_ROOM,
+                PICKER_ROW_OFFLINE_FOLD,
+                PICKER_ROW_OFFLINE_ROOM
+            ]
+        );
+        assert_eq!(all_collapsed[0].text, "置顶（直播中）· 2");
+        assert!(!all_collapsed[0].expanded);
+        assert_eq!(all_collapsed[1].text, "常看（直播中）· 2");
+        assert!(!all_collapsed[1].expanded);
+        assert_eq!(all_collapsed[2].text, "关注（直播中）· 1");
+        assert!(!all_collapsed[2].expanded);
+        assert_eq!(all_collapsed[3].text, "推荐（直播中）· 3");
+        assert!(!all_collapsed[3].expanded);
 
         let mut only_rec = make();
-        Shell::picker_apply_section_collapse(&mut only_rec, false, true);
+        Shell::picker_apply_section_collapse(&mut only_rec, false, true, false, false);
+        let pinned_hdr = only_rec.iter().find(|r| r.kind == PICKER_ROW_PINNED_HEADER).unwrap();
+        assert_eq!(pinned_hdr.text, "置顶（直播中）");
+        assert!(pinned_hdr.expanded);
+        assert_eq!(only_rec.iter().filter(|r| r.kind == PICKER_ROW_PINNED_LIVE).count(), 2);
         let recent_hdr = only_rec.iter().find(|r| r.kind == PICKER_ROW_HEADER).unwrap();
-        assert_eq!(recent_hdr.text, "常看 · 关注（直播中）");
-        assert!(recent_hdr.expanded);
+        assert_eq!(recent_hdr.text, "常看（直播中）· 2");
+        assert!(!recent_hdr.expanded);
+        assert!(only_rec.iter().all(|r| r.kind != PICKER_ROW_RECENT_LIVE && r.kind != PICKER_ROW_PLACEHOLDER));
+        assert_eq!(only_rec.iter().filter(|r| r.kind == PICKER_ROW_SKELETON).count(), 1);
+        let follow_hdr = only_rec.iter().find(|r| r.kind == PICKER_ROW_FOLLOW_HEADER).unwrap();
+        assert_eq!(follow_hdr.text, "关注（直播中）");
+        assert!(follow_hdr.expanded);
+        assert_eq!(only_rec.iter().filter(|r| r.kind == PICKER_ROW_FOLLOW_LIVE).count(), 1);
         let rec_hdr = only_rec.iter().find(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER).unwrap();
-        assert_eq!(rec_hdr.text, "推荐（直播中）· 3");
-        assert!(!rec_hdr.expanded);
-        assert_eq!(only_rec.iter().filter(|r| r.kind == PICKER_ROW_RECENT_LIVE).count(), 2);
+        assert_eq!(rec_hdr.text, "推荐（直播中）");
+        assert!(rec_hdr.expanded);
+        assert_eq!(only_rec.iter().filter(|r| r.kind == PICKER_ROW_RECOMMEND_LIVE).count(), 3);
+        assert!(only_rec.iter().any(|r| r.kind == PICKER_ROW_UNKNOWN_FOLD));
         assert!(only_rec.iter().any(|r| r.kind == PICKER_ROW_OFFLINE_FOLD));
 
         let mut expanded = make();
-        Shell::picker_apply_section_collapse(&mut expanded, false, false);
-        let recent_hdr = expanded.iter().find(|r| r.kind == PICKER_ROW_HEADER).unwrap();
-        assert_eq!(recent_hdr.text, "常看 · 关注（直播中）");
-        assert!(recent_hdr.expanded);
-        let rec_hdr = expanded.iter().find(|r| r.kind == PICKER_ROW_RECOMMEND_HEADER).unwrap();
-        assert_eq!(rec_hdr.text, "推荐（直播中）");
-        assert!(rec_hdr.expanded);
-        assert_eq!(expanded.len(), 12);
+        Shell::picker_apply_section_collapse(&mut expanded, false, false, false, false);
+        for (kind, title) in [
+            (PICKER_ROW_PINNED_HEADER, "置顶（直播中）"),
+            (PICKER_ROW_HEADER, "常看（直播中）"),
+            (PICKER_ROW_FOLLOW_HEADER, "关注（直播中）"),
+            (PICKER_ROW_RECOMMEND_HEADER, "推荐（直播中）"),
+        ] {
+            let h = expanded.iter().find(|r| r.kind == kind).unwrap();
+            assert_eq!(h.text, title);
+            assert!(h.expanded);
+        }
+        assert_eq!(expanded.len(), 19);
     }
 
     #[test]

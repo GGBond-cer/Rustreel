@@ -159,6 +159,10 @@ impl AudioEngine {
         Ok(AudioEngine { shared, th: Some(th) })
     }
 
+    pub fn underruns(&self) -> u64 {
+        self.shared.underruns.load(Ordering::Relaxed)
+    }
+
     /// Flush the ring and invalidate the clock; the next pushed block re-anchors the timeline.
     pub fn reset(&self) {
         self.shared.prebuffer_ms.store(0, Ordering::Release);

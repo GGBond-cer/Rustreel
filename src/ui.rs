@@ -709,6 +709,8 @@ pub struct LiveMultiPickUi<'a> {
     pub pinned: bool,
     pub can_pin: bool,
     pub can_remove: bool,
+    pub followed: bool,
+    pub source_tag: &'a str,
     pub offline_count: usize,
     pub expanded: bool,
     pub error: bool,
@@ -8164,6 +8166,9 @@ pub const PICKER_KIND_OFFLINE_ROOM: u8 = 5;
 pub const PICKER_KIND_HEADER_SEARCH: u8 = 6;
 pub const PICKER_KIND_SKELETON: u8 = 8;
 pub const PICKER_KIND_PLACEHOLDER: u8 = 9;
+pub const PICKER_KIND_HEADER_PINNED: u8 = 10;
+pub const PICKER_KIND_HEADER_FOLLOW: u8 = 12;
+pub const PICKER_KIND_UNKNOWN_FOLD: u8 = 14;
 pub fn live_multi_back_rect() -> (f32, f32, f32, f32) {
     (18.0, 13.0, 92.0, 36.0)
 }
@@ -8345,8 +8350,12 @@ pub fn live_multi_pick_clear_rect(panel: (f32, f32, f32, f32)) -> (f32, f32, f32
 }
 pub fn live_multi_pick_row_h(kind: u8) -> f32 {
     match kind {
-        PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND | PICKER_KIND_HEADER_SEARCH => 28.0,
-        PICKER_KIND_OFFLINE_FOLD => 36.0,
+        PICKER_KIND_HEADER_PINNED
+        | PICKER_KIND_HEADER_RECENT
+        | PICKER_KIND_HEADER_FOLLOW
+        | PICKER_KIND_HEADER_RECOMMEND
+        | PICKER_KIND_HEADER_SEARCH => 28.0,
+        PICKER_KIND_UNKNOWN_FOLD | PICKER_KIND_OFFLINE_FOLD => 36.0,
         PICKER_KIND_PLACEHOLDER => 64.0,
         _ => LIVE_MULTI_PICK_ROW_H,
     }
@@ -8384,8 +8393,12 @@ pub fn live_multi_pick_max_scroll(cw: f32, ch: f32, rows: &[LiveMultiPickUi<'_>]
 }
 pub fn live_multi_pick_row_rect(panel: (f32, f32, f32, f32), top_off: f32, kind: u8) -> (f32, f32, f32, f32) {
     let pad = match kind {
-        PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND | PICKER_KIND_HEADER_SEARCH => 12.0,
-        PICKER_KIND_OFFLINE_FOLD => 8.0,
+        PICKER_KIND_HEADER_PINNED
+        | PICKER_KIND_HEADER_RECENT
+        | PICKER_KIND_HEADER_FOLLOW
+        | PICKER_KIND_HEADER_RECOMMEND
+        | PICKER_KIND_HEADER_SEARCH => 12.0,
+        PICKER_KIND_UNKNOWN_FOLD | PICKER_KIND_OFFLINE_FOLD => 8.0,
         _ => 12.0,
     };
     (panel.0 + pad, panel.1 + top_off, panel.2 - pad * 2.0, live_multi_pick_row_h(kind))
@@ -9148,8 +9161,11 @@ fn live_multi_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
                         continue;
                     }
                     if rr.1 < clip_top || rr.1 + rr.3 > clip_bottom {
-                        if row.kind == PICKER_KIND_OFFLINE_FOLD
+                        if row.kind == PICKER_KIND_UNKNOWN_FOLD
+                            || row.kind == PICKER_KIND_OFFLINE_FOLD
+                            || row.kind == PICKER_KIND_HEADER_PINNED
                             || row.kind == PICKER_KIND_HEADER_RECENT
+                            || row.kind == PICKER_KIND_HEADER_FOLLOW
                             || row.kind == PICKER_KIND_HEADER_RECOMMEND
                         {
                             if my >= rr.1.max(clip_top) && my <= (rr.1 + rr.3).min(clip_bottom) {
@@ -9166,15 +9182,21 @@ fn live_multi_hit(cw: f32, ch: f32, m: &HitCtx, mx: f32, my: f32) -> UiHit {
                         continue;
                     }
                     match row.kind {
-                        PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND => return UiHit::LiveMultiPick(i),
+                        PICKER_KIND_HEADER_PINNED
+                        | PICKER_KIND_HEADER_RECENT
+                        | PICKER_KIND_HEADER_FOLLOW
+                        | PICKER_KIND_HEADER_RECOMMEND => return UiHit::LiveMultiPick(i),
                         PICKER_KIND_HEADER_SEARCH | PICKER_KIND_PLACEHOLDER | PICKER_KIND_SKELETON => return UiHit::LiveMultiSwallow,
                         PICKER_KIND_OFFLINE_ROOM => {
+                            if row.can_pin && in_r(live_multi_pick_pin_rect(rr)) {
+                                return UiHit::LiveMultiPickPin(i);
+                            }
                             if row.can_remove && in_r(live_multi_pick_remove_rect(rr)) {
                                 return UiHit::LiveMultiPickRemove(i);
                             }
                             return UiHit::LiveMultiSwallow;
                         }
-                        PICKER_KIND_OFFLINE_FOLD => return UiHit::LiveMultiPick(i),
+                        PICKER_KIND_UNKNOWN_FOLD | PICKER_KIND_OFFLINE_FOLD => return UiHit::LiveMultiPick(i),
                         _ => {
                             if row.can_remove && in_r(live_multi_pick_remove_rect(rr)) {
                                 return UiHit::LiveMultiPickRemove(i);
@@ -16288,7 +16310,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 }
                 let hot = matches!(hov, UiHit::LiveMultiPick(x) if x == i);
                 match row.kind {
-                    PICKER_KIND_HEADER_RECENT | PICKER_KIND_HEADER_RECOMMEND => {
+                    PICKER_KIND_HEADER_PINNED
+                    | PICKER_KIND_HEADER_RECENT
+                    | PICKER_KIND_HEADER_FOLLOW
+                    | PICKER_KIND_HEADER_RECOMMEND => {
                         if hot {
                             self.fill_rr(rr.0, rr.1 + 2.0, rr.2, rr.3 - 4.0, 8.0, &white(0.06));
                         }
@@ -16302,7 +16327,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         self.text(row.text, 12.0, 600, 0, 1, false, rr.0 + 4.0, rr.1 + 4.0, rr.2 - 8.0, 20.0, &white(0.52));
                         continue;
                     }
-                    PICKER_KIND_OFFLINE_FOLD => {
+                    PICKER_KIND_UNKNOWN_FOLD | PICKER_KIND_OFFLINE_FOLD => {
                         if hot {
                             self.fill_rr(rr.0, rr.1 + 2.0, rr.2, rr.3 - 4.0, 8.0, &white(0.06));
                         }
@@ -16330,11 +16355,33 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         let rcy = rr.1 + 26.0;
                         self.draw_avatar(row.avatar, if row.nickname.is_empty() { "?" } else { row.nickname }, rr.0 + 24.0, rcy, 16.0);
                         self.fill_circle(rr.0 + 24.0, rcy, 16.0, &black(0.35));
-                        let nm = fit_text(if row.nickname.is_empty() { "未知主播" } else { row.nickname }, (rr.2 - 220.0).max(80.0), 14.0);
-                        self.text(&nm, 14.0, 500, 0, 1, false, rr.0 + 48.0, rr.1 + 7.0, rr.2 - 220.0, 20.0, &white(0.42));
+                        let mut right_limit = rr.0 + rr.2 - 12.0;
+                        if row.can_remove {
+                            right_limit = right_limit.min(live_multi_pick_remove_rect(rr).0 - 4.0);
+                        }
+                        if row.can_pin {
+                            right_limit = right_limit.min(live_multi_pick_pin_rect(rr).0 - 4.0);
+                        }
+                        let text_w = (right_limit - (rr.0 + 48.0)).max(80.0);
+                        let name_w = (text_w * 0.46).max(70.0);
+                        let nm = fit_text(if row.nickname.is_empty() { "未知主播" } else { row.nickname }, name_w, 14.0);
+                        self.text(&nm, 14.0, 500, 0, 1, false, rr.0 + 48.0, rr.1 + 7.0, name_w, 20.0, &white(0.42));
+                        if !row.source_tag.is_empty() {
+                            let tw = 40.0f32.min(text_w.max(32.0));
+                            let bx = rr.0 + 48.0 + text_w - tw;
+                            self.fill_rr(bx, rr.1 + 8.0, tw, 17.0, 8.0, &white(0.08));
+                            self.text(row.source_tag, 10.0, 600, 1, 1, false, bx, rr.1 + 8.0, tw, 17.0, &white(0.52));
+                        }
                         let line = if row.category.is_empty() { row.title.to_string() } else { format!("{} · {}", row.title, row.category) };
-                        let tit = fit_text(&line, (rr.2 - 190.0).max(80.0), 12.0);
-                        self.text(&tit, 12.0, 400, 0, 1, false, rr.0 + 48.0, rr.1 + 28.0, rr.2 - 190.0, 18.0, &white(0.30));
+                        let tit = fit_text(&line, text_w, 12.0);
+                        self.text(&tit, 12.0, 400, 0, 1, false, rr.0 + 48.0, rr.1 + 28.0, text_w, 18.0, &white(0.30));
+                        if row.can_pin {
+                            let pr = live_multi_pick_pin_rect(rr);
+                            let ph = matches!(hov, UiHit::LiveMultiPickPin(x) if x == i);
+                            self.fill_rr(pr.0, pr.1, pr.2, pr.3, 12.0, &white(if ph { 0.16 } else { 0.07 }));
+                            let pl = if row.pinned { "取消置顶" } else { "置顶" };
+                            self.text(pl, 11.0, 500, 1, 1, false, pr.0, pr.1, pr.2, pr.3, &white(if ph { 0.82 } else { 0.55 }));
+                        }
                         if row.can_remove {
                             let rmr = live_multi_pick_remove_rect(rr);
                             let rmhot = matches!(hov, UiHit::LiveMultiPickRemove(x) if x == i);
@@ -16378,10 +16425,26 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                         self.text(&ot, 12.0, 400, 0, 1, false, sx + 11.0 + est_text_w(ltxt, 12.0) + 2.0, rr.1 + 8.0, 96.0, 18.0, &white(0.52));
                     }
                 }
+                let mut badge_right = rr.0 + 48.0 + text_w;
                 if row.pinned {
-                    let px = rr.0 + 48.0 + text_w - 34.0;
-                    self.fill_rr(px, rr.1 + 8.0, 32.0, 17.0, 8.0, &solid(&self.ctx, 1.0, 0.72, 0.25, 0.20));
-                    self.text("置顶", 10.0, 600, 1, 1, false, px, rr.1 + 8.0, 32.0, 17.0, &solid(&self.ctx, 1.0, 0.78, 0.35, 0.95));
+                    let w = 32.0;
+                    let px = badge_right - w;
+                    self.fill_rr(px, rr.1 + 8.0, w, 17.0, 8.0, &solid(&self.ctx, 1.0, 0.72, 0.25, 0.20));
+                    self.text("置顶", 10.0, 600, 1, 1, false, px, rr.1 + 8.0, w, 17.0, &solid(&self.ctx, 1.0, 0.78, 0.35, 0.95));
+                    badge_right = px - 4.0;
+                }
+                if row.followed {
+                    let w = 42.0;
+                    let bx = badge_right - w;
+                    self.fill_rr(bx, rr.1 + 8.0, w, 17.0, 8.0, &white(0.10));
+                    self.text("已关注", 10.0, 600, 1, 1, false, bx, rr.1 + 8.0, w, 17.0, &white(0.68));
+                    badge_right = bx - 4.0;
+                }
+                if !row.source_tag.is_empty() {
+                    let w = 40.0;
+                    let bx = (badge_right - w).max(rr.0 + 48.0);
+                    self.fill_rr(bx, rr.1 + 8.0, w, 17.0, 8.0, &white(0.08));
+                    self.text(row.source_tag, 10.0, 600, 1, 1, false, bx, rr.1 + 8.0, w, 17.0, &white(0.58));
                 }
                 let line = if row.category.is_empty() { row.title.to_string() } else { format!("{} · {}", row.title, row.category) };
                 let tit = fit_text(&line, text_w, 12.0);

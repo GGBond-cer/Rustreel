@@ -5095,23 +5095,13 @@ pub fn fetch_user_live_item(st: &mut FeedState, sec_uid: &str) -> Result<Option<
         "publish_video_strategy_type=2&source=channel_pc_web&personal_center_strategy=1&sec_user_id={}",
         query_escape(sec)
     );
-    let mut last_err = String::new();
-    for round in 0..3u32 {
-        match st.get_json_signed("/aweme/v1/web/user/profile/other/", &extra, "https://www.douyin.com/") {
-            Ok(v) => {
-                let u = v.get("user").cloned().unwrap_or(Value::Null);
-                if u.is_object() {
-                    return Ok(user_room_item(&u));
-                }
-                last_err = "用户资料为空".into();
-            }
-            Err(e) => last_err = e,
-        }
-        if round < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(500 + 300 * (round as u64)));
-        }
+    let v = st.get_json_signed("/aweme/v1/web/user/profile/other/", &extra, "https://www.douyin.com/")?;
+    let u = v.get("user").cloned().unwrap_or(Value::Null);
+    if u.is_object() {
+        Ok(user_room_item(&u))
+    } else {
+        Err("用户资料为空".into())
     }
-    Err(last_err)
 }
 
 fn flex_id(v: &Value) -> String {
