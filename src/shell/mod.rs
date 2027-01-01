@@ -1820,7 +1820,7 @@ mod related_isolation_tests {
 
     #[test]
     fn related_source_wiring_guard() {
-        let src = include_str!("shell.rs");
+        let src = include_str!("mod.rs");
         let lv = format!("{}{}", "\n    unsafe fn ", "load_video(&mut self, idx: usize, reason: &str) {");
         let l0 = src.find(&lv).expect("load_video exists");
         let l1 = src[l0..].find(&format!("{}{}", "\n    unsafe fn ", "load_video_async")).map(|d| l0 + d).unwrap();
@@ -2026,7 +2026,7 @@ mod author_works_isolation_tests {
 
     #[test]
     fn request_and_ensure_source_wiring_guard() {
-        let src = include_str!("shell.rs");
+        let src = include_str!("mod.rs");
         let r_pat = format!("{}{}", "\n    fn ", "request_author_works_page(&mut self, sec_uid: String, cursor: i64, append: bool) {");
         let r0 = src.find(&r_pat).expect("request_author_works_page exists");
         let r1 = src[r0..].find(&format!("{}{}", "\n    fn ", "ensure_author_works_for_current")).map(|d| r0 + d).unwrap();
@@ -10323,7 +10323,7 @@ mod feed_gen_and_login_refresh_tests {
 
     #[test]
     fn apply_login_session_has_no_feed_duplicate_and_switch_issues_once() {
-        let src = include_str!("shell.rs");
+        let src = include_str!("mod.rs");
         let a0 = src.find("\n    fn apply_login_session(&mut self, sess: crate::login::LoginSession, _bootstrap: bool) {").expect("apply_login_session exists");
         let a_end_marker = "\n    /// Candidate expired signal from an endpoint returning status_code=8";
         let a1 = src[a0..].find(a_end_marker).map(|d| a0 + d).expect("apply_login_session end marker");
@@ -10502,7 +10502,7 @@ mod feed_gen_and_login_refresh_tests {
 mod feed_page_isolation_tests {
     #[test]
     fn follow_and_recommend_switch_clear_queue_and_restore_isolated_snapshots() {
-        let src = include_str!("shell.rs");
+        let src = include_str!("mod.rs");
         let s0 = src
             .find("\nunsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) {")
             .expect("switch_feed_source exists");
