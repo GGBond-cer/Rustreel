@@ -3800,6 +3800,7 @@ fn im_wrap_lines(s: &str, size: f32, max_w: f32) -> (Vec<String>, f32) {
     (lines, maxw)
 }
 
+#[cfg(test)]
 fn im_wrap(s: &str, size: f32, max_w: f32) -> (usize, f32) {
     let (lines, maxw) = im_wrap_lines(s, size, max_w);
     (lines.len().max(1), maxw)
@@ -3991,6 +3992,8 @@ pub struct ImRow {
     pub show_name: bool,
     pub bubble_w: f32,
     pub bubble_h: f32,
+    pub text_lines: Vec<String>,
+    pub mixed_lines: Vec<ImMixedLine>,
 }
 
 fn im_card_w() -> f32 { 134.0 }
@@ -4007,6 +4010,16 @@ fn im_inline_emoji_sz(font: f32) -> f32 { font * (IM_EMOJI_INLINE / IM_BUBBLE_FO
 fn im_name_row_h() -> f32 { IM_NAME_ROW_H * font_scale() }
 pub fn im_list_row_h() -> f32 { IM_ROW_H * font_scale() }
 pub fn notice_row_h() -> f32 { 82.0 * font_scale() }
+
+fn im_plain_bubble_lines(t: &str, bubble_font: f32, max_bw: f32) -> (f32, f32, Vec<String>) {
+    let pad_x = im_bubble_pad_x();
+    let pad_y = im_bubble_pad_y();
+    let line_h = im_bubble_line_h();
+    let (lines, maxw) = im_wrap_lines(t, bubble_font, max_bw - pad_x * 2.0);
+    let w = (maxw + pad_x * 2.0).clamp(44.0, max_bw);
+    let h = lines.len() as f32 * line_h + pad_y * 2.0;
+    (w, h, lines)
+}
 
 /// 依据消息列表与面板宽度生成排版行；返回 (rows, total_height)。
 pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
@@ -4051,23 +4064,24 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
         let run_start = m.sender_uid != prev_sender;
         let show_avatar = run_start;
         let show_name = run_start && is_group && !m.is_self;
-        let (bw, bh, _) = match m.kind {
+        let (bw, bh, text_lines, mixed_lines) = match m.kind {
             crate::feed::ImMsgKind::Text => {
                 if let Some(urls) = im_pure_emoji_urls(&m.text, im.emojis) {
                     // 纯表情：大表情直接画图，无气泡底色
                     let (w, h, _) = im_emoji_grid(urls.len(), max_bw);
-                    (w, h, 0)
+                    (w, h, Vec::new(), Vec::new())
                 } else {
                     let pieces = im_text_pieces(&m.text, im.emojis);
                     if pieces.iter().any(|p| matches!(p, ImTextPiece::Emoji { .. })) {
                         let lines = im_mixed_layout(&pieces, bubble_font, (max_bw - pad_x * 2.0).max(20.0));
                         let maxw = lines.iter().map(|l| l.w).fold(0.0f32, f32::max);
                         let w = (maxw + pad_x * 2.0).clamp(44.0, max_bw);
-                        (w, lines.len() as f32 * line_h + pad_y * 2.0, lines.len())
+                        let h = lines.len() as f32 * line_h + pad_y * 2.0;
+                        (w, h, Vec::new(), lines)
                     } else {
-                        let (lines, maxw) = im_wrap(&m.text, bubble_font, max_bw - pad_x * 2.0);
-                        let w = (maxw + pad_x * 2.0).clamp(44.0, max_bw);
-                        (w, lines as f32 * line_h + pad_y * 2.0, lines)
+                        let t = if m.text.is_empty() { "[暂不支持的消息]" } else { m.text.as_str() };
+                        let (w, h, lines) = im_plain_bubble_lines(t, bubble_font, max_bw);
+                        (w, h, lines, Vec::new())
                     }
                 }
             }
@@ -4075,14 +4089,15 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
                 let ratio = if m.height > 1.0 && m.width > 1.0 { (m.width / m.height).clamp(0.5, 1.8) } else { 0.82 };
                 let w = 148.0;
                 let h = (w / ratio).clamp(96.0, 220.0);
-                (w, h, 0)
+                (w, h, Vec::new(), Vec::new())
             }
-            crate::feed::ImMsgKind::VideoCard => (im_card_w(), 186.0, 0),
-            crate::feed::ImMsgKind::LiveCard => (im_card_w(), 180.0, 0),
-            crate::feed::ImMsgKind::Emoji => (64.0, 64.0, 0),
+            crate::feed::ImMsgKind::VideoCard => (im_card_w(), 186.0, Vec::new(), Vec::new()),
+            crate::feed::ImMsgKind::LiveCard => (im_card_w(), 180.0, Vec::new(), Vec::new()),
+            crate::feed::ImMsgKind::Emoji => (64.0, 64.0, Vec::new(), Vec::new()),
             _ => {
-                let (lines, maxw) = im_wrap(if m.text.is_empty() { "[暂不支持的消息]" } else { &m.text }, bubble_font, max_bw - pad_x * 2.0);
-                ((maxw + pad_x * 2.0).clamp(44.0, max_bw), lines as f32 * line_h + pad_y * 2.0, lines)
+                let t = if m.text.is_empty() { "[暂不支持的消息]" } else { m.text.as_str() };
+                let (w, h, lines) = im_plain_bubble_lines(t, bubble_font, max_bw);
+                (w, h, lines, Vec::new())
             }
         };
         let mut r = ImRow::default();
@@ -4091,6 +4106,8 @@ pub fn im_chat_rows(im: &ImUi, pw: f32) -> (Vec<ImRow>, f32) {
         r.show_name = show_name;
         r.bubble_w = bw;
         r.bubble_h = bh;
+        r.text_lines = text_lines;
+        r.mixed_lines = mixed_lines;
         let mut h = bh + if show_name { name_row_h } else { 0.0 };
         if show_avatar && h < 40.0 { h = 40.0; }
         if !rows.is_empty() {
@@ -4129,6 +4146,19 @@ pub fn im_chat_max_scroll(im: &ImUi, pw: f32, ph: f32, is_group: bool) -> f32 {
     let (_, total) = im_chat_rows(im, pw);
     let (_, _, _, vh) = im_chat_view(0.0, 0.0, pw, ph, is_group);
     (total - vh).max(0.0)
+}
+
+enum ImDrawnLines<'a> {
+    Plain(std::borrow::Cow<'a, [String]>),
+    Mixed(std::borrow::Cow<'a, [ImMixedLine]>),
+}
+
+fn im_drawn_lines<'a>(row: &'a ImRow, _m: &crate::feed::ImMsg, _emojis: &[crate::feed::ImEmoji], _pw: f32) -> ImDrawnLines<'a> {
+    if !row.mixed_lines.is_empty() {
+        ImDrawnLines::Mixed(std::borrow::Cow::Borrowed(&row.mixed_lines))
+    } else {
+        ImDrawnLines::Plain(std::borrow::Cow::Borrowed(&row.text_lines))
+    }
 }
 
 /// 群设置页卡片布局（坐标相对面板左侧与内容顶部）。
@@ -23272,39 +23302,31 @@ self.draw_im_scrollbar(model, ScrollBarId::ImList, px, pw, list_top, list_h, n a
                     }
                     let bg = if m.is_self { &blue } else { &other_bg };
                     self.fill_rr(bx, by, bw, bh, 12.0, bg);
-                    let t = if m.text.is_empty() { "[暂不支持的消息]" } else { m.text.as_str() };
-                    let pieces = if m.kind == crate::feed::ImMsgKind::Text && t.contains('[') {
-                        im_text_pieces(t, im.emojis)
-                    } else {
-                        vec![ImTextPiece::Text(t.to_string())]
-                    };
-                    if pieces.iter().any(|p| matches!(p, ImTextPiece::Emoji { .. })) {
-                        let max_bw = (pw - IM_CONTENT_L - IM_CONTENT_R_PAD).clamp(120.0, 320.0);
-                        let bubble_font = im_bubble_font();
-                        let pad_x = im_bubble_pad_x();
-                        let pad_y = im_bubble_pad_y();
-                        let line_h = im_bubble_line_h();
-                        let inline_emoji = im_inline_emoji_sz(bubble_font);
-                        let lines = im_mixed_layout(&pieces, bubble_font, (max_bw - pad_x * 2.0).max(20.0));
-                        for (li, line) in lines.iter().enumerate() {
-                            let ly = by + pad_y + li as f32 * line_h;
-                            for seg in &line.segs {
-                                if let Some(s) = &seg.text {
-                                    self.text(s, IM_BUBBLE_FONT, 400, 0, 1, false, bx + pad_x + seg.x, ly, seg.w + 10.0, line_h, &self.pal.text);
-                                } else if let Some(u) = &seg.emoji_url {
-                                    self.draw_emoji_img(u, bx + pad_x + seg.x, ly + (line_h - inline_emoji) * 0.5, inline_emoji);
+                    match im_drawn_lines(row, m, im.emojis, pw) {
+                        ImDrawnLines::Mixed(lines) => {
+                            let pad_x = im_bubble_pad_x();
+                            let pad_y = im_bubble_pad_y();
+                            let line_h = im_bubble_line_h();
+                            let inline_emoji = im_inline_emoji_sz(im_bubble_font());
+                            for (li, line) in lines.iter().enumerate() {
+                                let ly = by + pad_y + li as f32 * line_h;
+                                for seg in &line.segs {
+                                    if let Some(s) = &seg.text {
+                                        self.text(s, IM_BUBBLE_FONT, 400, 0, 1, false, bx + pad_x + seg.x, ly, seg.w + 10.0, line_h, &self.pal.text);
+                                    } else if let Some(u) = &seg.emoji_url {
+                                        self.draw_emoji_img(u, bx + pad_x + seg.x, ly + (line_h - inline_emoji) * 0.5, inline_emoji);
+                                    }
                                 }
                             }
                         }
-                    } else {
-                        let bubble_font = im_bubble_font();
-                        let pad_x = im_bubble_pad_x();
-                        let pad_y = im_bubble_pad_y();
-                        let line_h = im_bubble_line_h();
-                        let (lines, _) = im_wrap_lines(t, bubble_font, (bw - pad_x * 2.0).max(10.0));
-                        for (li, line) in lines.iter().enumerate() {
-                            let ly = by + pad_y + li as f32 * line_h;
-                            self.text(line, IM_BUBBLE_FONT, 400, 0, 1, false, bx + pad_x, ly, (bw - pad_x * 2.0 + 24.0).max(10.0), line_h, &self.pal.text);
+                        ImDrawnLines::Plain(lines) => {
+                            let pad_x = im_bubble_pad_x();
+                            let pad_y = im_bubble_pad_y();
+                            let line_h = im_bubble_line_h();
+                            for (li, line) in lines.iter().enumerate() {
+                                let ly = by + pad_y + li as f32 * line_h;
+                                self.text(line, IM_BUBBLE_FONT, 400, 0, 1, false, bx + pad_x, ly, (bw - pad_x * 2.0 + 24.0).max(10.0), line_h, &self.pal.text);
+                            }
                         }
                     }
                 }
@@ -32036,6 +32058,225 @@ mod im_read_receipt_tests {
         });
         assert!(h_big > h_std);
         assert!((h_big / h_std - 1.5 / 1.15).abs() < 0.01, "气泡高度应随字体档位等比自适应");
+    }
+
+    fn im_test_msg(text: &str, kind: crate::feed::ImMsgKind, is_self: bool) -> crate::feed::ImMsg {
+        let mut m = crate::feed::ImMsg::default();
+        m.idx = 100;
+        m.sender_uid = if is_self { 1 } else { 2 };
+        m.is_self = is_self;
+        m.kind = kind;
+        m.text = text.to_string();
+        m.time_ms = 1_700_000_000_000;
+        m
+    }
+
+    fn im_drawn_plain(row: &ImRow, m: &crate::feed::ImMsg, im: &ImUi, pw: f32) -> Vec<String> {
+        match im_drawn_lines(row, m, im.emojis, pw) {
+            ImDrawnLines::Plain(lines) => lines.into_owned(),
+            ImDrawnLines::Mixed(_) => panic!("预期纯文本绘制行，实际为混排绘制结果"),
+        }
+    }
+
+    fn im_line_w_sum(s: &str, font: f32) -> f32 {
+        s.chars().fold(0.0f32, |acc, c| acc + im_char_w(c, font))
+    }
+
+    #[test]
+    fn standard_level_reported_text_matches_drawn_lines_and_receipt() {
+        with_font_scale(FONT_LEVEL_STANDARD, || {
+            assert!((font_scale() - 1.15).abs() < 1e-6);
+            let pw = 380.0;
+            let pad_y = im_bubble_pad_y();
+            let pad_x = im_bubble_pad_x();
+            let line_h = im_bubble_line_h();
+            let font = im_bubble_font();
+            for kind in [crate::feed::ImMsgKind::Text, crate::feed::ImMsgKind::Other] {
+                let msgs = [im_test_msg("我这盟就有", kind, true)];
+                let im = im_with(&msgs, Some(100));
+                let (rows, total) = im_chat_rows(&im, pw);
+                let row = rows.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+                let drawn = im_drawn_plain(row, &msgs[0], &im, pw);
+                let bh_lines = (row.bubble_h - pad_y * 2.0) / line_h;
+                assert!(
+                    (bh_lines - drawn.len() as f32).abs() < 1e-4,
+                    "kind={:?} level=2 text=我这盟就有: 绘制行数={} 但 bubble_h 对应行数={} (bubble_w={} bubble_h={} line_h={} pad_y={} lines={:?})",
+                    kind, drawn.len(), bh_lines, row.bubble_w, row.bubble_h, line_h, pad_y, drawn
+                );
+                assert_eq!(drawn.len(), 1);
+                assert_eq!(drawn[0], "我这盟就有");
+                assert!((row.bubble_h - (line_h + pad_y * 2.0)).abs() < 1e-4);
+                let inner_w = row.bubble_w - pad_x * 2.0;
+                assert!(im_line_w_sum(&drawn[0], font) <= inner_w + 0.01);
+                assert!(pad_y + drawn.len() as f32 * line_h <= row.bubble_h + 0.01);
+                assert!(!row.show_name);
+                let bubble_bottom = row.y + row.bubble_h;
+                let receipt_y = row.y + row.h + 5.0;
+                assert!(receipt_y >= bubble_bottom + 5.0 - 0.01);
+                assert!(total >= receipt_y + 22.0 - 0.01);
+            }
+        });
+    }
+
+    #[test]
+    fn chinese_lengths_1_to_30_drawn_lines_match_bubble_height_all_levels() {
+        let pool = "我这盟就有中文短消息断行绘制气泡内宽测试排版验收";
+        for level in 0..=FONT_LEVEL_MAX {
+            with_font_scale(level, || {
+                let pad_y = im_bubble_pad_y();
+                let pad_x = im_bubble_pad_x();
+                let line_h = im_bubble_line_h();
+                let font = im_bubble_font();
+                for pw in [280.0f32, 380.0, 560.0] {
+                    for n in 1..=30usize {
+                        let text: String = pool.chars().cycle().take(n).collect();
+                        for kind in [crate::feed::ImMsgKind::Text, crate::feed::ImMsgKind::Other] {
+                            let msgs = [im_test_msg(&text, kind, true)];
+                            let im = im_with(&msgs, Some(100));
+                            let (rows, _) = im_chat_rows(&im, pw);
+                            let row = rows.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+                            let drawn = im_drawn_plain(row, &msgs[0], &im, pw);
+                            let bh_lines = (row.bubble_h - pad_y * 2.0) / line_h;
+                            assert!(
+                                (bh_lines - drawn.len() as f32).abs() < 1e-4,
+                                "level={} pw={} kind={:?} n={} text={} 绘制行数={} 与 bubble_h 行数={} 不一致 (bubble_w={} bubble_h={} lines={:?})",
+                                level, pw, kind, n, text, drawn.len(), bh_lines, row.bubble_w, row.bubble_h, drawn
+                            );
+                            let inner_w = row.bubble_w - pad_x * 2.0;
+                            for line in &drawn {
+                                let lw = im_line_w_sum(line, font);
+                                assert!(lw <= inner_w + 0.01, "level={} pw={} n={} 行宽 {} 超过气泡内宽 {} + 0.01: {:?}", level, pw, n, lw, inner_w, line);
+                            }
+                            assert!(pad_y + drawn.len() as f32 * line_h <= row.bubble_h + 0.01);
+                            let bubble_bottom = row.y + row.bubble_h;
+                            assert!(row.y + row.h + 5.0 >= bubble_bottom);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn long_messages_drawn_lines_bubble_and_total_height_consistent() {
+        let base = "这是一段很长的私信消息用来验证多行气泡的高度与断行结果是否完全一致不会多出一行溢出也不会少算行数";
+        let cases = [
+            base.repeat(2),
+            base.repeat(5),
+            format!("{}\n{}\n短尾行", base, base.repeat(2)),
+            format!("前导短行\n{}\n[不存在表情键] 保持纯文本 {}", base, "收尾".repeat(20)),
+        ];
+        for level in 0..=FONT_LEVEL_MAX {
+            with_font_scale(level, || {
+                let pad_y = im_bubble_pad_y();
+                let pad_x = im_bubble_pad_x();
+                let line_h = im_bubble_line_h();
+                let font = im_bubble_font();
+                for pw in [280.0f32, 380.0, 560.0] {
+                    for (ci, text) in cases.iter().enumerate() {
+                        for kind in [crate::feed::ImMsgKind::Text, crate::feed::ImMsgKind::Other] {
+                            let msgs = [im_test_msg(text, kind, true)];
+                            let im_unread = im_with(&msgs, None);
+                            let (rows_u, total_u) = im_chat_rows(&im_unread, pw);
+                            let row_u = rows_u.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+                            let drawn_u = im_drawn_plain(row_u, &msgs[0], &im_unread, pw);
+                            assert!(drawn_u.len() > 1, "长消息应多行: level={} pw={} ci={} kind={:?} drawn={}", level, pw, ci, kind, drawn_u.len());
+                            assert!((row_u.bubble_h - (drawn_u.len() as f32 * line_h + pad_y * 2.0)).abs() < 1e-4);
+                            assert!((row_u.h - row_u.bubble_h).abs() < 1e-4 || (row_u.h - 40.0).abs() < 1e-4);
+                            let inner_w = row_u.bubble_w - pad_x * 2.0;
+                            for line in &drawn_u {
+                                assert!(im_line_w_sum(line, font) <= inner_w + 0.01);
+                            }
+                            assert!((total_u - (row_u.y + row_u.h + 6.0)).abs() < 0.01);
+
+                            let im_read = im_with(&msgs, Some(100));
+                            let (rows_r, total_r) = im_chat_rows(&im_read, pw);
+                            let row_r = rows_r.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+                            let drawn_r = im_drawn_plain(row_r, &msgs[0], &im_read, pw);
+                            assert_eq!(drawn_r.len(), drawn_u.len());
+                            assert!((total_r - total_u - 22.0).abs() < 0.01);
+                            assert!((row_r.h - row_r.bubble_h).abs() < 1e-4);
+                            assert!(row_r.y + row_r.h + 5.0 >= row_r.y + row_r.bubble_h + 5.0 - 0.01);
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn read_receipt_reservation_consistent_with_drawn_row_positions() {
+        with_font_scale(FONT_LEVEL_STANDARD, || {
+            let pw = 380.0;
+            let mut m0 = im_test_msg("对方先发一句话", crate::feed::ImMsgKind::Text, false);
+            m0.idx = 100;
+            let mut m1 = im_test_msg("我这盟就有", crate::feed::ImMsgKind::Text, true);
+            m1.idx = 101;
+            let mut m2 = im_test_msg(&"后面还有一条对方的长消息用来验证回执预留位移和气泡底部对齐", crate::feed::ImMsgKind::Text, false);
+            m2.idx = 102;
+            let mut m3 = im_test_msg(&"第二组长消息用来确认多条气泡高度与后续 y 坐标累计一致不会重叠也不会留洞", crate::feed::ImMsgKind::Text, false);
+            m3.idx = 103;
+            m1.time_ms += 1000;
+            m2.time_ms += 2000;
+            m3.time_ms += 3000;
+            let msgs = [m0, m1, m2, m3];
+            let (rows, total) = im_chat_rows(&im_with(&msgs, Some(101)), pw);
+            let bubble_rows: Vec<&ImRow> = rows.iter().filter(|r| !r.is_time && !r.is_notice).collect();
+            assert_eq!(bubble_rows.len(), 4);
+            let r1 = bubble_rows[1];
+            let r2 = bubble_rows[2];
+            let drawn1 = im_drawn_plain(r1, &msgs[1], &im_with(&msgs, Some(101)), pw);
+            assert_eq!(drawn1.len(), 1);
+            assert!((r1.bubble_h - (im_bubble_line_h() + im_bubble_pad_y() * 2.0)).abs() < 1e-4);
+            let receipt_bottom = r1.y + r1.h + 5.0 + 22.0;
+            assert!(receipt_bottom <= r2.y + 0.01, "已读回执底部 {} 不得压到下一条气泡顶 {}", receipt_bottom, r2.y);
+            let drawn3 = im_drawn_plain(bubble_rows[3], &msgs[3], &im_with(&msgs, Some(101)), pw);
+            let expected_bh3 = drawn3.len() as f32 * im_bubble_line_h() + im_bubble_pad_y() * 2.0;
+            assert!((bubble_rows[3].bubble_h - expected_bh3).abs() < 1e-4);
+            assert!((bubble_rows[3].y + bubble_rows[3].h + 6.0 - total).abs() < 0.01);
+        });
+    }
+
+    #[test]
+    fn mixed_emoji_drawn_lines_match_bubble_height() {
+        let es = [
+            crate::feed::ImEmoji { name: "[发呆]".into(), uri: String::new(), url: "https://example.invalid/a.png".into() },
+            crate::feed::ImEmoji { name: "[微笑]".into(), uri: String::new(), url: "https://example.invalid/b.png".into() },
+        ];
+        let texts = [
+            "你好[发呆]世界".to_string(),
+            "长文本前缀用来测试夹带表情的混排路径[发呆]后面继续一大段中文文字用来跨行[微笑]最后收尾几个字".to_string(),
+            "混排[发呆]组合[微笑]重复".repeat(6),
+            "前面都是文字用来接近临界宽度导致行宽接近气泡内宽[发呆]尾部".to_string(),
+        ];
+        for level in 0..=FONT_LEVEL_MAX {
+            with_font_scale(level, || {
+                let pad_y = im_bubble_pad_y();
+                let pad_x = im_bubble_pad_x();
+                let line_h = im_bubble_line_h();
+                for pw in [280.0f32, 380.0, 560.0] {
+                    for text in &texts {
+                        let msgs = [im_test_msg(text, crate::feed::ImMsgKind::Text, true)];
+                        let mut im = im_with(&msgs, Some(100));
+                        im.emojis = &es;
+                        let (rows, _) = im_chat_rows(&im, pw);
+                        let row = rows.iter().find(|r| !r.is_time && !r.is_notice).unwrap();
+                        match im_drawn_lines(row, &msgs[0], im.emojis, pw) {
+                            ImDrawnLines::Mixed(lines) => {
+                                let bh_lines = (row.bubble_h - pad_y * 2.0) / line_h;
+                                assert!((bh_lines - lines.len() as f32).abs() < 1e-4, "混排绘制行数 {} 与 bubble_h 行数 {} 不一致 (level={} pw={})", lines.len(), bh_lines, level, pw);
+                                let inner_w = row.bubble_w - pad_x * 2.0;
+                                for l in lines.iter() {
+                                    assert!(l.w <= inner_w + 0.01);
+                                }
+                                assert!(pad_y + lines.len() as f32 * line_h <= row.bubble_h + 0.01);
+                            }
+                            ImDrawnLines::Plain(_) => panic!("夹带官方表情键的消息应走混排绘制: {}", text),
+                        }
+                    }
+                }
+            });
+        }
     }
 }
 
