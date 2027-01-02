@@ -375,7 +375,7 @@ pub fn parse_search_json(v: &Value) -> Vec<LiveExtRoom> {
             title,
             avatar,
             cover,
-            online: hot,
+            online: 0,
             hot,
             category,
             is_live: true,
@@ -1342,11 +1342,12 @@ mod tests {
         assert_eq!(rooms[0].nickname, "主播甲");
         assert_eq!(rooms[0].title, "标题&甲");
         assert_eq!(rooms[0].hot, 2_586_000);
-        assert_eq!(rooms[0].online, 2_586_000);
+        assert_eq!(rooms[0].online, 0);
         assert_eq!(rooms[0].cover, "https://rpic.douyucdn.cn/asrpic/a.avif/dy1");
         assert_eq!(rooms[1].room_id, "20004");
         assert_eq!(rooms[1].avatar, "https://apic.douyucdn.cn/upload/b_big.jpg");
-        assert_eq!(rooms[1].online, 12_000);
+        assert_eq!(rooms[1].online, 0);
+        assert_eq!(rooms[1].hot, 12_000);
     }
 
     #[test]

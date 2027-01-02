@@ -1648,16 +1648,10 @@ impl Shell {
                 dirty = true;
                 gave_up_now = true;
             }
-            for c in chats {
-                if c.text.trim().is_empty() {
-                    continue;
-                }
-                let uname = if c.user.trim().is_empty() { "观众".to_string() } else { c.user };
-                if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: uname, text: c.text, enter: false, lottery: false }) {
-                    dropped.push(old);
-                }
-                dirty = true;
-            }
+            let dm_on = self.danmaku_on;
+            let (chat_dirty, mut chat_dropped) = apply_ext_danmu_chats(l, chats, dm_on);
+            dirty |= chat_dirty;
+            dropped.append(&mut chat_dropped);
         }
         if gave_up_now {
             self.live_sel = None;
@@ -2088,5 +2082,120 @@ pub(super) fn poll_search_suggest(&mut self) {
             }
         }
         self.ui_dirty = true;
+    }
+}
+
+fn apply_ext_danmu_chats(
+    l: &mut LiveRoomState,
+    chats: Vec<crate::live_ext::danmu::ExtDanmuChat>,
+    dm_on: bool,
+) -> (bool, Vec<LiveChatLine>) {
+    let mut dirty = false;
+    let mut dropped = Vec::new();
+    for c in chats {
+        if c.text.trim().is_empty() {
+            continue;
+        }
+        let uname = if c.user.trim().is_empty() { "观众".to_string() } else { c.user };
+        let text = c.text;
+        if dm_on {
+            l.live_dm.borrow_mut().push(&text);
+        }
+        if let Some(old) = live_chat_push_trim(&mut l.chats, LiveChatLine { user: uname, text, enter: false, lottery: false }) {
+            dropped.push(old);
+        }
+        dirty = true;
+    }
+    (dirty, dropped)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::live_ext::danmu::ExtDanmuChat;
+
+    fn chat(user: &str, text: &str) -> ExtDanmuChat {
+        ExtDanmuChat { user: user.to_string(), text: text.to_string() }
+    }
+
+    fn scroll_texts(l: &LiveRoomState) -> Vec<String> {
+        l.live_dm.borrow().items().iter().map(|it| it.text.clone()).collect()
+    }
+
+    #[test]
+    fn ext_danmu_scroll_pushes_body_only_and_keeps_chat() {
+        let mut l = LiveRoomState::new(0, "10001".into(), "虚构主播".into(), String::new());
+        let (dirty, dropped) = apply_ext_danmu_chats(
+            &mut l,
+            vec![chat("虚构用户甲", "这波操作可以"), chat("", "666")],
+            true,
+        );
+        assert!(dirty);
+        assert!(dropped.is_empty());
+        assert_eq!(l.chats.len(), 2);
+        assert_eq!(l.chats[0].user, "虚构用户甲");
+        assert_eq!(l.chats[0].text, "这波操作可以");
+        assert_eq!(l.chats[1].user, "观众");
+        assert!(!l.chats[0].enter && !l.chats[0].lottery);
+        l.live_dm.borrow_mut().reconcile(4, 18.0, 1200.0, 150.0);
+        let texts = scroll_texts(&l);
+        assert_eq!(texts.len(), 2);
+        assert!(texts.iter().any(|t| t == "这波操作可以"));
+        assert!(texts.iter().any(|t| t == "666"));
+        for t in &texts {
+            assert!(!t.contains("虚构用户甲"));
+            assert!(!t.contains('：'));
+        }
+        assert_eq!(l.live_dm.borrow().stats().pushed, 2);
+    }
+
+    #[test]
+    fn ext_danmu_scroll_off_only_stops_overlay_and_chat_continues() {
+        let mut l = LiveRoomState::new(0, "10002".into(), "虚构主播乙".into(), String::new());
+        let (dirty, _) = apply_ext_danmu_chats(
+            &mut l,
+            vec![chat("用户A", "关闭时也进聊天流"), chat("用户B", "第二条")],
+            false,
+        );
+        assert!(dirty);
+        l.live_dm.borrow_mut().reconcile(4, 18.0, 1200.0, 150.0);
+        assert!(l.live_dm.borrow().items().is_empty());
+        assert!(!l.live_dm.borrow().has_activity());
+        assert_eq!(l.live_dm.borrow().stats().pushed, 0);
+        assert_eq!(l.chats.len(), 2);
+        assert_eq!(l.chats[0].user, "用户A");
+        assert_eq!(l.chats[0].text, "关闭时也进聊天流");
+    }
+
+    #[test]
+    fn ext_danmu_scroll_toggle_off_clear_and_reenable_drops_old() {
+        let mut l = LiveRoomState::new(0, "10003".into(), "虚构主播丙".into(), String::new());
+        apply_ext_danmu_chats(&mut l, vec![chat("用户C", "关闭前的弹幕")], true);
+        l.live_dm.borrow_mut().reconcile(4, 18.0, 1200.0, 150.0);
+        assert_eq!(l.live_dm.borrow().items().len(), 1);
+        l.live_dm.borrow_mut().clear();
+        apply_ext_danmu_chats(&mut l, vec![chat("用户D", "关闭期间弹幕")], false);
+        l.live_dm.borrow_mut().reconcile(4, 18.0, 1200.0, 150.0);
+        assert_eq!(l.live_dm.borrow().stats().pushed, 0);
+        assert!(l.live_dm.borrow().items().is_empty());
+        apply_ext_danmu_chats(&mut l, vec![chat("用户E", "重新开启后的弹幕")], true);
+        l.live_dm.borrow_mut().reconcile(4, 18.0, 1200.0, 150.0);
+        let texts = scroll_texts(&l);
+        assert_eq!(texts, vec!["重新开启后的弹幕".to_string()]);
+        assert_eq!(l.chats.len(), 3);
+    }
+
+    #[test]
+    fn ext_danmu_scroll_skips_blank_and_never_scrolls_disconnect_banner() {
+        let mut l = LiveRoomState::new(0, "10004".into(), "虚构主播丁".into(), String::new());
+        l.platform = "bilibili".into();
+        apply_ext_danmu_chats(&mut l, vec![chat("用户F", "   "), chat("用户G", "正常弹幕")], true);
+        l.ext_danmu_gave_up = true;
+        let ui_chats = live_chats_for_ui(&l, false, false);
+        assert_eq!(ui_chats.first().map(|c| c.text), Some("弹幕连接已断开"));
+        l.live_dm.borrow_mut().reconcile(4, 18.0, 1200.0, 150.0);
+        assert_eq!(l.live_dm.borrow().stats().pushed, 1);
+        assert_eq!(scroll_texts(&l), vec!["正常弹幕".to_string()]);
+        assert_eq!(l.chats.len(), 1);
     }
 }

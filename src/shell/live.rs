@@ -760,7 +760,8 @@ impl Shell {
         let nickname = lr.nickname.clone();
         let avatar = lr.avatar.clone();
         let cur_title = cur_item.as_ref().map(|v| v.desc.clone()).unwrap_or_default();
-        let cur_online = lr.online.max(cur_item.as_ref().map(|v| v.live_online).unwrap_or(0));
+        let cur_plat = cur_item.as_ref().map(live_item_platform).unwrap_or("douyin");
+        let cur_online = if cur_plat == "douyin" { lr.online.max(cur_item.as_ref().map(|v| v.live_online).unwrap_or(0)) } else { lr.online };
         // 先离开单屏直播间（停弹幕/主解码/音频，保留 live_return 来路快照）
         self.leave_live_room("to_multi");
         let mut lm = LiveMulti::new();
@@ -1978,6 +1979,7 @@ impl Shell {
         let mut dirty = false;
         let mut rank_ctl_evt: Option<String> = None;
         for ev in self.live_viewers.poll() {
+            let from_ranks = ev.ranks.is_some();
             if let Some(v) = ev.value {
                 dirty = true;
                 if let Some(l) = self.live_room.as_mut() {
@@ -1985,6 +1987,9 @@ impl Shell {
                         let realtime_block = l.danmu_online_locked;
                         if !realtime_block && l.online != v {
                             l.online = v;
+                        }
+                        if !from_ranks {
+                            l.viewer_next_refresh = Some(Instant::now() + Duration::from_secs(LIVE_VIEWER_REFRESH_SECS));
                         }
                     }
                 }
@@ -2658,6 +2663,7 @@ impl Shell {
         let platform = live_item_platform(&item).to_string();
         let category = item.live_category.clone();
         let rec = (item.author.clone(), item.author_avatar.clone(), item.desc.clone(), item.live_online, item.author_sec_uid.clone());
+        let pane_online = if platform == "douyin" { rec.3 } else { 0 };
         let init_vol = if self.volume > 0.001 { self.volume.clamp(0.0, 1.0) } else { 1.0 };
         {
             let Some(lm) = self.live_multi.as_mut() else { return };
@@ -2670,7 +2676,7 @@ impl Shell {
                 p.nickname = rec.0.clone();
                 p.title = rec.2.clone();
                 p.avatar = rec.1.clone();
-                p.online = rec.3;
+                p.online = pane_online;
                 p.volume = init_vol;
                 p.quality = None;
                 p.ext_request_qn = None;
@@ -3224,6 +3230,20 @@ impl Shell {
     }
 
     pub(super) fn tick_live_rank_refresh(&mut self) {
+        let viewer_due = self.live_room.as_mut().and_then(|l| {
+            if (l.platform == "bilibili" || l.platform == "douyu")
+                && l.viewer_next_refresh.is_some_and(|t| Instant::now() >= t)
+            {
+                l.viewer_next_refresh = None;
+                Some((l.platform.clone(), l.room_id.clone(), l.ext_uid.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some((platform, room_id, uid)) = viewer_due {
+            self.live_viewers.request(&platform, &room_id, &uid);
+            crate::logln!("[live_viewers] request platform={} room={} reason=refresh", platform, room_id);
+        }
         let target = match self.live_room.as_ref() {
             Some(l) if l.platform == "douyin" && !l.rank_pending && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) => {
                 Some(("douyin".to_string(), l.room_id.clone(), l.ext_uid.clone(), l.rank_use_login))

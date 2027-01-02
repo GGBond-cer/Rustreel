@@ -7584,6 +7584,7 @@ fn douyu_guest_request_rate(platform: &str, requested: u32) -> u32 {
 }
 
 const LIVE_RANK_REFRESH_SECS: u64 = 300;
+const LIVE_VIEWER_REFRESH_SECS: u64 = 300;
 
 struct LiveRoomState {
     /// 在 follow_live / follow_live_items 中的序号
@@ -7597,6 +7598,7 @@ struct LiveRoomState {
     ranks: Vec<crate::live::AudienceRank>,
     rank_pending: bool,
     rank_next_refresh: Option<Instant>,
+    viewer_next_refresh: Option<Instant>,
     douyin_rank_rx: Option<Receiver<Result<Vec<crate::live::AudienceRank>, String>>>,
     rank_pending_login: bool,
     rank_use_login: bool,
@@ -7662,6 +7664,7 @@ impl LiveRoomState {
             ranks: Vec::new(),
             rank_pending: false,
             rank_next_refresh: None,
+            viewer_next_refresh: None,
             douyin_rank_rx: None,
             rank_pending_login: false,
             rank_use_login: false,
@@ -36760,7 +36763,7 @@ unsafe fn submit_search(&mut self) {
                 nickname: lr.nickname.as_str(),
                 avatar: lr.avatar.as_str(),
                 quality: live_quality_owned.as_str(),
-                online: if lr.online > 0 { lr.online } else { live_cur_online },
+                online: if lr.platform == "douyin" { if lr.online > 0 { lr.online } else { live_cur_online } } else { lr.online },
                 chats: &live_chats_ui,
                 chat_sel: if lr.panel_open {
                     self.live_sel.and_then(|s| {

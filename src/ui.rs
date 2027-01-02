@@ -8128,7 +8128,10 @@ pub fn live_anchor_geom(cw: f32, nickname: &str, followed: bool) -> LiveAnchorGe
     // 估算字宽偏保守（大写英文/标点实际略宽）：多留 12% + 8s，保证昵称盒足够完整显示不触发省略号。
     let name_w_nat = (raw_nick_w * 1.12 + 8.0 * s + nick_fs * fscale).max(48.0 * s);
     let min_info_w = 130.0 * s;
-    let max_right = (cw - 3.0 * WIN_BTN_W - 14.0 * k).max(nick_x + min_info_w + 220.0 * s);
+    let win_right = cw - 3.0 * WIN_BTN_W - 14.0 * k;
+    let sidebar_left = cw - live_panel_w(cw);
+    let reserved_right = sidebar_left - 8.0 * k;
+    let max_right = win_right.min(reserved_right).max(nick_x + min_info_w + 220.0 * s);
     let fw_probe = if followed { 124.0 * s } else { 98.0 * s };
     let more_sz_probe = 36.0 * s;
     let multi_w_probe = 74.0 * s;
@@ -8854,6 +8857,14 @@ pub fn fmt_online_compact(n: u64) -> String {
     }
 }
 
+pub fn fmt_online_metric(n: u64) -> String {
+    if n == 0 {
+        "—".to_string()
+    } else {
+        fmt_online_compact(n)
+    }
+}
+
 pub fn fmt_podium_score(n: u64) -> String {
     if n >= 10_000_000 {
         format!("{:.2}亿", n as f64 / 100_000_000.0)
@@ -8865,10 +8876,18 @@ pub fn fmt_podium_score(n: u64) -> String {
 }
 
 fn online_row_width(online: u64, scale: f32) -> f32 {
-    let txt = fmt_online_compact(online);
+    let txt = fmt_online_metric(online);
     let label_fs = 11.5 * scale;
     let num_fs = 15.5 * scale;
     13.0 * scale + 3.0 * scale + est_text_w("在线", label_fs) + 5.0 * scale + online_num_width(&txt, num_fs)
+}
+
+pub fn live_multi_info_row_layout(avail_tw: f32, online: u64) -> (f32, f32, f32) {
+    let online_w = online_row_width(online, 0.95);
+    let gap = 10.0;
+    let nn_w = (avail_tw - online_w - gap).max(24.0);
+    let online_dx = (avail_tw - online_w).max(nn_w + gap);
+    (nn_w, online_dx, online_w)
 }
 
 fn online_num_width(txt: &str, fs: f32) -> f32 {
@@ -15920,14 +15939,10 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             let line1_y = line2_y - 24.0;
             let avail_tw = (pr.2 - 32.0).max(60.0);
             let nick = if p.nickname.is_empty() { "未知主播" } else { p.nickname };
-            let online_w = if p.online > 0 { online_row_width(p.online, 0.95) + 10.0 } else { 0.0 };
-            let nn_w = (avail_tw - online_w).max(60.0);
+            let (nn_w, online_dx, _online_w) = live_multi_info_row_layout(avail_tw, p.online);
             let nn = fit_text(nick, nn_w, 15.0);
             self.text(&nn, 15.0, 600, 0, 1, false, tx, line1_y - 11.0, nn_w, 22.0, &self.pal.text);
-            if p.online > 0 {
-                let nw = est_text_w(&nn, 15.0).min(nn_w);
-                self.draw_online_row(tx + nw + 10.0, line1_y - 10.0, 20.0, 0.95, p.online);
-            }
+            self.draw_online_row(tx + online_dx, line1_y - 10.0, 20.0, 0.95, p.online);
             let has_quality_btn = p.quality_on && !p.quality_label.is_empty() && p.phase != 3;
             // 标题行右侧给画质按钮留位
             let title_w = if has_quality_btn { (avail_tw - 118.0).max(60.0) } else { avail_tw };
@@ -16548,7 +16563,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
         self.text(label, label_fs, 400, 0, 1, false, lx, y, lw + 2.0 * scale, h, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.56));
         let mut nx = lx + lw + 5.0 * scale;
         let num_fs = 15.5 * scale;
-        let txt = fmt_online_compact(online);
+        let txt = fmt_online_metric(online);
         let f = num_fs * font_scale();
         for c in txt.chars() {
             let cw = if c.is_ascii_digit() {
@@ -17047,11 +17062,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 let _ = self.ctx.DrawLine(pt(4.4, 3.8), pt(8.2, 0.0), &tcol, 1.8 * k, &st);
             }
             let hx = live_panel_head_x(cw);
-            if lr.online > 0 {
-                self.draw_online_row(hx, 14.0 * k, 36.0 * k, 1.15 * k, lr.online);
-            } else {
-                self.text("在线观众", 19.0 * k, 500, 0, 1, false, hx, 14.0 * k, (pw - 56.0 * k - 66.0 * k).max(60.0 * k), 36.0 * k, &self.pal.text);
-            }
+            self.draw_online_row(hx, 14.0 * k, 36.0 * k, 1.15 * k, lr.online);
             self.draw_live_podium(lr, cw, ch, k);
             // 消息 / 分榜列表区
             let ir = live_input_rect(cw, ch);
@@ -17243,7 +17254,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
                 self.draw_live_rank_avatar(rk, ax, acy, 13.2 * k, k, 11.5);
                 ax += 24.0 * k;
             }
-            if lr.online > 0 {
+            {
                 let ecy = er.1 + er.3 * 0.5;
                 let col = solid(&self.ctx, 1.0, 1.0, 1.0, 0.90);
                 self.draw_live_viewer_metric(er.0 + er.2 - 12.0 * k, ecy, lr.online, &col, k, 11.0 * k, 14.0 * k);
@@ -19861,7 +19872,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
     }
 
     unsafe fn draw_live_viewer_metric_ex(&self, right: f32, cy: f32, online: u64, label: &str, brush: &d2d::ID2D1SolidColorBrush, s: f32, label_fs: f32, num_fs: f32) -> f32 {
-        let num = fmt_online_compact(online);
+        let num = fmt_online_metric(online);
         let lw = est_text_w(label, label_fs);
         let nw = online_num_width(&num, num_fs);
         let icon = 10.0 * s;
@@ -28600,6 +28611,24 @@ mod live_room_chrome_tests {
     }
 
     #[test]
+    fn live_anchor_reserves_right_online_badge_for_all_platform_names() {
+        let long_cn = "超长直播间标题昵称".repeat(16);
+        let long_en = "WWWWWWWWWWWWWWWWWWWWWWWWWWWWWW".to_string() + &"LONGTITLE".repeat(12);
+        let long_mix = "Bilibili_UP_超长名字_测试_1234567890_".repeat(5);
+        for &cw in &[1280.0f32, 1440.0, 1920.0, 2560.0] {
+            let k = live_k(cw);
+            let limit = (cw - live_panel_w(cw) - 8.0 * k).min(cw - 3.0 * WIN_BTN_W - 14.0 * k);
+            for nick in [long_cn.as_str(), long_en.as_str(), long_mix.as_str()] {
+                for followed in [false, true] {
+                    let lay = live_anchor_geom(cw, nick, followed);
+                    assert!(lay.nick.0 + lay.nick.2 <= limit + 0.02, "cw={cw} nick={} followed={followed}", nick.chars().count());
+                    assert!(lay.multi.0 + lay.multi.2 <= limit + 0.02, "cw={cw} nick={} followed={followed}", nick.chars().count());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn live_ctl_row_adds_chat_font_pill_without_overlap() {
         for &cw in &[1280.0f32, 1920.0, 2560.0] {
             let row = live_ctl_row(cw, 900.0, "原画 2M", true);
@@ -33116,6 +33145,9 @@ mod online_compact_tests {
         assert_eq!(fmt_online_compact(15674), "1.57w");
         assert_eq!(fmt_online_compact(4892877), "489.29w");
         assert_eq!(fmt_online_compact(10000), "1.00w");
+        assert_eq!(fmt_online_metric(0), "—");
+        assert_eq!(fmt_online_metric(772), "772");
+        assert_eq!(fmt_online_metric(13455), "1.35w");
         assert_eq!(fmt_podium_score(2000), "2000");
         assert_eq!(fmt_podium_score(13455), "1.35w");
         assert_eq!(fmt_podium_score(4892877), "489.29w");
@@ -33130,6 +33162,21 @@ mod online_compact_tests {
         let mut need = 0.0f32;
         need += w;
         assert!(need > 0.0);
+    }
+
+    #[test]
+    fn multi_info_row_reserves_online_badge_and_truncates_title() {
+        for &avail in &[720.0f32, 520.0, 360.0] {
+            for &online in &[0u64, 772, 13455, 4892877] {
+                let (title_w, online_dx, online_w) = live_multi_info_row_layout(avail, online);
+                assert!(title_w + 10.0 <= online_dx + 0.02, "avail={avail} online={online}");
+                assert!(online_dx + online_w <= avail + 0.02, "avail={avail} online={online}");
+                let long = "超长直播间标题ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".repeat(20);
+                let fitted = fit_text(&long, title_w, 12.5);
+                assert!(est_text_w(&fitted, 12.5) <= title_w + 0.02);
+                assert!(fitted.ends_with('…'));
+            }
+        }
     }
 }
 

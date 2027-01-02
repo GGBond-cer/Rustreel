@@ -639,9 +639,9 @@ fn handle_bili_message(m: &str, shared: &ExtDanmuShared) {
         "ONLINE_RANK_COUNT" => {
             let Some(d) = v.get("data") else { return };
             let cnt = d
-                .get("count")
+                .get("online_count")
                 .and_then(json_u64)
-                .or_else(|| d.get("online_count").and_then(json_u64));
+                .or_else(|| d.get("count").and_then(json_u64));
             if let Some(c) = cnt {
                 shared.set_online(c);
             }
@@ -867,8 +867,10 @@ mod tests {
         assert_eq!(chats[0].text, "你好");
         handle_bili_message(r#"{"cmd":"ONLINE_RANK_COUNT","data":{"count":"11518"}}"#, &shared);
         assert_eq!(shared.online(), Some(11518));
-        handle_bili_message(r#"{"cmd":"ONLINE_RANK_COUNT","data":{"online_count":2345}}"#, &shared);
+        handle_bili_message(r#"{"cmd":"ONLINE_RANK_COUNT","data":{"online_count":2345,"count":9999}}"#, &shared);
         assert_eq!(shared.online(), Some(2345));
+        handle_bili_message(r#"{"cmd":"ONLINE_RANK_COUNT","data":{"count":2319}}"#, &shared);
+        assert_eq!(shared.online(), Some(2319));
         handle_bili_message(r#"{"cmd":"SEND_GIFT","data":{}}"#, &shared);
         assert!(shared.take_chats().is_empty());
     }
