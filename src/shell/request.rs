@@ -2,6 +2,9 @@ use super::*;
 
 impl Shell {
 pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
+        if self.panel_video_detail_active() {
+            return false;
+        }
         if matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
             self.request_search_page(force);
             return self.fetching;
@@ -226,6 +229,9 @@ pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
             crate::logln!("[author-back] switch request blocked dir={} reason={}", dir, reason);
             return;
         }
+        if self.mine_detail_handle_request_switch(dir, reason) {
+            return;
+        }
         let base = self
             .coalesced_switch
             .as_ref()
@@ -242,6 +248,11 @@ pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
                 }
             }
             SwitchStep::WaitNextPage => {
+                if self.panel_video_detail_active() {
+                    self.pending_advance = false;
+                    self.ui_dirty = true;
+                    return;
+                }
                 if dir > 0 {
                     self.pending_advance = true;
                     let feed_ok = self.request_feed_more(false);

@@ -1,5 +1,73 @@
 use super::*;
 
+pub(super) fn panel_video_error_text(current_is_none: bool, panel_detail: bool) -> &'static str {
+    if current_is_none && !panel_detail { "信息流加载失败" } else { "播放失败" }
+}
+
+pub(super) struct PanelVideoSession {
+    home_snap: Option<RecommendReturn>,
+    home_comments_open: bool,
+    home_nav_drawer_open: bool,
+    return_panel: u8,
+    open_rx: Option<Receiver<Result<Value, String>>>,
+    target_aweme_id: String,
+    mine_q: Option<MineQueueState>,
+}
+
+struct MineQueueState {
+    queue_ids: Vec<String>,
+    slot_of_q: Vec<Option<usize>>,
+    cur_qpos: usize,
+    open_qpos: Option<usize>,
+    open_initial: bool,
+    retry_qpos: usize,
+    mine_items_len_seen: usize,
+    page_waiting: bool,
+    page_cooldown_until: Option<Instant>,
+    orig_mine_error: Option<String>,
+    orig_sort_open: bool,
+    orig_nav_sel: usize,
+    orig_paused_by_leave: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MineQueueStep {
+    NoMove,
+    To(usize),
+}
+
+pub(super) fn mine_queue_step(base_qpos: usize, dir: i32, qlen: usize) -> MineQueueStep {
+    if qlen == 0 || dir == 0 {
+        return MineQueueStep::NoMove;
+    }
+    let cur = base_qpos.min(qlen - 1);
+    if dir > 0 {
+        if cur + 1 >= qlen { MineQueueStep::NoMove } else { MineQueueStep::To(cur + 1) }
+    } else if cur == 0 {
+        MineQueueStep::NoMove
+    } else {
+        MineQueueStep::To(cur - 1)
+    }
+}
+
+pub(super) fn mine_detail_is_user_slide(reason: &str) -> bool {
+    matches!(reason, "wheel" | "key_prev" | "key_next" | "arrow_prev" | "arrow_next")
+}
+
+pub(super) fn mine_queue_append_missing(queue_ids: &mut Vec<String>, slot_of_q: &mut Vec<Option<usize>>, candidates: &[String]) -> usize {
+    let mut added = 0usize;
+    for raw in candidates {
+        let id = raw.trim();
+        if id.is_empty() || queue_ids.iter().any(|x| x == id) {
+            continue;
+        }
+        queue_ids.push(id.to_string());
+        slot_of_q.push(None);
+        added += 1;
+    }
+    added
+}
+
 impl Shell {
     /// 尝试为刚打开的会话排队一次服务端已读上报（隐藏页同源通道）。
     pub(super) fn queue_im_mark_read(&mut self, c: &feed::ChatEntry) {
@@ -285,17 +353,607 @@ impl Shell {
         self.im_txs[i].send(cmd).map_err(|_| ())
     }
 
-    pub(super) fn open_notice_video(&mut self, aweme_id: String) {
-        if self.open_video_rx.is_some() {
+    pub(super) fn panel_video_detail_active(&self) -> bool {
+        self.panel_video_session.is_some()
+    }
+
+    fn request_panel_video_open_item(&mut self, aweme_id: String) {
+        let Some(sess) = self.panel_video_session.as_mut() else { return; };
+        if sess.open_rx.is_some() {
             return;
         }
         let (tx, rx) = mpsc::channel();
-        if self.cmd_tx.send(FeedCmd::OpenAweme { aweme_id, reply: tx }).is_ok() {
-            self.open_video_rx = Some(rx);
-            self.toast_msg("正在打开视频…");
-            self.log_ctl("\"ev\":\"open_notice_video\",\"phase\":\"request\"");
+        if self.cmd_tx.send(FeedCmd::OpenAweme { aweme_id: aweme_id.clone(), reply: tx }).is_ok() {
+            sess.open_rx = Some(rx);
+            sess.target_aweme_id = aweme_id;
+            self.loading_since = Some(Instant::now());
+            self.play_error = None;
+            self.play_error_skip = false;
+            self.log_ctl("\"ev\":\"panel_video_open\",\"phase\":\"request\"");
         } else {
-            self.toast_msg("后台线程已停止");
+            self.play_error = Some("后台线程已停止".into());
+            self.play_error_skip = false;
+            self.loading_since = None;
         }
+        self.ui_dirty = true;
+    }
+
+    pub(super) unsafe fn open_panel_video_detail(&mut self, aweme_id: String, return_panel: u8) {
+        if aweme_id.is_empty() || self.panel_video_session.is_some() || self.browse_detail {
+            return;
+        }
+        if return_panel != ui::PANEL_MESSAGES && return_panel != ui::PANEL_NOTIFY {
+            return;
+        }
+        let pos_us = (self.display_pos_s().max(0.0) * 1e6).round() as i64;
+        let home_snap = if self.videos.is_empty() {
+            None
+        } else {
+            Some(RecommendReturn {
+                videos: self.videos.clone(),
+                seen: self.seen.clone(),
+                current: self.current,
+                pos_us,
+                paused: self.paused,
+                ended: self.ended,
+            })
+        };
+        let sess = PanelVideoSession {
+            home_snap,
+            home_comments_open: self.comments_open,
+            home_nav_drawer_open: self.nav_drawer_open,
+            return_panel,
+            open_rx: None,
+            target_aweme_id: aweme_id.clone(),
+            mine_q: None,
+        };
+        self.panel_video_session = Some(sess);
+        self.pause_main_playback("panel_video_open");
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        self.fetching = false;
+        self.fetch_cooldown = None;
+        self.videos.clear();
+        self.seen.clear();
+        self.current = None;
+        self.author_works_entry = false;
+        self.author_detail_home = None;
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.ended = false;
+        self.feed_error = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.blur(ui::InputFieldId::Comment);
+        self.close_overlay(Overlay::SearchFilter);
+        self.nav_drawer_open = false;
+        self.side_panel = ui::PANEL_NONE;
+        self.browse_detail = true;
+        self.comments_open = false;
+        self.request_panel_video_open_item(aweme_id);
+        self.ui_dirty = true;
+    }
+
+    fn set_panel_video_error(&mut self, msg: String) {
+        self.play_error = Some(msg);
+        self.play_error_skip = false;
+        self.feed_error = None;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.pending_advance = false;
+    }
+
+    pub(super) unsafe fn poll_panel_video_open(&mut self) {
+        if self.panel_video_session.as_ref().map(|s| s.mine_q.is_some()).unwrap_or(false) {
+            self.tick_mine_queue_sync();
+        }
+        let rx = match self.panel_video_session.as_mut().and_then(|s| s.open_rx.take()) {
+            Some(rx) => rx,
+            None => return,
+        };
+        match rx.try_recv() {
+            Ok(Ok(val)) => {
+                if let Some(item) = VideoItem::from_value(&val) {
+                    if item.is_live {
+                        let _ = self.close_panel_video_detail("live_item");
+                        let rid = live_room_key_of(&item);
+                        let nickname = if !item.author.is_empty() { item.author.clone() } else { "抖音主播".to_string() };
+                        let avatar = item.author_avatar.clone();
+                        self.enter_live_room(usize::MAX, rid, nickname, avatar, Some(item));
+                        self.ui_dirty = true;
+                        return;
+                    }
+                    if self.panel_video_session.as_ref().map(|s| s.mine_q.is_some()).unwrap_or(false) {
+                        self.on_mine_queue_item_ok(item);
+                    } else {
+                    let aid = item.aweme_id.clone();
+                    self.videos = vec![item];
+                    self.seen.clear();
+                    self.seen.insert(aid);
+                    self.current = None;
+                    self.play_error = None;
+                    self.play_error_skip = false;
+                    self.feed_error = None;
+                    self.ended = false;
+                    self.loading_since = Some(Instant::now());
+                    self.paused = false;
+                    if let Some(a) = &self.audio {
+                        a.set_paused(false);
+                    }
+                    self.begin_switch(0, "panel_video_open");
+                    self.log_ctl("\"ev\":\"panel_video_open\",\"phase\":\"ok\"");
+                    }
+                } else {
+                    self.set_panel_video_error("视频已删除或暂不可播".into());
+                    if self.panel_video_session.as_ref().map(|s| s.mine_q.is_some()).unwrap_or(false) {
+                        let pos = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).map(|q| q.retry_qpos).unwrap_or(0);
+                        self.log_ctl(&format!("\"ev\":\"mine_q_item\",\"phase\":\"unplayable\",\"qpos\":{}", pos));
+                    } else {
+                        self.log_ctl("\"ev\":\"panel_video_open\",\"phase\":\"unplayable\"");
+                    }
+                }
+                self.ui_dirty = true;
+            }
+            Ok(Err(e)) => {
+                let msg: String = e.chars().take(140).collect();
+                self.set_panel_video_error(msg);
+                crate::logln!("[panel] panel video open failed: {}", e.chars().take(140).collect::<String>());
+                if self.panel_video_session.as_ref().map(|s| s.mine_q.is_some()).unwrap_or(false) {
+                    let pos = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).map(|q| q.retry_qpos).unwrap_or(0);
+                    self.log_ctl(&format!("\"ev\":\"mine_q_item\",\"phase\":\"fail\",\"qpos\":{}", pos));
+                } else {
+                    self.log_ctl("\"ev\":\"panel_video_open\",\"phase\":\"fail\"");
+                }
+                self.ui_dirty = true;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if let Some(sess) = self.panel_video_session.as_mut() {
+                    sess.open_rx = Some(rx);
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.set_panel_video_error("后台线程已停止".into());
+                self.ui_dirty = true;
+            }
+        }
+    }
+
+    pub(super) unsafe fn close_panel_video_detail(&mut self, reason: &str) -> bool {
+        let Some(sess) = self.panel_video_session.take() else { return false; };
+        let mine_q = sess.mine_q;
+        self.open_seq += 1;
+        SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
+        self.pause_main_playback("panel_video_back");
+        if self.image_view.is_some() {
+            self.stop_image_post();
+        }
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        self.fetching = false;
+        self.fetch_cooldown = None;
+        self.reset_on_next_page = false;
+        self.videos.clear();
+        self.seen.clear();
+        self.current = None;
+        self.ended = false;
+        self.eof_time = None;
+        self.eof_pending = false;
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.feed_error = None;
+        self.author_works_entry = false;
+        self.browse_detail = false;
+        self.comments_open = sess.home_comments_open;
+        self.nav_drawer_open = sess.home_nav_drawer_open;
+        self.side_panel = sess.return_panel;
+        if let Some(mq) = mine_q {
+            self.mine.open = true;
+            self.mine.error = mq.orig_mine_error;
+            self.mine.sort_open = mq.orig_sort_open;
+            self.mine.paused_by_leave = mq.orig_paused_by_leave;
+            self.nav_sel = mq.orig_nav_sel;
+            self.author_detail_home = None;
+            self.side_panel = ui::PANEL_NONE;
+            self.blur(ui::InputFieldId::MineSearch);
+        }
+        self.settings_open = false;
+        self.close_overlay(Overlay::SearchFilter);
+        if let Some(snap) = sess.home_snap {
+            self.videos = snap.videos;
+            self.seen = snap.seen;
+            self.startup_cache_ids.clear();
+            self.current = snap.current;
+            self.paused = snap.paused || snap.ended;
+            if let Some(a) = &self.audio {
+                a.set_paused(true);
+            }
+            if let Some(cur) = snap.current {
+                if cur < self.videos.len() {
+                    self.resume_override_us = Some(snap.pos_us.max(0));
+                    self.resume_pause_override = snap.paused || snap.ended;
+                    self.begin_switch(cur, "live_return_resume");
+                }
+            } else {
+                set_paused_audio(&self.audio, true);
+            }
+        } else {
+            self.paused = true;
+            set_paused_audio(&self.audio, true);
+        }
+        self.ui_dirty = true;
+        self.log_ctl(&format!("\"ev\":\"panel_video_back\",\"via\":\"{}\"", reason));
+        true
+    }
+
+    pub(super) fn retry_panel_video_open(&mut self) {
+        if let Some(q) = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()) {
+            let pos = q.retry_qpos;
+            self.request_mine_queue_item_open(pos, false);
+            return;
+        }
+        let aid = match self.panel_video_session.as_ref() {
+            Some(s) => s.target_aweme_id.clone(),
+            None => return,
+        };
+        if self.panel_video_session.as_ref().and_then(|s| s.open_rx.as_ref()).is_some() {
+            return;
+        }
+        self.request_panel_video_open_item(aid);
+    }
+
+    fn request_mine_queue_item_open(&mut self, pos: usize, initial: bool) {
+        let (aid, qlen) = match self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).and_then(|q| q.queue_ids.get(pos).map(|id| (id.clone(), q.queue_ids.len()))) {
+            Some(v) => v,
+            None => return,
+        };
+        if qlen == 0 || aid.is_empty() {
+            return;
+        }
+        if self.panel_video_session.as_ref().and_then(|s| s.open_rx.as_ref()).is_some() {
+            return;
+        }
+        let initial_eff = initial || self.current.is_none();
+        let (tx, rx) = mpsc::channel();
+        if self.cmd_tx.send(FeedCmd::OpenAweme { aweme_id: aid.clone(), reply: tx }).is_ok() {
+            if let Some(sess) = self.panel_video_session.as_mut() {
+                sess.open_rx = Some(rx);
+                sess.target_aweme_id = aid;
+                if let Some(q) = sess.mine_q.as_mut() {
+                    q.open_qpos = Some(pos);
+                    q.open_initial = initial_eff;
+                    q.retry_qpos = pos;
+                }
+            }
+            if initial_eff {
+                self.loading_since = Some(Instant::now());
+            }
+            self.play_error = None;
+            self.play_error_skip = false;
+            self.feed_error = None;
+            self.log_ctl(&format!("\"ev\":\"mine_q_item\",\"phase\":\"request\",\"qpos\":{},\"initial\":{}", pos, initial_eff));
+        } else {
+            self.set_panel_video_error("后台线程已停止".into());
+            self.log_ctl(&format!("\"ev\":\"mine_q_item\",\"phase\":\"fail\",\"qpos\":{},\"send_fail\":true", pos));
+        }
+        self.ui_dirty = true;
+    }
+
+    pub(super) unsafe fn open_mine_video_detail(&mut self, display_idx: usize) {
+        if !self.mine.open || self.mine.subtab != 1 || self.mine.batch || self.panel_video_session.is_some() || self.browse_detail {
+            return;
+        }
+        let idxs = self.mine_filtered_indices();
+        let Some(&orig) = idxs.get(display_idx) else { return; };
+        let clicked_aid = self.mine.items.get(orig).map(|it| it.aweme_id.clone()).unwrap_or_default();
+        if clicked_aid.is_empty() {
+            return;
+        }
+        let candidates: Vec<String> = idxs.iter().filter_map(|&i| self.mine.items.get(i).map(|it| it.aweme_id.clone())).collect();
+        let mut queue_ids: Vec<String> = Vec::new();
+        let mut slot_of_q: Vec<Option<usize>> = Vec::new();
+        mine_queue_append_missing(&mut queue_ids, &mut slot_of_q, &candidates);
+        let Some(q_pos) = queue_ids.iter().position(|id| id == &clicked_aid) else { return; };
+        let qlen = queue_ids.len();
+
+        let pos_us = (self.display_pos_s().max(0.0) * 1e6).round() as i64;
+        let home_snap = if self.videos.is_empty() {
+            None
+        } else {
+            Some(RecommendReturn {
+                videos: self.videos.clone(),
+                seen: self.seen.clone(),
+                current: self.current,
+                pos_us,
+                paused: self.paused,
+                ended: self.ended,
+            })
+        };
+        let mine_q = MineQueueState {
+            queue_ids,
+            slot_of_q,
+            cur_qpos: q_pos,
+            open_qpos: None,
+            open_initial: true,
+            retry_qpos: q_pos,
+            mine_items_len_seen: self.mine.items.len(),
+            page_waiting: false,
+            page_cooldown_until: None,
+            orig_mine_error: self.mine.error.clone(),
+            orig_sort_open: self.mine.sort_open,
+            orig_nav_sel: self.nav_sel,
+            orig_paused_by_leave: self.mine.paused_by_leave,
+        };
+        let sess = PanelVideoSession {
+            home_snap,
+            home_comments_open: self.comments_open,
+            home_nav_drawer_open: self.nav_drawer_open,
+            return_panel: ui::PANEL_NONE,
+            open_rx: None,
+            target_aweme_id: clicked_aid,
+            mine_q: Some(mine_q),
+        };
+        self.panel_video_session = Some(sess);
+        self.pause_main_playback("mine_q_open");
+        self.feed_gen = self.feed_gen.wrapping_add(1);
+        self.fetching = false;
+        self.fetch_cooldown = None;
+        self.videos.clear();
+        self.seen.clear();
+        self.current = None;
+        self.author_works_entry = false;
+        self.author_detail_home = None;
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.ended = false;
+        self.feed_error = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.blur(ui::InputFieldId::Comment);
+        self.blur(ui::InputFieldId::MineSearch);
+        self.close_overlay(Overlay::SearchFilter);
+        self.nav_drawer_open = false;
+        self.side_panel = ui::PANEL_NONE;
+        self.mine.open = false;
+        self.mine.sort_open = false;
+        self.browse_detail = true;
+        self.comments_open = false;
+        self.log_ctl(&format!("\"ev\":\"mine_q_open\",\"tab\":{},\"subtab\":{},\"qpos\":{},\"qlen\":{}", self.mine.tab, self.mine.subtab, q_pos, qlen));
+        self.request_mine_queue_item_open(q_pos, true);
+        self.ui_dirty = true;
+    }
+
+    unsafe fn on_mine_queue_item_ok(&mut self, item: VideoItem) {
+        let (pos, has_room) = {
+            let Some(q) = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()) else { return; };
+            if q.queue_ids.is_empty() {
+                (0, false)
+            } else {
+                let p = q.open_qpos.unwrap_or(q.retry_qpos).min(q.queue_ids.len() - 1);
+                (p, true)
+            }
+        };
+        if !has_room {
+            return;
+        }
+        let vidx_and_init = {
+            let Some(q) = self.panel_video_session.as_mut().and_then(|s| s.mine_q.as_mut()) else { return; };
+            q.open_qpos = None;
+            q.cur_qpos = pos;
+            q.retry_qpos = pos;
+            let init_flag = q.open_initial;
+            let existing = q.slot_of_q.get(pos).copied().flatten();
+            match existing {
+                Some(v) if v < self.videos.len() => {
+                    self.videos[v] = item.clone();
+                    (v, init_flag)
+                }
+                _ => {
+                    self.videos.push(item.clone());
+                    let v = self.videos.len() - 1;
+                    if pos < q.slot_of_q.len() {
+                        q.slot_of_q[pos] = Some(v);
+                    }
+                    (v, init_flag)
+                }
+            }
+        };
+        let (vidx, open_initial) = vidx_and_init;
+        self.seen.insert(item.aweme_id.clone());
+        self.play_error = None;
+        self.play_error_skip = false;
+        self.feed_error = None;
+        self.ended = false;
+        if open_initial {
+            self.paused = false;
+            if let Some(a) = &self.audio {
+                a.set_paused(false);
+            }
+        }
+        self.begin_switch(vidx, if open_initial { "mine_q_open" } else { "mine_q_slide" });
+        self.log_ctl(&format!("\"ev\":\"mine_q_item\",\"phase\":\"ok\",\"qpos\":{},\"vidx\":{}", pos, vidx));
+        self.ui_dirty = true;
+    }
+
+    fn maybe_request_mine_detail_next_page(&mut self) {
+        let allowed = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).map(|q| {
+            let cooldown_ok = q.page_cooldown_until.map(|t| Instant::now() >= t).unwrap_or(true);
+            self.mine.has_more
+                && !q.page_waiting
+                && cooldown_ok
+                && Self::mine_api_tab(self.mine.tab).is_some()
+                && !self.mine.loading
+                && !self.mine.loading_more
+                && self.mine.rx.is_none()
+        }).unwrap_or(false);
+        if !allowed {
+            self.log_ctl("\"ev\":\"mine_q_boundary\",\"edge\":\"end\"");
+            self.ui_dirty = true;
+            return;
+        }
+        let cursor = self.mine.cursor;
+        if let Some(q) = self.panel_video_session.as_mut().and_then(|s| s.mine_q.as_mut()) {
+            q.page_waiting = true;
+            q.page_cooldown_until = Some(Instant::now() + Duration::from_millis(1500));
+        }
+        self.log_ctl(&format!("\"ev\":\"mine_q_page\",\"phase\":\"request\",\"cursor\":{}", cursor));
+        self.request_mine_page(cursor);
+        self.ui_dirty = true;
+    }
+
+    fn tick_mine_queue_sync(&mut self) {
+        let (page_waiting, page_finished) = match self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()) {
+            Some(q) => (q.page_waiting, self.mine.rx.is_none() && !self.mine.loading_more),
+            None => return,
+        };
+        let page_just_finished = page_waiting && page_finished;
+        let should_sync = page_just_finished
+            || self.mine.items.len() != self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).map(|q| q.mine_items_len_seen).unwrap_or(usize::MAX);
+        let added = if should_sync {
+            let candidates: Vec<String> = self.mine_filtered_indices().into_iter().filter_map(|i| self.mine.items.get(i).map(|it| it.aweme_id.clone())).collect();
+            let new_len = self.mine.items.len();
+            let a = if let Some(q) = self.panel_video_session.as_mut().and_then(|s| s.mine_q.as_mut()) {
+                let a = mine_queue_append_missing(&mut q.queue_ids, &mut q.slot_of_q, &candidates);
+                q.mine_items_len_seen = new_len;
+                a
+            } else {
+                0
+            };
+            a
+        } else {
+            0
+        };
+        if page_just_finished {
+            let has_err = self.mine.error.is_some();
+            let orig_err = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).and_then(|q| q.orig_mine_error.clone());
+            if let Some(q) = self.panel_video_session.as_mut().and_then(|s| s.mine_q.as_mut()) {
+                q.page_waiting = false;
+                if has_err {
+                    q.page_cooldown_until = Some(Instant::now() + Duration::from_millis(2500));
+                }
+            }
+            if has_err {
+                self.mine.error = orig_err;
+                self.log_ctl("\"ev\":\"mine_q_page\",\"phase\":\"fail\"");
+            } else {
+                self.log_ctl(&format!("\"ev\":\"mine_q_page\",\"phase\":\"ok\",\"added\":{}", added));
+            }
+        }
+        if should_sync || page_just_finished {
+            self.ui_dirty = true;
+        }
+    }
+
+    pub(super) unsafe fn mine_detail_handle_request_switch(&mut self, dir: i32, reason: &str) -> bool {
+        if self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).is_none() {
+            return false;
+        }
+        self.pending_advance = false;
+        self.ui_dirty = true;
+        if dir == 0 || reason == "eio_fallback_next" || reason == "skip_403" {
+            return true;
+        }
+        if !mine_detail_is_user_slide(reason) && reason != "auto_next" {
+            return true;
+        }
+        if self.panel_video_session.as_ref().and_then(|s| s.open_rx.as_ref()).is_some() {
+            return true;
+        }
+        let qlen = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).map(|q| q.queue_ids.len()).unwrap_or(0);
+        if qlen == 0 {
+            return true;
+        }
+        let base_qpos = self.current
+            .and_then(|c| self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).and_then(|q| q.slot_of_q.iter().position(|slot| *slot == Some(c))))
+            .unwrap_or_else(|| self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).map(|q| q.cur_qpos).unwrap_or(0));
+        match mine_queue_step(base_qpos, dir, qlen) {
+            MineQueueStep::NoMove => {
+                if dir < 0 {
+                    self.log_ctl("\"ev\":\"mine_q_boundary\",\"edge\":\"start\"");
+                } else if mine_detail_is_user_slide(reason) {
+                    self.maybe_request_mine_detail_next_page();
+                } else {
+                    self.log_ctl("\"ev\":\"mine_q_boundary\",\"edge\":\"end\"");
+                }
+            }
+            MineQueueStep::To(target) => {
+                let loaded_slot = self.panel_video_session.as_ref().and_then(|s| s.mine_q.as_ref()).and_then(|q| q.slot_of_q.get(target).copied().flatten());
+                match loaded_slot {
+                    Some(vidx) if vidx < self.videos.len() => {
+                        if let Some(q) = self.panel_video_session.as_mut().and_then(|s| s.mine_q.as_mut()) {
+                            q.cur_qpos = target;
+                            q.retry_qpos = target;
+                        }
+                        self.play_error = None;
+                        self.play_error_skip = false;
+                        self.feed_error = None;
+                        self.log_ctl(&format!("\"ev\":\"mine_q_slide\",\"qpos\":{},\"loaded\":1", target));
+                        self.begin_switch(vidx, "mine_q_slide");
+                    }
+                    _ => {
+                        self.log_ctl(&format!("\"ev\":\"mine_q_slide\",\"qpos\":{},\"loaded\":0", target));
+                        self.request_mine_queue_item_open(target, false);
+                    }
+                }
+            }
+        }
+        self.ui_dirty = true;
+        true
+    }
+}
+
+#[cfg(test)]
+mod panel_video_detail_tests {
+    use super::{mine_detail_is_user_slide, mine_queue_append_missing, mine_queue_step, panel_video_error_text, MineQueueStep};
+
+    #[test]
+    fn panel_detail_error_uses_play_failed_text() {
+        assert_eq!(panel_video_error_text(true, true), "播放失败");
+        assert_eq!(panel_video_error_text(false, true), "播放失败");
+    }
+
+    #[test]
+    fn non_panel_error_text_unchanged() {
+        assert_eq!(panel_video_error_text(true, false), "信息流加载失败");
+        assert_eq!(panel_video_error_text(false, false), "播放失败");
+    }
+
+    #[test]
+    fn mine_queue_step_stops_at_bounds_without_wrap() {
+        assert_eq!(mine_queue_step(0, -1, 10), MineQueueStep::NoMove);
+        assert_eq!(mine_queue_step(9, 1, 10), MineQueueStep::NoMove);
+        assert_eq!(mine_queue_step(0, 1, 1), MineQueueStep::NoMove);
+        assert_eq!(mine_queue_step(0, -1, 1), MineQueueStep::NoMove);
+        assert_eq!(mine_queue_step(0, 1, 0), MineQueueStep::NoMove);
+        assert_eq!(mine_queue_step(0, 0, 5), MineQueueStep::NoMove);
+    }
+
+    #[test]
+    fn mine_queue_step_moves_exact_neighbors_in_bounds() {
+        assert_eq!(mine_queue_step(4, 1, 10), MineQueueStep::To(5));
+        assert_eq!(mine_queue_step(4, -1, 10), MineQueueStep::To(3));
+        assert_eq!(mine_queue_step(5, -1, 10), MineQueueStep::To(4));
+        assert_eq!(mine_queue_step(8, 1, 10), MineQueueStep::To(9));
+    }
+
+    #[test]
+    fn mine_queue_user_slide_reasons_exclude_auto_and_recovery() {
+        for r in ["wheel", "key_prev", "key_next", "arrow_prev", "arrow_next"] {
+            assert!(mine_detail_is_user_slide(r), "user slide reason {r} should pass");
+        }
+        for r in ["auto_next", "eio_fallback_next", "skip_403", "not_interested", "stall_retry"] {
+            assert!(!mine_detail_is_user_slide(r), "non-user slide reason {r} must not pass");
+        }
+    }
+
+    #[test]
+    fn mine_queue_append_missing_dedups_and_keeps_slot_alignment() {
+        let mut q = vec!["a".to_string()];
+        let mut s = vec![None];
+        let cand = vec!["b".to_string(), "a".to_string(), "".to_string(), "  ".to_string(), "c".to_string()];
+        let added = mine_queue_append_missing(&mut q, &mut s, &cand);
+        assert_eq!(added, 2);
+        assert_eq!(q, vec!["a".to_string(), "b".to_string(), "c".to_string()]);
+        assert_eq!(s.len(), q.len());
+        assert!(s.iter().all(|x| x.is_none()));
     }
 }

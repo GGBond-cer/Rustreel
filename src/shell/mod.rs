@@ -9201,8 +9201,6 @@ struct MineState {
     scroll_target: f32,
     rx: Option<Receiver<Result<(Vec<Value>, i64, bool), String>>>,
     req_id: u64,
-    /// Set when a video was opened from the "我的" list; Esc reopens the list.
-    return_pending: bool,
     /// 打开「我的」时是否因离开正在播放的视频页而自动暂停了主播放器（关闭「我的」时据此恢复）。
     paused_by_leave: bool,
     /// P0：官方个人主页形态新增状态
@@ -9241,7 +9239,6 @@ impl Default for MineState {
             scroll_target: 0.0,
             rx: None,
             req_id: 0,
-            return_pending: false,
             paused_by_leave: false,
             profile: None,
             profile_loading: false,
@@ -11000,7 +10997,7 @@ struct Shell {
     im_mark_read_fails: u32,
     im_mark_read_next_at: Option<Instant>,
     im_mark_read_last: Option<(String, Instant)>,
-    open_video_rx: Option<Receiver<Result<Value, String>>>,
+    panel_video_session: Option<im::PanelVideoSession>,
     liked: HashSet<String>,
     collected: HashSet<String>,
     followed: HashSet<String>,
@@ -13541,6 +13538,10 @@ fn note_video_presented(&mut self, now: Instant) {
                         self.log_feed(&format!("stale page ignored source_key_len={} gen={} cur_gen={}", source_key.len(), gen, self.feed_gen));
                         continue;
                     }
+                    if self.panel_video_detail_active() {
+                        self.fetching = false;
+                        continue;
+                    }
                     self.feed_has_more = has_more;
                     self.fetching = false;
                     if matches!(self.feed_source, feed::FeedSource::Picks(_)) && self.picks_autofill_failures > 0 {
@@ -13683,6 +13684,9 @@ fn note_video_presented(&mut self, now: Instant) {
                         continue;
                     }
                     self.fetching = false;
+                    if self.panel_video_detail_active() {
+                        continue;
+                    }
                     self.feed_errors += 1;
                     let trunc: String = e.chars().take(180).collect();
                     self.log_feed(&format!("ERROR {}", trunc));
@@ -16229,7 +16233,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 }
                 if self.s.is_none() {
                     let bili_hevc_no_retry = pend.idx < self.videos.len() && video_item_uses_bili_hevc(&self.videos[pend.idx]);
-                    if pend.kind == OpenKind::Switch && !self.open_auto_retried && !bili_hevc_no_retry && pend.idx < self.videos.len() {
+                    if pend.kind == OpenKind::Switch && !self.open_auto_retried && !bili_hevc_no_retry && pend.idx < self.videos.len() && !self.panel_video_detail_active() {
                         self.open_auto_retried = true;
                         self.play_error = None;
                         self.loading_since = Some(Instant::now());
@@ -18137,6 +18141,10 @@ fn note_video_presented(&mut self, now: Instant) {
     }
 
     unsafe fn retry_action(&mut self) {
+        if self.panel_video_detail_active() {
+            self.retry_panel_video_open();
+            return;
+        }
         self.feed_error = None;
         self.close_overlay(Overlay::QualityMenu);
         if let Some(e) = self.play_error.take() {
@@ -18406,6 +18414,9 @@ fn note_video_presented(&mut self, now: Instant) {
     }
 
     unsafe fn preload_next(&mut self, idx: usize) {
+        if self.panel_video_detail_active() {
+            return;
+        }
         // 暂停时不新建邻片预取会话，避免后台多开 D3D11VA 解码池推高暂停显存。
         if self.paused {
             return;
@@ -22210,7 +22221,6 @@ fn note_video_presented(&mut self, now: Instant) {
         self.im_mark_read_fails = 0;
         self.im_mark_read_next_at = None;
         self.im_mark_read_last = None;
-        self.open_video_rx = None;
         self.mine = MineState::default();
         self.clear_context_menu();
         self.close_overlay(Overlay::Share);
@@ -23829,7 +23839,8 @@ fn note_video_presented(&mut self, now: Instant) {
             browse_page: bp,
             browse_detail: self.browse_detail,
             hide_immersive_top_icons: self.author_works_detail_active(),
-            hide_immersive_account: self.search_detail_active(),
+            hide_immersive_account: self.search_detail_active() || self.panel_video_detail_active(),
+            detail_search_hidden: self.panel_video_detail_active(),
             browse_cards_len: self.videos.len(),
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
@@ -24372,7 +24383,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.side_panel = ui::PANEL_NONE;
         self.close_overlay(Overlay::QualityMenu);
         self.mine.open = false;
-        self.mine.return_pending = false;
         self.mine.paused_by_leave = false;
         self.clear_context_menu();
         self.close_overlay(Overlay::Share);
@@ -25002,70 +25012,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
                         self.panel_error = Some("后台线程已停止".into());
                     }
                     self.ui_dirty = true;
-                }
-            }
-        }
-    }
-
-    unsafe fn poll_open_video(&mut self) {
-        if let Some(rx) = self.open_video_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(val)) => {
-                    if let Some(item) = VideoItem::from_value(&val) {
-                        if item.is_live {
-                            // 通知/我的列表打开到的若是直播条目，同样直接进直播间。
-                            let rid = live_room_key_of(&item);
-                            let nickname = if !item.author.is_empty() { item.author.clone() } else { "抖音主播".to_string() };
-                            let avatar = item.author_avatar.clone();
-                            self.side_panel = ui::PANEL_NONE;
-                            self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
-                            self.pending_advance = false;
-                            self.feed_error = None;
-                            self.log_ctl("\"ev\":\"open_notice_live\",\"phase\":\"ok\"");
-                            self.toast_msg("正在进入直播间");
-                            self.enter_live_room(usize::MAX, rid, nickname, avatar, Some(item));
-                            self.ui_dirty = true;
-                            return;
-                        }
-                        let aid = item.aweme_id.clone();
-                        let idx = if let Some(cur) = self.current {
-                            if self.seen.insert(aid.clone()) {
-                                let at = (cur + 1).min(self.videos.len());
-                                self.videos.insert(at, item);
-                                at
-                            } else {
-                                self.videos.iter().position(|x| x.aweme_id == aid).unwrap_or(cur)
-                            }
-                        } else {
-                            self.videos.clear();
-                            self.seen.clear();
-                            self.seen.insert(aid);
-                            self.videos.push(item);
-                            0
-                        };
-                        self.side_panel = ui::PANEL_NONE;
-                        self.panel_scroll = 0.0; self.panel_scroll_target = 0.0;
-                        self.pending_advance = false;
-                        self.feed_error = None;
-                        self.begin_switch(idx, "notice_open");
-                        self.log_ctl("\"ev\":\"open_notice_video\",\"phase\":\"ok\"");
-                        self.toast_msg("正在播放通知视频");
-                    } else {
-                        self.toast_msg("该视频暂不支持播放");
-                    }
-                    self.ui_dirty = true;
-                }
-                Ok(Err(e)) => {
-                    crate::logln!("[panel] open notice video failed: {}", e.chars().take(140).collect::<String>());
-                    self.toast_msg(format!("打开失败：{}", e.chars().take(36).collect::<String>()));
-                    self.log_ctl("\"ev\":\"open_notice_video\",\"phase\":\"fail\"");
-                    self.ui_dirty = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.open_video_rx = Some(rx);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.toast_msg("后台线程已停止");
                 }
             }
         }
@@ -27570,7 +27516,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.leave_live_room("to_follow_page");
         }
         self.mine.open = false;
-        self.mine.return_pending = false;
         self.mine.paused_by_leave = false;
         self.browse_detail = false;
         self.comments_open = false;
@@ -30206,7 +30151,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             unsafe { self.pause_main_playback("mine"); }
         }
         self.mine.open = true;
-        self.mine.return_pending = false;
         self.nav_sel = 5;
         self.comments_open = false;
         self.blur(ui::InputFieldId::Comment);
@@ -30458,6 +30402,9 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
     }
 
     fn focus_search(&mut self) {
+        if self.panel_video_detail_active() {
+            return;
+        }
         let was = self.focused(ui::InputFieldId::Search);
         // 1:1 复刻：详情页搜索框是独立入口（占位「搜索你感兴趣的内容」），首次聚焦时不带入列表页关键词。
         if self.browse_detail && !self.search_text.is_empty() && self.search_text.trim() == self.search_kw_last.trim() {
@@ -30764,6 +30711,9 @@ unsafe fn submit_search(&mut self) {
 
     /// 当前视频属于合集时，把已加载剧集里的下一集插入队列并切过去；无下一集返回 false。
     unsafe fn try_mix_next(&mut self) -> bool {
+        if self.panel_video_detail_active() {
+            return false;
+        }
         let Some((mix_id, cur_aid, cur_ep)) = self.current_video().map(|v| (v.mix_id.clone(), v.aweme_id.clone(), v.mix_cur)) else {
             return false;
         };
@@ -31867,13 +31817,15 @@ unsafe fn submit_search(&mut self) {
                         self.ui_dirty = true;
                         self.log_ctl("\"ev\":\"comments\",\"open\":false");
                     } else if self.browse_detail {
-                        self.browse_detail = false;
-                        self.comments_open = false;
-                        self.suspend_for_browse();
-                        if self.browse_page_kind() == ui::BROWSE_SEARCH {
-                            self.pause_main_playback("search_detail_esc");
+                        if !self.close_panel_video_detail("esc") {
+                            self.browse_detail = false;
+                            self.comments_open = false;
+                            self.suspend_for_browse();
+                            if self.browse_page_kind() == ui::BROWSE_SEARCH {
+                                self.pause_main_playback("search_detail_esc");
+                            }
+                            self.log_ctl("\"ev\":\"browse_back\"");
                         }
-                        self.log_ctl("\"ev\":\"browse_back\"");
                     } else if self.browse_page_kind() == ui::BROWSE_SEARCH && self.search_user_home.is_some() {
                         self.search_user_home = None;
                         self.search_home_profile_rx = None;
@@ -32044,8 +31996,6 @@ unsafe fn submit_search(&mut self) {
                         self.log_ctl("\"ev\":\"search_home_esc\"");
                     } else if self.mine.open {
                         self.close_mine_page();
-                    } else if self.mine.return_pending {
-                        self.open_mine_page(self.mine.tab);
                     } else if self.settings_open {
                         self.close_settings();
                     } else if self.side_panel != ui::PANEL_NONE {
@@ -34083,6 +34033,8 @@ unsafe fn submit_search(&mut self) {
                             if self.browse_detail {
                                 if self.author_detail_home.is_some() {
                                     self.begin_author_detail_return(AuthorDetailCloseTrigger::BackArrow.via());
+                                } else if self.panel_video_detail_active() {
+                                    self.close_panel_video_detail("backarrow");
                                 } else {
                                     self.browse_detail = false;
                                     self.comments_open = false;
@@ -34141,6 +34093,8 @@ unsafe fn submit_search(&mut self) {
                             if self.browse_detail {
                                 if self.author_detail_home.is_some() {
                                     self.begin_author_detail_return(AuthorDetailCloseTrigger::BackArrow.via());
+                                } else if self.panel_video_detail_active() {
+                                    self.close_panel_video_detail("browse_back");
                                 } else {
                                     self.browse_detail = false;
                                     self.comments_open = false;
@@ -34552,7 +34506,7 @@ unsafe fn submit_search(&mut self) {
                             if self.side_panel == ui::PANEL_NOTIFY {
                                 if let Some(e) = self.notices.get(idx).cloned() {
                                     if !e.video_id.is_empty() {
-                                        self.open_notice_video(e.video_id.clone());
+                                        self.open_panel_video_detail(e.video_id.clone(), ui::PANEL_NOTIFY);
                                     } else {
                                         self.toast_msg(format!("{} {}", if e.user.is_empty() { "有人" } else { e.user.as_str() }, if e.action.is_empty() { "与你互动" } else { e.action.as_str() }));
                                     }
@@ -34643,9 +34597,7 @@ unsafe fn submit_search(&mut self) {
                             if let Some(m) = self.im_msgs.get(idx) {
                                 if m.kind == feed::ImMsgKind::VideoCard && !m.item_id.is_empty() {
                                     let aid = m.item_id.clone();
-                                    self.side_panel = ui::PANEL_NONE;
-                                    self.im_leave_chat();
-                                    self.open_notice_video(aid);
+                                    self.open_panel_video_detail(aid, ui::PANEL_MESSAGES);
                                 } else if m.kind == feed::ImMsgKind::LiveCard && !m.room_id.is_empty() {
                                     self.toast_msg("直播间跳转暂未开放");
                                 }
@@ -34712,15 +34664,10 @@ unsafe fn submit_search(&mut self) {
                             if let Some(&orig) = idxs.get(i) {
                                 if self.mine.batch {
                                     self.mine_toggle_selected(orig);
-                                } else if let Some(it) = self.mine.items.get(orig) {
-                                    let aid = it.aweme_id.clone();
-                                    self.mine.open = false;
-                                    self.mine.return_pending = true;
-                                    self.mine.paused_by_leave = false;
+                                } else if self.mine.subtab == 1 {
                                     self.blur(ui::InputFieldId::MineSearch);
-                                    self.mine.sort_open = false;
-                                    self.open_notice_video(aid);
-                                    self.log_ctl(&format!("\"ev\":\"mine_play\",\"idx\":{}", orig));
+                                    self.open_mine_video_detail(i);
+                                    self.log_ctl(&format!("\"ev\":\"mine_q_click\",\"idx\":{},\"tab\":{}", orig, self.mine.tab));
                                 }
                             }
                         }
@@ -36283,7 +36230,7 @@ unsafe fn submit_search(&mut self) {
                 ui::Overlay::Loading(txt)
             }
             ui::OverlayKind::ErrorRetry => ui::Overlay::Error {
-                text: if self.current.is_none() { "信息流加载失败" } else { "播放失败" },
+                text: im::panel_video_error_text(self.current.is_none(), self.panel_video_detail_active()),
                 detail: &detail_owned,
                 retry: true,
                 skip: false,
@@ -37396,7 +37343,8 @@ unsafe fn submit_search(&mut self) {
             browse_page: browse_visible,
             browse_detail: self.browse_detail,
             hide_immersive_top_icons: self.author_works_detail_active(),
-            hide_immersive_account: self.search_detail_active(),
+            hide_immersive_account: self.search_detail_active() || self.panel_video_detail_active(),
+            detail_search_hidden: self.panel_video_detail_active(),
             browse_cards: &browse_cards,
             browse_scroll: self.browse_scroll,
             browse_single: self.browse_single,
@@ -40139,7 +40087,7 @@ unsafe fn submit_search(&mut self) {
                 }
             }
             self.poll_unread();
-            self.poll_open_video();
+            self.poll_panel_video_open();
             self.poll_mine();
             self.tick_login_open_pending();
             self.poll_login_events();
@@ -41871,7 +41819,7 @@ pub fn cmd_shell(
             im_mark_read_fails: 0,
             im_mark_read_next_at: None,
             im_mark_read_last: None,
-            open_video_rx: None,
+            panel_video_session: None,
             liked: HashSet::new(),
             collected: HashSet::new(),
             followed: HashSet::new(),

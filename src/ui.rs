@@ -1052,6 +1052,7 @@ pub struct UiModel<'a> {
     /// 从个人/TA作品页打开的二级播放：隐藏沉浸顶栏右上角的「账户」与「消息」两个入口。
     pub hide_immersive_top_icons: bool,
     pub hide_immersive_account: bool,
+    pub detail_search_hidden: bool,
     pub browse_cards: &'a [BrowseCardUi],
     pub browse_scroll: f32,
     pub browse_single: bool,
@@ -9388,6 +9389,7 @@ pub struct HitCtx<'a> {
     pub browse_detail: bool,
     pub hide_immersive_top_icons: bool,
     pub hide_immersive_account: bool,
+    pub detail_search_hidden: bool,
     pub browse_cards_len: usize,
     pub browse_scroll: f32,
     pub browse_single: bool,
@@ -11409,10 +11411,14 @@ pub fn hit_test(cw: f32, ch: f32, model: &HitCtx, mx: f32, my: f32) -> UiHit {
                 }
             }
         }
-        if model.search_focus && model.search_has_text && in_r(search_clear_rect(cw, model.logged_in, sp)) {
+        if !model.detail_search_hidden && model.search_focus && model.search_has_text && in_r(search_clear_rect(cw, model.logged_in, sp)) {
             return UiHit::SearchClear;
         }
-        if !model.immersive || !model.nav_drawer_open {
+        if model.detail_search_hidden {
+            if in_r(search_rect_ex(cw, model.logged_in, sp)) {
+                return UiHit::SearchSwallow;
+            }
+        } else if !model.immersive || !model.nav_drawer_open {
             let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, sp);
             // 右侧 88px 是独立「搜索」按钮区域：有输入时点击立即检索，空输入时才回落到聚焦。
             if in_r((qx, qy, qw, qh)) && in_r((qx + qw - 88.0, qy, 88.0, qh)) {
@@ -18106,6 +18112,7 @@ unsafe fn draw_follow_page(&self, model: &UiModel, cw: f32, ch: f32) {
             browse_detail: model.browse_detail,
             hide_immersive_top_icons: model.hide_immersive_top_icons,
             hide_immersive_account: model.hide_immersive_account,
+            detail_search_hidden: model.detail_search_hidden,
             browse_cards_len: model.browse_cards.len(),
             browse_scroll: model.browse_scroll,
             browse_single: model.browse_single,
@@ -25201,6 +25208,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 let _ = self.ctx.DrawLine(d2dc::D2D_POINT_2F { x: bcx - 2.0, y: bcy }, d2dc::D2D_POINT_2F { x: bcx + 4.0, y: bcy + 6.0 }, bcol, 1.8, &st);
 
                 // outlined search pill (official: transparent bg + 1px grey border, magnifier + 搜索)
+                if !model.detail_search_hidden {
                 let (qx, qy, qw, qh) = search_rect_ex(cw, model.logged_in, sp);
                 self.fill_rr(qx, qy, qw, qh, 12.0, &solid(&self.ctx, 0.0, 0.0, 0.0, if model.image_post.is_some() { 0.28 } else { 0.12 }));
                 let bedge = if model.search_focus {
@@ -25242,6 +25250,7 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
                 self.fill_r(dx, qy + 10.0, 1.0, qh - 20.0, &solid(&self.ctx, 1.0, 1.0, 1.0, 0.14));
                 self.icon(&self.icons.search, dx + 8.0, qy + 10.0, 18.0, &self.pal.sub, 1.6);
                 self.text("搜索", 14.0, 400, 0, 1, false, dx + 30.0, qy, 50.0, qh, &self.pal.sub);
+                }
 
                 // 消息 pill (official top-right; no AI entry) + account
                 // 个人/TA作品页打开的二级播放：用户要求不显示这两个入口。
