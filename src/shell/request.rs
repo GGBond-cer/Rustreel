@@ -18,6 +18,9 @@ pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
         let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
         let is_picks = matches!(self.feed_source, feed::FeedSource::Picks(_));
         let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, is_picks, cooldown_active);
+        if gate == FeedMoreGate::AlreadyInFlight {
+            self.log_feed_inflight_throttled(force);
+        }
         if let Some(ret) = feed_more_gate_accept(gate) {
             return ret;
         }
@@ -33,6 +36,9 @@ pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
         };
         let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
         let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, true, cooldown_active);
+        if gate == FeedMoreGate::AlreadyInFlight {
+            self.log_feed_inflight_throttled(force);
+        }
         if let Some(ret) = feed_more_gate_accept(gate) {
             return ret;
         }
@@ -73,6 +79,9 @@ pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
     fn request_live_page(&mut self, force: bool) -> bool {
         let cooldown_active = self.fetch_cooldown.map(|t| Instant::now() < t).unwrap_or(false);
         let gate = feed_more_gate_decision(force, self.fetching, self.feed_has_more, true, cooldown_active);
+        if gate == FeedMoreGate::AlreadyInFlight {
+            self.log_feed_inflight_throttled(force);
+        }
         if let Some(ret) = feed_more_gate_accept(gate) {
             return ret;
         }
@@ -259,7 +268,10 @@ pub(super) fn request_feed_more(&mut self, force: bool) -> bool {
                     apply_pending_advance_result(&mut self.pending_advance, feed_ok);
                     self.ui_dirty = true;
                     if let Some(cur) = base {
-                        crate::logln!("[switch] at end ({}), waiting for next page", cur);
+                        crate::logln!(
+                            "[switch] at end ({}), waiting for next page fetching={} has_more={} gen={}",
+                            cur, self.fetching, self.feed_has_more, self.feed_gen
+                        );
                     }
                 }
             }

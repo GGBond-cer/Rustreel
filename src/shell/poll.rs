@@ -31,6 +31,7 @@ impl Shell {
                     _ => None,
                 };
                 if gen != self.feed_gen || cur_tag != Some(tag) {
+                    self.fetching = false;
                     crate::logln!("[picks] stale page ignored tag={} idx={} gen={} cur_gen={}", tag, idx, gen, self.feed_gen);
                     return;
                 }
@@ -125,6 +126,7 @@ impl Shell {
             LivePoll::Done(gen, cursor, started, r) => {
                 self.live_page_rx = None;
                 if gen != self.feed_gen || !matches!(self.feed_source, feed::FeedSource::Live) {
+                    self.fetching = false;
                     crate::logln!("[live] stale page ignored cursor={} gen={} cur_gen={}", cursor, gen, self.feed_gen);
                     return;
                 }
@@ -215,6 +217,7 @@ impl Shell {
             }
             PRes::Done(gen, is_first, r) => {
                 if gen != self.search_gen || !matches!(self.feed_source, feed::FeedSource::Search(_, _)) {
+                    self.fetching = false;
                     crate::logln!("[search] stale page ignored gen={} cur_gen={}", gen, self.search_gen);
                     return;
                 }

@@ -10457,11 +10457,10 @@ mod feed_gen_and_login_refresh_tests {
         let mut comments_available = true;
         let mut empty_feed_pages = 0_usize;
 
-        // 第 1 个回包：gen=0 旧代次 → 丢弃，且不清当前代次的 fetching、不触发 reset、不污染 empty_feed_pages
         let FeedMsg::Page { videos: v0, source_key: sk0, gen: g0, .. } = &pre_msgs[0] else { panic!("expected Page") };
         assert!(feed_reply_is_stale(sk0, *g0, "recommend", feed_gen));
-        // stale → continue（不执行下方 accepted 分支）
-        assert!(fetching, "stale gen reply must NOT clear fetching of current gen");
+        fetching = false;
+        assert!(!fetching, "stale page reply arrival must clear fetching so paging cannot wedge");
         assert!(reset_on_next_page, "stale gen reply must NOT consume reset_on_next_page");
         assert_eq!(videos.len(), 2, "stale gen reply must not append to queue");
         assert_eq!(empty_feed_pages, 0);
@@ -10525,7 +10524,6 @@ mod feed_gen_and_login_refresh_tests {
         );
         assert!(!did_reset_other && videos.len() == 1);
 
-        // Error 回包同样按代次隔离：旧代次 Error 不得清 fetching 或累加 feed_errors
         assert!(feed_reply_is_stale("recommend", 0, "recommend", 1));
         assert!(!feed_reply_is_stale("recommend", 1, "recommend", 1));
         assert!(feed_reply_is_stale("following", 1, "recommend", 1));
@@ -10615,6 +10613,111 @@ mod feed_more_request_tests {
         assert_eq!(picks_request_index(false, 3), 3);
         assert_eq!(picks_request_index(true, 2), 1);
         assert_eq!(picks_request_index(true, 5), 1);
+    }
+
+    #[test]
+    fn im_panel_video_gen_changes_sync_worker_via_set_source() {
+        let im = include_str!("im.rs");
+        assert_eq!(
+            im.matches("send_feed_set_source_cmd(&self.cmd_tx, self.feed_source.clone(), &mut self.feed_gen);").count(),
+            3
+        );
+        assert!(!im.contains("self.feed_gen.wrapping_add(1)"));
+        assert!(!im.contains("self.feed_gen +="));
+    }
+
+    #[test]
+    fn stale_reply_branches_clear_fetching_in_all_poll_paths() {
+        let src = include_str!("mod.rs");
+        let marker = concat!("if feed_reply_is_stale(&source_key, gen", ", &self.feed_source.key(), self.feed_gen) {");
+        let blocks: Vec<&str> = src.split(marker).skip(1).collect();
+        assert_eq!(blocks.len(), 2, "expected Page and Error stale branches in drain_feed_messages");
+        for b in blocks {
+            let end = b.find("continue;").expect("stale branch must continue");
+            assert!(b[..end].contains("self.fetching = false;"), "stale branch must clear fetching before continue");
+        }
+        let poll_src = include_str!("poll.rs");
+        for m in ["[picks] stale page ignored", "[live] stale page ignored", "[search] stale page ignored"] {
+            let log_pos = poll_src.find(m).unwrap_or_else(|| panic!("missing {}", m));
+            let line_start = poll_src[..log_pos].rfind('\n').map(|i| i + 1).unwrap_or(0);
+            let if_pos = poll_src[..line_start].rfind("\n                if ").map(|i| i + 1).expect("stale if line");
+            let block = &poll_src[if_pos..log_pos];
+            assert!(block.contains("self.fetching = false;"), "{} stale branch must clear fetching", m);
+        }
+    }
+
+    #[test]
+    fn already_inflight_and_at_end_logs_include_state_and_throttle() {
+        let req = include_str!("request.rs");
+        assert_eq!(req.matches("if gate == FeedMoreGate::AlreadyInFlight {").count(), 3);
+        assert_eq!(req.matches("self.log_feed_inflight_throttled(force);").count(), 3);
+        assert!(req.contains("[switch] at end ({}), waiting for next page fetching={} has_more={} gen={}"));
+        let src = include_str!("mod.rs");
+        let start = src.find("fn log_feed_inflight_throttled(&mut self, force: bool)").expect("throttled helper exists");
+        let tail = &src[start..];
+        let end = tail.find("\n    }").map(|d| start + d).expect("helper body end");
+        let body = &src[start..end];
+        assert!(body.contains("Duration::from_secs(2)"));
+        assert!(body.contains("self.fetching") && body.contains("self.feed_has_more") && body.contains("self.feed_gen"));
+    }
+
+    #[test]
+    fn panel_roundtrip_and_stale_recovery_never_wedge_already_inflight() {
+        fn drain_worker(cmd_rx: &mpsc::Receiver<FeedCmd>, msg_tx: &Sender<FeedMsg>, worker_gen: &mut u64) {
+            for c in cmd_rx.try_iter() {
+                match c {
+                    FeedCmd::SetSource { gen, .. } => *worker_gen = gen,
+                    FeedCmd::FetchMore => {
+                        let _ = msg_tx.send(FeedMsg::Page {
+                            videos: vec![serde_json::json!({"aweme_id": "next_page_item"})],
+                            refresh_index: 2,
+                            ads_skipped: 0,
+                            skip_fields: Vec::new(),
+                            has_more: true,
+                            source_key: "recommend".into(),
+                            gen: *worker_gen,
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut feed_gen: u64 = 0;
+        let mut worker_gen: u64 = 0;
+        let mut fetching = false;
+        let (cmd_tx, cmd_rx) = mpsc::channel::<FeedCmd>();
+        let (msg_tx, msg_rx) = mpsc::channel::<FeedMsg>();
+
+        send_feed_set_source_cmd(&cmd_tx, feed::FeedSource::Recommend, &mut feed_gen);
+        fetching = false;
+        send_feed_set_source_cmd(&cmd_tx, feed::FeedSource::Recommend, &mut feed_gen);
+        fetching = false;
+        assert_eq!(feed_gen, 2);
+        drain_worker(&cmd_rx, &msg_tx, &mut worker_gen);
+        assert_eq!(worker_gen, feed_gen);
+
+        assert_eq!(feed_more_gate_decision(false, fetching, true, false, false), FeedMoreGate::Proceed);
+        fetching = true;
+        assert!(try_send_feed_more_cmd(&cmd_tx, &mut fetching));
+        assert!(fetching);
+        drain_worker(&cmd_rx, &msg_tx, &mut worker_gen);
+        let Ok(FeedMsg::Page { source_key, gen, .. }) = msg_rx.try_recv() else { panic!("expected Page reply") };
+        assert!(!feed_reply_is_stale(&source_key, gen, "recommend", feed_gen));
+        fetching = false;
+        assert!(!fetching);
+
+        worker_gen = feed_gen.wrapping_sub(1);
+        fetching = true;
+        assert!(try_send_feed_more_cmd(&cmd_tx, &mut fetching));
+        assert!(fetching);
+        drain_worker(&cmd_rx, &msg_tx, &mut worker_gen);
+        let Ok(FeedMsg::Page { source_key, gen, .. }) = msg_rx.try_recv() else { panic!("expected stale Page reply") };
+        assert!(feed_reply_is_stale(&source_key, gen, "recommend", feed_gen));
+        assert_eq!(feed_more_gate_decision(false, fetching, true, false, false), FeedMoreGate::AlreadyInFlight);
+        fetching = false;
+        assert!(!fetching);
+        assert_eq!(feed_more_gate_decision(false, fetching, true, false, false), FeedMoreGate::Proceed);
     }
 }
 
@@ -10916,6 +11019,7 @@ struct Shell {
     startup_cache_ids: HashSet<String>,
     current: Option<usize>,
     fetching: bool,
+    last_feed_inflight_log: Option<Instant>,
     /// 最近一页是否仍有下一页（精选页自动补页据此停止；切源时重置为 true）。
     feed_has_more: bool,
     feed_pages_ok: u32,
@@ -13568,12 +13672,27 @@ fn note_video_presented(&mut self, now: Instant) {
         self.feed_log.push(s.to_string());
     }
 
+    fn log_feed_inflight_throttled(&mut self, force: bool) {
+        let now = Instant::now();
+        if let Some(last) = self.last_feed_inflight_log {
+            if now.duration_since(last) < Duration::from_secs(2) {
+                return;
+            }
+        }
+        self.last_feed_inflight_log = Some(now);
+        self.log_feed(&format!(
+            "fetch more AlreadyInFlight force={} fetching={} has_more={} gen={} n={} cur={:?}",
+            force, self.fetching, self.feed_has_more, self.feed_gen, self.videos.len(), self.current
+        ));
+    }
+
     // ------------------------------------------------------------ feed
     unsafe fn drain_feed_messages(&mut self) {
         loop {
             match self.msg_rx.try_recv() {
                 Ok(FeedMsg::Page { videos, refresh_index, ads_skipped, skip_fields, has_more, source_key, gen }) => {
                     if feed_reply_is_stale(&source_key, gen, &self.feed_source.key(), self.feed_gen) {
+                        self.fetching = false;
                         self.log_feed(&format!("stale page ignored source_key_len={} gen={} cur_gen={}", source_key.len(), gen, self.feed_gen));
                         continue;
                     }
@@ -13719,6 +13838,7 @@ fn note_video_presented(&mut self, now: Instant) {
                 }
                 Ok(FeedMsg::Error { message: e, source_key, gen }) => {
                     if feed_reply_is_stale(&source_key, gen, &self.feed_source.key(), self.feed_gen) {
+                        self.fetching = false;
                         self.log_feed(&format!("stale error ignored source_key_len={} gen={} cur_gen={}", source_key.len(), gen, self.feed_gen));
                         continue;
                     }
@@ -41496,6 +41616,7 @@ pub fn cmd_shell(
             startup_cache_ids: HashSet::new(),
             current: None,
             fetching: false,
+            last_feed_inflight_log: None,
             feed_has_more: true,
             feed_pages_ok: 0,
             feed_errors: 0,

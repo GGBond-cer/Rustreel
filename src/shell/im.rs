@@ -551,7 +551,7 @@ impl Shell {
             parked,
         };
         self.panel_video_session = Some(sess);
-        self.feed_gen = self.feed_gen.wrapping_add(1);
+        send_feed_set_source_cmd(&self.cmd_tx, self.feed_source.clone(), &mut self.feed_gen);
         self.fetching = false;
         self.fetch_cooldown = None;
         self.videos.clear();
@@ -906,7 +906,7 @@ impl Shell {
         if self.image_view.is_some() {
             self.stop_image_post();
         }
-        self.feed_gen = self.feed_gen.wrapping_add(1);
+        send_feed_set_source_cmd(&self.cmd_tx, self.feed_source.clone(), &mut self.feed_gen);
         self.fetching = false;
         self.fetch_cooldown = None;
         self.reset_on_next_page = false;
@@ -1114,7 +1114,7 @@ impl Shell {
         };
         self.panel_video_session = Some(sess);
         self.pause_main_playback("mine_q_open");
-        self.feed_gen = self.feed_gen.wrapping_add(1);
+        send_feed_set_source_cmd(&self.cmd_tx, self.feed_source.clone(), &mut self.feed_gen);
         self.fetching = false;
         self.fetch_cooldown = None;
         self.videos.clear();
