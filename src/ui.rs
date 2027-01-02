@@ -809,6 +809,7 @@ pub struct UiModel<'a> {
     pub mini: bool,
     pub show_controls: bool,
     pub has_video: bool,
+    pub stage_placeholder: Option<&'a str>,
     pub nav_sel: usize,
     pub nav_hover: Option<usize>,
     pub mouse: Option<(f32, f32)>,
@@ -25192,6 +25193,10 @@ if model.comment_tab == 1 || model.comment_tab == 2 {
         let sp = model.browse_page == BROWSE_SEARCH;
         let (sx, sy, sw, sh) = if model.immersive { stage_rect_imm(cw, ch, comments_open) } else { stage_rect(cw, ch, full, comments_open) };
 
+        if let Some(cover) = model.stage_placeholder {
+            self.draw_stage_placeholder(cover, sx, sy, sw, sh, model.anim_s);
+        }
+
         // ---- 1:1 复刻（2026-12-20）：图文作品舞台（模糊底 + 居中图 / 加载中水印+spinner），
         // 画在顶层 chrome（返回箭头/搜索框/消息胶囊）之下，与官方图文播放页一致（D17）。
         if model.image_post.is_some() {
@@ -26640,6 +26645,76 @@ impl Ui {
             imgs.insert(key, Some(made.clone()));
         }
         Some(made)
+    }
+
+    unsafe fn bitmap_for_url_cached(&self, url: &str) -> Option<d2d::ID2D1Bitmap1> {
+        if url.is_empty() {
+            return None;
+        }
+        if let Some(v) = self.imgs.borrow().get(url) {
+            return v.clone();
+        }
+        let path = crate::imgcache::cached_path(url)?;
+        let (w, h, px) = crate::imgcache::load_bgra(&path)?;
+        let props = d2d::D2D1_BITMAP_PROPERTIES1 {
+            pixelFormat: d2dc::D2D1_PIXEL_FORMAT {
+                format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                alphaMode: d2dc::D2D1_ALPHA_MODE_PREMULTIPLIED,
+            },
+            dpiX: 96.0,
+            dpiY: 96.0,
+            bitmapOptions: d2d::D2D1_BITMAP_OPTIONS_NONE,
+            colorContext: std::mem::ManuallyDrop::new(None),
+        };
+        let size = d2dc::D2D_SIZE_U { width: w, height: h };
+        let made = self.ctx.CreateBitmap(size, Some(px.as_ptr() as *const core::ffi::c_void), w * 4, &props).ok();
+        if made.is_some() {
+            let mut imgs = self.imgs.borrow_mut();
+            if imgs.len() >= 256 {
+                if let Some(k) = imgs.keys().next().cloned() {
+                    imgs.remove(&k);
+                }
+            }
+            imgs.insert(url.to_string(), made.clone());
+        }
+        made
+    }
+
+    unsafe fn draw_stage_placeholder(&self, cover: &str, sx: f32, sy: f32, sw: f32, sh: f32, anim_s: f32) {
+        self.fill_r(sx, sy, sw, sh, &solid(&self.ctx, 0.055, 0.062, 0.075, 1.0));
+        let mut drew = false;
+        if !cover.is_empty() {
+            if let Some(bmp1) = self.bitmap_for_url_cached(cover) {
+                if let Ok(bmp) = bmp1.cast::<d2d::ID2D1Bitmap>() {
+                    let (iw, ih) = {
+                        let sz = bmp.GetSize();
+                        (sz.width.max(1.0), sz.height.max(1.0))
+                    };
+                    let scale = (sw / iw).min(sh / ih);
+                    let dw = (iw * scale).max(1.0);
+                    let dh = (ih * scale).max(1.0);
+                    let fx = sx + (sw - dw) * 0.5;
+                    let fy = sy + (sh - dh) * 0.5;
+                    let dst = d2dc::D2D_RECT_F { left: fx, top: fy, right: fx + dw, bottom: fy + dh };
+                    let _ = self.ctx.DrawBitmap(&bmp, Some(&dst), 1.0, d2d::D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None);
+                    drew = true;
+                }
+            }
+        }
+        if !drew {
+            let ccx = sx + sw * 0.5;
+            let ccy = sy + sh * 0.5;
+            let wm = solid(&self.ctx, 1.0, 1.0, 1.0, 0.045);
+            let sz = 120.0f32;
+            self.icon(&self.icons.note, ccx - sz * 0.5, ccy - sz * 0.5, sz, &wm, sz * 0.125);
+            let ph = (anim_s * 2.2).sin();
+            let r1 = 4.4 + 0.7 * ph;
+            let r2 = 4.4 - 0.7 * ph;
+            let red = solid(&self.ctx, 254.0 / 255.0, 44.0 / 255.0, 85.0 / 255.0, 1.0);
+            let cyan = solid(&self.ctx, 37.0 / 255.0, 244.0 / 255.0, 238.0 / 255.0, 1.0);
+            self.fill_circle(ccx - 4.6, ccy + 0.8, r1, &red);
+            self.fill_circle(ccx + 4.6, ccy - 0.8, r2, &cyan);
+        }
     }
 
     unsafe fn bitmap_for_url(&self, url: &str) -> Option<d2d::ID2D1Bitmap1> {

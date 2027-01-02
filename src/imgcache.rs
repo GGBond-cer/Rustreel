@@ -450,6 +450,20 @@ pub fn avatar_recently_failed(url: &str) -> bool {
     }
 }
 
+pub fn cached_path(url: &str) -> Option<PathBuf> {
+    let canon = normalize_img_url(url);
+    if canon.is_empty() {
+        return None;
+    }
+    let st = init();
+    let path = cache_path(&st.dir, canon.as_str());
+    if path.exists() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
 pub fn request(url: &str) -> Option<PathBuf> {
     let canon = normalize_img_url(url);
     let url = canon.as_str();

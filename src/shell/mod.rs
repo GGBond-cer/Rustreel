@@ -3206,7 +3206,7 @@ fn live_plaza_match(v: &VideoItem, chan: usize, sub: usize) -> bool {
     keys.iter().any(|k| text.contains(k))
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 struct VideoItem {
     platform: String,
     aweme_id: String,
@@ -4146,6 +4146,9 @@ struct OpenReady {
     http_reqs: u32,
     eio_tier: u8,
     eio_ev: u64,
+    stream_ms: f64,
+    seek_ms: f64,
+    decode_ms: f64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5065,7 +5068,7 @@ struct Demux {
 }
 
 impl Demux {
-    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>, req0: u32, status0: i32, opened_at: Instant, expected_dur_us: i64) -> Demux {
+    unsafe fn spawn(f: &Ffi, ic: Vp, vidx: i32, aidx: i32, vtb: f64, atb: f64, interrupt: Arc<AtomicBool>, read_watch: Option<Arc<crate::session::ReadStallWatch>>, req0: u32, status0: i32, opened_at: Instant, expected_dur_us: i64, initial_seek: Option<i64>) -> Demux {
         let (ctx, crx) = mpsc::channel::<DemuxCmd>();
         let (otx, orx) = mpsc::channel::<DemuxMsg>();
         let fptr = f as *const Ffi as usize;
@@ -5094,6 +5097,11 @@ impl Demux {
                 crate::session::diag_bind_session(ic, req0, status0, opened_at);
                 let mut gen: u32 = 0;
                 crate::logln!("[demux] spawn epoch={} ic=0x{:x}", epoch, icp);
+                if let Some(units) = initial_seek {
+                    let rc = (f.av_seek_frame)(ic, vidx, units, 1);
+                    mp.store(0, Ordering::Release);
+                    crate::logln!("[demux] initial seek epoch={} units={} rc={}", epoch, units, rc);
+                }
                 'outer: loop {
                     // 打断标志已置位（停止/切条/停滞恢复）：立刻退出，不再排队任何结果。
                     if interrupt_w.load(Ordering::Acquire) {
@@ -5587,6 +5595,14 @@ impl Demux {
         let _ = self.cmd.send(DemuxCmd::Stop);
         self.wake.1.notify_all();
     }
+
+    unsafe fn stop_and_join(&mut self, f: &Ffi) {
+        self.stop();
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+        self.drop_pkts(f);
+    }
 }
 
 struct ReapJob {
@@ -6009,6 +6025,8 @@ unsafe fn open_one_candidate(
     };
     match open_res {
         Ok(mut sess) => {
+            let stream_ms = tc.elapsed().as_secs_f64() * 1000.0;
+            let t_stream_done = Instant::now();
             // 名额随候选存活到本次 open_one_candidate 返回（含解码首帧）；返回即释放，
             // 已交付/安装的会话不再占用并发名额。
             let _gate_permit = sess.gate_permit.take();
@@ -6043,6 +6061,8 @@ unsafe fn open_one_candidate(
                 ));
                 return (Err("open canceled".into()), logs, ms);
             }
+            let seek_ms = t_stream_done.elapsed().as_secs_f64() * 1000.0;
+            let t_dec = Instant::now();
             let dff_res = {
                 let _cancel_scope = crate::session::OpenCancelScope::new(&sess, Some(cancel.clone()));
                 if cand.keep_from_us > 0 || cand.predecode_frames > 0 {
@@ -6051,6 +6071,7 @@ unsafe fn open_one_candidate(
                     decode_first_frame(f, &sess, Some(cancel.as_ref()))
                 }
             };
+            let decode_ms = t_dec.elapsed().as_secs_f64() * 1000.0;
             match dff_res {
                 Ok((frames, audio)) => {
                     let ms = tc.elapsed().as_secs_f64() * 1000.0;
@@ -6109,6 +6130,9 @@ unsafe fn open_one_candidate(
                             http_reqs,
                             eio_tier: 0,
                             eio_ev: 0,
+                            stream_ms,
+                            seek_ms,
+                            decode_ms,
                         }),
                         logs,
                         ms,
@@ -10820,6 +10844,17 @@ struct RecommendReturn {
     ended: bool,
 }
 
+struct PanelDiag {
+    id: u64,
+    dir: &'static str,
+    t0: Instant,
+    open_submit: Option<Instant>,
+    shell_pending: bool,
+    gate_blocked: bool,
+    gate_block_at: Option<Instant>,
+    first_decoded_logged: bool,
+}
+
 struct Shell {
     // Process-lifetime leaked Ffi: detached open/race/reaper workers hold its address.
     f: &'static Ffi,
@@ -10998,6 +11033,9 @@ struct Shell {
     im_mark_read_next_at: Option<Instant>,
     im_mark_read_last: Option<(String, Instant)>,
     panel_video_session: Option<im::PanelVideoSession>,
+    panel_diag: Option<PanelDiag>,
+    panel_stage_placeholder: Option<String>,
+    panel_diag_seq: u64,
     liked: HashSet<String>,
     collected: HashSet<String>,
     followed: HashSet<String>,
@@ -13462,6 +13500,7 @@ fn note_video_presented(&mut self, now: Instant) {
         self.coalesced_switch = None;
         self.pending_advance = false;
         self.slide = None;
+        self.interp_reset_runtime(true);
         self.slide_prev_is_old = false;
         self.loading_since = None;
         self.switch_t0 = None;
@@ -15460,6 +15499,9 @@ fn note_video_presented(&mut self, now: Instant) {
         if self.s.is_some() {
             set_paused_audio(&self.audio, true);
         }
+        if self.panel_video_detail_active() || reason == "live_return_resume" {
+            self.panel_diag_open_submit(reason);
+        }
         self.switch_mb.submit(req);
     }
     unsafe fn poll_open_responses(&mut self) {
@@ -15687,10 +15729,12 @@ fn note_video_presented(&mut self, now: Instant) {
         let ready = match resp.ready {
             Ok(r) => r,
             Err(e) => {
+                self.panel_diag_event("install_fail", &format!("reason={} err={}", pend.reason, e.chars().take(80).collect::<String>()));
                 self.fail_pending(pend, e, resp.elapsed_ms);
                 return;
             }
         };
+        self.panel_diag_install(&pend.reason, &ready);
         self.cancel_backfill("install_new", false);
         let recovery_install = is_stall_retry_reason(&pend.reason) || pend.reason == "degraded_loop_replay";
         // 作者二级页返回主推荐：首帧已经就绪，这里先恢复主推荐队列再安装新会话。
@@ -18754,6 +18798,7 @@ fn note_video_presented(&mut self, now: Instant) {
         if !self.reconnect_prebuffer_wait {
             return;
         }
+        self.panel_diag_gate_clear(why);
         self.reconnect_prebuffer_wait = false;
         self.reconnect_prebuffer_until = None;
         self.reconnect_audio_reset_done = false;
@@ -19574,7 +19619,7 @@ fn note_video_presented(&mut self, now: Instant) {
         self.s = Some(sw.sess);
         self.refresh_interp_target_hint();
         self.demux_max_pts_us = 0;
-        self.spawn_demux_inner(true);
+        self.spawn_demux_inner(true, None);
         let new_epoch = self.demux.as_ref().map(|d| d.epoch).unwrap_or(0);
         self.active_url = sw.url.clone();
         self.good_url = sw.url.clone();
@@ -20416,7 +20461,7 @@ fn note_video_presented(&mut self, now: Instant) {
         self.s = Some(rd.sess);
         self.refresh_interp_target_hint();
         self.demux_max_pts_us = 0;
-        self.spawn_demux_inner(true);
+        self.spawn_demux_inner(true, None);
         self.active_url = rd.url.clone();
         self.good_url = rd.url.clone();
         self.current_gear = format!("{}@{}", rd.gear, rd.source);
@@ -24985,10 +25030,10 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
 
     /// Start the blocking-read worker for the current session (no-op when already running).
     unsafe fn spawn_demux(&mut self) {
-        self.spawn_demux_inner(false);
+        self.spawn_demux_inner(false, None);
     }
 
-    unsafe fn spawn_demux_inner(&mut self, preserve_queues: bool) {
+    unsafe fn spawn_demux_inner(&mut self, preserve_queues: bool, initial_seek: Option<i64>) {
         if !preserve_queues {
             self.clear_demux_queues();
         }
@@ -25014,7 +25059,7 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             None
         };
         let expected_dur_us = self.s.as_ref().map(|s| (s.duration_s.max(0.0) * 1e6) as i64).unwrap_or(0);
-        let d = Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at, expected_dur_us);
+        let d = Demux::spawn(&self.f, ic, vidx, aidx, vtb, atb, interrupt, read_watch, req0, status0, opened_at, expected_dur_us, initial_seek);
         if let Some(limit_ms) = read_watch_limit {
             crate::logln!("[live] read stall watch armed epoch={} limit_ms={}", d.epoch, limit_ms);
         }
@@ -34219,7 +34264,13 @@ unsafe fn submit_search(&mut self) {
                             if self.side_panel == ui::PANEL_NOTIFY {
                                 if let Some(e) = self.notices.get(idx).cloned() {
                                     if !e.video_id.is_empty() {
-                                        self.open_panel_video_detail(e.video_id.clone(), ui::PANEL_NOTIFY);
+                                        let seed = im::PanelVideoSeed {
+                                            title: e.text.clone(),
+                                            author: e.user.clone(),
+                                            author_avatar: e.avatar.clone(),
+                                            cover: String::new(),
+                                        };
+                                        self.open_panel_video_detail(e.video_id.clone(), ui::PANEL_NOTIFY, seed);
                                     } else {
                                         self.toast_msg(format!("{} {}", if e.user.is_empty() { "有人" } else { e.user.as_str() }, if e.action.is_empty() { "与你互动" } else { e.action.as_str() }));
                                     }
@@ -34310,7 +34361,13 @@ unsafe fn submit_search(&mut self) {
                             if let Some(m) = self.im_msgs.get(idx) {
                                 if m.kind == feed::ImMsgKind::VideoCard && !m.item_id.is_empty() {
                                     let aid = m.item_id.clone();
-                                    self.open_panel_video_detail(aid, ui::PANEL_MESSAGES);
+                                    let seed = im::PanelVideoSeed {
+                                        title: m.title.clone(),
+                                        author: m.author.clone(),
+                                        author_avatar: m.author_avatar.clone(),
+                                        cover: m.cover.clone(),
+                                    };
+                                    self.open_panel_video_detail(aid, ui::PANEL_MESSAGES, seed);
                                 } else if m.kind == feed::ImMsgKind::LiveCard && !m.room_id.is_empty() {
                                     self.toast_msg("直播间跳转暂未开放");
                                 }
@@ -35822,6 +35879,24 @@ unsafe fn submit_search(&mut self) {
             }
         }
         self.vq.push_back(QFrame { frm, pts_us, fmt, fw, fh, cs, cr, trc, prim });
+        if self.await_first_for_switch
+            && self.panel_diag.is_some()
+            && (self.panel_video_detail_active() || self.switch_reason == "live_return_resume")
+        {
+            let log_it = if let Some(d) = self.panel_diag.as_mut() {
+                if !d.first_decoded_logged {
+                    d.first_decoded_logged = true;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if log_it {
+                self.panel_diag_event("first_decoded", &format!("pts_ms={:.1}", pts_us as f64 / 1000.0));
+            }
+        }
         // P2-2: the presenter was starved waiting for this decoded frame.
         if let Some(t0) = self.decode_wait_since.take() {
             self.stage_metrics
@@ -35900,6 +35975,7 @@ unsafe fn submit_search(&mut self) {
     }
 
     unsafe fn draw_ui_overlay(&mut self) {
+        self.panel_diag_shell_present();
         if self.single_instance_bubble_pending
             && !render::is_minimized()
             && render::is_window_visible(self.hwnd)
@@ -35912,7 +35988,10 @@ unsafe fn submit_search(&mut self) {
         let (cur_input_field, model_ime_field, caret_on) = self.sync_ime_ui_state();
         let immersive = self.immersive_layout();
         ui::set_immersive_layout(immersive);
-        let cur_v = self.current.and_then(|i| self.videos.get(i));
+        let cur_v = self
+            .current
+            .and_then(|i| self.videos.get(i))
+            .or_else(|| self.panel_video_session.as_ref().and_then(|s| s.seed_item.as_ref()));
         let title = cur_v.map(video_display_title).unwrap_or_default();
         let collection_owned = cur_v.map(|v| ui_collection_text(v, immersive, self.stage_full())).unwrap_or_default();
         let author = cur_v.map(|v| v.author.clone()).unwrap_or_default();
@@ -36081,13 +36160,19 @@ unsafe fn submit_search(&mut self) {
             switch_loading = false;
             overlay = ui::Overlay::None;
         }
-        let has_video = draw_video_chrome_visible(
-            self.held.is_some(),
-            self.current.is_some(),
-            self.s.is_some(),
-            browse_visible != ui::BROWSE_NONE,
-            self.image_view.is_some(),
-        );
+        if self.panel_stage_placeholder.is_some() && matches!(overlay, ui::Overlay::Loading(_)) {
+            switch_loading = false;
+            overlay = ui::Overlay::None;
+        }
+        let placeholder_video = self.panel_stage_placeholder.is_some() && cur_v.is_some() && browse_visible == ui::BROWSE_NONE;
+        let has_video = placeholder_video
+            || draw_video_chrome_visible(
+                self.held.is_some(),
+                self.current.is_some(),
+                self.s.is_some(),
+                browse_visible != ui::BROWSE_NONE,
+                self.image_view.is_some(),
+            );
         let flash = self.flash.and_then(|(k, t)| {
             let age = t.elapsed().as_secs_f32();
             if age < 0.7 {
@@ -36768,6 +36853,7 @@ unsafe fn submit_search(&mut self) {
                 browse_visible,
             ),
             has_video,
+            stage_placeholder: self.panel_stage_placeholder.as_deref(),
             nav_sel: self.nav_sel,
             nav_hover: self.nav_hover,
             mouse: self.mouse,
@@ -37168,7 +37254,8 @@ unsafe fn submit_search(&mut self) {
             || self.focused(ui::InputFieldId::Danmaku)
             || browse_visible != ui::BROWSE_NONE
             || !self.dm_input.is_empty()
-            || !self.pending_actions.is_empty();
+            || !self.pending_actions.is_empty()
+            || self.panel_stage_placeholder.is_some();
         // M8 fix: the overlay bitmap is cached; the first frame is drawn while has_video is still
         // false (held frame not installed yet), so the rail/caption never made it into the cache
         // until some other event set ui_dirty. Force one redraw whenever has_video flips.
@@ -37293,6 +37380,23 @@ unsafe fn submit_search(&mut self) {
             }
         }
         if self.await_first_for_switch {
+            let diag_active = self.panel_diag.is_some()
+                && (self.panel_video_detail_active() || self.switch_reason == "live_return_resume");
+            if diag_active {
+                self.panel_diag_event(
+                    "first_present",
+                    &format!(
+                        "latency_ms={:.1} slide={} held={} reopen_kept={}",
+                        self.switch_t0.map(|t| t.elapsed().as_secs_f64() * 1000.0).unwrap_or(-1.0),
+                        self.slide.is_some(),
+                        self.held.is_some(),
+                        self.reopen_kept.is_some()
+                    ),
+                );
+                self.panel_diag = None;
+            } else if self.panel_diag.is_some() {
+                self.panel_diag = None;
+            }
             self.await_first_for_switch = false;
             if let Some(t0) = self.switch_t0.take() {
                 let latency_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -39093,6 +39197,16 @@ unsafe fn submit_search(&mut self) {
 
     unsafe fn present_frame_inner(&mut self, qf: QFrame) {
         let nowp = Instant::now();
+        if self.panel_stage_placeholder.is_some() {
+            self.panel_stage_placeholder = None;
+            self.ui_dirty = true;
+            self.panel_diag_event("placeholder_cleared", "");
+        }
+        if self.await_first_for_switch && self.switch_reason == "live_return_resume" {
+            if let Some(rr) = self.rend.as_mut() {
+                rr.invalidate_bg();
+            }
+        }
         // v1.0.41：真实帧的 note_video_presented 改到“真正 Present 之后”调用一次：
         // 插帧路径由 interp_pump_pending 统一计数（anchor/合成每张只计一次），非插帧路径
         // 在 present 末尾计数。入口计数会导致真实帧被重复计 → HUD FPS 虚高。
@@ -40286,6 +40400,9 @@ unsafe fn submit_search(&mut self) {
                 if self.reconnect_prebuffer_wait
                     || self.audio.as_ref().map(|a| a.is_rebuffering()).unwrap_or(false)
                 {
+                    if self.await_first_for_switch {
+                        self.panel_diag_gate_wait();
+                    }
                     break;
                 }
                 let due: Option<bool> = if self.await_first_for_switch && self.slide.is_none() {
@@ -41477,6 +41594,9 @@ pub fn cmd_shell(
             im_mark_read_next_at: None,
             im_mark_read_last: None,
             panel_video_session: None,
+            panel_diag: None,
+            panel_stage_placeholder: None,
+            panel_diag_seq: 0,
             liked: HashSet::new(),
             collected: HashSet::new(),
             followed: HashSet::new(),

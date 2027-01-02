@@ -12,6 +12,27 @@ pub(super) struct PanelVideoSession {
     open_rx: Option<Receiver<Result<Value, String>>>,
     target_aweme_id: String,
     mine_q: Option<MineQueueState>,
+    panel_route: bool,
+    pub(super) seed_item: Option<VideoItem>,
+    parked: Option<ParkedMain>,
+}
+
+pub(super) struct PanelVideoSeed {
+    pub title: String,
+    pub author: String,
+    pub author_avatar: String,
+    pub cover: String,
+}
+
+struct ParkedMain {
+    sess: Session,
+    held: Option<HeldFrame>,
+    demux: Option<Demux>,
+    idx: usize,
+    aweme_id: String,
+    pos_us: i64,
+    paused: bool,
+    ended: bool,
 }
 
 struct MineQueueState {
@@ -69,6 +90,110 @@ pub(super) fn mine_queue_append_missing(queue_ids: &mut Vec<String>, slot_of_q: 
 }
 
 impl Shell {
+    fn panel_diag_start(&mut self, dir: &'static str) {
+        self.panel_diag_seq = self.panel_diag_seq.wrapping_add(1);
+        self.panel_diag = Some(PanelDiag {
+            id: self.panel_diag_seq,
+            dir,
+            t0: Instant::now(),
+            open_submit: None,
+            shell_pending: true,
+            gate_blocked: false,
+            gate_block_at: None,
+            first_decoded_logged: false,
+        });
+        self.panel_diag_event("click", "");
+    }
+
+    pub(super) fn panel_diag_event(&self, ev: &str, extra: &str) {
+        if let Some(d) = &self.panel_diag {
+            crate::logln!(
+                "[panel-diag] id={} dir={} ev={} t={:.1} dt={:.1} {}",
+                d.id,
+                d.dir,
+                ev,
+                self.t_start.elapsed().as_secs_f64() * 1000.0,
+                d.t0.elapsed().as_secs_f64() * 1000.0,
+                extra
+            );
+        }
+    }
+
+    pub(super) fn panel_diag_shell_present(&mut self) {
+        let pending = self.panel_diag.as_ref().map(|d| d.shell_pending).unwrap_or(false);
+        if !pending {
+            return;
+        }
+        if let Some(d) = self.panel_diag.as_mut() {
+            d.shell_pending = false;
+        }
+        self.panel_diag_event("shell_present", "");
+    }
+
+    pub(super) fn panel_diag_open_submit(&mut self, reason: &str) {
+        if let Some(d) = self.panel_diag.as_mut() {
+            d.open_submit = Some(Instant::now());
+        }
+        self.panel_diag_event("open_submit", &format!("reason={}", reason));
+    }
+
+    pub(super) fn panel_diag_gate_wait(&mut self) {
+        if self.panel_diag.is_none() {
+            return;
+        }
+        let mut log_it = false;
+        if let Some(d) = self.panel_diag.as_mut() {
+            if !d.gate_blocked {
+                d.gate_blocked = true;
+                d.gate_block_at = Some(Instant::now());
+                log_it = true;
+            }
+        }
+        if log_it {
+            self.panel_diag_event("gate_block", "");
+        }
+    }
+
+    pub(super) fn panel_diag_gate_clear(&mut self, why: &str) {
+        let blocked = self.panel_diag.as_ref().map(|d| d.gate_blocked).unwrap_or(false);
+        if !blocked {
+            return;
+        }
+        let wait_ms = self
+            .panel_diag
+            .as_ref()
+            .and_then(|d| d.gate_block_at)
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(0.0);
+        if let Some(d) = self.panel_diag.as_mut() {
+            d.gate_blocked = false;
+            d.gate_block_at = None;
+        }
+        self.panel_diag_event("gate_clear", &format!("wait_ms={:.1} why={}", wait_ms, why));
+    }
+
+    pub(super) fn panel_diag_install(&mut self, reason: &str, ready: &OpenReady) {
+        if self.panel_diag.is_none() || !(self.panel_video_detail_active() || reason == "live_return_resume") {
+            return;
+        }
+        let submit_ms = self
+            .panel_diag
+            .as_ref()
+            .and_then(|d| d.open_submit)
+            .map(|t| t.elapsed().as_secs_f64() * 1000.0)
+            .unwrap_or(-1.0);
+        let extra = format!(
+            "reason={} stream_ms={:.1} seek_ms={:.1} decode_ms={:.1} submit_to_install_ms={:.1} http_reqs={}",
+            reason,
+            ready.stream_ms,
+            ready.seek_ms,
+            ready.decode_ms,
+            submit_ms,
+            ready.http_reqs
+        );
+        self.panel_diag_event("install", &extra);
+    }
+
     /// 尝试为刚打开的会话排队一次服务端已读上报（隐藏页同源通道）。
     pub(super) fn queue_im_mark_read(&mut self, c: &feed::ChatEntry) {
         if !im_unread::im_mark_read_enabled() || self.im_mark_read_paused {
@@ -370,6 +495,7 @@ impl Shell {
             self.play_error = None;
             self.play_error_skip = false;
             self.log_ctl("\"ev\":\"panel_video_open\",\"phase\":\"request\"");
+            self.panel_diag_event("detail_req", "");
         } else {
             self.play_error = Some("后台线程已停止".into());
             self.play_error_skip = false;
@@ -378,13 +504,14 @@ impl Shell {
         self.ui_dirty = true;
     }
 
-    pub(super) unsafe fn open_panel_video_detail(&mut self, aweme_id: String, return_panel: u8) {
+    pub(super) unsafe fn open_panel_video_detail(&mut self, aweme_id: String, return_panel: u8, seed: PanelVideoSeed) {
         if aweme_id.is_empty() || self.panel_video_session.is_some() || self.browse_detail {
             return;
         }
         if return_panel != ui::PANEL_MESSAGES && return_panel != ui::PANEL_NOTIFY {
             return;
         }
+        self.panel_diag_start("in");
         let pos_us = (self.display_pos_s().max(0.0) * 1e6).round() as i64;
         let home_snap = if self.videos.is_empty() {
             None
@@ -398,6 +525,19 @@ impl Shell {
                 ended: self.ended,
             })
         };
+        let seed_item = VideoItem {
+            aweme_id: aweme_id.clone(),
+            desc: seed.title.clone(),
+            author: seed.author.clone(),
+            author_avatar: seed.author_avatar.clone(),
+            cover: seed.cover.clone(),
+            ..VideoItem::default()
+        };
+        let was_paused = self.paused;
+        let was_ended = self.ended;
+        self.pause_main_playback("panel_video_open");
+        let parked = self.park_recommend_session(was_paused, was_ended);
+        self.panel_stage_placeholder = Some(seed.cover);
         let sess = PanelVideoSession {
             home_snap,
             home_comments_open: self.comments_open,
@@ -406,9 +546,11 @@ impl Shell {
             open_rx: None,
             target_aweme_id: aweme_id.clone(),
             mine_q: None,
+            panel_route: true,
+            seed_item: Some(seed_item),
+            parked,
         };
         self.panel_video_session = Some(sess);
-        self.pause_main_playback("panel_video_open");
         self.feed_gen = self.feed_gen.wrapping_add(1);
         self.fetching = false;
         self.fetch_cooldown = None;
@@ -430,7 +572,218 @@ impl Shell {
         self.browse_detail = true;
         self.comments_open = false;
         self.request_panel_video_open_item(aweme_id);
+        if let Some(rr) = self.rend.as_mut() {
+            rr.invalidate_bg();
+        }
         self.ui_dirty = true;
+    }
+
+    unsafe fn park_recommend_session(&mut self, paused: bool, ended: bool) -> Option<ParkedMain> {
+        if self.image_view.is_some() {
+            return None;
+        }
+        let idx = self.current?;
+        let v = self.videos.get(idx)?;
+        let aweme_id = v.aweme_id.clone();
+        let sess = self.s.take()?;
+        let held = self.held.take();
+        let pos_us = self.last_presented_pts_us.unwrap_or(0).max(0);
+        let mut reap_frames: Vec<Vp> = Vec::new();
+        if let Some(old) = self.reopen_kept.take() {
+            if !old.snap && !old.frm.is_null() {
+                reap_frames.push(old.frm);
+            } else if old.snap && !old.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                    windows::core::Interface::from_raw(old.data0 as *mut std::ffi::c_void);
+                drop(t);
+            }
+        }
+        if let Some(old) = self.slide_prev_held.take() {
+            if !old.snap && !old.frm.is_null() {
+                reap_frames.push(old.frm);
+            } else if old.snap && !old.data0.is_null() {
+                let t: windows::Win32::Graphics::Direct3D11::ID3D11Texture2D =
+                    windows::core::Interface::from_raw(old.data0 as *mut std::ffi::c_void);
+                drop(t);
+            }
+        }
+        while let Some(qf) = self.vq.pop_front() {
+            reap_frames.push(qf.frm);
+        }
+        let mut demux = self.demux.take();
+        if let Some(d) = demux.as_mut() {
+            d.stop();
+        }
+        self.clear_demux_queues();
+        self.clear_pref_ready();
+        self.pref_inflight = [None, None];
+        self.pref_started = [None, None];
+        self.pref_wait_by = None;
+        self.pending_switch = None;
+        self.coalesced_switch = None;
+        self.slide = None;
+        self.slide_prev_is_old = false;
+        self.pending_slide_dir = 0;
+        self.loading_since = None;
+        self.switch_t0 = None;
+        self.await_first_for_switch = false;
+        self.last_master = None;
+        self.wc_base = None;
+        self.none_since = None;
+        self.drop_v_before_us = None;
+        self.drop_a_before_us = None;
+        self.seek_snapshot = None;
+        self.last_presented_pts_us = None;
+        if !reap_frames.is_empty() {
+            let job = ReapJob { frames: reap_frames, sess: None, demux: None, barrier: None, delay_ms: 0 };
+            let job = match REAP_TX.get() {
+                Some(tx) => match tx.lock() {
+                    Ok(g) => match g.send(job) {
+                        Ok(()) => None,
+                        Err(e) => Some(e.0),
+                    },
+                    Err(_) => None,
+                },
+                None => None,
+            };
+            if let Some(j) = job {
+                for fr in j.frames {
+                    (self.f.av_frame_unref)(fr);
+                    let mut p = fr;
+                    (self.f.av_frame_free)(&mut p);
+                }
+            }
+        }
+        self.interp_reset_runtime(true);
+        if let Some(rr) = self.rend.as_mut() {
+            rr.invalidate_bg();
+            rr.clear_black();
+        }
+        self.ui_dirty = true;
+        crate::logln!(
+            "[panel] parked main idx={} aweme_id={} pos_s={:.3} held={} paused={} ended={}",
+            idx,
+            aweme_id,
+            pos_us as f64 / 1e6,
+            held.is_some() as u8,
+            paused as u8,
+            ended as u8
+        );
+        Some(ParkedMain { sess, held, demux, idx, aweme_id, pos_us, paused, ended })
+    }
+
+    unsafe fn discard_parked_main(&mut self, pk: ParkedMain, reason: &str) {
+        if let Some(mut d) = pk.demux {
+            d.stop_and_join(self.f);
+        }
+        if let Some(h) = pk.held {
+            self.release_held_frame(h);
+        }
+        let job = ReapJob { frames: Vec::new(), sess: Some(pk.sess), demux: None, barrier: None, delay_ms: 0 };
+        let job = match REAP_TX.get() {
+            Some(tx) => match tx.lock() {
+                Ok(g) => match g.send(job) {
+                    Ok(()) => None,
+                    Err(e) => Some(e.0),
+                },
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Some(j) = job {
+            if let Some(mut sess) = j.sess {
+                sess.close();
+            }
+        }
+        crate::logln!("[panel] parked main discarded reason={}", reason);
+    }
+
+    unsafe fn resume_parked_session(&mut self, pk: ParkedMain) {
+        let ParkedMain { sess, held, demux, idx, aweme_id, pos_us, paused, ended } = pk;
+        if let Some(mut d) = demux {
+            d.stop_and_join(self.f);
+        }
+        let tb = sess.tb();
+        let units = if tb > 0.0 { (pos_us as f64 / 1e6 / tb) as i64 } else { 0 };
+        self.clear_demux_queues();
+        self.s = Some(sess);
+        self.held = held;
+        self.reopen_kept = None;
+        self.current = Some(idx);
+        self.ended = ended;
+        self.paused = paused || ended;
+        self.last_presented_pts_us = Some(pos_us);
+        self.loading_since = Some(Instant::now());
+        self.switch_t0 = Some(Instant::now());
+        self.switch_max_gap_ms = 0.0;
+        self.switch_reason = "live_return_resume".to_string();
+        self.await_first_for_switch = true;
+        self.pending_switch = None;
+        self.pending_seek = None;
+        self.seek_snapshot = None;
+        self.eof_time = None;
+        self.eof_pending = false;
+        self.drop_v_before_us = if pos_us > 0 { Some(pos_us + 1) } else { None };
+        self.drop_a_before_us = if pos_us > 0 { Some(pos_us + 1) } else { None };
+        self.wc_base = None;
+        self.last_master = None;
+        self.none_since = None;
+        self.decode_wait_since = None;
+        self.last_av_t = None;
+        self.pending_advance = false;
+        self.interp_reset_runtime(true);
+        if let Some(s) = &self.s {
+            s.interrupt.store(false, Ordering::Release);
+        }
+        let f = self.f;
+        if let Some(s) = &self.s {
+            (f.avcodec_flush_buffers)(s.vctx);
+            if !s.actx.is_null() {
+                (f.avcodec_flush_buffers)(s.actx);
+            }
+        }
+        self.start_or_reuse_audio();
+        self.apply_volume();
+        if let Some(a) = &self.audio {
+            a.set_speed(self.play_speed);
+            a.set_paused(self.paused || self.ended);
+        }
+        self.spawn_demux_inner(false, Some(units));
+        if self.held.is_none() {
+            let cover = self.videos.get(idx).map(|v| v.cover.clone()).unwrap_or_default();
+            self.panel_stage_placeholder = Some(cover);
+        } else {
+            self.panel_stage_placeholder = None;
+        }
+        if let Some(rr) = self.rend.as_mut() {
+            rr.invalidate_bg();
+        }
+        self.resume_override_us = None;
+        self.resume_pause_override = false;
+        self.ui_dirty = true;
+        crate::logln!(
+            "[panel] resume parked idx={} aweme_id={} pos_s={:.3} held={} paused={} ended={} seek_units={}",
+            idx,
+            aweme_id,
+            pos_us as f64 / 1e6,
+            self.held.is_some() as u8,
+            self.paused as u8,
+            self.ended as u8,
+            units
+        );
+        self.panel_diag_event(
+            "resume_parked",
+            &format!(
+                "pos_ms={:.1} held={} paused={} ended={} units={}",
+                pos_us as f64 / 1000.0,
+                self.held.is_some() as u8,
+                self.paused as u8,
+                self.ended as u8,
+                units
+            ),
+        );
+        self.repaint_current();
+        self.panel_diag_event("repaint_done", "");
     }
 
     fn set_panel_video_error(&mut self, msg: String) {
@@ -454,6 +807,7 @@ impl Shell {
         };
         match rx.try_recv() {
             Ok(Ok(val)) => {
+                self.panel_diag_event("detail_resp", "ok=true");
                 if let Some(item) = VideoItem::from_value(&val) {
                     if item.is_live {
                         let _ = self.close_panel_video_detail("live_item");
@@ -467,6 +821,19 @@ impl Shell {
                     if self.panel_video_session.as_ref().map(|s| s.mine_q.is_some()).unwrap_or(false) {
                         self.on_mine_queue_item_ok(item);
                     } else {
+                    let cover_empty = self.panel_stage_placeholder.as_deref().map(|c| c.is_empty()).unwrap_or(false);
+                    let mut new_cover: Option<String> = None;
+                    if let Some(s) = self.panel_video_session.as_mut() {
+                        if s.panel_route {
+                            s.seed_item = Some(item.clone());
+                            if cover_empty && !item.cover.is_empty() {
+                                new_cover = Some(item.cover.clone());
+                            }
+                        }
+                    }
+                    if let Some(c) = new_cover {
+                        self.panel_stage_placeholder = Some(c);
+                    }
                     let aid = item.aweme_id.clone();
                     self.videos = vec![item];
                     self.seen.clear();
@@ -497,6 +864,7 @@ impl Shell {
             }
             Ok(Err(e)) => {
                 let msg: String = e.chars().take(140).collect();
+                self.panel_diag_event("detail_resp", "ok=false");
                 self.set_panel_video_error(msg);
                 crate::logln!("[panel] panel video open failed: {}", e.chars().take(140).collect::<String>());
                 if self.panel_video_session.as_ref().map(|s| s.mine_q.is_some()).unwrap_or(false) {
@@ -521,10 +889,20 @@ impl Shell {
 
     pub(super) unsafe fn close_panel_video_detail(&mut self, reason: &str) -> bool {
         let Some(sess) = self.panel_video_session.take() else { return false; };
+        self.panel_diag_start("out");
+        self.panel_diag_event("back", &format!("reason={}", reason));
         let mine_q = sess.mine_q;
+        let panel_route = sess.panel_route;
+        let mut parked = sess.parked;
         self.open_seq += 1;
         SWITCH_SUPERSEDE_BEFORE.store(self.open_seq, Ordering::Relaxed);
-        self.pause_main_playback("panel_video_back");
+        if panel_route {
+            self.discard_main_session("panel_back");
+            self.interp_reset_runtime(true);
+            self.panel_stage_placeholder = None;
+        } else {
+            self.pause_main_playback("panel_video_back");
+        }
         if self.image_view.is_some() {
             self.stop_image_post();
         }
@@ -569,18 +947,57 @@ impl Shell {
             }
             if let Some(cur) = snap.current {
                 if cur < self.videos.len() {
-                    self.resume_override_us = Some(snap.pos_us.max(0));
-                    self.resume_pause_override = snap.paused || snap.ended;
-                    self.begin_switch(cur, "live_return_resume");
+                    if panel_route {
+                        let aid = self.videos[cur].aweme_id.clone();
+                        let mut resumed_parked = false;
+                        match parked.take() {
+                            Some(pk) if pk.idx == cur && pk.aweme_id == aid => {
+                                self.resume_parked_session(pk);
+                                resumed_parked = true;
+                            }
+                            Some(pk) => {
+                                self.discard_parked_main(pk, "panel_mismatch");
+                            }
+                            None => {}
+                        }
+                        if !resumed_parked {
+                            let cover = self.videos.get(cur).map(|v| v.cover.clone()).unwrap_or_default();
+                            self.panel_stage_placeholder = Some(cover);
+                            self.resume_override_us = Some(snap.pos_us.max(0));
+                            self.resume_pause_override = snap.paused || snap.ended;
+                            self.begin_switch(cur, "live_return_resume");
+                        }
+                    } else {
+                        self.resume_override_us = Some(snap.pos_us.max(0));
+                        self.resume_pause_override = snap.paused || snap.ended;
+                        self.begin_switch(cur, "live_return_resume");
+                    }
+                } else if let Some(pk) = parked.take() {
+                    self.discard_parked_main(pk, "panel_no_cur");
                 }
             } else {
+                if let Some(pk) = parked.take() {
+                    self.discard_parked_main(pk, "panel_no_cur");
+                }
                 set_paused_audio(&self.audio, true);
             }
         } else {
+            if let Some(pk) = parked.take() {
+                self.discard_parked_main(pk, "panel_no_snap");
+            }
             self.paused = true;
             set_paused_audio(&self.audio, true);
         }
         self.ui_dirty = true;
+        self.panel_diag_event(
+            "return_state",
+            &format!(
+                "panel_route={} held={} placeholder={}",
+                panel_route as u8,
+                self.held.is_some() as u8,
+                self.panel_stage_placeholder.is_some() as u8
+            ),
+        );
         self.log_ctl(&format!("\"ev\":\"panel_video_back\",\"via\":\"{}\"", reason));
         true
     }
@@ -691,6 +1108,9 @@ impl Shell {
             open_rx: None,
             target_aweme_id: clicked_aid,
             mine_q: Some(mine_q),
+            panel_route: false,
+            seed_item: None,
+            parked: None,
         };
         self.panel_video_session = Some(sess);
         self.pause_main_playback("mine_q_open");
