@@ -126,4 +126,65 @@ impl Shell {
         self.search_text = t;
         self.submit_search();
     }
+
+    /// 输入关键词停顿 420ms 后预取第一页综合搜索（官方输入期预热思路）：用户回车/点击时可直接命中缓存。
+    pub(super) fn schedule_search_prefetch(&mut self) {
+        if !self.focused(ui::InputFieldId::Search) {
+            return;
+        }
+        if self.search_text.trim().chars().count() < 2 {
+            self.search_prefetch_due = None;
+            return;
+        }
+        self.search_prefetch_due = Some(Instant::now() + Duration::from_millis(420));
+    }
+
+    pub(super) fn record_search_history(&mut self, kw: &str) {
+        let kw = kw.trim();
+        if kw.is_empty() {
+            return;
+        }
+        self.search_history.retain(|s| s != kw);
+        self.search_history.insert(0, kw.to_string());
+        self.search_history.truncate(12);
+        save_search_history(&self.search_history);
+    }
+
+    pub(super) fn clear_suggest(&mut self) {
+        self.search_sug_due = None;
+        self.search_sug_rx = None;
+        self.search_sug_loading = false;
+        self.search_sug_seq = self.search_sug_seq.wrapping_add(1);
+        if !self.search_sugs.is_empty() || self.search_sug_sel.is_some() {
+            self.search_sugs.clear();
+            self.search_sug_sel = None;
+            self.ui_dirty = true;
+        }
+    }
+
+    /// 输入变化后安排一次防抖联想请求（immediate=true 用于点击搜索框/清空后立即查询）。
+    pub(super) fn schedule_suggest(&mut self, immediate: bool) {
+        let kw = self.search_text.trim().to_string();
+        self.search_sug_sel = None;
+        if kw.is_empty() {
+            self.clear_suggest();
+            return;
+        }
+        let delay = if immediate { 0 } else { 170 };
+        self.search_sug_due = Some(Instant::now() + Duration::from_millis(delay));
+        self.search_sug_loading = true;
+        self.ui_dirty = true;
+    }
+
+    pub(super) fn reset_live_search_cache(&mut self) {
+        self.search_live_videos.clear();
+        self.search_live_loading = false;
+        self.search_live_has_more = false;
+        self.search_live_error = None;
+        self.search_live_scroll = 0.0; self.search_live_scroll_target = 0.0;
+        self.search_live_offset = 0;
+        self.search_live_for.clear();
+        self.search_live_sid.clear();
+        self.search_live_rx = None;
+    }
 }

@@ -899,6 +899,85 @@ impl Shell {
         self.ui_dirty = true;
         true
     }
+
+    pub(super) fn poll_panel_responses(&mut self) {
+        if let Some(rx) = self.notices_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(list)) => {
+                    self.notices = list;
+                    self.panel_loading = false;
+                    self.panel_error = None;
+                    self.ui_dirty = true;
+                    crate::logln!("[panel] notices loaded count={}", self.notices.len());
+                    self.log_ctl(&format!("\"ev\":\"notices\",\"ok\":true,\"count\":{}", self.notices.len()));
+                }
+                Ok(Err(e)) => {
+                    self.panel_loading = false;
+                    let t: String = e.chars().take(120).collect();
+                    crate::logln!("[panel] notices failed: {}", t);
+                    self.log_ctl("\"ev\":\"notices\",\"ok\":false");
+                    self.panel_error = Some(e);
+                    self.ui_dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.notices_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.panel_loading = false;
+                    self.panel_error = Some("后台线程已停止".into());
+                    self.ui_dirty = true;
+                }
+            }
+        }
+        if let Some(rx) = self.chats_rx.take() {
+            match rx.try_recv() {
+                Ok(Ok(mut list)) => {
+                    // 合并本地已读账本：服务端尚未确认清掉的旧未读不能因列表刷新重新冒出；
+                    // 若用户在列表返回前已点进某个会话，同样把该会话新未读并入账本。
+                    let open_id = if self.im_view == 1 {
+                        self.im_cur.as_ref().map(|c| c.id.clone())
+                    } else {
+                        None
+                    };
+                    let local_changed = self.im_ledger.apply_server_list(&mut list, open_id.as_deref());
+                    if local_changed {
+                        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
+                    }
+                    self.chats = list;
+                    self.sync_unread_messages_from_chats();
+                    self.unread_message_fails = 0;
+                    self.unread_message_paused = false;
+                    self.unread_next_messages = Some(Instant::now() + im_unread::unread_message_interval());
+                    self.panel_loading = false;
+                    self.panel_error = None;
+                    self.persist_im_chats_cache();
+                    self.ui_dirty = true;
+                    crate::logln!("[panel] chats loaded count={} unread_total={}", self.chats.len(), self.unread_messages);
+                    self.log_ctl(&format!("\"ev\":\"chats\",\"ok\":true,\"count\":{},\"unread\":{}", self.chats.len(), self.unread_messages));
+                }
+                Ok(Err(e)) => {
+                    self.panel_loading = false;
+                    let t: String = e.chars().take(120).collect();
+                    crate::logln!("[panel] chats failed: {}", t);
+                    self.log_ctl("\"ev\":\"chats\",\"ok\":false");
+                    if self.chats.is_empty() {
+                        self.panel_error = Some(e);
+                    }
+                    self.ui_dirty = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.chats_rx = Some(rx);
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.panel_loading = false;
+                    if self.chats.is_empty() {
+                        self.panel_error = Some("后台线程已停止".into());
+                    }
+                    self.ui_dirty = true;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

@@ -526,4 +526,57 @@ impl Shell {
         self.toast_msg("正在发布评论…");
         self.log_ctl(&format!("\"ev\":\"comment_submit\",\"mentions\":{}", self.comment_mentions.len()));
     }
+
+    pub(super) fn maybe_prefetch_more_comments(&mut self, view_h: f32, max_scroll: f32) {
+        if !self.comments_open || self.comment_tab != 0 {
+            return;
+        }
+        if !comment_more_prefetch_gate(
+            self.comments_has_more,
+            self.comments_loading,
+            self.comments_loading_more,
+            self.comments_rx.is_some(),
+            self.comments_error.is_some(),
+            self.comments.len(),
+            self.comments_cursor,
+        ) {
+            return;
+        }
+        let target = self.comments_scroll_target.clamp(0.0, max_scroll);
+        if comment_prefetch_due(target, max_scroll, view_h) {
+            let remaining = max_scroll - target;
+            crate::logln!(
+                "[comments] prefetch trigger remaining={:.1} view_h={:.1} scroll={:.1} target={:.1} max_scroll={:.1} cursor={}",
+                remaining, view_h, self.comments_scroll, target, max_scroll, self.comments_cursor
+            );
+            self.request_more_comments();
+        }
+    }
+
+    pub(super) fn handle_native_reply_result(&mut self, idx: usize, aid: String, cid: String, req_cursor: u64, _was_guard_retry: bool, r: Result<CommentsPage, String>) {
+        if self.comments_for.as_deref() != Some(aid.as_str()) {
+            crate::logln!("[comments] stale native reply dropped cid={}", cid);
+            return;
+        }
+        match r {
+            Ok(page) => self.on_reply_task_ok(&cid, req_cursor, page, ReplyStage::Native),
+            Err(e) => self.on_reply_task_failure(&cid, req_cursor, ReplyStage::Native, e),
+        }
+        let _ = idx;
+    }
+
+    /// v1.0.72 U04：评论输入变化后剔除已失效的 mention（区间文本不再等于 `@昵称`）。
+    pub(super) fn prune_mentions(&mut self) {
+        if self.comment_mentions.is_empty() {
+            return;
+        }
+        let chars: Vec<char> = self.comment_input.chars().collect();
+        self.comment_mentions.retain(|m| {
+            if m.end > chars.len() || m.end <= m.start {
+                return false;
+            }
+            let seg: String = chars[m.start..m.end].iter().collect();
+            seg == format!("@{}", m.nickname)
+        });
+    }
 }

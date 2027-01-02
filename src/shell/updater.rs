@@ -88,4 +88,42 @@ impl Shell {
             });
         });
     }
+
+    pub(super) fn start_update_download(&mut self) {
+        if self.upd_status == 1 || self.upd_status == 4 {
+            return;
+        }
+        let Some(rel) = self.upd_release.clone() else {
+            return;
+        };
+        if let Err(e) = updater::validate_release(&rel) {
+            self.upd_status = 3;
+            self.upd_error = e;
+            self.ui_dirty = true;
+            return;
+        }
+        self.upd_status = 4;
+        self.upd_error.clear();
+        self.upd_progress = 0;
+        self.upd_speed_text.clear();
+        self.upd_installer_path = None;
+        self.upd_cancel.store(false, Ordering::SeqCst);
+        self.ui_dirty = true;
+        self.log_ctl(&format!(
+            "\"ev\":\"update_download\",\"version\":\"{}\",\"route\":{},\"proxy\":{}",
+            rel.version_text, self.update_route, self.update_proxy
+        ));
+        let dir = updater::updates_dir(&self.opts.state_dir);
+        let route = self.update_route;
+        let proxy = self.update_proxy as usize;
+        let cancel = self.upd_cancel.clone();
+        let tx = self.upd_tx.clone();
+        std::thread::spawn(move || {
+            let mut prog = |tick: updater::DownloadTick| {
+                let _ = tx.send(updater::UpdateMsg::Download(tick));
+            };
+            let res = updater::download_installer(&rel, route, proxy, &dir, &cancel, &mut prog);
+            let _ = tx.send(updater::UpdateMsg::DownloadDone(res));
+        });
+    }
 }

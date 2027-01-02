@@ -14328,10 +14328,6 @@ fn note_video_presented(&mut self, now: Instant) {
         self.ui_dirty = true;
     }
 
-    fn schedule_live_prefetch(&mut self, delay_ms: u64) {
-        self.live_prefetch_due = Some(Instant::now() + Duration::from_millis(delay_ms));
-    }
-
     fn apply_live_prefetch(&mut self, page: feed::LivePageData, started: Instant) {
         let ms = started.elapsed().as_secs_f64() * 1000.0;
         let logged_in = self.login_ui.logged_in && !self.login_ui.expired;
@@ -14506,18 +14502,6 @@ fn note_video_presented(&mut self, now: Instant) {
             self.empty_feed_pages = 0;
         }
         self.ui_dirty = true;
-    }
-
-    /// 输入关键词停顿 420ms 后预取第一页综合搜索（官方输入期预热思路）：用户回车/点击时可直接命中缓存。
-    fn schedule_search_prefetch(&mut self) {
-        if !self.focused(ui::InputFieldId::Search) {
-            return;
-        }
-        if self.search_text.trim().chars().count() < 2 {
-            self.search_prefetch_due = None;
-            return;
-        }
-        self.search_prefetch_due = Some(Instant::now() + Duration::from_millis(420));
     }
 
     /// 搜索网格未铺满可视区（没有滚动条、滚轮也无法触发续拉）或已接近底部时自动续拉下一页。
@@ -16411,32 +16395,6 @@ fn note_video_presented(&mut self, now: Instant) {
 
     // ------------------------------------------------------------ comments (guest, read-only)
 
-    fn maybe_prefetch_more_comments(&mut self, view_h: f32, max_scroll: f32) {
-        if !self.comments_open || self.comment_tab != 0 {
-            return;
-        }
-        if !comment_more_prefetch_gate(
-            self.comments_has_more,
-            self.comments_loading,
-            self.comments_loading_more,
-            self.comments_rx.is_some(),
-            self.comments_error.is_some(),
-            self.comments.len(),
-            self.comments_cursor,
-        ) {
-            return;
-        }
-        let target = self.comments_scroll_target.clamp(0.0, max_scroll);
-        if comment_prefetch_due(target, max_scroll, view_h) {
-            let remaining = max_scroll - target;
-            crate::logln!(
-                "[comments] prefetch trigger remaining={:.1} view_h={:.1} scroll={:.1} target={:.1} max_scroll={:.1} cursor={}",
-                remaining, view_h, self.comments_scroll, target, max_scroll, self.comments_cursor
-            );
-            self.request_more_comments();
-        }
-    }
-
     fn reply_native_in_cooldown(&self) -> bool {
         self.reply_native_verify_until.map(|t| Instant::now() < t).unwrap_or(false)
     }
@@ -16906,18 +16864,6 @@ fn note_video_presented(&mut self, now: Instant) {
                 self.ui_dirty = true;
             }
         }
-    }
-
-    fn handle_native_reply_result(&mut self, idx: usize, aid: String, cid: String, req_cursor: u64, _was_guard_retry: bool, r: Result<CommentsPage, String>) {
-        if self.comments_for.as_deref() != Some(aid.as_str()) {
-            crate::logln!("[comments] stale native reply dropped cid={}", cid);
-            return;
-        }
-        match r {
-            Ok(page) => self.on_reply_task_ok(&cid, req_cursor, page, ReplyStage::Native),
-            Err(e) => self.on_reply_task_failure(&cid, req_cursor, ReplyStage::Native, e),
-        }
-        let _ = idx;
     }
 
 /// 取消统一隐藏页上的一条在飞/排队 job（同时撤销归属表与页内 XHR）。
@@ -24938,85 +24884,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
-    fn poll_panel_responses(&mut self) {
-        if let Some(rx) = self.notices_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(list)) => {
-                    self.notices = list;
-                    self.panel_loading = false;
-                    self.panel_error = None;
-                    self.ui_dirty = true;
-                    crate::logln!("[panel] notices loaded count={}", self.notices.len());
-                    self.log_ctl(&format!("\"ev\":\"notices\",\"ok\":true,\"count\":{}", self.notices.len()));
-                }
-                Ok(Err(e)) => {
-                    self.panel_loading = false;
-                    let t: String = e.chars().take(120).collect();
-                    crate::logln!("[panel] notices failed: {}", t);
-                    self.log_ctl("\"ev\":\"notices\",\"ok\":false");
-                    self.panel_error = Some(e);
-                    self.ui_dirty = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.notices_rx = Some(rx);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.panel_loading = false;
-                    self.panel_error = Some("后台线程已停止".into());
-                    self.ui_dirty = true;
-                }
-            }
-        }
-        if let Some(rx) = self.chats_rx.take() {
-            match rx.try_recv() {
-                Ok(Ok(mut list)) => {
-                    // 合并本地已读账本：服务端尚未确认清掉的旧未读不能因列表刷新重新冒出；
-                    // 若用户在列表返回前已点进某个会话，同样把该会话新未读并入账本。
-                    let open_id = if self.im_view == 1 {
-                        self.im_cur.as_ref().map(|c| c.id.clone())
-                    } else {
-                        None
-                    };
-                    let local_changed = self.im_ledger.apply_server_list(&mut list, open_id.as_deref());
-                    if local_changed {
-                        self.unread_messages_gen = self.unread_messages_gen.wrapping_add(1);
-                    }
-                    self.chats = list;
-                    self.sync_unread_messages_from_chats();
-                    self.unread_message_fails = 0;
-                    self.unread_message_paused = false;
-                    self.unread_next_messages = Some(Instant::now() + im_unread::unread_message_interval());
-                    self.panel_loading = false;
-                    self.panel_error = None;
-                    self.persist_im_chats_cache();
-                    self.ui_dirty = true;
-                    crate::logln!("[panel] chats loaded count={} unread_total={}", self.chats.len(), self.unread_messages);
-                    self.log_ctl(&format!("\"ev\":\"chats\",\"ok\":true,\"count\":{},\"unread\":{}", self.chats.len(), self.unread_messages));
-                }
-                Ok(Err(e)) => {
-                    self.panel_loading = false;
-                    let t: String = e.chars().take(120).collect();
-                    crate::logln!("[panel] chats failed: {}", t);
-                    self.log_ctl("\"ev\":\"chats\",\"ok\":false");
-                    if self.chats.is_empty() {
-                        self.panel_error = Some(e);
-                    }
-                    self.ui_dirty = true;
-                }
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.chats_rx = Some(rx);
-                }
-                Err(mpsc::TryRecvError::Disconnected) => {
-                    self.panel_loading = false;
-                    if self.chats.is_empty() {
-                        self.panel_error = Some("后台线程已停止".into());
-                    }
-                    self.ui_dirty = true;
-                }
-            }
-        }
-    }
-
     fn launch_unread_task(&mut self, task: UnreadTask, now: Instant) {
         let (tx, rx) = mpsc::channel();
         let cmd = match task {
@@ -25648,30 +25515,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             } else {
                 self.handle_playback_error(&e);
             }
-        }
-    }
-
-    fn clear_live_selection(&mut self) {
-        let had = self.live_sel.take().is_some() || self.live_sel_menu.take().is_some();
-        self.live_sel_drag = false;
-        self.live_sel_hold_at = None;
-        self.live_sel_hold_origin = None;
-        if had {
-            self.ui_dirty = true;
-        }
-    }
-
-    fn copy_live_selection(&mut self) {
-        if let Some(text) = self.live_chat_selection_text() {
-            let _ = copy_text_clipboard(&text);
-            let n = text.chars().count();
-            self.live_sel_menu = None;
-            self.ui_dirty = true;
-            self.toast_msg("已复制评论内容");
-            self.log_ctl(&format!("\"ev\":\"live_chat_sel_copy\",\"chars\":{}", n));
-        } else {
-            self.live_sel_menu = None;
-            self.ui_dirty = true;
         }
     }
 
@@ -28390,39 +28233,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         }
     }
 
-    fn tick_live_rank_refresh(&mut self) {
-        let target = match self.live_room.as_ref() {
-            Some(l) if l.platform == "douyin" && !l.rank_pending && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) => {
-                Some(("douyin".to_string(), l.room_id.clone(), l.ext_uid.clone(), l.rank_use_login))
-            }
-            Some(l)
-                if (l.platform == "bilibili" || l.platform == "douyu")
-                    && !l.rank_pending
-                    && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) =>
-            {
-                Some((l.platform.clone(), l.room_id.clone(), l.ext_uid.clone(), false))
-            }
-            _ => None,
-        };
-        let Some((platform, room_id, uid, use_login)) = target else { return };
-        if platform == "douyin" {
-            self.request_douyin_rank(&room_id, "refresh", use_login);
-            return;
-        }
-        if let Some(l) = self.live_room.as_mut() {
-            l.rank_pending = true;
-            l.rank_next_refresh = None;
-        }
-        self.live_viewers.request_ranks(&platform, &room_id, &uid);
-        crate::logln!(
-            "[live_ranks] request platform={} room={} reason=refresh mode=guest account_cookie=0 page_size={}",
-            platform,
-            room_id,
-            if platform == "bilibili" { 50 } else { 0 }
-        );
-        self.log_ctl(&format!("\"ev\":\"live_rank_req\",\"reason\":\"refresh\",\"platform\":\"{}\"", platform));
-    }
-
     unsafe fn open_live_plaza_ext_room(&mut self, room: crate::live_ext::LiveExtRoom) {
         if self.live_multi.is_some() {
             self.live_multi_fill_pane_with_room(&room);
@@ -28431,30 +28241,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         let item = video_item_from_ext_room(&room);
         let idx = self.follow_live_items.iter().position(|v| live_room_key_of(v) == format!("{}:{}", room.platform, room.room_id)).unwrap_or(usize::MAX);
         self.enter_live_room(idx, room.room_id.clone(), room.nickname.clone(), room.avatar.clone(), Some(item));
-    }
-
-    fn record_live_recent(&mut self, platform: &str, room_id: &str, nickname: &str, avatar: &str, title: &str, category: &str, online: u64, sec_uid: &str) {
-        let now_s = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let platform = if platform.is_empty() { "douyin" } else { platform };
-        let Some(rid) = live_recent_record_watch(
-            &mut self.live_recent,
-            platform,
-            room_id,
-            nickname,
-            avatar,
-            title,
-            category,
-            online,
-            sec_uid,
-            now_s,
-        ) else {
-            return;
-        };
-        self.save_live_recent();
-        crate::logln!("[live_recent] record platform={} room={} total={}", platform, rid, self.live_recent.len());
     }
 
     fn save_live_recent(&self) {
@@ -29483,15 +29269,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.enter_live_room(usize::MAX, rid, u.nickname.clone(), u.avatar.clone(), fallback);
     }
 
-    /// 设置评论区滚动位置（内容顶部偏移 y0）：贴底判定带 0.5px 容差，到底即恢复跟随最新消息。
-    fn set_live_chat_scroll_y0(&mut self, y0: f32, g: &ui::LiveChatScrollGeom) {
-        let ny = y0.clamp(0.0, g.max_scroll);
-        self.live_chat_scroll = ny;
-        self.live_chat_scroll_target = ny;
-        self.live_chat_follow = ny >= g.max_scroll - 0.5;
-        self.ui_dirty = true;
-    }
-
     unsafe fn poll_live_room(&mut self) {
         self.poll_douyin_rank();
         self.tick_live_rank_refresh();
@@ -30427,17 +30204,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
         self.schedule_suggest(true);
     }
 
-    fn record_search_history(&mut self, kw: &str) {
-        let kw = kw.trim();
-        if kw.is_empty() {
-            return;
-        }
-        self.search_history.retain(|s| s != kw);
-        self.search_history.insert(0, kw.to_string());
-        self.search_history.truncate(12);
-        save_search_history(&self.search_history);
-    }
-
     fn ensure_hot_search(&mut self) {
         if self.search_hot_rx.is_some() {
             return;
@@ -30480,32 +30246,6 @@ unsafe fn switch_feed_source(&mut self, source: feed::FeedSource, reason: &str) 
             self.log_ctl("\"ev\":\"search_blur\"");
         }
         self.clear_suggest();
-        self.ui_dirty = true;
-    }
-
-    fn clear_suggest(&mut self) {
-        self.search_sug_due = None;
-        self.search_sug_rx = None;
-        self.search_sug_loading = false;
-        self.search_sug_seq = self.search_sug_seq.wrapping_add(1);
-        if !self.search_sugs.is_empty() || self.search_sug_sel.is_some() {
-            self.search_sugs.clear();
-            self.search_sug_sel = None;
-            self.ui_dirty = true;
-        }
-    }
-
-    /// 输入变化后安排一次防抖联想请求（immediate=true 用于点击搜索框/清空后立即查询）。
-    fn schedule_suggest(&mut self, immediate: bool) {
-        let kw = self.search_text.trim().to_string();
-        self.search_sug_sel = None;
-        if kw.is_empty() {
-            self.clear_suggest();
-            return;
-        }
-        let delay = if immediate { 0 } else { 170 };
-        self.search_sug_due = Some(Instant::now() + Duration::from_millis(delay));
-        self.search_sug_loading = true;
         self.ui_dirty = true;
     }
 
@@ -30561,18 +30301,6 @@ unsafe fn submit_search(&mut self) {
 
     /// v1.0.72 U08：按当前关键词拉取用户搜索结果（offset=0 重新拉取下一页则追加）。
     // ───────────── 搜索「直播」页签（live/search）与用户主页视图 ─────────────
-
-    fn reset_live_search_cache(&mut self) {
-        self.search_live_videos.clear();
-        self.search_live_loading = false;
-        self.search_live_has_more = false;
-        self.search_live_error = None;
-        self.search_live_scroll = 0.0; self.search_live_scroll_target = 0.0;
-        self.search_live_offset = 0;
-        self.search_live_for.clear();
-        self.search_live_sid.clear();
-        self.search_live_rx = None;
-    }
 
     fn ensure_live_search(&mut self, append: bool) {
         let kw = self.search_kw_last.trim().to_string();
@@ -30816,21 +30544,6 @@ unsafe fn submit_search(&mut self) {
         self.set_focus(ui::InputFieldId::Comment);
         self.ui_dirty = true;
         self.log_ctl(&format!("\"ev\":\"comment_mention_pick\",\"idx\":{},\"start\":{},\"end\":{}", i, start, end));
-    }
-
-    /// v1.0.72 U04：评论输入变化后剔除已失效的 mention（区间文本不再等于 `@昵称`）。
-    fn prune_mentions(&mut self) {
-        if self.comment_mentions.is_empty() {
-            return;
-        }
-        let chars: Vec<char> = self.comment_input.chars().collect();
-        self.comment_mentions.retain(|m| {
-            if m.end > chars.len() || m.end <= m.start {
-                return false;
-            }
-            let seg: String = chars[m.start..m.end].iter().collect();
-            seg == format!("@{}", m.nickname)
-        });
     }
 
     fn poll_actions(&mut self) {
@@ -37759,24 +37472,6 @@ unsafe fn submit_search(&mut self) {
         }
     }
 
-    fn toggle_live_hide_lottery(&mut self) {
-        self.clear_live_selection();
-        self.live_hide_lottery = !self.live_hide_lottery;
-        self.ui_dirty = true;
-        self.save_prefs();
-        let on = self.live_hide_lottery;
-        self.log_ctl(&format!("\"ev\":\"live_hide_lottery\",\"on\":{}", on));
-    }
-
-    fn toggle_live_hide_enter(&mut self) {
-        self.clear_live_selection();
-        self.live_hide_enter = !self.live_hide_enter;
-        self.ui_dirty = true;
-        self.save_prefs();
-        let on = self.live_hide_enter;
-        self.log_ctl(&format!("\"ev\":\"live_hide_enter\",\"on\":{}", on));
-    }
-
     /// v1.0.39：当前视频的源帧率（fps，未知返回 None）。
     fn current_src_fps(&self) -> Option<f32> {
         let s = self.s.as_ref()?;
@@ -38561,44 +38256,6 @@ unsafe fn submit_search(&mut self) {
                 self.start_update_check(false);
             }
         }
-    }
-
-    fn start_update_download(&mut self) {
-        if self.upd_status == 1 || self.upd_status == 4 {
-            return;
-        }
-        let Some(rel) = self.upd_release.clone() else {
-            return;
-        };
-        if let Err(e) = updater::validate_release(&rel) {
-            self.upd_status = 3;
-            self.upd_error = e;
-            self.ui_dirty = true;
-            return;
-        }
-        self.upd_status = 4;
-        self.upd_error.clear();
-        self.upd_progress = 0;
-        self.upd_speed_text.clear();
-        self.upd_installer_path = None;
-        self.upd_cancel.store(false, Ordering::SeqCst);
-        self.ui_dirty = true;
-        self.log_ctl(&format!(
-            "\"ev\":\"update_download\",\"version\":\"{}\",\"route\":{},\"proxy\":{}",
-            rel.version_text, self.update_route, self.update_proxy
-        ));
-        let dir = updater::updates_dir(&self.opts.state_dir);
-        let route = self.update_route;
-        let proxy = self.update_proxy as usize;
-        let cancel = self.upd_cancel.clone();
-        let tx = self.upd_tx.clone();
-        std::thread::spawn(move || {
-            let mut prog = |tick: updater::DownloadTick| {
-                let _ = tx.send(updater::UpdateMsg::Download(tick));
-            };
-            let res = updater::download_installer(&rel, route, proxy, &dir, &cancel, &mut prog);
-            let _ = tx.send(updater::UpdateMsg::DownloadDone(res));
-        });
     }
 
     fn cache_cap_label(mb: u32) -> &'static str {

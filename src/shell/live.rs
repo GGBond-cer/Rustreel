@@ -3194,4 +3194,116 @@ impl Shell {
             })
             .unwrap_or_default()
     }
+
+    pub(super) fn schedule_live_prefetch(&mut self, delay_ms: u64) {
+        self.live_prefetch_due = Some(Instant::now() + Duration::from_millis(delay_ms));
+    }
+
+    pub(super) fn clear_live_selection(&mut self) {
+        let had = self.live_sel.take().is_some() || self.live_sel_menu.take().is_some();
+        self.live_sel_drag = false;
+        self.live_sel_hold_at = None;
+        self.live_sel_hold_origin = None;
+        if had {
+            self.ui_dirty = true;
+        }
+    }
+
+    pub(super) fn copy_live_selection(&mut self) {
+        if let Some(text) = self.live_chat_selection_text() {
+            let _ = copy_text_clipboard(&text);
+            let n = text.chars().count();
+            self.live_sel_menu = None;
+            self.ui_dirty = true;
+            self.toast_msg("已复制评论内容");
+            self.log_ctl(&format!("\"ev\":\"live_chat_sel_copy\",\"chars\":{}", n));
+        } else {
+            self.live_sel_menu = None;
+            self.ui_dirty = true;
+        }
+    }
+
+    pub(super) fn tick_live_rank_refresh(&mut self) {
+        let target = match self.live_room.as_ref() {
+            Some(l) if l.platform == "douyin" && !l.rank_pending && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) => {
+                Some(("douyin".to_string(), l.room_id.clone(), l.ext_uid.clone(), l.rank_use_login))
+            }
+            Some(l)
+                if (l.platform == "bilibili" || l.platform == "douyu")
+                    && !l.rank_pending
+                    && l.rank_next_refresh.is_some_and(|t| Instant::now() >= t) =>
+            {
+                Some((l.platform.clone(), l.room_id.clone(), l.ext_uid.clone(), false))
+            }
+            _ => None,
+        };
+        let Some((platform, room_id, uid, use_login)) = target else { return };
+        if platform == "douyin" {
+            self.request_douyin_rank(&room_id, "refresh", use_login);
+            return;
+        }
+        if let Some(l) = self.live_room.as_mut() {
+            l.rank_pending = true;
+            l.rank_next_refresh = None;
+        }
+        self.live_viewers.request_ranks(&platform, &room_id, &uid);
+        crate::logln!(
+            "[live_ranks] request platform={} room={} reason=refresh mode=guest account_cookie=0 page_size={}",
+            platform,
+            room_id,
+            if platform == "bilibili" { 50 } else { 0 }
+        );
+        self.log_ctl(&format!("\"ev\":\"live_rank_req\",\"reason\":\"refresh\",\"platform\":\"{}\"", platform));
+    }
+
+    pub(super) fn record_live_recent(&mut self, platform: &str, room_id: &str, nickname: &str, avatar: &str, title: &str, category: &str, online: u64, sec_uid: &str) {
+        let now_s = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let platform = if platform.is_empty() { "douyin" } else { platform };
+        let Some(rid) = live_recent_record_watch(
+            &mut self.live_recent,
+            platform,
+            room_id,
+            nickname,
+            avatar,
+            title,
+            category,
+            online,
+            sec_uid,
+            now_s,
+        ) else {
+            return;
+        };
+        self.save_live_recent();
+        crate::logln!("[live_recent] record platform={} room={} total={}", platform, rid, self.live_recent.len());
+    }
+
+    /// 设置评论区滚动位置（内容顶部偏移 y0）：贴底判定带 0.5px 容差，到底即恢复跟随最新消息。
+    pub(super) fn set_live_chat_scroll_y0(&mut self, y0: f32, g: &ui::LiveChatScrollGeom) {
+        let ny = y0.clamp(0.0, g.max_scroll);
+        self.live_chat_scroll = ny;
+        self.live_chat_scroll_target = ny;
+        self.live_chat_follow = ny >= g.max_scroll - 0.5;
+        self.ui_dirty = true;
+    }
+
+    pub(super) fn toggle_live_hide_lottery(&mut self) {
+        self.clear_live_selection();
+        self.live_hide_lottery = !self.live_hide_lottery;
+        self.ui_dirty = true;
+        self.save_prefs();
+        let on = self.live_hide_lottery;
+        self.log_ctl(&format!("\"ev\":\"live_hide_lottery\",\"on\":{}", on));
+    }
+
+    pub(super) fn toggle_live_hide_enter(&mut self) {
+        self.clear_live_selection();
+        self.live_hide_enter = !self.live_hide_enter;
+        self.ui_dirty = true;
+        self.save_prefs();
+        let on = self.live_hide_enter;
+        self.log_ctl(&format!("\"ev\":\"live_hide_enter\",\"on\":{}", on));
+    }
 }
